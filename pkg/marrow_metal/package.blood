@@ -5,9 +5,10 @@ Package {
     caps: []
     deps: [
         Dep { name: "marrow_core" }
+        Dep { name: "marrow_io" }
     ]
     ffi: Ffi {
-        symbols: ["marrow_metal_*"]
+        symbols: ["marrow_metal_*", "marrow_mg_*"]
         macos: Link {
             c_sources: ["metal_shim.m"]
             c_flags: ["-fobjc-arc", "-O2"]

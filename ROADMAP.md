@@ -1,6 +1,6 @@
-# marrow Roadmap (Phases 1 to 5, Phase 0 Complete)
+# marrow Roadmap (Phases 0 to 6 Complete)
 
-All Phase 0 audits, empirical verification spikes, and zero-TBD specifications are complete. Every phase below implements locked contracts from [specs/](specs/README.md) with zero unresolved design decisions.
+All Phase 0 audits, empirical verification spikes, zero-TBD specifications, and Phase 6 device-resident GPU and AOT optimization passes are complete. Every phase below implements locked contracts from [specs/](specs/README.md) with zero unresolved design decisions.
 
 ## Phase Overview
 
@@ -12,6 +12,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 | Phase 3 (COMPLETE) | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | Win + macOS `47/47` tests (`0` warnings, `0` unsafe), `6/6` real `.pt2` models zero-CPython (`2.98e-08` to `2.38e-07`), `marrow_convert` + `marrow_aot` PASS |
 | Phase 4 (COMPLETE) | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Live RTX 3060 `3/3` PASS (`20.86 TFLOP/s` BF16 `2048^3`), live Apple M5 Metal 4 `2/2` PASS (`14.21 TFLOP/s` F16, `13.79 TFLOP/s` BF16 `2048^3`), Win + macOS `48/48` PASS |
 | Phase 5 (COMPLETE) | Publishing rules in [blood-ecosystem-audit.md](literature/blood-ecosystem-audit.md), `install.sh`/`install.ps1`, `examples/quickstart` | `blood pkg add` verified on Windows and macOS, `v0.1.0` tagged |
+| Phase 6 (COMPLETE) | Deep-research optimization pass: Phase 6A (SIMD/leak/slot executor), 6B-1 (`CUDAGraph`), 6B-2 (Metal 1-CB + NAX), 6C (`marrow-aot` v2 + cold-start/RSS) | Win + macOS `50/50` PASS, RTX 3060 `CUDAGraph` `9/9` PASS (`119x` to `174x` vs SIMD), Apple M5 Metal 1-CB `6/6` PASS (BGE F32 beats PyTorch MPS, Llama FP16 `1.46x` faster than MPS F32), ResNet-18 `20/20` BN folded |
 
 ## Phase Details
 
@@ -71,6 +72,13 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 3. Verified all `14` `package.blood` manifests use literal `Package { ... }`, `version: "0.1.0"`, and `///` descriptions matching MIT `LICENSE` and tag `v0.1.0`.
 4. Verified external `blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.1.0` consumption flow across Windows and macOS. Third-party submissions (`blood.supply/registry`, `neiii/awesome-blood`) stay queued for manual maintainer review.
 5. Rewrote [README.md](README.md) with A/A-gated CPU, RTX 3060 `cublasLt`, and Apple M5 `MPS`/`MPSGraph` benchmark tables. Included exact hardware specs, parity receipts, and explicit negative results.
+
+### Phase 6: Device-Resident Graphs, Quick Wins, and AOT v2 (COMPLETE)
+
+1. **Phase 6A (Quick Wins + leak fix)**: Fixed `Context.zero_grad` pinned-gradient leak with a 50-step regression test. Added SIMD/contiguous fast paths, BLAS-backed `sdpa_f32`, batched `Metal.rmsnorm_f32`, in-place `AdamW.step`, and integer-slot `CompiledPt2Node` dispatch. Cleared `49/49` tests on Windows and macOS. Mac Metal Llama dropped `932.03 -> 114.98 ms` (`8.11x`) and training dropped `309.92 -> 42.42 ms` (`7.31x`). Accelerate BGE dropped `103.60 -> 43.05 ms` (`2.41x`).
+2. **Phase 6B-1 (RTX 3060 `CUDAGraph` executor)**: Added `SlotShape`, `trace_slot_shapes`, and greedy first-fit 256B-aligned `plan_static_arena` (`50/50` tests PASS). Compiled 20+ warp-shuffle fused kernels in `pkg/marrow_cuda/kernels/graph_ops.cu` to SM `8.6` cubin (`121,696 B`). Built device-resident `CUDAGraph` runner (`F32`/`TF32`/`FP16`) with pre-built `cublasLt` descriptors (including `Q@K^T` and `P@V` for SDPA) and `CUBLASLT_EPILOGUE_BIAS`. Verified `9/9` live RTX 3060 runs with `graph=1` in [results/real-model-benchmarks-pc.json](results/real-model-benchmarks-pc.json).
+3. **Phase 6B-2 (Apple M5 Metal 1-CB + NAX probe)**: Built `MarrowMetalGraph` (`metal_graph_runner.blood` + `metal_shim.m`) encoding a full `.pt2` graph in one `MTLCommandBuffer`. Uses zero-copy shared arenas, threadgroup `simd_sum`/`simd_max` norms/softmax, and pre-allocated `MPSMatrixMultiplication` (`F32`/`FP16`). Verified `6/6` live Apple M5 runs in [results/real-model-benchmarks-macos.json](results/real-model-benchmarks-macos.json). Added an audited Metal 4 NAX `matmul2d` vs `MPS` benchmark in [results/phase6-metal4-nax-bench.json](results/phase6-metal4-nax-bench.json). It hit `max_diff_vs_cpu <= 0.00002`, `2.01x` faster at `1024^3`, and trailed at `2048^3`/`4096^3`.
+4. **Phase 6C (`marrow-aot` v2 + Cold-Start/RSS)**: Upgraded `tools/marrow_aot.py` to v2 with Conv2d+BatchNorm2d folding and arena reports. Verified `ResNet-18` folds `20/20` BN layers to `0` (`80` dropped keys, `80.61%` arena saved) in [results/phase6-aot-resnet18.json](results/phase6-aot-resnet18.json). `tests/phase3_pt2_parity.py` passed (`6/6` + `convert` + `aot`). Added `tools/bench_cold_start.py` measuring cold start and peak RSS on Windows and macOS.
 
 ## Near-Term Path vs Long-Term Seam
 

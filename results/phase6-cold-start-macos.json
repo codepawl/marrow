@@ -1,0 +1,29 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "runs": 5,
+  "binary": "marrow_run",
+  "binary_size_mb": 0.9,
+  "cases": {
+    "resnet18_224": {
+      "marrow_cold_ms_median": 242.41,
+      "marrow_cold_ms_min": 241.4,
+      "marrow_peak_rss_mb_median": 184.36,
+      "pytorch_cold_ms_median": 944.48,
+      "pytorch_cold_ms_min": 940.54,
+      "pytorch_peak_rss_mb_median": 382.88,
+      "cold_start_speedup": 3.9,
+      "rss_ratio_pytorch_over_marrow": 2.08
+    },
+    "bge_small_en_v1_5": {
+      "marrow_cold_ms_median": 431.35,
+      "marrow_cold_ms_min": 430.47,
+      "marrow_peak_rss_mb_median": 468.28,
+      "pytorch_cold_ms_median": 1917.68,
+      "pytorch_cold_ms_min": 1855.32,
+      "pytorch_peak_rss_mb_median": 476.89,
+      "cold_start_speedup": 4.45,
+      "rss_ratio_pytorch_over_marrow": 1.02
+    }
+  }
+}

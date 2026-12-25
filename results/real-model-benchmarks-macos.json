@@ -182,6 +182,26 @@
         "parity_pass": true,
         "max_abs_diff": 2.1606683731079102e-07,
         "cosine_sim": 0.9999999999991566
+      },
+      "marrow_metalgraph_f32": {
+        "median_ms": 6.4089,
+        "min_ms": 4.2872,
+        "arena_bytes": 1769472,
+        "throughput": 19972.23,
+        "unit": "tok/s",
+        "max_abs_diff": 1.6763806343078613e-07,
+        "cosine_sim": 0.9999999999996065,
+        "parity_pass": true
+      },
+      "marrow_metalgraph_fp16": {
+        "median_ms": 3.6603,
+        "min_ms": 3.6031,
+        "arena_bytes": 1769472,
+        "throughput": 34969.81,
+        "unit": "tok/s",
+        "max_abs_diff": 0.00010130926966667175,
+        "cosine_sim": 0.999999835589259,
+        "parity_pass": true
       }
     },
     "llama_85m_prefill": {
@@ -253,6 +273,26 @@
         "parity_pass": true,
         "max_abs_diff": 4.76837158203125e-06,
         "cosine_sim": 0.9999999999996453
+      },
+      "marrow_metalgraph_f32": {
+        "median_ms": 12.0737,
+        "min_ms": 11.9089,
+        "arena_bytes": 16777216,
+        "throughput": 10601.56,
+        "unit": "tok/s",
+        "max_abs_diff": 3.814697265625e-06,
+        "cosine_sim": 0.9999999999996816,
+        "parity_pass": true
+      },
+      "marrow_metalgraph_fp16": {
+        "median_ms": 7.2823,
+        "min_ms": 7.0972,
+        "arena_bytes": 16777216,
+        "throughput": 17576.86,
+        "unit": "tok/s",
+        "max_abs_diff": 0.001705467700958252,
+        "cosine_sim": 0.9999998900945647,
+        "parity_pass": true
       }
     },
     "resnet18_224": {
@@ -324,6 +364,26 @@
         "parity_pass": true,
         "max_abs_diff": 3.725290298461914e-08,
         "cosine_sim": 0.9999999999999809
+      },
+      "marrow_metalgraph_f32": {
+        "median_ms": 5.3835,
+        "min_ms": 5.3654,
+        "arena_bytes": 6423040,
+        "throughput": 185.75,
+        "unit": "img/s",
+        "max_abs_diff": 3.725290298461914e-08,
+        "cosine_sim": 0.9999999999999796,
+        "parity_pass": true
+      },
+      "marrow_metalgraph_fp16": {
+        "median_ms": 5.3753,
+        "min_ms": 5.3584,
+        "arena_bytes": 6423040,
+        "throughput": 186.04,
+        "unit": "img/s",
+        "max_abs_diff": 5.634129047393799e-05,
+        "cosine_sim": 0.999999947669367,
+        "parity_pass": true
       }
     },
     "llama_4l_train_step": {
@@ -390,6 +450,16 @@
         "throughput": 3017.66,
         "unit": "tok/s"
       }
+    }
+  },
+  "pytorch_mps_fp16": {
+    "bge_small_en_v1_5": {
+      "median_ms": 2.3214,
+      "min_ms": 2.2778
+    },
+    "resnet18_224": {
+      "median_ms": 2.5111,
+      "min_ms": 2.1805
     }
   }
 }

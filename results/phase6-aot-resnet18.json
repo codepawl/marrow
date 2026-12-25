@@ -1,0 +1,17 @@
+{
+  "pt2": "resnet18_224.pt2",
+  "node_count": 69,
+  "bn_nodes_before": 20,
+  "bn_nodes_folded": 20,
+  "bn_nodes_after": 0,
+  "arena_naive_bytes": 66258944,
+  "arena_peak_bytes": 12845568,
+  "arena_savings_pct": 80.61,
+  "intermediate_tensors": 110,
+  "folded_safetensors": {
+    "output_path": "build/aot_check/resnet18_folded.safetensors",
+    "folded_bn_layers": 20,
+    "dropped_keys": 80,
+    "bytes": 46745082
+  }
+}

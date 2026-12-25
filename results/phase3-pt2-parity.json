@@ -116,7 +116,7 @@
   "marrow_aot": {
     "pass": true,
     "max_abs_diff": 5.960464477539063e-08,
-    "generated_bytes": 1316
+    "generated_bytes": 1393
   },
   "all_pass": true
 }

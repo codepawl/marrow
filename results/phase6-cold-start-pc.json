@@ -1,0 +1,29 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "runs": 5,
+  "binary": "marrow_run.exe",
+  "binary_size_mb": 0.98,
+  "cases": {
+    "resnet18_224": {
+      "marrow_cold_ms_median": 371.86,
+      "marrow_cold_ms_min": 360.56,
+      "marrow_peak_rss_mb_median": 148.68,
+      "pytorch_cold_ms_median": 2733.35,
+      "pytorch_cold_ms_min": 2456.56,
+      "pytorch_peak_rss_mb_median": 370.51,
+      "cold_start_speedup": 7.35,
+      "rss_ratio_pytorch_over_marrow": 2.49
+    },
+    "bge_small_en_v1_5": {
+      "marrow_cold_ms_median": 542.81,
+      "marrow_cold_ms_min": 526.78,
+      "marrow_peak_rss_mb_median": 392.27,
+      "pytorch_cold_ms_median": 4061.31,
+      "pytorch_cold_ms_min": 3779.46,
+      "pytorch_peak_rss_mb_median": 502.07,
+      "cold_start_speedup": 7.48,
+      "rss_ratio_pytorch_over_marrow": 1.28
+    }
+  }
+}

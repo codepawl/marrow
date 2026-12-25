@@ -2,7 +2,7 @@
 
 A focused PyTorch-compatible tensor, autograd, neural network, optimizer, tokenizer, `.pt2` runtime, and GPU kernel stack written in **Blood** (`v0.0.22`).
 
-**Status**: `v0.1.0` (Phases 0 through 5 complete, MIT licensed, verified on Windows x64 + RTX 3060 and macOS ARM64 + Apple M5 Metal 4)
+**Status**: `v0.1.0` + Phase 6 device-resident GPU/AOT optimization complete (MIT licensed, verified on Windows x64 + RTX 3060 and macOS ARM64 + Apple M5 Metal 4)
 
 ## Highlights
 
@@ -11,8 +11,9 @@ A focused PyTorch-compatible tensor, autograd, neural network, optimizer, tokeni
 - **Zero steady-state heap allocations**: explicit `mut ctx: Context` backed by `std.SlotMap` and dual bucket pools (`begin_scope`/`end_scope`). `1,000` steady-state Tier-0 steps pass `@budget(max_heap_allocs: 0)`.
 - **Verified parity**: `26/26` PyTorch oracle, `12/12` training/AdamW/Muon, and `9/9` HuggingFace `tokenizers==0.22.2` exact parity. Runs `6/6` real `.pt2` models zero-CPython (`2.98e-08` to `2.38e-07` max abs diff).
 - **Real GPU backends (isolated opt-in FFI)**:
-  - `marrow_cuda`: `cublasLt` F32/F16/BF16 GEMM, `CachingAllocator`, Streams/Events, `CUDAGraph`, and **6 pure-Blood kernels lowered to NVPTX** (`vec_add`, `silu`, `rmsnorm`, `rope`, `softmax`, online-softmax causal + GQA + block-sparse `FlashAttention`).
-  - `marrow_metal`: `MPSMatrixMultiplication` (F32/F16), `MPSGraph` (BF16), and runtime-compiled MSL compute kernels (`add`, `rmsnorm`, `softmax`, `rope`, `flash_attn`) on Apple Silicon unified memory.
+  - `marrow_cuda`: `cublasLt` F32/F16/BF16 GEMM, `CachingAllocator`, Streams/Events, **device-resident static-arena `CUDAGraph` executor** (`F32`/`TF32`/`FP16` with `CUBLASLT_EPILOGUE_BIAS` and 20+ warp-shuffle fused CUDA kernels), and **6 pure-Blood kernels lowered to NVPTX** (`vec_add`, `silu`, `rmsnorm`, `rope`, `softmax`, online-softmax causal + GQA + block-sparse `FlashAttention`).
+  - `marrow_metal`: `MPSMatrixMultiplication` (F32/F16), `MPSGraph` (BF16), and single-command-buffer Metal (`F32`/`FP16`). Includes MSL compute kernels and an audited Metal 4 NAX `matmul2d` benchmark harness.
+- **Tiny native deployment**: `marrow_run` is `0.90 MB` on macOS and `0.98 MB` on Windows. Cold start is `3.9x` to `7.5x` faster with up to `2.49x` less peak RSS than PyTorch `2.16.0`.
 
 ## Quick Install
 
@@ -80,13 +81,17 @@ All numbers come directly from committed JSON receipts in [results/](results/).
 
 | Suite | Receipt | Result |
 | --- | --- | --- |
-| Workspace unit & integration tests | `blood test` (Windows x64 + macOS ARM64) | `48/48` PASS, `0` lint warnings, `0` unsafe |
+| Workspace unit & integration tests | `blood test` (Windows x64 + macOS ARM64) | `50/50` PASS, `0` lint warnings, `0` unsafe |
 | PyTorch numerical oracle (`torch 2.16.0+cpu`) | [phase1-oracle-parity.json](results/phase1-oracle-parity.json) | `26/26` PASS (`bf16` RNE bit-exact on non-NaN) |
 | Training, `AdamW`, and `Muon` Newton-Schulz parity | [phase2-training-parity.json](results/phase2-training-parity.json) | `12/12` PASS (`2.98e-08` to `1.31e-06` max abs diff) |
 | HuggingFace `tokenizers==0.22.2` parity | [phase2-tokenizer-parity.json](results/phase2-tokenizer-parity.json) | `9/9` PASS exact `encode()` and `decode()` |
 | Real `.pt2` zero-CPython execution + `marrow_convert` + `marrow_aot` | [phase3-pt2-parity.json](results/phase3-pt2-parity.json) | `6/6` models PASS (`2.98e-08` to `2.38e-07`), AOT `5.96e-08` |
 | Live CUDA (`cublasLt` + NVPTX + `CUDAGraph`) | [phase4-cuda-bench.json](results/phase4-cuda-bench.json) | `3/3` PASS on RTX 3060 (SM `8.6`, CUDA `13.5`) |
 | Live Metal (`MPS` + `MPSGraph` + MSL FlashAttention) | [phase4-metal-bench.json](results/phase4-metal-bench.json) | `2/2` PASS on Apple M5 (macOS `27.3.1`, Metal 4) |
+| Device-resident `CUDAGraph` (RTX 3060 `F32`/`TF32`/`FP16`) | [real-model-benchmarks-pc.json](results/real-model-benchmarks-pc.json) | `9/9` PASS (`graph=1`, `cos >= 0.9999997`) |
+| Single-CB Metal + Metal 4 NAX probe (Apple M5 `F32`/`FP16`) | [real-model-benchmarks-macos.json](results/real-model-benchmarks-macos.json), [phase6-metal4-nax-bench.json](results/phase6-metal4-nax-bench.json) | `6/6` PASS (`cos >= 0.9999998`), NAX `max_diff_vs_cpu <= 0.00002` |
+| `marrow-aot` v2 Conv+BN folding & static arena | [phase6-aot-resnet18.json](results/phase6-aot-resnet18.json) | ResNet-18 `20/20` BN folded to `0`, `80.61%` arena saved |
+| Cold-start & peak RSS vs PyTorch `2.16.0` | [phase6-cold-start-pc.json](results/phase6-cold-start-pc.json), [phase6-cold-start-macos.json](results/phase6-cold-start-macos.json) | `3.9x` to `7.48x` faster start, up to `2.49x` less RAM |
 
 ## Benchmarks
 
@@ -115,36 +120,62 @@ Device-resident buffers with warmup, measured via CUDA Events (RTX 3060) and Met
 | Apple M5 (`18,186 MB` unified working set, macOS `27.3.1`, Metal 4) | `1024^3` | `0.8219` (`2.61`) | `0.1693` (`12.68`) | `0.2290` (`9.38`) |
 | Apple M5 (`18,186 MB` unified working set, macOS `27.3.1`, Metal 4) | `2048^3` | `5.1349` (`3.35`) | `1.2088` (`14.21`) | `1.2462` (`13.79`) |
 
-### Real-World End-to-End Model Benchmarks (`warmup=2`, `iters=5`, F32)
+### Real-World End-to-End Model Benchmarks (Phase 6)
 
-All four models run zero-CPython from `.pt2` (or native `marrow_nn` for training) and match PyTorch `2.16.0` at `cosine_sim = 1.0000000` (`max_abs_diff` `2.98e-08` to `4.77e-06`). Sources: [real-model-benchmarks-macos.json](results/real-model-benchmarks-macos.json) (idle Apple M5) and [real-model-benchmarks-pc.json](results/real-model-benchmarks-pc.json) (Windows desktop with RTX 3060).
+All models run zero-CPython from `.pt2` (or native `marrow_nn` for training) and match PyTorch `2.16.0` (`cosine_sim = 1.0000000` for F32, `>= 0.9999997` for TF32/FP16). Device-resident graph runs use `warmup=5`, `iters=20`. Sources: [real-model-benchmarks-macos.json](results/real-model-benchmarks-macos.json) (idle Apple M5) and [real-model-benchmarks-pc.json](results/real-model-benchmarks-pc.json) (Windows desktop with RTX 3060).
 
 **Apple M5 (macOS 27.3.1, ARM64, idle host)**. Median latency in `ms` (lower is better):
 
-| Model | Params (Weights) | PyTorch 1T | PyTorch 4T | PyTorch MPS | `marrow CpuSimd` | `marrow_cblas_sys` (Accelerate) | `marrow_metal` (Metal 4) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bge_small_en_v1_5` (`seq=128`) | `33.2M` (HF pretrained) | `10.11` | `8.73` | `6.63` | `407.56` | `103.60` (`3.9x` vs SIMD) | `82.24` (`5.0x` vs SIMD) |
-| `llama_85m_prefill` (`seq=128`, 476.6 MB `.pt2`) | `124.7M` (untied synthetic) | `28.68` | `28.26` | `10.63` | `1,567.89` | `108.26` (`14.5x` vs SIMD) | `932.03` (host-sync bound) |
-| `resnet18_224` (`1x3x224x224`) | `11.7M` (synthetic) | `9.64` | `6.28` | `2.34` | `236.67` | `38.31` (`6.2x` vs SIMD) | `51.20` (`4.6x` vs SIMD) |
-| `llama_4l_train_step` (`4L`, `d=256`, `seq=128`) | fwd+bwd+`AdamW` | `6.67` | `8.33` | `4.49` | `157.59` | `31.06` (`5.1x` vs SIMD) | `309.92` (host-sync bound) |
+| Model | PyTorch 1T | PyTorch MPS F32 | PyTorch MPS FP16 | `marrow CpuSimd` | `marrow_cblas_sys` (6A) | `marrow_metal` 1-CB F32 (6B-2) | `marrow_metal` 1-CB FP16 (6B-2) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bge_small_en_v1_5` (`33.2M` HF pretrained) | `10.19` | `6.73` | `2.32` | `366.67` | `43.05` | **`6.41`** (`19,972 tok/s`) | **`3.66`** (`34,970 tok/s`) |
+| `llama_85m_prefill` (`124.7M`, `476.6 MB .pt2`) | `28.99` | `10.65` | n/a | `1,566.43` | `67.05` | **`12.07`** (`10,602 tok/s`) | **`7.28`** (`17,577 tok/s`) |
+| `resnet18_224` (`11.7M`, `1x3x224x224`) | `9.59` | `2.36` | `2.51` | `218.60` | `24.33` | `5.38` (`186 img/s`) | `5.38` (`186 img/s`, conv F32) |
+| `llama_4l_train_step` (`4L`, `d=256`, `seq=128`) | `6.72` | `4.16` | n/a | `162.07` | `16.10` (`7,948 tok/s`) | n/a (eager `42.42`) | n/a |
 
-**Windows x64 + RTX 3060 12 GB (CUDA 13.5, `cublasLt`)**. Median latency in `ms` (desktop load fluctuates, so compare `marrow` backends directly):
+On Apple M5, `marrow_metal` 1-CB F32 beats PyTorch MPS F32 on `bge_small_en_v1_5` (`6.41 ms` vs `6.73 ms`, `1.05x`). `marrow_metal` 1-CB FP16 beats PyTorch MPS F32 by `1.46x` on `llama_85m_prefill` (`7.28 ms` vs `10.65 ms`, `215x` faster than `CpuSimd`).
 
-| Model | `marrow CpuSimd` | `marrow_cuda` (`cublasLt`) | Speedup vs SIMD | Max Abs Diff | Cosine Sim |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `bge_small_en_v1_5` (`33.2M`, HF pretrained) | `865.32` | `188.63` | `4.6x` | `2.00e-07` | `1.0000000` |
-| `llama_85m_prefill` (`124.7M`, untied) | `1,758.68` | `212.05` | `8.3x` | `4.05e-06` | `1.0000000` |
-| `resnet18_224` (`11.7M`, `1x3x224x224`) | `310.25` | `75.83` | `4.1x` | `4.47e-08` | `1.0000000` |
-| `llama_4l_train_step` (`4L`, `d=256`, `seq=128`) | `191.26` | `67.63` | `2.8x` | loss `2.0323 -> 0.1103` | match (`2.0475 -> 0.1143`) |
+**Windows x64 + RTX 3060 12 GB (CUDA 13.5, `cublasLt` + `CUDAGraph`)**. Median latency in `ms` (`graph=1` on all `9/9` runs):
 
-**Key scientific takeaway**: swapping only `Backend` for Apple Accelerate (`marrow_cblas_sys`) cuts latency by `3.9x` to `14.5x`. That brings `Llama 124.7M` within `3.8x` of PyTorch CPU 1T (`108.3 ms` vs `28.7 ms`). Offloading tiny non-GEMM ops synchronously to Metal hurts `Llama 124.7M` (`932.0 ms`) and training (`309.9 ms`). Per-op buffer creation and `waitUntilCompleted` round-trips dominate runtime. Device-resident graph execution and vectorized `sdpa`/`LayerNorm`/`im2col` are the clear next targets.
+| Model (Arena) | `marrow CpuSimd` | `marrow_cuda` eager (6A) | `CUDAGraph` F32 (6B-1) | `CUDAGraph` TF32 (6B-1) | `CUDAGraph` FP16 (6B-1) | Max Speedup vs SIMD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bge_small_en_v1_5` (`1.69 MB`) | `865.32` (pre-6A) / `354.10` | `98.67` | **`7.03`** (`min=6.66`, `18,203 tok/s`) | **`5.70`** (`min=5.36`) | **`4.98`** (`min=2.95`, `25,683 tok/s`) | `173.6x` |
+| `llama_85m_prefill` (`16.00 MB`) | `1,758.68` (pre-6A) / `1,651.19` | `174.24` | **`17.74`** (`min=12.64`, `7,215 tok/s`) | **`12.66`** (`min=11.94`) | **`10.15`** (`min=5.90`, `12,607 tok/s`) | `173.2x` |
+| `resnet18_224` (`6.13 MB`) | `310.25` (pre-6A) / `288.39` | `50.49` | **`2.78`** (`min=2.74`, `360 img/s`) | **`2.49`** (`min=1.45`, `402 img/s`) | **`2.62`** (`min=2.45`, `382 img/s`) | `124.8x` |
+| `llama_4l_train_step` (`4L`, `d=256`) | `193.08` | `43.08` | n/a | n/a | n/a | `4.5x` |
+
+Note: `marrow_metal` and `marrow_cuda` `resnet18_224` FP16 runs keep `conv2d` weights in F32 (falling back to F32/TF32 GEMM when `d_b16 == 0`).
+
+### Apple M5 Metal 4 NAX vs `MPSMatrixMultiplication` (F16 GEMM)
+
+Audited against both `MPS` (`max_diff_vs_mps = 0.00000`) and CPU double-precision dot products (`max_diff_vs_cpu <= 0.00002`). Batched inside a single command buffer. Source: [phase6-metal4-nax-bench.json](results/phase6-metal4-nax-bench.json).
+
+| Shape | `MPSMatrixMultiplication` F16 ms (TFLOP/s) | Metal 4 NAX `matmul2d` `64x32` ms (TFLOP/s) | Ratio vs MPS | Max Diff vs CPU |
+| --- | ---: | ---: | ---: | ---: |
+| `1024^3` | `0.5316` (`4.04`) | **`0.2644`** (**`8.12`**) | **`2.01x` faster** | `0.00002` |
+| `2048^3` | `1.7970` (`9.56`) | `2.0413` (`8.42`) | `0.88x` | `0.00002` |
+| `4096^3` | `9.7178` (`14.14`) | `23.5483` (`5.84`) | `0.41x` | `0.00001` |
+
+### Cold-Start Latency & Peak RSS vs PyTorch `2.16.0`
+
+Fresh-process median across `5` runs (`marrow_run` runs on `CpuSimd` directly from `.pt2`). Sources: [phase6-cold-start-pc.json](results/phase6-cold-start-pc.json) and [phase6-cold-start-macos.json](results/phase6-cold-start-macos.json).
+
+| Platform (`marrow_run` size) | Model | `marrow` Cold ms (RSS MB) | PyTorch Cold ms (RSS MB) | Start Speedup | RAM Savings |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Windows x64 (`0.98 MB`) | `resnet18_224` | **`371.86`** (`148.68`) | `2,733.35` (`370.51`) | **`7.35x`** | **`2.49x`** |
+| Windows x64 (`0.98 MB`) | `bge_small_en_v1_5` | **`542.81`** (`392.27`) | `4,061.31` (`502.07`) | **`7.48x`** | **`1.28x`** |
+| macOS ARM64 (`0.90 MB`) | `resnet18_224` | **`242.41`** (`184.36`) | `944.48` (`382.88`) | **`3.90x`** | **`2.08x`** |
+| macOS ARM64 (`0.90 MB`) | `bge_small_en_v1_5` | **`431.35`** (`468.28`) | `1,917.68` (`476.89`) | **`4.45x`** | `1.02x` |
 
 ## CLI Tooling & Migration Workflows
 
 - **Export a PyTorch model to `.pt2`**: `uv run --no-project --with torch python tools/marrow_export.py` (selective `marrow_decomp_table` preserving fused ops).
 - **Run `.pt2` zero-CPython with Perfetto trace**: `build/marrow_run <model.pt2> <inputs_dir> <outputs_dir> <trace.json>`.
 - **Convert legacy `.pt`/`.pth` safely**: `uv run --no-project --with torch python tools/marrow_convert.py` (`weights_only=True` to `.safetensors`/`.mckpt`).
-- **AOT compile `.pt2` to native Blood**: `uv run --no-project --with torch python tools/marrow_aot.py`.
+- **AOT compile `.pt2` to native Blood (v2, Conv+BN folding & arena report)**: `uv run --no-project python tools/marrow_aot.py <model.pt2> <out.blood> --fold-weights <out.safetensors> --report-json <report.json>`.
+- **Benchmark device-resident `CUDAGraph` (RTX 3060)**: `uv run --no-project --with numpy python tools/run_cuda_graph_bench.py`.
+- **Benchmark single-CB Metal + Metal 4 NAX (Apple M5)**: `uv run --no-project --with numpy python tools/run_metal_graph_bench.py`.
+- **Benchmark cold-start & peak RSS vs PyTorch**: `uv run --no-project --with numpy --with torch --with torchvision --with transformers python tools/bench_cold_start.py`.
 - **Compile pure-Blood kernels to SM `8.6` cubin**: `uv run --no-project python tools/marrow_nvptx.py` then `uv run --no-project python tools/run_cuda_checks.py`.
 - **Run live Apple Silicon Metal checks**: `/usr/bin/python3 tools/run_metal_checks.py`.
 
@@ -156,10 +187,12 @@ All four models run zero-CPython from `.pt2` (or native `marrow_nn` for training
 - **`bf16` NaN bit pattern**: `marrow_core.Bf16` canonicalizes quiet NaN to `0x7FC0`, whereas PyTorch `2.16.0+cpu` on x86 emits `0xFFFF` (`270/270` non-NaN test values are bit-exact).
 - **Blood `v0.0.22` struct `fn(...)` rows**: Blood rejects `needs`/`fails` inside struct `fn(...)` fields, so `CustomBackwardFn` returns `Result` values directly.
 - **Ecosystem registry submission**: `blood.supply/registry` and `awesome-blood` PRs are intentionally not auto-submitted until reviewed by the maintainer.
+- **Metal 4 NAX tiling at large shapes**: our un-tiled `64x32` `tensor_inline` kernel beats `MPS` by `2.01x` at `1024^3` (`8.12` vs `4.04 TFLOP/s`). It trails at `2048^3` (`8.42` vs `9.56 TFLOP/s`) and drops to `5.84` vs `14.14 TFLOP/s` at `4096^3`. Our CPU dot-product audit also caught and fixed an early `MTLTensor` binding bug that reported bogus `592 TFLOP/s`.
+- **Windows `uv` launcher RSS**: querying `PeakWorkingSetSize` on `uv`'s shim returned `4.59 MB` instead of the child Python RSS. `tools/bench_cold_start.py` reads `K32GetProcessMemoryInfo(GetCurrentProcess())` inside the child on Windows and `/usr/bin/time -l` on macOS.
 
 ## Documentation and Design Records
 
-- [ROADMAP.md](ROADMAP.md): Phase 0 through Phase 5 status and long-term upgrade seams
+- [ROADMAP.md](ROADMAP.md): Phase 0 through Phase 6 status and long-term upgrade seams
 - [VERIFICATION.md](VERIFICATION.md): Phase 0 empirical spike receipts
 - [specs/README.md](specs/README.md): Locked specifications (`01` through `04`, including the full `197`-op matrix)
 - [literature/README.md](literature/README.md): Primary-source Blood and PyTorch audits
