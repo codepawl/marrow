@@ -217,3 +217,27 @@ test "External storage deleter queueing and DeviceTransfer round-trip" {
         assert(bv[0u64] == 1.0f32 && bv[3u64] == 4.0f32)
     }
 }
+
+test "sdpa defaults non-positive scale to 1/sqrt(head_dim)" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(42u64)
+        let q = ctx.randn_f32([1u64, 2u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.randn_f32([1u64, 2u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        let v = ctx.randn_f32([1u64, 2u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        let y_zero = ctx.to_f32_vec(ctx.sdpa(q, k, v, false, 0.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let y_neg = ctx.to_f32_vec(ctx.sdpa(q, k, v, false, -1.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let y_ref = ctx.to_f32_vec(ctx.sdpa(q, k, v, false, 0.5f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(y_zero.len() == y_ref.len())
+        for i in 0u64..y_ref.len() {
+            assert(std.f32.abs(y_zero[i] - y_ref[i]) < 1e-6f32)
+            assert(std.f32.abs(y_neg[i] - y_ref[i]) < 1e-6f32)
+        }
+    }
+}
+
+test "bf16 quiet NaN canonicalizes to 0x7FC0 and round-trips finite values" {
+    let qnan = Bf16.from_f32_rne(0.0f32 / 0.0f32)
+    assert(qnan.bits == 0x7FC0u16)
+    assert(Bf16.from_f32_rne(1.5f32).to_f32() == 1.5f32)
+    assert(Bf16.from_f32_rne(-3.25f32).to_f32() == -3.25f32)
+}

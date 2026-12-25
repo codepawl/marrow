@@ -965,6 +965,12 @@ def main() -> None:
     elif backend == "metal" and torch.backends.mps.is_available():
         resnet_bench["torch_gpu"] = bench_torch_resnet(rbcfg, "mps", warmup=3, iters=10)
     print(f"[Bench:resnet] {json.dumps(resnet_bench)}")
+    if "fp16" in resnet_bench and "f32" in resnet_bench:
+        ratio = resnet_bench["fp16"] / max(resnet_bench["f32"], 1e-6)
+        if ratio > 1.25:
+            raise AssertionError(
+                f"Roofline regression: resnet_mini fp16 ({resnet_bench['fp16']:.3f} ms) > 1.25x f32 ({resnet_bench['f32']:.3f} ms)"
+            )
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     tag = "pc" if backend == "cuda" else "macos"

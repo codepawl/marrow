@@ -1,6 +1,6 @@
 # marrow Roadmap
 
-All planned milestones from Phase 0 through Phase 13 are implemented and verified across Windows RTX 3060 and macOS Apple M5.
+All planned milestones from Phase 0 through Phase 15 are implemented and verified across Windows RTX 3060 and macOS Apple M5.
 
 ## Phase Overview
 
@@ -20,6 +20,8 @@ All planned milestones from Phase 0 through Phase 13 are implemented and verifie
 | Phase 11 | Human-first docs, `5` runnable examples, CI/release workflows, `v0.2.0` prep | COMPLETE | [phase11-examples-pc.json](results/phase11-examples-pc.json) |
 | Phase 12 | Fair 3-track benchmark suite vs PyTorch, ORT, MLX, Candle (`c4614b4`) | COMPLETE | [competitor-bottleneck-backlog.md](results/competitor-bottleneck-backlog.md) |
 | Phase 13 | CUDA barrier fix, batched GQA SDPA, descriptor caches, Conv+BN fold, roofline gate (`453fcfe`) | COMPLETE | [competitor-benchmarks-pc.json](results/competitor-benchmarks-pc.json), [competitor-benchmarks-macos.json](results/competitor-benchmarks-macos.json) |
+| Phase 14 | Human-first docs refresh across `README.md`, `docs/benchmarks.md`, `CHANGELOG.md` (`8e65234`) | COMPLETE | [benchmarks.md](docs/benchmarks.md) |
+| Phase 15 | Permanent regression suite, CI/release workflow fix, `marrow_run` CLI flags, `v0.2.0` release | COMPLETE | Tag `v0.2.0` |
 
 ## Milestones for `v0.2.0`
 
@@ -30,6 +32,8 @@ All planned milestones from Phase 0 through Phase 13 are implemented and verifie
 - **Phase 11**: bumped manifests to `0.2.0`, added four runnable examples, rewrote docs, and added CI and release workflows.
 - **Phase 12**: locked fair methodology in `docs/benchmark-methodology.md` and recorded baselines vs PyTorch, ONNX Runtime, MLX, and Candle (`c4614b4`).
 - **Phase 13**: fixed the CUDA shared-memory race and accelerated CUDA and Metal graphs and training (`453fcfe`).
+- **Phase 14**: updated `README.md`, `docs/benchmarks.md`, `CHANGELOG.md`, and `ROADMAP.md` with Phase 13 results (`8e65234`).
+- **Phase 15**: added `tests/regression_guard.py`, new unit and GPU tests, `marrow_run` flags, CI fixes, and `v0.2.0`.
 
 ## Long-term upgrade triggers
 

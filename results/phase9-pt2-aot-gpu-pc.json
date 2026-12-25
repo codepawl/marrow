@@ -91,8 +91,8 @@
       "max_abs_diff_b": 4.470348358154297e-08,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.213,
-      "ms_b": 0.1546,
+      "ms_a": 0.2171,
+      "ms_b": 0.1556,
       "passed": true
     },
     "unet": {
@@ -101,7 +101,7 @@
       "max_abs_diff_b": 7.748603820800781e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.09,
+      "ms_a": 0.1004,
       "ms_b": 0.0614,
       "passed": true
     },
@@ -111,8 +111,28 @@
       "max_abs_diff_b": 2.384185791015625e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.0993,
-      "ms_b": 0.0702,
+      "ms_a": 0.1103,
+      "ms_b": 0.0758,
+      "passed": true
+    },
+    "gqa_sdpa": {
+      "backend": "cuda",
+      "max_abs_diff_a": 5.364418029785156e-07,
+      "max_abs_diff_b": 6.556510925292969e-07,
+      "inputs_differ": true,
+      "used_cuda_graph": 1,
+      "ms_a": 0.0748,
+      "ms_b": 0.044,
+      "passed": true
+    },
+    "resnet_s1_fold": {
+      "backend": "cuda",
+      "max_abs_diff_a": 4.76837158203125e-07,
+      "max_abs_diff_b": 4.76837158203125e-07,
+      "inputs_differ": true,
+      "used_cuda_graph": 1,
+      "ms_a": 0.0696,
+      "ms_b": 0.0356,
       "passed": true
     }
   }

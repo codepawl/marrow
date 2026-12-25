@@ -88,3 +88,55 @@ test "op_name_to_id maps every op in the 197-op core ATen matrix plus Phase 7 op
         assert(op_name_to_id(name) > 0u8)
     }
 }
+
+test "plan_static_arena marks weights and inputs PT2_NO_SLOT and avoids in-place alias" {
+    let slot_bytes = [512u64, 256u64, 512u64, 512u64, 512u64]
+    let nodes = Vec.new<CompiledPt2Node>()
+    // Node 0: conv (in=0, weight=1 -> out=2)
+    nodes.push(CompiledPt2Node {
+        op_id: 45u8,
+        in_slot0: 0u64, in_slot1: 1u64, in_slot2: PT2_NO_SLOT, in_slot3: PT2_NO_SLOT, in_slot4: PT2_NO_SLOT,
+        out_slot0: 2u64, out_slot1: PT2_NO_SLOT, out_slot2: PT2_NO_SLOT,
+        has_scalar1: false, f_arg0: 0.0f32, f_arg1: 0.0f32,
+        i_arg0: 1i64, i_arg1: 0i64, i_arg2: 0i64, i_arg3: 0i64, i_arg4: 0i64, i_arg5: 0i64,
+        b_arg0: false, b_arg1: false, str_arg0: "",
+        ints0: Vec.new<i64>(), ints1: Vec.new<i64>(), ints2: Vec.new<i64>(), ints3: Vec.new<i64>(),
+        u64s0: Vec.new<u64>(), extra_slots: Vec.new<u64>(), extra_out_slots: Vec.new<u64>(),
+    })
+    // Node 1: batchnorm (in=2 -> out=3)
+    nodes.push(CompiledPt2Node {
+        op_id: 40u8,
+        in_slot0: 2u64, in_slot1: PT2_NO_SLOT, in_slot2: PT2_NO_SLOT, in_slot3: PT2_NO_SLOT, in_slot4: PT2_NO_SLOT,
+        out_slot0: 3u64, out_slot1: PT2_NO_SLOT, out_slot2: PT2_NO_SLOT,
+        has_scalar1: false, f_arg0: 1e-5f32, f_arg1: 0.0f32,
+        i_arg0: 0i64, i_arg1: 0i64, i_arg2: 0i64, i_arg3: 0i64, i_arg4: 0i64, i_arg5: 0i64,
+        b_arg0: false, b_arg1: false, str_arg0: "",
+        ints0: Vec.new<i64>(), ints1: Vec.new<i64>(), ints2: Vec.new<i64>(), ints3: Vec.new<i64>(),
+        u64s0: Vec.new<u64>(), extra_slots: Vec.new<u64>(), extra_out_slots: Vec.new<u64>(),
+    })
+    // Node 2: relu (in=3 -> out=4)
+    nodes.push(CompiledPt2Node {
+        op_id: 5u8,
+        in_slot0: 3u64, in_slot1: PT2_NO_SLOT, in_slot2: PT2_NO_SLOT, in_slot3: PT2_NO_SLOT, in_slot4: PT2_NO_SLOT,
+        out_slot0: 4u64, out_slot1: PT2_NO_SLOT, out_slot2: PT2_NO_SLOT,
+        has_scalar1: false, f_arg0: 0.0f32, f_arg1: 0.0f32,
+        i_arg0: 0i64, i_arg1: 0i64, i_arg2: 0i64, i_arg3: 0i64, i_arg4: 0i64, i_arg5: 0i64,
+        b_arg0: false, b_arg1: false, str_arg0: "",
+        ints0: Vec.new<i64>(), ints1: Vec.new<i64>(), ints2: Vec.new<i64>(), ints3: Vec.new<i64>(),
+        u64s0: Vec.new<u64>(), extra_slots: Vec.new<u64>(), extra_out_slots: Vec.new<u64>(),
+    })
+    let ctx = marrow_core.Context.default(1u64)
+    let w = ctx.zeros([64u64], marrow_core.DType.F32, true) catch { _ => { assert(false); return } }
+    let weights = [(1u64, w)]
+    let user_ins = [0u64]
+    let outs = [4u64]
+    let (total_bytes, offsets) = plan_static_arena(5u64, slot_bytes, weights, user_ins, outs, nodes.view_of())
+    assert(total_bytes >= 1024u64)
+    assert(offsets[0u64] == PT2_NO_SLOT)
+    assert(offsets[1u64] == PT2_NO_SLOT)
+    assert(offsets[2u64] != PT2_NO_SLOT)
+    assert(offsets[3u64] != PT2_NO_SLOT)
+    assert(offsets[4u64] != PT2_NO_SLOT)
+    assert(offsets[2u64] != offsets[3u64])
+    assert(offsets[3u64] != offsets[4u64])
+}

@@ -64,6 +64,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         } else if arg == "--bench" {
             bench_mode = true
             idx += 1u64
+        } else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version]\n") catch { _ => {} }
+            return 0u8
+        } else if arg == "--version" || arg == "-V" {
+            std.sys.Stdio.write_out("marrow_run 0.2.0\n") catch { _ => {} }
+            return 0u8
+        } else if std.text.starts_with(arg, "-") {
+            std.sys.Stdio.eprintln("unknown option: ${arg}")
+            std.sys.Stdio.eprintln("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version]")
+            return 2u8
         } else {
             model_path = arg
             idx += 1u64

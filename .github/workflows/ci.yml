@@ -24,27 +24,50 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = "macOS" ]; then
-            ASSET="blood-v${BLOOD_VERSION}-aarch64-apple-darwin.tar.gz"
+            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
           else
-            ASSET="blood-v${BLOOD_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           fi
-          mkdir -p "$HOME/.local/bin"
+          DEST="$HOME/.local/blood"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" -o "/tmp/${ASSET}"
-          tar -xzf "/tmp/${ASSET}" -C "$HOME/.local/bin" --strip-components=1
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          tar -xzf "/tmp/${ASSET}" -C "$DEST"
+          BLOOD_BIN="$(find "$DEST" -type f -name blood | head -n 1)"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
       - name: Install Blood (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $asset = "blood-v$env:BLOOD_VERSION-x86_64-pc-windows-msvc.zip"
+          $asset = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
           $dest = Join-Path $env:RUNNER_TEMP "blood"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$asset" -OutFile "$env:RUNNER_TEMP/$asset"
           Expand-Archive -Path "$env:RUNNER_TEMP/$asset" -DestinationPath $dest -Force
           $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
           Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang -and (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+              $clang = Get-Item "C:\Program Files\LLVM\bin\clang.exe"
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          }
+          if ($clang) {
+              Add-Content -Path $env:GITHUB_ENV -Value ("BLOOD_CC=" + $clang.FullName)
+          }
+
+      - name: Run static regression guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            python3 tests/regression_guard.py
+          else
+            python tests/regression_guard.py
+          fi
 
       - name: Check and test workspace
         shell: bash
@@ -54,16 +77,21 @@ jobs:
           blood check | tee ci-check.log
           blood test | tee ci-test.log
 
-      - name: Build marrow_run
+      - name: Build and smoke-test marrow_run
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build
           if [ "$RUNNER_OS" = "Windows" ]; then
-            blood build marrow_run.main --release -o build/marrow_run.exe
+            OUT="build/marrow_run.exe"
           else
-            blood build marrow_run.main --release -o build/marrow_run
+            OUT="build/marrow_run"
           fi
+          blood build marrow_run.main --release -o "$OUT"
+          VER="$("$OUT" --version)"
+          echo "$VER"
+          echo "$VER" | grep -q "marrow_run 0.2.0"
+          "$OUT" --help >/dev/null
 
       - name: Upload CI logs
         if: always()

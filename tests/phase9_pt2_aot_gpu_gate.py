@@ -314,7 +314,8 @@ def build_gpu_session_bin(blood_bin: str, backend_name: str) -> Path:
             "    let in_b_dir = args[4u64].clone()\n"
             "    let out_a = args[5u64].clone()\n"
             "    let out_b = args[6u64].clone()\n"
-            "    let multi = num_inputs == \"2\"\n"
+            "    let has_in1 = num_inputs == \"2\" || num_inputs == \"3\"\n"
+            "    let has_in2 = num_inputs == \"3\"\n"
             "    let pt2_bytes = std.sys.Fs.read(pt2_path) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 3u8 } }\n"
             "    let ctx = marrow_core.Context.default(0u64)\n"
             "    let prog = marrow_io.Pt2Program.load(mut ctx, pt2_bytes.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 4u8 } }\n"
@@ -326,11 +327,17 @@ def build_gpu_session_bin(blood_bin: str, backend_name: str) -> Path:
             "    let inputs_b = Vec.new<marrow_core.Tensor>()\n"
             "    inputs_a.push(t_a0)\n"
             "    inputs_b.push(t_b0)\n"
-            "    if multi {\n"
+            "    if has_in1 {\n"
             "        let raw_a1 = std.sys.Fs.read(\"${in_a_dir}/in1.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
             "        let raw_b1 = std.sys.Fs.read(\"${in_b_dir}/in1.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
             "        inputs_a.push(marrow_io.read_npy_tensor(mut ctx, raw_a1.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
             "        inputs_b.push(marrow_io.read_npy_tensor(mut ctx, raw_b1.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
+            "    }\n"
+            "    if has_in2 {\n"
+            "        let raw_a2 = std.sys.Fs.read(\"${in_a_dir}/in2.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
+            "        let raw_b2 = std.sys.Fs.read(\"${in_b_dir}/in2.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
+            "        inputs_a.push(marrow_io.read_npy_tensor(mut ctx, raw_a2.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
+            "        inputs_b.push(marrow_io.read_npy_tensor(mut ctx, raw_b2.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
             "    }\n"
             "    let used_graph: i32 = 0i32\n"
             "    let ms_a: f64 = 0.0f64\n"
@@ -374,7 +381,8 @@ def build_gpu_session_bin(blood_bin: str, backend_name: str) -> Path:
             "    let in_b_dir = args[4u64].clone()\n"
             "    let out_a = args[5u64].clone()\n"
             "    let out_b = args[6u64].clone()\n"
-            "    let multi = num_inputs == \"2\"\n"
+            "    let has_in1 = num_inputs == \"2\" || num_inputs == \"3\"\n"
+            "    let has_in2 = num_inputs == \"3\"\n"
             "    let pt2_bytes = std.sys.Fs.read(pt2_path) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 3u8 } }\n"
             "    let ctx = marrow_core.Context.default(0u64)\n"
             "    let prog = marrow_io.Pt2Program.load(mut ctx, pt2_bytes.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 4u8 } }\n"
@@ -386,11 +394,17 @@ def build_gpu_session_bin(blood_bin: str, backend_name: str) -> Path:
             "    let inputs_b = Vec.new<marrow_core.Tensor>()\n"
             "    inputs_a.push(t_a0)\n"
             "    inputs_b.push(t_b0)\n"
-            "    if multi {\n"
+            "    if has_in1 {\n"
             "        let raw_a1 = std.sys.Fs.read(\"${in_a_dir}/in1.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
             "        let raw_b1 = std.sys.Fs.read(\"${in_b_dir}/in1.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
             "        inputs_a.push(marrow_io.read_npy_tensor(mut ctx, raw_a1.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
             "        inputs_b.push(marrow_io.read_npy_tensor(mut ctx, raw_b1.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
+            "    }\n"
+            "    if has_in2 {\n"
+            "        let raw_a2 = std.sys.Fs.read(\"${in_a_dir}/in2.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
+            "        let raw_b2 = std.sys.Fs.read(\"${in_b_dir}/in2.npy\") catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n"
+            "        inputs_a.push(marrow_io.read_npy_tensor(mut ctx, raw_a2.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
+            "        inputs_b.push(marrow_io.read_npy_tensor(mut ctx, raw_b2.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } })\n"
             "    }\n"
             "    let ms_a: f64 = 0.0f64\n"
             "    let ms_b: f64 = 0.0f64\n"
@@ -446,12 +460,65 @@ def build_gpu_session_bin(blood_bin: str, backend_name: str) -> Path:
     return out_bin
 
 
+def build_extra_part_c_model(model_name: str):
+    torch.manual_seed(303)
+    if model_name == "gqa_sdpa":
+        class GqaSdpa(torch.nn.Module):
+            def forward(self, query, key, value):
+                key_rep = key.repeat_interleave(3, dim=1)
+                val_rep = value.repeat_interleave(3, dim=1)
+                return torch.nn.functional.scaled_dot_product_attention(query, key_rep, val_rep, is_causal=True)
+
+        class GqaSdpaDirect(torch.nn.Module):
+            def forward(self, query, key, value):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    query, key, value, is_causal=True, enable_gqa=True
+                )
+
+        inputs = (
+            torch.randn(1, 9, 128, 64),
+            torch.randn(1, 3, 128, 64),
+            torch.randn(1, 3, 128, 64),
+        )
+        # Try enable_gqa=True (emits single scaled_dot_product_attention node with kv_heads=3).
+        try:
+            direct = GqaSdpaDirect().eval()
+            with torch.no_grad():
+                direct(*inputs)
+            return direct, inputs
+        except Exception:
+            return GqaSdpa().eval(), inputs
+    if model_name == "resnet_s1_fold":
+        class ResNetS1Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = torch.nn.Conv2d(16, 16, 3, stride=1, padding=1, bias=False)
+                self.bn1 = torch.nn.BatchNorm2d(16)
+                self.conv2 = torch.nn.Conv2d(16, 16, 3, stride=1, padding=1, bias=False)
+                self.bn2 = torch.nn.BatchNorm2d(16)
+                self.conv3 = torch.nn.Conv2d(16, 16, 3, stride=1, padding=1, bias=False)
+                self.bn3 = torch.nn.BatchNorm2d(16)
+                self.conv4 = torch.nn.Conv2d(16, 16, 3, stride=1, padding=1, bias=False)
+                self.bn4 = torch.nn.BatchNorm2d(16)
+
+            def forward(self, image):
+                hidden = torch.relu(self.bn1(self.conv1(image)))
+                hidden = self.bn2(self.conv2(hidden))
+                image = torch.relu(image + hidden)
+                hidden = torch.relu(self.bn3(self.conv3(image)))
+                hidden = self.bn4(self.conv4(hidden))
+                return torch.relu(image + hidden)
+
+        return ResNetS1Block().eval(), (torch.randn(1, 16, 16, 16),)
+    return marrow_export.build_builtin_model(model_name, seed=303)
+
+
 def run_part_c_gpu_session(blood_bin: str) -> dict:
     backend_name = "cuda" if sys.platform == "win32" else "metal"
     sess_bin = build_gpu_session_bin(blood_bin, backend_name)
     results = {}
-    for model_name in ("convnext", "unet", "padded_bert"):
-        model, inputs_a = marrow_export.build_builtin_model(model_name, seed=303)
+    for model_name in ("convnext", "unet", "padded_bert", "gqa_sdpa", "resnet_s1_fold"):
+        model, inputs_a = build_extra_part_c_model(model_name)
         pt2_path = WORK_DIR / "gpu_pt2" / f"{model_name}.pt2"
         marrow_export.export_module_to_pt2(model, inputs_a, pt2_path)
         torch.manual_seed(909)

@@ -177,3 +177,30 @@ test "autograd tape_clear invalidates stale leaf node and fires non-leaf hooks" 
         assert(std.f32.abs(g2_v[0u64] - 5.0f32) < 1e-5f32)
     }
 }
+
+test "zero_grad over 50 scoped training steps does not leak pinned grad tensors" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(17u64)
+        let tape = Tape.new()
+        let w = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [4u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w, true) catch { _ => { assert(false); return } }
+        let base_s: u64 = 0u64
+        let base_m: u64 = 0u64
+        for step in 0u64..50u64 {
+            let mark = ctx.begin_scope()
+            let z = ag_mul_scalar(mut ctx, mut tape, w, 2.0f32) catch { _ => { assert(false); return } }
+            let loss = ag_sum_all(mut ctx, mut tape, z) catch { _ => { assert(false); return } }
+            tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+            ctx.zero_grad(w) catch { _ => { assert(false); return } }
+            tape.clear()
+            ctx.end_scope(mark)
+            if step == 0u64 {
+                let (s0, m0) = ctx.live_counts()
+                base_s = s0
+                base_m = m0
+            }
+        }
+        let (end_s, end_m) = ctx.live_counts()
+        assert(end_s == base_s && end_m == base_m)
+    }
+}
