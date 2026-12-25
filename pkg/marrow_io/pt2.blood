@@ -1594,6 +1594,161 @@ fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2No
     }
 }
 
+pub struct SlotShape {
+    pub rank: u8
+    pub dtype: marrow_core.DType
+    pub shape: [u64; 8]
+    pub numel: u64
+}
+
+pub fn Pt2Program.trace_slot_shapes(prog: Pt2Program, mut ctx: marrow_core.Context, user_inputs: [marrow_core.Tensor]) -> Vec<SlotShape> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if user_inputs.len() < prog.user_input_slots.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fewer user_inputs than pt2 signature expects" }
+    }
+    let mark = ctx.begin_scope()
+    let slots = Vec.with_capacity<marrow_core.Tensor>(prog.slot_count)
+    for _s in 0u64..prog.slot_count {
+        slots.push(marrow_core.Tensor { key_raw: 0u64 })
+    }
+    for i in 0u64..prog.weight_slots.len() {
+        let (slot_id, tensor) = prog.weight_slots[i]
+        slots[slot_id] = tensor
+    }
+    for i in 0u64..prog.user_input_slots.len() {
+        slots[prog.user_input_slots[i]] = user_inputs[i]
+    }
+    for i in 0u64..prog.compiled_nodes.len() {
+        if prog.compiled_nodes.get_view(i) is .Some(node_view) {
+            dispatch_compiled_node(mut ctx, node_view, mut slots)?
+        }
+    }
+    let shapes = Vec.with_capacity<SlotShape>(prog.slot_count)
+    for s in 0u64..prog.slot_count {
+        let t = slots[s]
+        if t.key_raw != 0u64 {
+            let meta = ctx.resolve_meta(t)?
+            shapes.push(SlotShape {
+                rank: meta.rank,
+                dtype: meta.dtype,
+                shape: meta.shape,
+                numel: marrow_core.compute_numel(meta.shape, meta.rank),
+            })
+        } else {
+            shapes.push(SlotShape { rank: 0u8, dtype: marrow_core.DType.F32, shape: marrow_core.zero_shape(), numel: 0u64 })
+        }
+    }
+    ctx.end_scope(mark)
+    shapes
+}
+
+fn align_up_256(bytes: u64) -> u64 {
+    let rem = bytes % 256u64
+    if rem == 0u64 { bytes } else { bytes + (256u64 - rem) }
+}
+
+fn mark_slot_use(mut last_use: Vec<u64>, slot: u64, step: u64) {
+    if slot != PT2_NO_SLOT && slot < last_use.len() {
+        if step > last_use[slot] || last_use[slot] == PT2_NO_SLOT {
+            last_use[slot] = step
+        }
+    }
+}
+
+/// Greedy first-fit interval-colored 256-byte-aligned static activation arena planner.
+/// Returns `(total_arena_bytes, slot_offsets)` where weight/user-input slots map to `PT2_NO_SLOT`.
+pub fn plan_static_arena(
+    slot_count: u64,
+    slot_bytes: [u64],
+    weight_slots: [(u64, marrow_core.Tensor)],
+    user_input_slots: [u64],
+    output_slots: [u64],
+    nodes: [CompiledPt2Node],
+) -> (u64, Vec<u64>) {
+    let is_fixed = Vec.with_capacity<bool>(slot_count)
+    let first_def = Vec.with_capacity<u64>(slot_count)
+    let last_use = Vec.with_capacity<u64>(slot_count)
+    let offsets = Vec.with_capacity<u64>(slot_count)
+    for _s in 0u64..slot_count {
+        is_fixed.push(false)
+        first_def.push(PT2_NO_SLOT)
+        last_use.push(PT2_NO_SLOT)
+        offsets.push(PT2_NO_SLOT)
+    }
+    for i in 0u64..weight_slots.len() {
+        let (ws, _wt) = weight_slots[i]
+        if ws < slot_count { is_fixed[ws] = true }
+    }
+    for i in 0u64..user_input_slots.len() {
+        let us = user_input_slots[i]
+        if us < slot_count { is_fixed[us] = true }
+    }
+    let n_nodes = nodes.len()
+    for step in 0u64..n_nodes {
+        let nd = nodes[step]
+        mark_slot_use(mut last_use, nd.in_slot0, step)
+        mark_slot_use(mut last_use, nd.in_slot1, step)
+        mark_slot_use(mut last_use, nd.in_slot2, step)
+        mark_slot_use(mut last_use, nd.in_slot3, step)
+        mark_slot_use(mut last_use, nd.in_slot4, step)
+        for k in 0u64..nd.extra_slots.len() {
+            mark_slot_use(mut last_use, nd.extra_slots[k], step)
+        }
+        if nd.out_slot0 != PT2_NO_SLOT && nd.out_slot0 < slot_count && first_def[nd.out_slot0] == PT2_NO_SLOT {
+            first_def[nd.out_slot0] = step
+        }
+        if nd.out_slot1 != PT2_NO_SLOT && nd.out_slot1 < slot_count && first_def[nd.out_slot1] == PT2_NO_SLOT {
+            first_def[nd.out_slot1] = step
+        }
+        if nd.out_slot2 != PT2_NO_SLOT && nd.out_slot2 < slot_count && first_def[nd.out_slot2] == PT2_NO_SLOT {
+            first_def[nd.out_slot2] = step
+        }
+    }
+    for i in 0u64..output_slots.len() {
+        let os = output_slots[i]
+        if os < slot_count { last_use[os] = n_nodes + 1u64 }
+    }
+
+    let total_bytes: u64 = 0u64
+    for s in 0u64..slot_count {
+        if is_fixed[s] || first_def[s] == PT2_NO_SLOT || s >= slot_bytes.len() || slot_bytes[s] == 0u64 {
+            continue
+        }
+        let s_def = first_def[s]
+        let s_end = if last_use[s] == PT2_NO_SLOT { s_def } else { last_use[s] }
+        let s_len = align_up_256(slot_bytes[s])
+        // Collect interfering intervals already placed.
+        let cand_off: u64 = 0u64
+        let placed = false
+        while !placed {
+            let clash_end: u64 = 0u64
+            let clashes = false
+            for other in 0u64..s {
+                if offsets[other] == PT2_NO_SLOT { continue }
+                let o_def = first_def[other]
+                let o_end = if last_use[other] == PT2_NO_SLOT { o_def } else { last_use[other] }
+                let live_overlap = !(s_end < o_def || o_end < s_def)
+                if !live_overlap { continue }
+                let o_start = offsets[other]
+                let o_len = align_up_256(slot_bytes[other])
+                let o_hi = o_start + o_len
+                let addr_overlap = !(cand_off + s_len <= o_start || o_hi <= cand_off)
+                if addr_overlap {
+                    clashes = true
+                    if o_hi > clash_end { clash_end = o_hi }
+                }
+            }
+            if !clashes {
+                offsets[s] = cand_off
+                if cand_off + s_len > total_bytes { total_bytes = cand_off + s_len }
+                placed = true
+            } else {
+                cand_off = align_up_256(clash_end)
+            }
+        }
+    }
+    (total_bytes, offsets)
+}
+
 pub fn Pt2Program.run(prog: Pt2Program, mut ctx: marrow_core.Context, user_inputs: [marrow_core.Tensor]) -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if user_inputs.len() < prog.user_input_slots.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "fewer user_inputs than pt2 signature expects" }

@@ -5,9 +5,10 @@ Package {
     caps: []
     deps: [
         Dep { name: "marrow_core" }
+        Dep { name: "marrow_io" }
     ]
     ffi: Ffi {
-        symbols: ["marrow_cuda_*"]
+        symbols: ["marrow_cuda_*", "marrow_cg_*"]
         windows: Link {
             c_sources: ["cuda_shim.c"]
         }

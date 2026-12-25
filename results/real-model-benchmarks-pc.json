@@ -159,6 +159,39 @@
         "parity_pass": true,
         "max_abs_diff": 2.0954757928848267e-07,
         "cosine_sim": 0.999999999999434
+      },
+      "marrow_cudagraph_f32": {
+        "median_ms": 7.0318,
+        "min_ms": 6.6611,
+        "used_cuda_graph": 1,
+        "arena_bytes": 1769472,
+        "throughput": 18203.02,
+        "unit": "tok/s",
+        "max_abs_diff": 1.7601996660232544e-07,
+        "cosine_sim": 0.9999999999994863,
+        "parity_pass": true
+      },
+      "marrow_cudagraph_tf32": {
+        "median_ms": 5.6975,
+        "min_ms": 5.3565,
+        "used_cuda_graph": 1,
+        "arena_bytes": 1769472,
+        "throughput": 22465.99,
+        "unit": "tok/s",
+        "max_abs_diff": 8.555222302675247e-05,
+        "cosine_sim": 0.9999998880743071,
+        "parity_pass": true
+      },
+      "marrow_cudagraph_fp16": {
+        "median_ms": 4.9838,
+        "min_ms": 2.9491,
+        "used_cuda_graph": 1,
+        "arena_bytes": 1769472,
+        "throughput": 25683.21,
+        "unit": "tok/s",
+        "max_abs_diff": 0.00011165253818035126,
+        "cosine_sim": 0.9999997282975794,
+        "parity_pass": true
       }
     },
     "llama_85m_prefill": {
@@ -207,6 +240,39 @@
         "parity_pass": true,
         "max_abs_diff": 4.410743713378906e-06,
         "cosine_sim": 0.9999999999997785
+      },
+      "marrow_cudagraph_f32": {
+        "median_ms": 17.7398,
+        "min_ms": 12.6351,
+        "used_cuda_graph": 1,
+        "arena_bytes": 16777216,
+        "throughput": 7215.41,
+        "unit": "tok/s",
+        "max_abs_diff": 4.172325134277344e-06,
+        "cosine_sim": 0.999999999999779,
+        "parity_pass": true
+      },
+      "marrow_cudagraph_tf32": {
+        "median_ms": 12.6648,
+        "min_ms": 11.9357,
+        "used_cuda_graph": 1,
+        "arena_bytes": 16777216,
+        "throughput": 10106.75,
+        "unit": "tok/s",
+        "max_abs_diff": 0.001294851303100586,
+        "cosine_sim": 0.9999999261987217,
+        "parity_pass": true
+      },
+      "marrow_cudagraph_fp16": {
+        "median_ms": 10.153,
+        "min_ms": 5.9044,
+        "used_cuda_graph": 1,
+        "arena_bytes": 16777216,
+        "throughput": 12607.11,
+        "unit": "tok/s",
+        "max_abs_diff": 0.0028924942016601562,
+        "cosine_sim": 0.999999742165981,
+        "parity_pass": true
       }
     },
     "resnet18_224": {
@@ -255,6 +321,39 @@
         "parity_pass": true,
         "max_abs_diff": 4.470348358154297e-08,
         "cosine_sim": 0.9999999999999827
+      },
+      "marrow_cudagraph_f32": {
+        "median_ms": 2.7802,
+        "min_ms": 2.7402,
+        "used_cuda_graph": 1,
+        "arena_bytes": 6423040,
+        "throughput": 359.69,
+        "unit": "img/s",
+        "max_abs_diff": 2.9802322387695312e-08,
+        "cosine_sim": 0.999999999999983,
+        "parity_pass": true
+      },
+      "marrow_cudagraph_tf32": {
+        "median_ms": 2.4852,
+        "min_ms": 1.449,
+        "used_cuda_graph": 1,
+        "arena_bytes": 6423040,
+        "throughput": 402.38,
+        "unit": "img/s",
+        "max_abs_diff": 3.740563988685608e-05,
+        "cosine_sim": 0.9999999754118521,
+        "parity_pass": true
+      },
+      "marrow_cudagraph_fp16": {
+        "median_ms": 2.6184,
+        "min_ms": 2.4494,
+        "used_cuda_graph": 1,
+        "arena_bytes": 6423040,
+        "throughput": 381.91,
+        "unit": "img/s",
+        "max_abs_diff": 0.0001253187656402588,
+        "cosine_sim": 0.9999999085834623,
+        "parity_pass": true
       }
     },
     "llama_4l_train_step": {
