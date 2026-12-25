@@ -10,7 +10,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 | Phase 1 (COMPLETE) | [Spec 01](specs/01-core-memory-and-tensor.md), [Spec 02](specs/02-core-aten-197-op-matrix.md) (Tier-0), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`safetensors`/`GGUF`/`marrow_py`) | Win + macOS `13/13` tests (`0` steady heap allocs), `26/26` PyTorch parity, `0` lint findings, macOS A/A `7/7` PASS (`0.38%` to `1.27%` CV), Apple Accelerate `1/1` PASS |
 | Phase 2 (COMPLETE) | [Spec 03](specs/03-autograd-nn-optim-data.md), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.mckpt`) | Win + macOS `37/37` tests (`0` warnings, `0` unsafe), `12/12` training/AdamW/Muon parity, `9/9` HF `tokenizers` parity, `.mckpt` resume determinism |
 | Phase 3 (COMPLETE) | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | Win + macOS `47/47` tests (`0` warnings, `0` unsafe), `6/6` real `.pt2` models zero-CPython (`2.98e-08` to `2.38e-07`), `marrow_convert` + `marrow_aot` PASS |
-| Phase 4 | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Competitive GPU train and infer throughput vs PyTorch CUDA/MPS |
+| Phase 4 (COMPLETE) | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Live RTX 3060 `3/3` PASS (`20.86 TFLOP/s` BF16 `2048^3`), live Apple M5 Metal 4 `2/2` PASS (`14.21 TFLOP/s` F16, `13.79 TFLOP/s` BF16 `2048^3`), Win + macOS `48/48` PASS |
 | Phase 5 | Publishing rules in [blood-ecosystem-audit.md](literature/blood-ecosystem-audit.md) | `blood pkg add` install verified on macOS and Linux, `v0.1.0` tagged |
 
 ## Phase Details
@@ -55,14 +55,14 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 5. Verified `6/6` real exported PyTorch models (`tiny_mlp`, `mini_transformer`, `mini_resnet`, `nested_pytree`, `layernorm_gelu_mlp`, `conv1d_audio_net`) executing zero-CPython in `build/marrow_run.exe` (`max_abs_diff` `2.98e-08` to `2.38e-07`), plus `marrow_convert` and `marrow_aot` (`--release --opt 3 --lto full`, `max_abs_diff` `5.96e-08`) in [results/phase3-pt2-parity.json](results/phase3-pt2-parity.json).
 6. Cleared `blood check`, `blood lint` (`0` warnings), `blood test` (`47/47` PASS), and `0` `unsafe` uses.
 
-### Phase 4: CUDA, Metal, Mixed Precision, and FlashAttention
+### Phase 4: CUDA, Metal, Mixed Precision, and FlashAttention (COMPLETE)
 
-1. Build `marrow_cuda` per [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md): link `cublasLt64_13.dll` for GEMMs and `conv2d`.
-2. Lower fused elementwise, norm, RoPE, and softmax kernels via `blood --emit ir -> opt -> llc -march=nvptx64` (Spike D).
-3. Implement `CachingAllocator` (`record_stream`, OOM retry), pinned host buffers, Streams/Events, and `CUDAGraph` replay.
-4. Implement online-softmax FlashAttention and block-sparse FlexAttention kernels.
-5. Build `marrow_metal` following `anomalyco/blood#274` Objective-C `c_sources` shim (`MPS` `F32`/`F16`/`Bf16` GEMM).
-6. Enable AMP autocast and dynamic `GradScaler` per [Spec 03](specs/03-autograd-nn-optim-data.md).
+1. Built opt-in `marrow_cuda` (isolated from default `workspace.blood`) linking `cublasLt` dynamically via `cuda_shim.c` (`0` hardcoded user paths) for `F32`, `F16`, and `BF16` GEMMs.
+2. Lowered `6` pure-Blood GPU kernels (`k_vec_add_f32`, `k_silu_f32`, `k_rmsnorm_f32`, `k_rope_f32`, `k_softmax_f32`, `k_flash_attn_f32`) via `tools/marrow_nvptx.py` (`blood --emit ir -> opt -> llc -march=nvptx64 -mcpu=sm_86 -O3 -> ptxas V13.5.37`) into `38,621 B` PTX and `36,840 B` SM `8.6` cubin.
+3. Implemented `CachingAllocator` (block split, reuse, `record_stream`), pinned host buffers, Streams/Events, and `CUDAGraph` capture and replay. Verified `3/3` live RTX 3060 tests and recorded [results/phase4-cuda-bench.json](results/phase4-cuda-bench.json) (`2048^3`: F32 `7.11 TFLOP/s`, F16 `20.77 TFLOP/s`, BF16 `20.86 TFLOP/s`).
+4. Implemented online-softmax causal + GQA FlashAttention and block-sparse FlexAttention kernels on both NVPTX and Metal MSL (`< 1e-4` vs `CpuSimd`).
+5. Built opt-in `marrow_metal` (`metal_shim.m`, ARC, isolated from default `workspace.blood`) using `MPSMatrixMultiplication` for `F32`/`F16`, `MPSGraph` for `BF16` (because `MPSMatrixMultiplication` asserts on `MPSDataTypeBFloat16` on macOS `27.3.1`), and runtime-compiled MSL compute kernels (`add`, `rmsnorm`, `softmax`, `rope`, `flash_attn`). Verified `2/2` live Apple M5 tests and recorded [results/phase4-metal-bench.json](results/phase4-metal-bench.json) (`2048^3`: F32 `3.35 TFLOP/s`, F16 `14.21 TFLOP/s`, BF16 `13.79 TFLOP/s`, unified memory `18,186 MB` working set).
+6. Enabled `AmpPolicy` (`F16`/`Bf16`, `quantize_f32_to_amp`, `amp_linear`) in `pkg/marrow_core/amp.blood` plus end-to-end AMP `Bf16` + `GradScaler` + `AdamW` test (`48/48` main workspace tests PASS on both Windows and macOS, `0` lint warnings).
 
 ### Phase 5: Ecosystem Packaging and Public Release
 

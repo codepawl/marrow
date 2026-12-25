@@ -1,0 +1,46 @@
+{
+  "max_working_set_mb": 18186,
+  "unified_memory": 1,
+  "results": [
+    {
+      "dtype": "F32",
+      "dim": 1024,
+      "avg_ms": 0.8219,
+      "tflops": 2.61
+    },
+    {
+      "dtype": "F16",
+      "dim": 1024,
+      "avg_ms": 0.1693,
+      "tflops": 12.68
+    },
+    {
+      "dtype": "BF16",
+      "dim": 1024,
+      "avg_ms": 0.229,
+      "tflops": 9.38
+    },
+    {
+      "dtype": "F32",
+      "dim": 2048,
+      "avg_ms": 5.1349,
+      "tflops": 3.35
+    },
+    {
+      "dtype": "F16",
+      "dim": 2048,
+      "avg_ms": 1.2088,
+      "tflops": 14.21
+    },
+    {
+      "dtype": "BF16",
+      "dim": 2048,
+      "avg_ms": 1.2462,
+      "tflops": 13.79
+    }
+  ],
+  "device": "Apple M5",
+  "macos_version": "27.3.1",
+  "backend": "MPSMatrixMultiplication + MPSGraph (BF16) + runtime MSL compute",
+  "tests_passed": true
+}
