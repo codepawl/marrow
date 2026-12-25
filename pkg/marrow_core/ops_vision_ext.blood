@@ -1,0 +1,652 @@
+/// 1D/3D conv/pool/pad and analytical norm/pool/conv backward operators completing Spec 02 §§7-8 (`caps: []`, zero `unsafe`).
+namespace marrow_core
+
+pub fn Context.native_layer_norm_backward(
+    mut ctx: Context,
+    grad_out: Tensor,
+    x: Tensor,
+    mean: Tensor,
+    rstd: Tensor,
+    weight: Option<Tensor>,
+) -> (Tensor, Option<Tensor>, Option<Tensor>) fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let norm_dim = m.shape[m.rank.to_u64() - 1u64]
+    let total = compute_numel(m.shape, m.rank)
+    let rows = total / norm_dim
+    let gv = ctx.to_f32_vec(grad_out)?
+    let xv = ctx.to_f32_vec(x)?
+    let mv = ctx.to_f32_vec(mean)?
+    let rv = ctx.to_f32_vec(rstd)?
+    let has_w = weight.is_some()
+    let wv = if weight is .Some(w) { ctx.to_f32_vec(w)? } else { Vec.new<f32>() }
+    let (dx_out, dx_bucket) = ctx.pop_f32_buf(total)
+    let dw = Vec.with_capacity<f64>(norm_dim)
+    let db = Vec.with_capacity<f64>(norm_dim)
+    for _c in 0u64..norm_dim { dw.push(0.0f64); db.push(0.0f64) }
+    let nd = norm_dim.to_f64()
+    for r in 0u64..rows {
+        let base = r * norm_dim
+        let rstd_r = rv[r].to_f64()
+        let mean_r = mv[r].to_f64()
+        let sum_dy: f64 = 0.0f64
+        let sum_dy_xh: f64 = 0.0f64
+        for c in 0u64..norm_dim {
+            let g = gv[base + c].to_f64()
+            let xhat = (xv[base + c].to_f64() - mean_r) * rstd_r
+            let dy = if has_w { g * wv[c].to_f64() } else { g }
+            sum_dy += dy
+            sum_dy_xh += dy * xhat
+            dw[c] = dw[c] + g * xhat
+            db[c] = db[c] + g
+        }
+        for c in 0u64..norm_dim {
+            let g = gv[base + c].to_f64()
+            let xhat = (xv[base + c].to_f64() - mean_r) * rstd_r
+            let dy = if has_w { g * wv[c].to_f64() } else { g }
+            dx_out[base + c] = (rstd_r * (dy - (sum_dy + xhat * sum_dy_xh) / nd)).to_f32()
+        }
+    }
+    let dx_t = ctx.register_f32_tensor(move dx_out, dx_bucket, m.shape, m.rank, false)
+    let dw_opt: Option<Tensor> = if has_w {
+        let dw_f = Vec.with_capacity<f32>(norm_dim)
+        for c in 0u64..norm_dim { dw_f.push(dw[c].to_f32()) }
+        .Some(ctx.from_f32_slice(dw_f.view_of(), [norm_dim], false)?)
+    } else { .None }
+    let db_opt: Option<Tensor> = if has_w {
+        let db_f = Vec.with_capacity<f32>(norm_dim)
+        for c in 0u64..norm_dim { db_f.push(db[c].to_f32()) }
+        .Some(ctx.from_f32_slice(db_f.view_of(), [norm_dim], false)?)
+    } else { .None }
+    (dx_t, dw_opt, db_opt)
+}
+
+pub fn Context.native_group_norm_backward(
+    mut ctx: Context,
+    grad_out: Tensor,
+    x: Tensor,
+    mean: Tensor,
+    rstd: Tensor,
+    weight: Option<Tensor>,
+    batch: u64,
+    channels: u64,
+    spatial: u64,
+    groups: u64,
+) -> (Tensor, Option<Tensor>, Option<Tensor>) fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let gv = ctx.to_f32_vec(grad_out)?
+    let xv = ctx.to_f32_vec(x)?
+    let mv = ctx.to_f32_vec(mean)?
+    let rv = ctx.to_f32_vec(rstd)?
+    let has_w = weight.is_some()
+    let wv = if weight is .Some(w) { ctx.to_f32_vec(w)? } else { Vec.new<f32>() }
+    let c_per_g = channels / groups
+    let g_elems = (c_per_g * spatial).to_f64()
+    let (dx_out, dx_bucket) = ctx.pop_f32_buf(batch * channels * spatial)
+    let dw = Vec.with_capacity<f64>(channels)
+    let db = Vec.with_capacity<f64>(channels)
+    for _c in 0u64..channels { dw.push(0.0f64); db.push(0.0f64) }
+    for n in 0u64..batch {
+        for g in 0u64..groups {
+            let mg = mv[n * groups + g].to_f64()
+            let rg = rv[n * groups + g].to_f64()
+            let sum_dy: f64 = 0.0f64
+            let sum_dy_xh: f64 = 0.0f64
+            for co in 0u64..c_per_g {
+                let c = g * c_per_g + co
+                let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                let base = (n * channels + c) * spatial
+                for sp in 0u64..spatial {
+                    let dy = gv[base + sp].to_f64() * wc
+                    let xhat = (xv[base + sp].to_f64() - mg) * rg
+                    sum_dy += dy
+                    sum_dy_xh += dy * xhat
+                    dw[c] = dw[c] + gv[base + sp].to_f64() * xhat
+                    db[c] = db[c] + gv[base + sp].to_f64()
+                }
+            }
+            for co in 0u64..c_per_g {
+                let c = g * c_per_g + co
+                let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                let base = (n * channels + c) * spatial
+                for sp in 0u64..spatial {
+                    let dy = gv[base + sp].to_f64() * wc
+                    let xhat = (xv[base + sp].to_f64() - mg) * rg
+                    dx_out[base + sp] = (rg * (dy - (sum_dy + xhat * sum_dy_xh) / g_elems)).to_f32()
+                }
+            }
+        }
+    }
+    let dx_t = ctx.register_f32_tensor(move dx_out, dx_bucket, m.shape, m.rank, false)
+    let dw_opt: Option<Tensor> = if has_w {
+        let dw_f = Vec.with_capacity<f32>(channels)
+        for c in 0u64..channels { dw_f.push(dw[c].to_f32()) }
+        .Some(ctx.from_f32_slice(dw_f.view_of(), [channels], false)?)
+    } else { .None }
+    let db_opt: Option<Tensor> = if has_w {
+        let db_f = Vec.with_capacity<f32>(channels)
+        for c in 0u64..channels { db_f.push(db[c].to_f32()) }
+        .Some(ctx.from_f32_slice(db_f.view_of(), [channels], false)?)
+    } else { .None }
+    (dx_t, dw_opt, db_opt)
+}
+
+/// General N-D convolution supporting 1D (`NCL`), 2D (`NCHW`), 3D (`NCDHW`), groups, and transposed mode.
+pub fn Context.convolution(
+    mut ctx: Context,
+    input: Tensor,
+    weight: Tensor,
+    bias: Option<Tensor>,
+    stride: [i64],
+    padding: [i64],
+    dilation: [i64],
+    transposed: bool,
+    output_padding: [i64],
+    groups: i64,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    let im = ctx.resolve_meta(input)?
+    let wm = ctx.resolve_meta(weight)?
+    if im.rank == 4u8 && !transposed {
+        let sh = if !stride.is_empty() { stride[0u64] } else { 1i64 }
+        let sw = if stride.len() > 1u64 { stride[1u64] } else { sh }
+        let ph = if !padding.is_empty() { padding[0u64] } else { 0i64 }
+        let pw = if padding.len() > 1u64 { padding[1u64] } else { ph }
+        let dh = if !dilation.is_empty() { dilation[0u64] } else { 1i64 }
+        let dw = if dilation.len() > 1u64 { dilation[1u64] } else { dh }
+        return ctx.conv2d(input, weight, bias, sh, sw, ph, pw, dh, dw, groups)?
+    }
+    let iv = ctx.to_f32_vec(input)?
+    let wv = ctx.to_f32_vec(weight)?
+    let has_b = bias.is_some()
+    let bv = if bias is .Some(b) { ctx.to_f32_vec(b)? } else { Vec.new<f32>() }
+    let g_u = groups.to_u64()
+    if im.rank == 3u8 {
+        let batch = im.shape[0u64]
+        let c_in = im.shape[1u64]
+        let in_l = im.shape[2u64]
+        let c_out = if transposed { wm.shape[1u64] * g_u } else { wm.shape[0u64] }
+        let k_l = wm.shape[2u64]
+        let sl = if !stride.is_empty() { stride[0u64].to_u64() } else { 1u64 }
+        let pl = if !padding.is_empty() { padding[0u64].to_u64() } else { 0u64 }
+        let dl = if !dilation.is_empty() { dilation[0u64].to_u64() } else { 1u64 }
+        let opl = if !output_padding.is_empty() { output_padding[0u64].to_u64() } else { 0u64 }
+        let out_l = if transposed {
+            (in_l - 1u64) * sl + dl * (k_l - 1u64) + opl + 1u64 - 2u64 * pl
+        } else {
+            (in_l + 2u64 * pl - dl * (k_l - 1u64) - 1u64) / sl + 1u64
+        }
+        let c_in_g = c_in / g_u
+        let c_out_g = c_out / g_u
+        let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * out_l)
+        for i in 0u64..(batch * c_out * out_l) { out_data[i] = 0.0f32 }
+        if transposed {
+            for n in 0u64..batch {
+                for oc in 0u64..c_out {
+                    let g = oc / c_out_g
+                    let oc_l = oc % c_out_g
+                    let b_val = if has_b { bv[oc] } else { 0.0f32 }
+                    for ol in 0u64..out_l { out_data[(n * c_out + oc) * out_l + ol] = b_val }
+                    for ic_l in 0u64..c_in_g {
+                        let ic = g * c_in_g + ic_l
+                        for il in 0u64..in_l {
+                            let xv = iv[(n * c_in + ic) * in_l + il]
+                            for k in 0u64..k_l {
+                                let ol_i = (il * sl + k * dl).to_i64() - pl.to_i64()
+                                if ol_i >= 0i64 && ol_i.to_u64() < out_l {
+                                    let idx = (n * c_out + oc) * out_l + ol_i.to_u64()
+                                    let wv_i = wv[(ic * c_out_g + oc_l) * k_l + k]
+                                    out_data[idx] = out_data[idx] + xv * wv_i
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for n in 0u64..batch {
+                for oc in 0u64..c_out {
+                    let g = oc / c_out_g
+                    let b_val = if has_b { bv[oc].to_f64() } else { 0.0f64 }
+                    for ol in 0u64..out_l {
+                        let acc = b_val
+                        for ic_l in 0u64..c_in_g {
+                            let ic = g * c_in_g + ic_l
+                            for k in 0u64..k_l {
+                                let il_i = (ol * sl + k * dl).to_i64() - pl.to_i64()
+                                if il_i >= 0i64 && il_i.to_u64() < in_l {
+                                    acc += iv[(n * c_in + ic) * in_l + il_i.to_u64()].to_f64() * wv[(oc * c_in_g + ic_l) * k_l + k].to_f64()
+                                }
+                            }
+                        }
+                        out_data[(n * c_out + oc) * out_l + ol] = acc.to_f32()
+                    }
+                }
+            }
+        }
+        let sh = zero_shape()
+        sh[0u64] = batch
+        sh[1u64] = c_out
+        sh[2u64] = out_l
+        return ctx.register_f32_tensor(move out_data, bucket, sh, 3u8, false)
+    }
+    if im.rank == 4u8 && transposed {
+        let batch = im.shape[0u64]
+        let c_in = im.shape[1u64]
+        let ih = im.shape[2u64]
+        let iw = im.shape[3u64]
+        let c_out = wm.shape[1u64] * g_u
+        let kh = wm.shape[2u64]
+        let kw = wm.shape[3u64]
+        let sh = if !stride.is_empty() { stride[0u64].to_u64() } else { 1u64 }
+        let sw = if stride.len() > 1u64 { stride[1u64].to_u64() } else { sh }
+        let ph = if !padding.is_empty() { padding[0u64].to_u64() } else { 0u64 }
+        let pw = if padding.len() > 1u64 { padding[1u64].to_u64() } else { ph }
+        let dh = if !dilation.is_empty() { dilation[0u64].to_u64() } else { 1u64 }
+        let dw = if dilation.len() > 1u64 { dilation[1u64].to_u64() } else { dh }
+        let oph = if !output_padding.is_empty() { output_padding[0u64].to_u64() } else { 0u64 }
+        let opw = if output_padding.len() > 1u64 { output_padding[1u64].to_u64() } else { oph }
+        let oh = (ih - 1u64) * sh + dh * (kh - 1u64) + oph + 1u64 - 2u64 * ph
+        let ow = (iw - 1u64) * sw + dw * (kw - 1u64) + opw + 1u64 - 2u64 * pw
+        let c_in_g = c_in / g_u
+        let c_out_g = c_out / g_u
+        let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * oh * ow)
+        for n in 0u64..batch {
+            for oc in 0u64..c_out {
+                let b_val = if has_b { bv[oc] } else { 0.0f32 }
+                for y in 0u64..oh {
+                    for xp in 0u64..ow { out_data[((n * c_out + oc) * oh + y) * ow + xp] = b_val }
+                }
+            }
+        }
+        for n in 0u64..batch {
+            for ic in 0u64..c_in {
+                let g = ic / c_in_g
+                for iy in 0u64..ih {
+                    for ix in 0u64..iw {
+                        let xv = iv[((n * c_in + ic) * ih + iy) * iw + ix]
+                        for oc_l in 0u64..c_out_g {
+                            let oc = g * c_out_g + oc_l
+                            for ky in 0u64..kh {
+                                for kx in 0u64..kw {
+                                    let oy_i = (iy * sh + ky * dh).to_i64() - ph.to_i64()
+                                    let ox_i = (ix * sw + kx * dw).to_i64() - pw.to_i64()
+                                    if oy_i >= 0i64 && ox_i >= 0i64 && oy_i.to_u64() < oh && ox_i.to_u64() < ow {
+                                        let dst = ((n * c_out + oc) * oh + oy_i.to_u64()) * ow + ox_i.to_u64()
+                                        let wi = ((ic * c_out_g + oc_l) * kh + ky) * kw + kx
+                                        out_data[dst] = out_data[dst] + xv * wv[wi]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let out_sh = zero_shape()
+        out_sh[0u64] = batch
+        out_sh[1u64] = c_out
+        out_sh[2u64] = oh
+        out_sh[3u64] = ow
+        return ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
+    }
+    fail MarrowError.ShapeMismatch { detail: "unsupported convolution rank/mode" }
+}
+
+pub fn Context.convolution_backward_2d(
+    mut ctx: Context,
+    grad_out: Tensor,
+    input: Tensor,
+    weight: Tensor,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
+    let gm = ctx.resolve_meta(grad_out)?
+    let im = ctx.resolve_meta(input)?
+    let wm = ctx.resolve_meta(weight)?
+    let batch = im.shape[0u64]
+    let c_in = im.shape[1u64]
+    let ih = im.shape[2u64]
+    let iw = im.shape[3u64]
+    let c_out = wm.shape[0u64]
+    let kh = wm.shape[2u64]
+    let kw = wm.shape[3u64]
+    let oh = gm.shape[2u64]
+    let ow = gm.shape[3u64]
+    let gv = ctx.to_f32_vec(grad_out)?
+    let iv = ctx.to_f32_vec(input)?
+    let wv = ctx.to_f32_vec(weight)?
+    let (dx, dx_b) = ctx.pop_f32_buf(batch * c_in * ih * iw)
+    let (dw, dw_b) = ctx.pop_f32_buf(c_out * c_in * kh * kw)
+    let (db, db_b) = ctx.pop_f32_buf(c_out)
+    for i in 0u64..(batch * c_in * ih * iw) { dx[i] = 0.0f32 }
+    for i in 0u64..(c_out * c_in * kh * kw) { dw[i] = 0.0f32 }
+    for i in 0u64..c_out { db[i] = 0.0f32 }
+    for n in 0u64..batch {
+        for oc in 0u64..c_out {
+            for oy in 0u64..oh {
+                for ox in 0u64..ow {
+                    let g = gv[((n * c_out + oc) * oh + oy) * ow + ox]
+                    db[oc] = db[oc] + g
+                    for ic in 0u64..c_in {
+                        for ky in 0u64..kh {
+                            for kx in 0u64..kw {
+                                let iy_i = (oy * sh + ky).to_i64() - ph.to_i64()
+                                let ix_i = (ox * sw + kx).to_i64() - pw.to_i64()
+                                if iy_i >= 0i64 && ix_i >= 0i64 && iy_i.to_u64() < ih && ix_i.to_u64() < iw {
+                                    let i_idx = ((n * c_in + ic) * ih + iy_i.to_u64()) * iw + ix_i.to_u64()
+                                    let w_idx = ((oc * c_in + ic) * kh + ky) * kw + kx
+                                    dx[i_idx] = dx[i_idx] + g * wv[w_idx]
+                                    dw[w_idx] = dw[w_idx] + g * iv[i_idx]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let db_sh = zero_shape()
+    db_sh[0u64] = c_out
+    let dx_t = ctx.register_f32_tensor(move dx, dx_b, im.shape, im.rank, false)
+    let dw_t = ctx.register_f32_tensor(move dw, dw_b, wm.shape, wm.rank, false)
+    let db_t = ctx.register_f32_tensor(move db, db_b, db_sh, 1u8, false)
+    (dx_t, dw_t, db_t)
+}
+
+pub fn Context.avg_pool3d(mut ctx: Context, x: Tensor, kd: u64, kh: u64, kw: u64, sd: u64, sh: u64, sw: u64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let id = m.shape[2u64]
+    let ih = m.shape[3u64]
+    let iw = m.shape[4u64]
+    let od = (id - kd) / sd + 1u64
+    let oh = (ih - kh) / sh + 1u64
+    let ow = (iw - kw) / sw + 1u64
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
+    let win = (kd * kh * kw).to_f64()
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for oz in 0u64..od {
+                for oy in 0u64..oh {
+                    for ox in 0u64..ow {
+                        let s: f64 = 0.0f64
+                        for kz in 0u64..kd {
+                            for ky in 0u64..kh {
+                                for kx in 0u64..kw {
+                                    let idx = ((((n * channels + c) * id + oz * sd + kz) * ih + oy * sh + ky) * iw) + ox * sw + kx
+                                    s += xv[idx].to_f64()
+                                }
+                            }
+                        }
+                        out_data[((((n * channels + c) * od + oz) * oh + oy) * ow) + ox] = (s / win).to_f32()
+                    }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = od
+    out_sh[3u64] = oh
+    out_sh[4u64] = ow
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 5u8, false)
+}
+
+pub fn Context.adaptive_avg_pool1d(mut ctx: Context, x: Tensor, out_l: u64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let in_l = m.shape[2u64]
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * out_l)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for ol in 0u64..out_l {
+                let s0 = (ol * in_l) / out_l
+                let s1 = ((ol + 1u64) * in_l + out_l - 1u64) / out_l
+                let acc: f64 = 0.0f64
+                for il in s0..s1 { acc += xv[(n * channels + c) * in_l + il].to_f64() }
+                out_data[(n * channels + c) * out_l + ol] = (acc / (s1 - s0).to_f64()).to_f32()
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = out_l
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 3u8, false)
+}
+
+pub fn Context.adaptive_avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64) -> Tensor fails { MarrowError } {
+    let gm = ctx.resolve_meta(grad_out)?
+    let batch = gm.shape[0u64]
+    let channels = gm.shape[1u64]
+    let out_h = gm.shape[2u64]
+    let out_w = gm.shape[3u64]
+    let gv = ctx.to_f32_vec(grad_out)?
+    let total = batch * channels * in_h * in_w
+    let (out_data, bucket) = ctx.pop_f32_buf(total)
+    for i in 0u64..total { out_data[i] = 0.0f32 }
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for oh in 0u64..out_h {
+                let h0 = (oh * in_h) / out_h
+                let h1 = ((oh + 1u64) * in_h + out_h - 1u64) / out_h
+                for ow in 0u64..out_w {
+                    let w0 = (ow * in_w) / out_w
+                    let w1 = ((ow + 1u64) * in_w + out_w - 1u64) / out_w
+                    let cnt = (h1 - h0) * (w1 - w0)
+                    let share = gv[((n * channels + c) * out_h + oh) * out_w + ow] / cnt.to_f32()
+                    for iy in h0..h1 {
+                        for ix in w0..w1 {
+                            let idx = ((n * channels + c) * in_h + iy) * in_w + ix
+                            out_data[idx] = out_data[idx] + share
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = in_h
+    out_sh[3u64] = in_w
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
+}
+
+pub fn Context.adaptive_avg_pool3d(mut ctx: Context, x: Tensor, od: u64, oh: u64, ow: u64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let id = m.shape[2u64]
+    let ih = m.shape[3u64]
+    let iw = m.shape[4u64]
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for oz in 0u64..od {
+                let z0 = (oz * id) / od
+                let z1 = ((oz + 1u64) * id + od - 1u64) / od
+                for oy in 0u64..oh {
+                    let y0 = (oy * ih) / oh
+                    let y1 = ((oy + 1u64) * ih + oh - 1u64) / oh
+                    for ox in 0u64..ow {
+                        let x0 = (ox * iw) / ow
+                        let x1 = ((ox + 1u64) * iw + ow - 1u64) / ow
+                        let acc: f64 = 0.0f64
+                        for iz in z0..z1 {
+                            for iy in y0..y1 {
+                                for ix in x0..x1 {
+                                    acc += xv[((((n * channels + c) * id + iz) * ih + iy) * iw) + ix].to_f64()
+                                }
+                            }
+                        }
+                        let cnt = ((z1 - z0) * (y1 - y0) * (x1 - x0)).to_f64()
+                        out_data[((((n * channels + c) * od + oz) * oh + oy) * ow) + ox] = (acc / cnt).to_f32()
+                    }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = od
+    out_sh[3u64] = oh
+    out_sh[4u64] = ow
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 5u8, false)
+}
+
+pub fn Context.max_pool3d_with_indices(mut ctx: Context, x: Tensor, kd: u64, kh: u64, kw: u64, sd: u64, sh: u64, sw: u64) -> (Tensor, Tensor) fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let id = m.shape[2u64]
+    let ih = m.shape[3u64]
+    let iw = m.shape[4u64]
+    let od = (id - kd) / sd + 1u64
+    let oh = (ih - kh) / sh + 1u64
+    let ow = (iw - kw) / sw + 1u64
+    let xv = ctx.to_f32_vec(x)?
+    let out_n = batch * channels * od * oh * ow
+    let (out_vals, bucket) = ctx.pop_f32_buf(out_n)
+    let out_idx = Vec.with_capacity<i64>(out_n)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            let base = (n * channels + c) * id * ih * iw
+            for oz in 0u64..od {
+                for oy in 0u64..oh {
+                    for ox in 0u64..ow {
+                        let best_v = -3.4e38f32
+                        let best_i: i64 = 0i64
+                        let first = true
+                        for kz in 0u64..kd {
+                            for ky in 0u64..kh {
+                                for kx in 0u64..kw {
+                                    let flat_dhw = ((oz * sd + kz) * ih + oy * sh + ky) * iw + ox * sw + kx
+                                    let v = xv[base + flat_dhw]
+                                    if first || v > best_v {
+                                        best_v = v
+                                        best_i = flat_dhw.to_i64()
+                                        first = false
+                                    }
+                                }
+                            }
+                        }
+                        let oi = ((((n * channels + c) * od + oz) * oh + oy) * ow) + ox
+                        out_vals[oi] = best_v
+                        out_idx.push(best_i)
+                    }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = od
+    out_sh[3u64] = oh
+    out_sh[4u64] = ow
+    let val_t = ctx.register_f32_tensor(move out_vals, bucket, out_sh, 5u8, false)
+    let idx_t = store_i64_raw(mut ctx, out_idx.view_of(), out_sh, 5u8)
+    (val_t, idx_t)
+}
+
+pub fn Context.reflection_pad1d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let il = m.shape[2u64]
+    let ol = (il.to_i64() + pad_l + pad_r).to_u64()
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * ol)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for i in 0u64..ol {
+                let si = reflect_coord(i.to_i64() - pad_l, il.to_i64())
+                out_data[(n * channels + c) * ol + i] = xv[(n * channels + c) * il + si]
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = ol
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 3u8, false)
+}
+
+pub fn Context.reflection_pad3d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64, pad_t: i64, pad_b: i64, pad_f: i64, pad_bk: i64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let id = m.shape[2u64]
+    let ih = m.shape[3u64]
+    let iw = m.shape[4u64]
+    let od = (id.to_i64() + pad_f + pad_bk).to_u64()
+    let oh = (ih.to_i64() + pad_t + pad_b).to_u64()
+    let ow = (iw.to_i64() + pad_l + pad_r).to_u64()
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for z in 0u64..od {
+                let sz = reflect_coord(z.to_i64() - pad_f, id.to_i64())
+                for y in 0u64..oh {
+                    let sy = reflect_coord(y.to_i64() - pad_t, ih.to_i64())
+                    for xp in 0u64..ow {
+                        let sx = reflect_coord(xp.to_i64() - pad_l, iw.to_i64())
+                        out_data[((((n * channels + c) * od + z) * oh + y) * ow) + xp] = xv[((((n * channels + c) * id + sz) * ih + sy) * iw) + sx]
+                    }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = od
+    out_sh[3u64] = oh
+    out_sh[4u64] = ow
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 5u8, false)
+}
+
+pub fn Context.replication_pad3d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64, pad_t: i64, pad_b: i64, pad_f: i64, pad_bk: i64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let id = m.shape[2u64]
+    let ih = m.shape[3u64]
+    let iw = m.shape[4u64]
+    let od = (id.to_i64() + pad_f + pad_bk).to_u64()
+    let oh = (ih.to_i64() + pad_t + pad_b).to_u64()
+    let ow = (iw.to_i64() + pad_l + pad_r).to_u64()
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for z in 0u64..od {
+                let sz = clamp_coord(z.to_i64() - pad_f, id.to_i64())
+                for y in 0u64..oh {
+                    let sy = clamp_coord(y.to_i64() - pad_t, ih.to_i64())
+                    for xp in 0u64..ow {
+                        let sx = clamp_coord(xp.to_i64() - pad_l, iw.to_i64())
+                        out_data[((((n * channels + c) * od + z) * oh + y) * ow) + xp] = xv[((((n * channels + c) * id + sz) * ih + sy) * iw) + sx]
+                    }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = od
+    out_sh[3u64] = oh
+    out_sh[4u64] = ow
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 5u8, false)
+}

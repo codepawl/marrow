@@ -1,0 +1,410 @@
+/// Reduction, scan, sort, and topk operators completing Spec 02 §3 (`#79..#97`, `caps: []`, zero `unsafe`).
+namespace marrow_core
+
+fn reduced_layout(in_shape: [u64; 8], in_rank: u8, dims: [i64], keepdim: bool) -> ([u64; 8], u8, [bool; 8]) fails { MarrowError } {
+    let reduce_flag = [false, false, false, false, false, false, false, false]
+    let r = in_rank.to_u64()
+    if dims.is_empty() {
+        for d in 0u64..r { reduce_flag[d] = true }
+    } else {
+        for i in 0u64..dims.len() {
+            let d = normalize_dim(dims[i], in_rank)?
+            reduce_flag[d] = true
+        }
+    }
+    let out_shape = zero_shape()
+    let out_rank: u64 = 0u64
+    for d in 0u64..r {
+        if reduce_flag[d] {
+            if keepdim {
+                out_shape[out_rank] = 1u64
+                out_rank += 1u64
+            }
+        } else {
+            out_shape[out_rank] = in_shape[d]
+            out_rank += 1u64
+        }
+    }
+    (out_shape, out_rank.to_u8(), reduce_flag)
+}
+
+fn map_in_to_out_linear(in_linear: u64, in_shape: [u64; 8], in_rank: u8, reduce_flag: [bool; 8], out_strides: [i64; 8], keepdim: bool) -> u64 {
+    let rem = in_linear
+    let r = in_rank.to_u64()
+    let coords = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for step in 0u64..r {
+        let d = r - 1u64 - step
+        coords[d] = rem % in_shape[d]
+        rem = rem / in_shape[d]
+    }
+    let out_idx: i64 = 0i64
+    let od: u64 = 0u64
+    for d in 0u64..r {
+        if reduce_flag[d] {
+            if keepdim {
+                od += 1u64
+            }
+        } else {
+            out_idx += coords[d].to_i64() * out_strides[od]
+            od += 1u64
+        }
+    }
+    out_idx.to_u64()
+}
+
+pub fn Context.sum_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let src = ctx.to_f32_vec(a)?
+    let acc = Vec.with_capacity<f64>(out_numel)
+    for _i in 0u64..out_numel { acc.push(0.0f64) }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        acc[oi] = acc[oi] + src[linear].to_f64()
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel { out_data[i] = acc[i].to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.mean_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let src = ctx.to_f32_vec(a)?
+    let count = if out_numel > 0u64 { src.len() / out_numel } else { 1u64 }
+    let acc = Vec.with_capacity<f64>(out_numel)
+    for _i in 0u64..out_numel { acc.push(0.0f64) }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        acc[oi] = acc[oi] + src[linear].to_f64()
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    let denom = count.to_f64()
+    for i in 0u64..out_numel { out_data[i] = (acc[i] / denom).to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.prod_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let src = ctx.to_f32_vec(a)?
+    let acc: f64 = 1.0f64
+    for i in 0u64..src.len() { acc = acc * src[i].to_f64() }
+    ctx.from_f32_slice([acc.to_f32()], [], false)?
+}
+
+pub fn Context.prod_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, [dim], keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let src = ctx.to_f32_vec(a)?
+    let acc = Vec.with_capacity<f64>(out_numel)
+    for _i in 0u64..out_numel { acc.push(1.0f64) }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        acc[oi] = acc[oi] * src[linear].to_f64()
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel { out_data[i] = acc[i].to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.var_dims(mut ctx: Context, a: Tensor, dims: [i64], correction: f64, keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let src = ctx.to_f32_vec(a)?
+    let count = if out_numel > 0u64 { src.len() / out_numel } else { 1u64 }
+    let sums = Vec.with_capacity<f64>(out_numel)
+    let sqs = Vec.with_capacity<f64>(out_numel)
+    for _i in 0u64..out_numel { sums.push(0.0f64); sqs.push(0.0f64) }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        let v = src[linear].to_f64()
+        sums[oi] = sums[oi] + v
+        sqs[oi] = sqs[oi] + v * v
+    }
+    let denom = count.to_f64() - correction
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel {
+        let mean = sums[i] / count.to_f64()
+        let var_sum = sqs[i] - count.to_f64() * mean * mean
+        if var_sum < 0.0f64 { var_sum = 0.0f64 }
+        out_data[i] = if denom > 0.0f64 { (var_sum / denom).to_f32() } else { 0.0f32 }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.amax(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let src = ctx.to_f32_vec(a)?
+    let vals = Vec.with_capacity<f32>(out_numel)
+    let seen = Vec.with_capacity<bool>(out_numel)
+    for _i in 0u64..out_numel { vals.push(0.0f32); seen.push(false) }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        if !seen[oi] || src[linear] > vals[oi] {
+            vals[oi] = src[linear]
+            seen[oi] = true
+        }
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel { out_data[i] = vals[i] }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.amin(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let src = ctx.to_f32_vec(a)?
+    let vals = Vec.with_capacity<f32>(out_numel)
+    let seen = Vec.with_capacity<bool>(out_numel)
+    for _i in 0u64..out_numel { vals.push(0.0f32); seen.push(false) }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        if !seen[oi] || src[linear] < vals[oi] {
+            vals[oi] = src[linear]
+            seen[oi] = true
+        }
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel { out_data[i] = vals[i] }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, pick_max: bool) -> (Tensor, Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, [d.to_i64()], keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let dim_size = meta.shape[d]
+    let dim_stride = in_strides[d].to_u64()
+    let src = ctx.to_f32_vec(a)?
+
+    let vals = Vec.with_capacity<f32>(out_numel)
+    let indices = Vec.with_capacity<i64>(out_numel)
+    let seen = Vec.with_capacity<bool>(out_numel)
+    for _i in 0u64..out_numel {
+        vals.push(0.0f32)
+        indices.push(0i64)
+        seen.push(false)
+    }
+    for linear in 0u64..src.len() {
+        let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+        let coord = (linear / dim_stride) % dim_size
+        let v = src[linear]
+        if !seen[oi] || (pick_max && v > vals[oi]) || (!pick_max && v < vals[oi]) {
+            vals[oi] = v
+            indices[oi] = coord.to_i64()
+            seen[oi] = true
+        }
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel { out_data[i] = vals[i] }
+    let val_t = ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+    let idx_t = store_i64_raw(mut ctx, indices.view_of(), out_shape, out_rank)
+    (val_t, idx_t)
+}
+
+pub fn Context.max_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> (Tensor, Tensor) fails { MarrowError } {
+    minmax_dim_helper(mut ctx, a, dim, keepdim, true)?
+}
+
+pub fn Context.min_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> (Tensor, Tensor) fails { MarrowError } {
+    minmax_dim_helper(mut ctx, a, dim, keepdim, false)?
+}
+
+pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor fails { MarrowError } {
+    if dim_opt is .Some(dim) {
+        let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, true)?
+        return idx_t
+    }
+    let src = ctx.to_f32_vec(a)?
+    let best_idx: i64 = 0i64
+    let best_val = src[0u64]
+    for i in 1u64..src.len() {
+        if src[i] > best_val {
+            best_val = src[i]
+            best_idx = i.to_i64()
+        }
+    }
+    ctx.from_i64_slice([best_idx], [], false)?
+}
+
+pub fn Context.argmin(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim: bool) -> Tensor fails { MarrowError } {
+    if dim_opt is .Some(dim) {
+        let (_v, idx_t) = minmax_dim_helper(mut ctx, a, dim, keepdim, false)?
+        return idx_t
+    }
+    let src = ctx.to_f32_vec(a)?
+    let best_idx: i64 = 0i64
+    let best_val = src[0u64]
+    for i in 1u64..src.len() {
+        if src[i] < best_val {
+            best_val = src[i]
+            best_idx = i.to_i64()
+        }
+    }
+    ctx.from_i64_slice([best_idx], [], false)?
+}
+
+pub fn Context.any_all(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let hit = false
+    if meta.dtype == DType.Bool || meta.dtype == DType.U8 {
+        let raw = ctx.to_raw_bytes(a)?
+        for i in 0u64..numel { if raw[i] != 0u8 { hit = true; break } }
+    } else {
+        let vals = ctx.to_f32_vec(a)?
+        for i in 0u64..numel { if vals[i] != 0.0f32 { hit = true; break } }
+    }
+    ctx.from_bool_slice([hit], [], false)?
+}
+
+pub fn Context.any_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let (out_bytes, bucket) = ctx.pop_byte_buf(out_numel)
+    for i in 0u64..out_numel { out_bytes[i] = 0u8 }
+    let numel = compute_numel(meta.shape, meta.rank)
+    if meta.dtype == DType.Bool || meta.dtype == DType.U8 {
+        let raw = ctx.to_raw_bytes(a)?
+        for linear in 0u64..numel {
+            if raw[linear] != 0u8 {
+                let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+                out_bytes[oi] = 1u8
+            }
+        }
+    } else {
+        let vals = ctx.to_f32_vec(a)?
+        for linear in 0u64..numel {
+            if vals[linear] != 0.0f32 {
+                let oi = map_in_to_out_linear(linear, meta.shape, meta.rank, flags, out_strides, keepdim)
+                out_bytes[oi] = 1u8
+            }
+        }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, out_shape, out_rank, DType.Bool, false)
+}
+
+pub fn Context.any_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor fails { MarrowError } {
+    ctx.any_dims(a, [dim], keepdim)?
+}
+
+pub fn Context.cumsum(mut ctx: Context, a: Tensor, dim: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let src = ctx.to_f32_vec(a)?
+    let numel = src.len()
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let strides = contiguous_strides(meta.shape, meta.rank)
+    let inner = strides[d].to_u64()
+    let dim_len = meta.shape[d]
+    let outer = numel / (dim_len * inner)
+    for o in 0u64..outer {
+        for inn in 0u64..inner {
+            let acc: f64 = 0.0f64
+            for k in 0u64..dim_len {
+                let idx = (o * dim_len + k) * inner + inn
+                acc = acc + src[idx].to_f64()
+                out_data[idx] = acc.to_f32()
+            }
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.sort_dim(mut ctx: Context, a: Tensor, dim: i64, descending: bool) -> (Tensor, Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let src = ctx.to_f32_vec(a)?
+    let numel = src.len()
+    let (out_vals, bucket) = ctx.pop_f32_buf(numel)
+    let out_idx = Vec.with_capacity<i64>(numel)
+    for _i in 0u64..numel { out_idx.push(0i64) }
+    let strides = contiguous_strides(meta.shape, meta.rank)
+    let inner = strides[d].to_u64()
+    let dim_len = meta.shape[d]
+    let outer = numel / (dim_len * inner)
+    for o in 0u64..outer {
+        for inn in 0u64..inner {
+            let lane_vals = Vec.with_capacity<f32>(dim_len)
+            let lane_ids = Vec.with_capacity<i64>(dim_len)
+            for k in 0u64..dim_len {
+                let idx = (o * dim_len + k) * inner + inn
+                lane_vals.push(src[idx])
+                lane_ids.push(k.to_i64())
+            }
+            // Stable insertion sort preserves original index order on ties.
+            for i in 1u64..dim_len {
+                let j = i
+                while j > 0u64 {
+                    let prev_v = lane_vals[j - 1u64]
+                    let cur_v = lane_vals[j]
+                    let swap = if descending { cur_v > prev_v } else { cur_v < prev_v }
+                    if !swap { break }
+                    lane_vals[j - 1u64] = cur_v
+                    lane_vals[j] = prev_v
+                    let tmp_id = lane_ids[j - 1u64]
+                    lane_ids[j - 1u64] = lane_ids[j]
+                    lane_ids[j] = tmp_id
+                    j -= 1u64
+                }
+            }
+            for k in 0u64..dim_len {
+                let idx = (o * dim_len + k) * inner + inn
+                out_vals[idx] = lane_vals[k]
+                out_idx[idx] = lane_ids[k]
+            }
+        }
+    }
+    let val_t = ctx.register_f32_tensor(move out_vals, bucket, meta.shape, meta.rank, false)
+    let idx_t = store_i64_raw(mut ctx, out_idx.view_of(), meta.shape, meta.rank)
+    (val_t, idx_t)
+}
+
+pub fn Context.topk(mut ctx: Context, a: Tensor, k: u64, dim: i64, largest: bool, _sorted: bool) -> (Tensor, Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    if k > meta.shape[d] {
+        fail MarrowError.OutOfBounds { index: k.to_i64(), size: meta.shape[d] }
+    }
+    let (sorted_vals, sorted_idx) = ctx.sort_dim(a, d.to_i64(), largest)?
+    let out_shape = meta.shape
+    out_shape[d] = k
+    let out_numel = compute_numel(out_shape, meta.rank)
+    let sv = ctx.to_f32_vec(sorted_vals)?
+    let si = ctx.to_i64_vec(sorted_idx)?
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let out_strides = contiguous_strides(out_shape, meta.rank)
+    let (out_vals, bucket) = ctx.pop_f32_buf(out_numel)
+    let out_idx = Vec.with_capacity<i64>(out_numel)
+    for linear in 0u64..out_numel {
+        let rem = linear
+        let src_off: i64 = 0i64
+        for ax in 0u64..meta.rank.to_u64() {
+            let coord = rem / out_strides[ax].to_u64()
+            rem = rem % out_strides[ax].to_u64()
+            src_off += coord.to_i64() * in_strides[ax]
+        }
+        out_vals[linear] = sv[src_off.to_u64()]
+        out_idx.push(si[src_off.to_u64()])
+    }
+    let val_t = ctx.register_f32_tensor(move out_vals, bucket, out_shape, meta.rank, false)
+    let idx_t = store_i64_raw(mut ctx, out_idx.view_of(), out_shape, meta.rank)
+    (val_t, idx_t)
+}

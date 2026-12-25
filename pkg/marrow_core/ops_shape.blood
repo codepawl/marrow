@@ -1,0 +1,685 @@
+/// Shape, view, copy, indexing, scatter/gather, sym metadata, and creation/RNG ops (Spec 02 §§5-6, `#101..#147`).
+namespace marrow_core
+
+pub fn Context.repeat_tensor(mut ctx: Context, a: Tensor, repeats: [u64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let in_r = meta.rank.to_u64()
+    let out_r = if repeats.len() >= in_r { repeats.len() } else { in_r }
+    if out_r > MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "repeat rank exceeds MAX_RANK" }
+    }
+    let padded_in = zero_shape()
+    let padded_rep = zero_shape()
+    for step in 0u64..out_r {
+        let dst = out_r - 1u64 - step
+        padded_in[dst] = if step < in_r { meta.shape[in_r - 1u64 - step] } else { 1u64 }
+        padded_rep[dst] = if step < repeats.len() { repeats[repeats.len() - 1u64 - step] } else { 1u64 }
+    }
+    let out_shape = zero_shape()
+    for d in 0u64..out_r { out_shape[d] = padded_in[d] * padded_rep[d] }
+    let out_numel = compute_numel(out_shape, out_r.to_u8())
+    let in_strides = contiguous_strides(padded_in, out_r.to_u8())
+    let out_strides = contiguous_strides(out_shape, out_r.to_u8())
+    let src = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for linear in 0u64..out_numel {
+        let rem = linear
+        let src_off: i64 = 0i64
+        for d in 0u64..out_r {
+            let coord = rem / out_strides[d].to_u64()
+            rem = rem % out_strides[d].to_u64()
+            let src_coord = coord % padded_in[d]
+            src_off += src_coord.to_i64() * in_strides[d]
+        }
+        out_data[linear] = src[src_off.to_u64()]
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_r.to_u8(), false)
+}
+
+pub fn Context.squeeze_dims(mut ctx: Context, a: Tensor, dims: [i64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let drop_flag = [false, false, false, false, false, false, false, false]
+    let r = meta.rank.to_u64()
+    if dims.is_empty() {
+        for d in 0u64..r {
+            if meta.shape[d] == 1u64 { drop_flag[d] = true }
+        }
+    } else {
+        for i in 0u64..dims.len() {
+            let d = normalize_dim(dims[i], meta.rank)?
+            if meta.shape[d] == 1u64 { drop_flag[d] = true }
+        }
+    }
+    let out_shape = zero_shape()
+    let out_strides = zero_strides()
+    let out_r: u64 = 0u64
+    for d in 0u64..r {
+        if !drop_flag[d] {
+            out_shape[out_r] = meta.shape[d]
+            out_strides[out_r] = meta.strides[d]
+            out_r += 1u64
+        }
+    }
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, out_shape, out_strides, out_r.to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.select_int(mut ctx: Context, a: Tensor, dim: i64, index: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let size = meta.shape[d].to_i64()
+    let resolved = if index < 0i64 { index + size } else { index }
+    if resolved < 0i64 || resolved >= size {
+        fail MarrowError.OutOfBounds { index: index, size: meta.shape[d] }
+    }
+    let new_offset = meta.storage_offset + resolved * meta.strides[d]
+    let out_shape = zero_shape()
+    let out_strides = zero_strides()
+    let out_r: u64 = 0u64
+    for ax in 0u64..meta.rank.to_u64() {
+        if ax != d {
+            out_shape[out_r] = meta.shape[ax]
+            out_strides[out_r] = meta.strides[ax]
+            out_r += 1u64
+        }
+    }
+    ctx.register_view(meta.storage_key_raw, new_offset, out_shape, out_strides, out_r.to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.diagonal(mut ctx: Context, a: Tensor, offset: i64, dim1: i64, dim2: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d1 = normalize_dim(dim1, meta.rank)?
+    let d2 = normalize_dim(dim2, meta.rank)?
+    if d1 == d2 {
+        fail MarrowError.ShapeMismatch { detail: "diagonal dims must differ" }
+    }
+    let s1 = meta.shape[d1].to_i64()
+    let s2 = meta.shape[d2].to_i64()
+    let base_off = meta.storage_offset
+    let diag_len: i64 = 0i64
+    if offset >= 0i64 {
+        base_off += offset * meta.strides[d2]
+        let rem = s2 - offset
+        diag_len = if rem <= 0i64 { 0i64 } else if rem < s1 { rem } else { s1 }
+    } else {
+        base_off += (-offset) * meta.strides[d1]
+        let rem = s1 + offset
+        diag_len = if rem <= 0i64 { 0i64 } else if rem < s2 { rem } else { s2 }
+    }
+    let out_shape = zero_shape()
+    let out_strides = zero_strides()
+    let out_r: u64 = 0u64
+    for ax in 0u64..meta.rank.to_u64() {
+        if ax != d1 && ax != d2 {
+            out_shape[out_r] = meta.shape[ax]
+            out_strides[out_r] = meta.strides[ax]
+            out_r += 1u64
+        }
+    }
+    out_shape[out_r] = diag_len.to_u64()
+    out_strides[out_r] = meta.strides[d1] + meta.strides[d2]
+    out_r += 1u64
+    ctx.register_view(meta.storage_key_raw, base_off, out_shape, out_strides, out_r.to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.flip(mut ctx: Context, a: Tensor, dims: [i64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let flip_flag = [false, false, false, false, false, false, false, false]
+    for i in 0u64..dims.len() {
+        let d = normalize_dim(dims[i], meta.rank)?
+        flip_flag[d] = true
+    }
+    let numel = compute_numel(meta.shape, meta.rank)
+    let strides = contiguous_strides(meta.shape, meta.rank)
+    let src = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let r = meta.rank.to_u64()
+    for linear in 0u64..numel {
+        let rem = linear
+        let src_off: i64 = 0i64
+        for ax in 0u64..r {
+            let coord = rem / strides[ax].to_u64()
+            rem = rem % strides[ax].to_u64()
+            let mapped = if flip_flag[ax] { meta.shape[ax] - 1u64 - coord } else { coord }
+            src_off += mapped.to_i64() * strides[ax]
+        }
+        out_data[linear] = src[src_off.to_u64()]
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.split_with_sizes(mut ctx: Context, a: Tensor, sizes: [u64], dim: i64) -> Vec<Tensor> fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let out = Vec.with_capacity<Tensor>(sizes.len())
+    let start: i64 = 0i64
+    for i in 0u64..sizes.len() {
+        let stop = start + sizes[i].to_i64()
+        out.push(ctx.slice_dim(a, d.to_i64(), start, stop, 1i64)?)
+        start = stop
+    }
+    if start.to_u64() != meta.shape[d] {
+        fail MarrowError.ShapeMismatch { detail: "split_with_sizes total does not equal dim size" }
+    }
+    out
+}
+
+pub fn Context.alias_tensor(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, meta.shape, meta.strides, meta.rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.copy_from(mut ctx: Context, dst: Tensor, src: Tensor) fails { MarrowError } {
+    let vals = ctx.to_f32_vec(src)?
+    ctx.write_f32_inplace(dst, vals.view_of())?
+}
+
+pub fn Context.to_dtype(mut ctx: Context, a: Tensor, target: DType) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.dtype == target {
+        return ctx.clone_tensor(a)?
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+    let numel = compute_numel(meta.shape, meta.rank)
+    if target == DType.F32 {
+        let out = Vec.with_capacity<f32>(numel)
+        for i in 0u64..numel {
+            out.push(ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))?.to_f32())
+        }
+        return ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+    }
+    if target == DType.F64 {
+        let out = Vec.with_capacity<f64>(numel)
+        for i in 0u64..numel {
+            out.push(ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))?)
+        }
+        return ctx.from_f64_slice(out.view_of(), dims.view_of(), false)?
+    }
+    if target == DType.Bf16 {
+        let out = Vec.with_capacity<Bf16>(numel)
+        for i in 0u64..numel {
+            let f = ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))?.to_f32()
+            out.push(Bf16.from_f32_rne(f))
+        }
+        return ctx.from_bf16_slice(out.view_of(), dims.view_of(), false)?
+    }
+    if target == DType.I64 {
+        let out = Vec.with_capacity<i64>(numel)
+        for i in 0u64..numel {
+            out.push(ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))?.to_i64())
+        }
+        return ctx.from_i64_slice(out.view_of(), dims.view_of(), false)?
+    }
+    if target == DType.Bool {
+        let out = Vec.with_capacity<bool>(numel)
+        for i in 0u64..numel {
+            out.push(ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))? != 0.0f64)
+        }
+        return ctx.from_bool_slice(out.view_of(), dims.view_of(), false)?
+    }
+    if target == DType.U8 {
+        let out = Vec.with_capacity<u8>(numel)
+        for i in 0u64..numel {
+            out.push(ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))?.to_u8())
+        }
+        return ctx.from_raw_bytes(out.view_of(), dims.view_of(), DType.U8, false)?
+    }
+    if target == DType.I32 {
+        let (out_bytes, bucket) = ctx.pop_byte_buf(numel * 4u64)
+        for i in 0u64..numel {
+            let v = ctx.read_elem_as_f64(meta, flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, i))?.to_i32().to_u32()
+            let base = i * 4u64
+            for b in 0u64..4u64 { out_bytes[base + b] = ((v >> (b.to_u32() * 8u32)) & 0xFFu32).to_u8() }
+        }
+        return ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, DType.I32, false)
+    }
+    fail MarrowError.DTypeMismatch { expected: DType.F32, got: target }
+}
+
+pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fails { MarrowError } {
+    let (sh, rk) = shape_from_slice(new_shape)?
+    let numel = compute_numel(sh, rk)
+    let buf = Vec.with_capacity<f32>(numel)
+    for _i in 0u64..numel { buf.push(0.0f32) }
+    ctx.replace_f32_data(a, move buf)?
+    let meta = ctx.resolve_meta(a)?
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(a.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: a.key_raw }
+    }
+    let new_meta = TensorMeta {
+        storage_key_raw: meta.storage_key_raw,
+        storage_offset: 0i64,
+        rank: rk,
+        shape: sh,
+        strides: contiguous_strides(sh, rk),
+        dtype: meta.dtype,
+        device: meta.device,
+        requires_grad: meta.requires_grad,
+        grad_key_raw: meta.grad_key_raw,
+        grad_node_idx: meta.grad_node_idx,
+        hook_id: meta.hook_id,
+        pinned: meta.pinned,
+        version_snapshot: ctx.storage_version(meta.storage_key_raw)?,
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: a.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx] = new_meta
+}
+
+pub fn Context.slice_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64, start: i64, end_pos: i64, step: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let d_size = meta.shape[d].to_i64()
+    let s0 = normalize_slice_bound(start, d_size)
+    let s1 = normalize_slice_bound(end_pos, d_size)
+    let out = ctx.to_f32_vec(a)?
+    let sv = ctx.to_f32_vec(src)?
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let src_meta = ctx.resolve_meta(src)?
+    let src_strides = contiguous_strides(src_meta.shape, src_meta.rank)
+    for sl in 0u64..sv.len() {
+        let rem = sl
+        let dst_off: i64 = 0i64
+        for ax in 0u64..meta.rank.to_u64() {
+            let coord = rem / src_strides[ax].to_u64()
+            rem = rem % src_strides[ax].to_u64()
+            let mapped = if ax == d { s0 + coord.to_i64() * step } else { coord.to_i64() }
+            if ax == d && mapped >= s1 {
+                fail MarrowError.OutOfBounds { index: mapped, size: meta.shape[d] }
+            }
+            dst_off += mapped * in_strides[ax]
+        }
+        out[dst_off.to_u64()] = sv[sl]
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.select_scatter(mut ctx: Context, a: Tensor, src: Tensor, dim: i64, index: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let d_size = meta.shape[d].to_i64()
+    let idx = if index < 0i64 { index + d_size } else { index }
+    if idx < 0i64 || idx >= d_size {
+        fail MarrowError.OutOfBounds { index: index, size: meta.shape[d] }
+    }
+    let out = ctx.to_f32_vec(a)?
+    let sv = ctx.to_f32_vec(src)?
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let src_meta = ctx.resolve_meta(src)?
+    let src_strides = contiguous_strides(src_meta.shape, src_meta.rank)
+    for sl in 0u64..sv.len() {
+        let rem = sl
+        let dst_off = idx * in_strides[d]
+        let s_ax: u64 = 0u64
+        for ax in 0u64..meta.rank.to_u64() {
+            if ax != d {
+                let coord = rem / src_strides[s_ax].to_u64()
+                rem = rem % src_strides[s_ax].to_u64()
+                dst_off += coord.to_i64() * in_strides[ax]
+                s_ax += 1u64
+            }
+        }
+        out[dst_off.to_u64()] = sv[sl]
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.masked_scatter(mut ctx: Context, a: Tensor, mask: Tensor, src: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let out = ctx.to_f32_vec(a)?
+    let mv = ctx.to_bool_vec(mask)?
+    let sv = ctx.to_f32_vec(src)?
+    let s_pos: u64 = 0u64
+    for i in 0u64..out.len() {
+        if mv[i % mv.len()] {
+            if s_pos >= sv.len() {
+                fail MarrowError.OutOfBounds { index: s_pos.to_i64(), size: sv.len() }
+            }
+            out[i] = sv[s_pos]
+            s_pos += 1u64
+        }
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.index_select(mut ctx: Context, a: Tensor, dim: i64, indices: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let idx_v = ctx.to_i64_vec(indices)?
+    let out_shape = meta.shape
+    out_shape[d] = idx_v.len()
+    let out_numel = compute_numel(out_shape, meta.rank)
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let out_strides = contiguous_strides(out_shape, meta.rank)
+    let src = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for linear in 0u64..out_numel {
+        let rem = linear
+        let src_off: i64 = 0i64
+        for ax in 0u64..meta.rank.to_u64() {
+            let coord = rem / out_strides[ax].to_u64()
+            rem = rem % out_strides[ax].to_u64()
+            let mapped = if ax == d {
+                let raw = idx_v[coord]
+                if raw < 0i64 || raw.to_u64() >= meta.shape[d] {
+                    fail MarrowError.OutOfBounds { index: raw, size: meta.shape[d] }
+                }
+                raw
+            } else {
+                coord.to_i64()
+            }
+            src_off += mapped * in_strides[ax]
+        }
+        out_data[linear] = src[src_off.to_u64()]
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, meta.rank, false)
+}
+
+pub fn Context.gather(mut ctx: Context, a: Tensor, dim: i64, index: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, meta.rank)?
+    let src = ctx.to_f32_vec(a)?
+    let idx_v = ctx.to_i64_vec(index)?
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let out_strides = contiguous_strides(im.shape, im.rank)
+    let out_numel = idx_v.len()
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for linear in 0u64..out_numel {
+        let rem = linear
+        let src_off: i64 = 0i64
+        for ax in 0u64..im.rank.to_u64() {
+            let coord = rem / out_strides[ax].to_u64()
+            rem = rem % out_strides[ax].to_u64()
+            let mapped = if ax == d { idx_v[linear] } else { coord.to_i64() }
+            if mapped < 0i64 || mapped.to_u64() >= meta.shape[ax] {
+                fail MarrowError.OutOfBounds { index: mapped, size: meta.shape[ax] }
+            }
+            src_off += mapped * in_strides[ax]
+        }
+        out_data[linear] = src[src_off.to_u64()]
+    }
+    ctx.register_f32_tensor(move out_data, bucket, im.shape, im.rank, false)
+}
+
+pub fn Context.scatter_src(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, meta.rank)?
+    let out = ctx.to_f32_vec(a)?
+    let idx_v = ctx.to_i64_vec(index)?
+    let sv = ctx.to_f32_vec(src)?
+    let dst_strides = contiguous_strides(meta.shape, meta.rank)
+    let idx_strides = contiguous_strides(im.shape, im.rank)
+    for linear in 0u64..idx_v.len() {
+        let rem = linear
+        let dst_off: i64 = 0i64
+        for ax in 0u64..im.rank.to_u64() {
+            let coord = rem / idx_strides[ax].to_u64()
+            rem = rem % idx_strides[ax].to_u64()
+            let mapped = if ax == d { idx_v[linear] } else { coord.to_i64() }
+            if mapped < 0i64 || mapped.to_u64() >= meta.shape[ax] {
+                fail MarrowError.OutOfBounds { index: mapped, size: meta.shape[ax] }
+            }
+            dst_off += mapped * dst_strides[ax]
+        }
+        out[dst_off.to_u64()] = sv[linear]
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.scatter_value(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, value: f32) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, meta.rank)?
+    let out = ctx.to_f32_vec(a)?
+    let idx_v = ctx.to_i64_vec(index)?
+    let dst_strides = contiguous_strides(meta.shape, meta.rank)
+    let idx_strides = contiguous_strides(im.shape, im.rank)
+    for linear in 0u64..idx_v.len() {
+        let rem = linear
+        let dst_off: i64 = 0i64
+        for ax in 0u64..im.rank.to_u64() {
+            let coord = rem / idx_strides[ax].to_u64()
+            rem = rem % idx_strides[ax].to_u64()
+            let mapped = if ax == d { idx_v[linear] } else { coord.to_i64() }
+            dst_off += mapped * dst_strides[ax]
+        }
+        out[dst_off.to_u64()] = value
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.scatter_add(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, meta.rank)?
+    let out = ctx.to_f32_vec(a)?
+    let idx_v = ctx.to_i64_vec(index)?
+    let sv = ctx.to_f32_vec(src)?
+    let dst_strides = contiguous_strides(meta.shape, meta.rank)
+    let idx_strides = contiguous_strides(im.shape, im.rank)
+    for linear in 0u64..idx_v.len() {
+        let rem = linear
+        let dst_off: i64 = 0i64
+        for ax in 0u64..im.rank.to_u64() {
+            let coord = rem / idx_strides[ax].to_u64()
+            rem = rem % idx_strides[ax].to_u64()
+            let mapped = if ax == d { idx_v[linear] } else { coord.to_i64() }
+            dst_off += mapped * dst_strides[ax]
+        }
+        let target = dst_off.to_u64()
+        out[target] = out[target] + sv[linear]
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+/// Scatter reduction with mode: `0=sum`, `1=prod`, `2=mean`, `3=amax`, `4=amin`.
+pub fn Context.scatter_reduce(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, src: Tensor, reduce_mode: u8, include_self: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, meta.rank)?
+    let base = ctx.to_f32_vec(a)?
+    let idx_v = ctx.to_i64_vec(index)?
+    let sv = ctx.to_f32_vec(src)?
+    let n = base.len()
+    let out = Vec.with_capacity<f32>(n)
+    let counts = Vec.with_capacity<u64>(n)
+    let seen = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let init_val = if include_self { base[i] } else if reduce_mode == 1u8 { 1.0f32 } else { 0.0f32 }
+        out.push(init_val)
+        counts.push(if include_self { 1u64 } else { 0u64 })
+        seen.push(include_self)
+    }
+    let dst_strides = contiguous_strides(meta.shape, meta.rank)
+    let idx_strides = contiguous_strides(im.shape, im.rank)
+    for linear in 0u64..idx_v.len() {
+        let rem = linear
+        let dst_off: i64 = 0i64
+        for ax in 0u64..im.rank.to_u64() {
+            let coord = rem / idx_strides[ax].to_u64()
+            rem = rem % idx_strides[ax].to_u64()
+            let mapped = if ax == d { idx_v[linear] } else { coord.to_i64() }
+            dst_off += mapped * dst_strides[ax]
+        }
+        let target = dst_off.to_u64()
+        let v = sv[linear]
+        if reduce_mode == 0u8 || reduce_mode == 2u8 {
+            out[target] = out[target] + v
+        } else if reduce_mode == 1u8 {
+            out[target] = out[target] * v
+        } else if reduce_mode == 3u8 {
+            out[target] = if !seen[target] || v > out[target] { v } else { out[target] }
+        } else {
+            out[target] = if !seen[target] || v < out[target] { v } else { out[target] }
+        }
+        counts[target] = counts[target] + 1u64
+        seen[target] = true
+    }
+    if reduce_mode == 2u8 {
+        for i in 0u64..n {
+            if counts[i] > 0u64 { out[i] = out[i] / counts[i].to_f32() }
+        }
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.index_tensor(mut ctx: Context, a: Tensor, idx: Tensor) -> Tensor fails { MarrowError } {
+    ctx.index_select(a, 0i64, idx)?
+}
+
+pub fn Context.index_put(mut ctx: Context, a: Tensor, idx: Tensor, values: Tensor, accumulate: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let out = ctx.to_f32_vec(a)?
+    let idx_v = ctx.to_i64_vec(idx)?
+    let vv = ctx.to_f32_vec(values)?
+    let row_len = if meta.rank > 1u8 { compute_numel(meta.shape, meta.rank) / meta.shape[0u64] } else { 1u64 }
+    for k in 0u64..idx_v.len() {
+        let row = idx_v[k].to_u64()
+        for col in 0u64..row_len {
+            let dst_i = row * row_len + col
+            let val = vv[(k * row_len + col) % vv.len()]
+            out[dst_i] = if accumulate { out[dst_i] + val } else { val }
+        }
+    }
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+}
+
+pub fn Context.nonzero(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let r = meta.rank.to_u64()
+    let strides = contiguous_strides(meta.shape, meta.rank)
+    let coords_out = Vec.new<i64>()
+    let count: u64 = 0u64
+    let numel = compute_numel(meta.shape, meta.rank)
+    let is_bool = meta.dtype == DType.Bool || meta.dtype == DType.U8
+    let raw_b = if is_bool { ctx.to_raw_bytes(a)? } else { Vec.new<u8>() }
+    let vals_f = if !is_bool { ctx.to_f32_vec(a)? } else { Vec.new<f32>() }
+    for linear in 0u64..numel {
+        let nz = if is_bool { raw_b[linear] != 0u8 } else { vals_f[linear] != 0.0f32 }
+        if nz {
+            let rem = linear
+            for ax in 0u64..r {
+                let c = rem / strides[ax].to_u64()
+                rem = rem % strides[ax].to_u64()
+                coords_out.push(c.to_i64())
+            }
+            count += 1u64
+        }
+    }
+    ctx.from_i64_slice(coords_out.view_of(), [count, r], false)?
+}
+
+pub fn Context.local_scalar_f32(ctx: Context, a: Tensor) -> f32 fails { MarrowError } {
+    let vals = ctx.to_f32_vec(a)?
+    if vals.is_empty() {
+        fail MarrowError.ShapeMismatch { detail: "local_scalar_f32 on empty tensor" }
+    }
+    vals[0u64]
+}
+
+pub fn Context.local_scalar_i64(ctx: Context, a: Tensor) -> i64 fails { MarrowError } {
+    let vals = ctx.to_i64_vec(a)?
+    if vals.is_empty() {
+        fail MarrowError.ShapeMismatch { detail: "local_scalar_i64 on empty tensor" }
+    }
+    vals[0u64]
+}
+
+pub fn Context.sym_size(ctx: Context, a: Tensor, dim: i64) -> i64 fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    meta.shape[d].to_i64()
+}
+
+pub fn Context.sym_stride(ctx: Context, a: Tensor, dim: i64) -> i64 fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    meta.strides[d]
+}
+
+pub fn Context.sym_numel(ctx: Context, a: Tensor) -> i64 fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    compute_numel(meta.shape, meta.rank).to_i64()
+}
+
+pub fn Context.sym_storage_offset(ctx: Context, a: Tensor) -> i64 fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    meta.storage_offset
+}
+
+pub fn Context.sym_is_contiguous(ctx: Context, a: Tensor) -> bool fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    is_contiguous(meta.shape, meta.strides, meta.rank)
+}
+
+pub fn Context.empty_strided(mut ctx: Context, shape: [u64], strides: [i64], dtype: DType, pinned: bool) -> Tensor fails { MarrowError } {
+    let (sh, rk) = shape_from_slice(shape)?
+    if strides.len() != shape.len() {
+        fail MarrowError.ShapeMismatch { detail: "empty_strided rank mismatch" }
+    }
+    let max_off: i64 = 0i64
+    for i in 0u64..shape.len() {
+        if shape[i] > 1u64 {
+            let span = (shape[i] - 1u64).to_i64() * strides[i]
+            if span > 0i64 { max_off += span }
+        }
+    }
+    let alloc_len = (max_off + 1i64).to_u64()
+    let base = ctx.alloc_empty([alloc_len], dtype, pinned)?
+    let base_meta = ctx.resolve_meta(base)?
+    let st = zero_strides()
+    for i in 0u64..strides.len() { st[i] = strides[i] }
+    ctx.register_view(base_meta.storage_key_raw, 0i64, sh, st, rk, dtype, base_meta.device, pinned)?
+}
+
+pub fn Context.full_like(mut ctx: Context, ref_t: Tensor, value: f32, pinned: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(ref_t)?
+    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+    ctx.full_f32(dims.view_of(), value, pinned)?
+}
+
+pub fn Context.fill_scalar(mut ctx: Context, a: Tensor, value: f32) -> Tensor fails { MarrowError } {
+    ctx.full_like(a, value, false)?
+}
+
+pub fn Context.scalar_tensor_f32(mut ctx: Context, value: f32, pinned: bool) -> Tensor fails { MarrowError } {
+    ctx.from_f32_slice([value], [], pinned)?
+}
+
+pub fn Context.randperm(mut ctx: Context, n: u64, pinned: bool) -> Tensor fails { MarrowError } {
+    let perm = Vec.with_capacity<i64>(n)
+    for i in 0u64..n { perm.push(i.to_i64()) }
+    if n >= 2u64 {
+        let i = n - 1u64
+        while i > 0u64 {
+            let r = philox_next_4(mut ctx.rng)
+            let j = r.c0.to_u64() % (i + 1u64)
+            let tmp = perm[i]
+            perm[i] = perm[j]
+            perm[j] = tmp
+            i -= 1u64
+        }
+    }
+    ctx.from_i64_slice(perm.view_of(), [n], pinned)?
+}

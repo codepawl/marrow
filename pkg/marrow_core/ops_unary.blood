@@ -1,0 +1,156 @@
+/// Unary math, predicate, logical, and bitwise operators completing Spec 02 §1 (`#1..#33`, `caps: []`, zero `unsafe`).
+namespace marrow_core
+
+pub fn Context.from_bool_slice(mut ctx: Context, values: [bool], dims: [u64], pinned: bool) -> Tensor fails { MarrowError } {
+    let raw = Vec.with_capacity<u8>(values.len())
+    for i in 0u64..values.len() {
+        raw.push(if values[i] { 1u8 } else { 0u8 })
+    }
+    ctx.from_raw_bytes(raw.view_of(), dims, DType.Bool, pinned)?
+}
+
+pub fn Context.to_bool_vec(ctx: Context, t: Tensor) -> Vec<bool> fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.dtype != DType.Bool && meta.dtype != DType.U8 {
+        fail MarrowError.DTypeMismatch { expected: DType.Bool, got: meta.dtype }
+    }
+    let numel = compute_numel(meta.shape, meta.rank)
+    let raw = ctx.to_raw_bytes(t)?
+    let out = Vec.with_capacity<bool>(numel)
+    for i in 0u64..numel {
+        out.push(raw[i] != 0u8)
+    }
+    out
+}
+
+fn unary_extra_f32(mut ctx: Context, a: Tensor, op_kind: u8) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.dtype != DType.F32 {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    let numel = compute_numel(meta.shape, meta.rank)
+    let src = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let ln10 = 2.302585092994046f32
+    let ln2 = 0.6931471805599453f32
+    for i in 0u64..numel {
+        let x = src[i]
+        if op_kind == 0u8 { out_data[i] = std.f32.acos(x) }
+        else if op_kind == 1u8 { out_data[i] = std.f32.ln(x + std.f32.sqrt(x * x - 1.0f32)) }
+        else if op_kind == 2u8 { out_data[i] = std.f32.asin(x) }
+        else if op_kind == 3u8 { out_data[i] = std.f32.copysign(std.f32.ln(std.f32.abs(x) + std.f32.sqrt(x * x + 1.0f32)), x) }
+        else if op_kind == 4u8 { out_data[i] = std.f32.atan(x) }
+        else if op_kind == 5u8 { out_data[i] = 0.5f32 * std.f32.ln((1.0f32 + x) / (1.0f32 - x)) }
+        else if op_kind == 6u8 { out_data[i] = std.f32.ceil(x) }
+        else if op_kind == 7u8 { out_data[i] = std.f32.cos(x) }
+        else if op_kind == 8u8 { out_data[i] = std.f32.cosh(x) }
+        else if op_kind == 9u8 { out_data[i] = std.f32.erf(x) }
+        else if op_kind == 10u8 { out_data[i] = std.f32.expm1(x) }
+        else if op_kind == 11u8 { out_data[i] = std.f32.floor(x) }
+        else if op_kind == 12u8 { out_data[i] = std.f32.ln(x) / ln10 }
+        else if op_kind == 13u8 { out_data[i] = std.f32.log1p(x) }
+        else if op_kind == 14u8 { out_data[i] = std.f32.ln(x) / ln2 }
+        else if op_kind == 15u8 { out_data[i] = 1.0f32 / x }
+        else if op_kind == 16u8 { out_data[i] = std.f32.round_ties_even(x) }
+        else if op_kind == 17u8 { out_data[i] = if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 } }
+        else if op_kind == 18u8 { out_data[i] = std.f32.sin(x) }
+        else if op_kind == 19u8 { out_data[i] = std.f32.sinh(x) }
+        else if op_kind == 20u8 { out_data[i] = std.f32.tan(x) }
+        else { out_data[i] = std.f32.trunc(x) }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.acos(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 0u8)? }
+pub fn Context.acosh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 1u8)? }
+pub fn Context.asin(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 2u8)? }
+pub fn Context.asinh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 3u8)? }
+pub fn Context.atan(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 4u8)? }
+pub fn Context.atanh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 5u8)? }
+pub fn Context.ceil(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 6u8)? }
+pub fn Context.cos(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 7u8)? }
+pub fn Context.cosh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 8u8)? }
+pub fn Context.erf(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 9u8)? }
+pub fn Context.expm1(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 10u8)? }
+pub fn Context.floor(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 11u8)? }
+pub fn Context.log10(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 12u8)? }
+pub fn Context.log1p(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 13u8)? }
+pub fn Context.log2(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 14u8)? }
+pub fn Context.reciprocal(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 15u8)? }
+pub fn Context.round(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 16u8)? }
+pub fn Context.sign(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 17u8)? }
+pub fn Context.sin(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 18u8)? }
+pub fn Context.sinh(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 19u8)? }
+pub fn Context.tan(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 20u8)? }
+pub fn Context.trunc(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 21u8)? }
+
+pub fn Context.isinf(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let src = ctx.to_f32_vec(a)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(numel)
+    for i in 0u64..numel {
+        out_bytes[i] = if std.f32.is_infinite(src[i]) { 1u8 } else { 0u8 }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, DType.Bool, false)
+}
+
+pub fn Context.isnan(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let src = ctx.to_f32_vec(a)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(numel)
+    for i in 0u64..numel {
+        out_bytes[i] = if std.f32.is_nan(src[i]) { 1u8 } else { 0u8 }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, DType.Bool, false)
+}
+
+pub fn Context.logical_not(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let (out_bytes, bucket) = ctx.pop_byte_buf(numel)
+    if meta.dtype == DType.Bool || meta.dtype == DType.U8 {
+        let raw = ctx.to_raw_bytes(a)?
+        for i in 0u64..numel { out_bytes[i] = if raw[i] == 0u8 { 1u8 } else { 0u8 } }
+    } else if meta.dtype == DType.I64 {
+        let ints = ctx.to_i64_vec(a)?
+        for i in 0u64..numel { out_bytes[i] = if ints[i] == 0i64 { 1u8 } else { 0u8 } }
+    } else {
+        let floats = ctx.to_f32_vec(a)?
+        for i in 0u64..numel { out_bytes[i] = if floats[i] == 0.0f32 { 1u8 } else { 0u8 } }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, DType.Bool, false)
+}
+
+@overflow(wrap)
+pub fn Context.bitwise_not(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    if meta.dtype == DType.Bool {
+        let raw = ctx.to_raw_bytes(a)?
+        let (out_bytes, bucket) = ctx.pop_byte_buf(numel)
+        for i in 0u64..numel { out_bytes[i] = if raw[i] == 0u8 { 1u8 } else { 0u8 } }
+        return ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, DType.Bool, false)
+    }
+    if meta.dtype == DType.I64 {
+        let ints = ctx.to_i64_vec(a)?
+        let (out_bytes, bucket) = ctx.pop_byte_buf(numel * 8u64)
+        for i in 0u64..numel {
+            let flipped = (-1i64) ^ ints[i]
+            let bits = flipped.to_u64()
+            let base = i * 8u64
+            for b in 0u64..8u64 {
+                out_bytes[base + b] = ((bits >> (b * 8u64)) & 0xFFu64).to_u8()
+            }
+        }
+        return ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, DType.I64, false)
+    }
+    if meta.dtype == DType.U8 || meta.dtype == DType.I32 {
+        let raw = ctx.to_raw_bytes(a)?
+        let (out_bytes, bucket) = ctx.pop_byte_buf(raw.len())
+        for i in 0u64..raw.len() { out_bytes[i] = raw[i] ^ 0xFFu8 }
+        return ctx.register_byte_tensor(move out_bytes, bucket, meta.shape, meta.rank, meta.dtype, false)
+    }
+    fail MarrowError.DTypeMismatch { expected: DType.I64, got: meta.dtype }
+}

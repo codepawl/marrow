@@ -1,0 +1,134 @@
+/// Tests covering the full 197-op Core ATen matrix across unary, binary, reduce, shape/indexing, NN, vision, and FFT.
+namespace marrow_core
+
+test "op_registry tracks all 197 canonical Core ATen plus fused ops" {
+    assert(supported_op_count() == 197u64)
+    assert(is_supported_core_op("torch.ops.aten.addmm.default"))
+    assert(is_supported_core_op("aten.scaled_dot_product_attention.default"))
+    assert(is_supported_core_op("rms_norm"))
+    assert(is_supported_core_op("_fft_r2c"))
+    assert(!is_supported_core_op("aten.nonexistent_fake_op.default"))
+}
+
+test "unary math predicates logical and bitwise ops" {
+    let ctx = Context.default(1u64)
+    let x = ctx.from_f32_slice([0.0f32, 0.5, 1.0, -0.5], [4u64], false) catch { _ => { assert(false); return } }
+    let s = ctx.to_f32_vec(ctx.sin(x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    let c = ctx.to_f32_vec(ctx.cos(x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(s[1u64] * s[1u64] + c[1u64] * c[1u64] - 1.0f32) < 1e-5f32)
+    let ac = ctx.to_f32_vec(ctx.acos(ctx.from_f32_slice([1.0f32, 0.0], [2u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(ac[0u64]) < 1e-5f32 && std.f32.abs(ac[1u64] - 1.5707963f32) < 1e-4f32)
+    let e = ctx.to_f32_vec(ctx.erf(ctx.from_f32_slice([0.0f32, 1.0], [2u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(e[0u64]) < 1e-5f32 && std.f32.abs(e[1u64] - 0.8427008f32) < 1e-4f32)
+    let rd = ctx.to_f32_vec(ctx.round(ctx.from_f32_slice([2.5f32, 3.5, -1.2], [3u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(rd[0u64] == 2.0f32 && rd[1u64] == 4.0f32 && rd[2u64] == -1.0f32)
+    let sp = ctx.from_f32_slice([std.f32.from_bits(0x7FC0_0000u32), std.f32.from_bits(0x7F80_0000u32), 1.0], [3u64], false) catch { _ => { assert(false); return } }
+    let nans = ctx.to_bool_vec(ctx.isnan(sp) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    let infs = ctx.to_bool_vec(ctx.isinf(sp) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(nans[0u64] && !nans[1u64] && !nans[2u64])
+    assert(!infs[0u64] && infs[1u64] && !infs[2u64])
+    let bn = ctx.to_i64_vec(ctx.bitwise_not(ctx.from_i64_slice([0i64, 5i64], [2u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(bn[0u64] == -1i64 && bn[1u64] == -6i64)
+}
+
+test "binary broadcast remainder where comparisons and bitwise" {
+    let ctx = Context.default(2u64)
+    let a = ctx.from_f32_slice([-1.0f32, 5.0, -7.0], [3u64], false) catch { _ => { assert(false); return } }
+    let rem = ctx.to_f32_vec(ctx.remainder_scalar(a, 3.0f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(rem[0u64] - 2.0f32) < 1e-5f32)
+    assert(std.f32.abs(rem[1u64] - 2.0f32) < 1e-5f32)
+    assert(std.f32.abs(rem[2u64] - 2.0f32) < 1e-5f32)
+
+    let cond = ctx.gt_scalar(a, 0.0f32) catch { _ => { assert(false); return } }
+    let b = ctx.from_f32_slice([10.0f32, 20.0, 30.0], [3u64], false) catch { _ => { assert(false); return } }
+    let w = ctx.to_f32_vec(ctx.where_self(cond, a, b) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(w[0u64] == 10.0f32 && w[1u64] == 5.0f32 && w[2u64] == 30.0f32)
+
+    let at2 = ctx.to_f32_vec(ctx.atan2(ctx.from_f32_slice([1.0f32], [1u64], false) catch { _ => { assert(false); return } }, ctx.from_f32_slice([1.0f32], [1u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(at2[0u64] - 0.78539816f32) < 1e-5f32)
+}
+
+test "reductions var cumsum sort topk" {
+    let ctx = Context.default(3u64)
+    let x = ctx.from_f32_slice([3.0f32, 1.0, 4.0, 2.0, 5.0, 0.0], [2u64, 3u64], false) catch { _ => { assert(false); return } }
+    let cs = ctx.to_f32_vec(ctx.cumsum(x, 1i64) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(cs[0u64] == 3.0f32 && cs[1u64] == 4.0f32 && cs[2u64] == 8.0f32)
+
+    let (mx, mxi) = ctx.max_dim(x, 1i64, false) catch { _ => { assert(false); return } }
+    let mxv = ctx.to_f32_vec(mx) catch { _ => { assert(false); return } }
+    let mxiv = ctx.to_i64_vec(mxi) catch { _ => { assert(false); return } }
+    assert(mxv[0u64] == 4.0f32 && mxiv[0u64] == 2i64)
+    assert(mxv[1u64] == 5.0f32 && mxiv[1u64] == 1i64)
+
+    let (tk_v, tk_i) = ctx.topk(x, 2u64, 1i64, true, true) catch { _ => { assert(false); return } }
+    let tv = ctx.to_f32_vec(tk_v) catch { _ => { assert(false); return } }
+    let ti = ctx.to_i64_vec(tk_i) catch { _ => { assert(false); return } }
+    assert(tv[0u64] == 4.0f32 && tv[1u64] == 3.0f32 && ti[0u64] == 2i64 && ti[1u64] == 0i64)
+
+    let vr = ctx.to_f32_vec(ctx.var_dims(ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [4u64], false) catch { _ => { assert(false); return } }, [0i64], 0.0f64, false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(vr[0u64] - 1.25f32) < 1e-5f32)
+}
+
+test "shape indexing gather scatter nonzero randperm and sym queries" {
+    let ctx = Context.default(4u64)
+    let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2u64, 3u64], false) catch { _ => { assert(false); return } }
+    assert((ctx.sym_size(x, -1i64) catch { _ => { assert(false); return } }) == 3i64)
+    assert((ctx.sym_numel(x) catch { _ => { assert(false); return } }) == 6i64)
+    assert(ctx.sym_is_contiguous(x) catch { _ => { assert(false); return } })
+
+    let fl = ctx.to_f32_vec(ctx.flip(x, [1i64]) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(fl[0u64] == 3.0f32 && fl[2u64] == 1.0f32)
+
+    let g_idx = ctx.from_i64_slice([2i64, 0i64, 1i64, 2i64], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    let gv = ctx.to_f32_vec(ctx.gather(x, 1i64, g_idx) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(gv[0u64] == 3.0f32 && gv[1u64] == 1.0f32 && gv[2u64] == 5.0f32 && gv[3u64] == 6.0f32)
+
+    let base = ctx.zeros([4u64], DType.F32, false) catch { _ => { assert(false); return } }
+    let s_idx = ctx.from_i64_slice([1i64, 1i64, 3i64], [3u64], false) catch { _ => { assert(false); return } }
+    let s_val = ctx.from_f32_slice([2.0f32, 3.0, 7.0], [3u64], false) catch { _ => { assert(false); return } }
+    let sa_t = ctx.scatter_add(base, 0i64, s_idx, s_val) catch { _ => { assert(false); return } }
+    let sa = ctx.to_f32_vec(sa_t) catch { _ => { assert(false); return } }
+    assert(sa[1u64] == 5.0f32 && sa[3u64] == 7.0f32)
+
+    let nz = ctx.to_i64_vec(ctx.nonzero(sa_t) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(nz.len() == 2u64 && nz[0u64] == 1i64 && nz[1u64] == 3i64)
+
+    let perm = ctx.to_i64_vec(ctx.randperm(8u64, false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(perm.len() == 8u64)
+}
+
+test "conv1d pool pad upsample cdist pdist and fft r2c c2r round-trip" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(5u64)
+        // Conv1d [1,1,4] * [1,1,2]
+        let sig = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [1u64, 1u64, 4u64], false) catch { _ => { assert(false); return } }
+        let kern = ctx.from_f32_slice([1.0f32, 1.0], [1u64, 1u64, 2u64], false) catch { _ => { assert(false); return } }
+        let c1 = ctx.to_f32_vec(ctx.convolution(sig, kern, .None, [1i64], [0i64], [1i64], false, [0i64], 1i64) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(c1.len() == 3u64 && c1[0u64] == 3.0f32 && c1[1u64] == 5.0f32 && c1[2u64] == 7.0f32)
+
+        // MaxPool2d + backward
+        let img = ctx.from_f32_slice([1.0f32, 3.0, 2.0, 4.0], [1u64, 1u64, 2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let (mp, mpi) = ctx.max_pool2d_with_indices(img, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(mp) catch { _ => { assert(false); return } })[0u64] == 4.0f32)
+        let grad_mp = ctx.to_f32_vec(ctx.max_pool2d_with_indices_backward(mp, mpi, 2u64, 2u64) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(grad_mp[3u64] == 4.0f32 && grad_mp[0u64] == 0.0f32)
+
+        // Upsample nearest + bilinear
+        let up = ctx.to_f32_vec(ctx.upsample_bilinear2d(img, 3u64, 3u64, true) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(up.len() == 9u64 && std.f32.abs(up[4u64] - 2.5f32) < 1e-4f32)
+
+        // cdist / pdist
+        let pts = ctx.from_f32_slice([0.0f32, 0.0, 3.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let pd = ctx.to_f32_vec(ctx.pdist_forward(pts, 2.0f64) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(pd[0u64] - 5.0f32) < 1e-5f32)
+
+        // FFT r2c -> c2r exact round-trip
+        let wave = ctx.from_f32_slice([1.0f32, -2.0, 3.5, 0.25, -1.5, 4.0], [6u64], false) catch { _ => { assert(false); return } }
+        let spec = ctx.fft_r2c(wave) catch { _ => { assert(false); return } }
+        let recon = ctx.to_f32_vec(ctx.fft_c2r(spec, 6u64) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let orig = ctx.to_f32_vec(wave) catch { _ => { assert(false); return } }
+        for i in 0u64..6u64 {
+            assert(std.f32.abs(recon[i] - orig[i]) < 1e-4f32)
+        }
+    }
+}

@@ -1,0 +1,345 @@
+/// Binary, ternary, clamp, bitwise, logical, and comparison operators completing Spec 02 §2 (`#34..#78`, `caps: []`, zero `unsafe`).
+namespace marrow_core
+
+fn broadcast_pair_f32(ctx: Context, a: Tensor, b: Tensor) -> (Vec<f32>, Vec<f32>, [u64; 8], u8) fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    let mb = ctx.resolve_meta(b)?
+    let (out_shape, out_rank) = broadcast_shapes(ma.shape, ma.rank, mb.shape, mb.rank)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let sa = broadcast_strides(ma.shape, contiguous_strides(ma.shape, ma.rank), ma.rank, out_shape, out_rank)
+    let sb = broadcast_strides(mb.shape, contiguous_strides(mb.shape, mb.rank), mb.rank, out_shape, out_rank)
+    let av = ctx.to_f32_vec(a)?
+    let bv = ctx.to_f32_vec(b)?
+    let out_a = Vec.with_capacity<f32>(out_numel)
+    let out_b = Vec.with_capacity<f32>(out_numel)
+    for linear in 0u64..out_numel {
+        out_a.push(av[flat_index(0i64, out_shape, sa, out_rank, linear)])
+        out_b.push(bv[flat_index(0i64, out_shape, sb, out_rank, linear)])
+    }
+    (out_a, out_b, out_shape, out_rank)
+}
+
+fn broadcast_pair_i64(ctx: Context, a: Tensor, b: Tensor) -> (Vec<i64>, Vec<i64>, [u64; 8], u8) fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    let mb = ctx.resolve_meta(b)?
+    let (out_shape, out_rank) = broadcast_shapes(ma.shape, ma.rank, mb.shape, mb.rank)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let sa = broadcast_strides(ma.shape, contiguous_strides(ma.shape, ma.rank), ma.rank, out_shape, out_rank)
+    let sb = broadcast_strides(mb.shape, contiguous_strides(mb.shape, mb.rank), mb.rank, out_shape, out_rank)
+    let av = ctx.to_i64_vec(a)?
+    let bv = ctx.to_i64_vec(b)?
+    let out_a = Vec.with_capacity<i64>(out_numel)
+    let out_b = Vec.with_capacity<i64>(out_numel)
+    for linear in 0u64..out_numel {
+        out_a.push(av[flat_index(0i64, out_shape, sa, out_rank, linear)])
+        out_b.push(bv[flat_index(0i64, out_shape, sb, out_rank, linear)])
+    }
+    (out_a, out_b, out_shape, out_rank)
+}
+
+fn broadcast_pair_bool(ctx: Context, a: Tensor, b: Tensor) -> (Vec<bool>, Vec<bool>, [u64; 8], u8) fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    let mb = ctx.resolve_meta(b)?
+    let (out_shape, out_rank) = broadcast_shapes(ma.shape, ma.rank, mb.shape, mb.rank)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let sa = broadcast_strides(ma.shape, contiguous_strides(ma.shape, ma.rank), ma.rank, out_shape, out_rank)
+    let sb = broadcast_strides(mb.shape, contiguous_strides(mb.shape, mb.rank), mb.rank, out_shape, out_rank)
+    let av = ctx.to_bool_vec(a)?
+    let bv = ctx.to_bool_vec(b)?
+    let out_a = Vec.with_capacity<bool>(out_numel)
+    let out_b = Vec.with_capacity<bool>(out_numel)
+    for linear in 0u64..out_numel {
+        out_a.push(av[flat_index(0i64, out_shape, sa, out_rank, linear)])
+        out_b.push(bv[flat_index(0i64, out_shape, sb, out_rank, linear)])
+    }
+    (out_a, out_b, out_shape, out_rank)
+}
+
+fn store_i64_raw(mut ctx: Context, vals: [i64], shape: [u64; 8], rank: u8) -> Tensor {
+    let numel = vals.len()
+    let (out_bytes, bucket) = ctx.pop_byte_buf(numel * 8u64)
+    for i in 0u64..numel {
+        let bits = vals[i].to_u64()
+        let base = i * 8u64
+        for b in 0u64..8u64 {
+            out_bytes[base + b] = ((bits >> (b * 8u64)) & 0xFFu64).to_u8()
+        }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, shape, rank, DType.I64, false)
+}
+
+fn binary_extra_f32_op(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor fails { MarrowError } {
+    let (av, bv, out_shape, out_rank) = broadcast_pair_f32(ctx, a, b)?
+    let numel = av.len()
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    for i in 0u64..numel {
+        let x = av[i]
+        let y = bv[i]
+        if op_kind == 0u8 { out_data[i] = x / y }
+        else if op_kind == 1u8 { out_data[i] = std.f32.trunc(x / y) }
+        else if op_kind == 2u8 { out_data[i] = std.f32.floor(x / y) }
+        else if op_kind == 3u8 { out_data[i] = std.f32.pow(x, y) }
+        else if op_kind == 4u8 { out_data[i] = x - y * std.f32.trunc(x / y) }
+        else if op_kind == 5u8 { out_data[i] = x - y * std.f32.floor(x / y) }
+        else if op_kind == 6u8 { out_data[i] = std.f32.atan2(x, y) }
+        else if op_kind == 7u8 { out_data[i] = std.f32.maximum(x, y) }
+        else { out_data[i] = std.f32.minimum(x, y) }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+/// Division with PyTorch rounding_mode: `0=none`, `1=trunc`, `2=floor`.
+pub fn Context.div_mode(mut ctx: Context, a: Tensor, b: Tensor, mode: u8) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, a, b, mode)?
+}
+
+pub fn Context.div_scalar_mode(mut ctx: Context, a: Tensor, s: f32, mode: u8) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let av = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() {
+        let q = av[i] / s
+        out_data[i] = if mode == 1u8 { std.f32.trunc(q) } else if mode == 2u8 { std.f32.floor(q) } else { q }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.pow_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, a, b, 3u8)?
+}
+
+pub fn Context.pow_scalar_base(mut ctx: Context, base: f32, exp_t: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(exp_t)?
+    let ev = ctx.to_f32_vec(exp_t)?
+    let (out_data, bucket) = ctx.pop_f32_buf(ev.len())
+    for i in 0u64..ev.len() { out_data[i] = std.f32.pow(base, ev[i]) }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.fmod_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let av = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() { out_data[i] = av[i] - s * std.f32.trunc(av[i] / s) }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.fmod_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, a, b, 4u8)?
+}
+
+pub fn Context.remainder_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let av = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() { out_data[i] = av[i] - s * std.f32.floor(av[i] / s) }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.remainder_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, a, b, 5u8)?
+}
+
+pub fn Context.atan2(mut ctx: Context, y: Tensor, x: Tensor) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, y, x, 6u8)?
+}
+
+pub fn Context.maximum(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, a, b, 7u8)?
+}
+
+pub fn Context.minimum(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    binary_extra_f32_op(mut ctx, a, b, 8u8)?
+}
+
+pub fn Context.clamp_tensor(mut ctx: Context, a: Tensor, min_opt: Option<Tensor>, max_opt: Option<Tensor>) -> Tensor fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    let out_shape = ma.shape
+    let out_rank = ma.rank
+    if min_opt is .Some(mn) {
+        let mm = ctx.resolve_meta(mn)?
+        let (ns, nr) = broadcast_shapes(out_shape, out_rank, mm.shape, mm.rank)?
+        out_shape = ns
+        out_rank = nr
+    }
+    if max_opt is .Some(mx) {
+        let mm = ctx.resolve_meta(mx)?
+        let (ns, nr) = broadcast_shapes(out_shape, out_rank, mm.shape, mm.rank)?
+        out_shape = ns
+        out_rank = nr
+    }
+    let out_numel = compute_numel(out_shape, out_rank)
+    let sa = broadcast_strides(ma.shape, contiguous_strides(ma.shape, ma.rank), ma.rank, out_shape, out_rank)
+    let av = ctx.to_f32_vec(a)?
+    let has_min = min_opt.is_some()
+    let has_max = max_opt.is_some()
+    let min_v = Vec.new<f32>()
+    let min_s = zero_strides()
+    if min_opt is .Some(mn) {
+        let mm = ctx.resolve_meta(mn)?
+        min_v = ctx.to_f32_vec(mn)?
+        min_s = broadcast_strides(mm.shape, contiguous_strides(mm.shape, mm.rank), mm.rank, out_shape, out_rank)
+    }
+    let max_v = Vec.new<f32>()
+    let max_s = zero_strides()
+    if max_opt is .Some(mx) {
+        let mm = ctx.resolve_meta(mx)?
+        max_v = ctx.to_f32_vec(mx)?
+        max_s = broadcast_strides(mm.shape, contiguous_strides(mm.shape, mm.rank), mm.rank, out_shape, out_rank)
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for linear in 0u64..out_numel {
+        let val = av[flat_index(0i64, out_shape, sa, out_rank, linear)]
+        if has_min {
+            let lo = min_v[flat_index(0i64, out_shape, min_s, out_rank, linear)]
+            if val < lo { val = lo }
+        }
+        if has_max {
+            let hi = max_v[flat_index(0i64, out_shape, max_s, out_rank, linear)]
+            if val > hi { val = hi }
+        }
+        out_data[linear] = val
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.where_self(mut ctx: Context, cond: Tensor, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    let mc = ctx.resolve_meta(cond)?
+    let ma = ctx.resolve_meta(a)?
+    let mb = ctx.resolve_meta(b)?
+    let (s1, r1) = broadcast_shapes(mc.shape, mc.rank, ma.shape, ma.rank)?
+    let (out_shape, out_rank) = broadcast_shapes(s1, r1, mb.shape, mb.rank)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let sc = broadcast_strides(mc.shape, contiguous_strides(mc.shape, mc.rank), mc.rank, out_shape, out_rank)
+    let sa = broadcast_strides(ma.shape, contiguous_strides(ma.shape, ma.rank), ma.rank, out_shape, out_rank)
+    let sb = broadcast_strides(mb.shape, contiguous_strides(mb.shape, mb.rank), mb.rank, out_shape, out_rank)
+    let cv = ctx.to_bool_vec(cond)?
+    let av = ctx.to_f32_vec(a)?
+    let bv = ctx.to_f32_vec(b)?
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for linear in 0u64..out_numel {
+        let pick_a = cv[flat_index(0i64, out_shape, sc, out_rank, linear)]
+        out_data[linear] = if pick_a {
+            av[flat_index(0i64, out_shape, sa, out_rank, linear)]
+        } else {
+            bv[flat_index(0i64, out_shape, sb, out_rank, linear)]
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+fn bitwise_op_i64_tensor(mut ctx: Context, a: Tensor, b: Tensor, kind: u8) -> Tensor fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    if ma.dtype == DType.Bool {
+        let (av, bv, out_shape, out_rank) = broadcast_pair_bool(ctx, a, b)?
+        let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+        for i in 0u64..av.len() {
+            let res = if kind == 0u8 { av[i] && bv[i] } else if kind == 1u8 { av[i] || bv[i] } else { av[i] != bv[i] }
+            out_bytes[i] = if res { 1u8 } else { 0u8 }
+        }
+        return ctx.register_byte_tensor(move out_bytes, bucket, out_shape, out_rank, DType.Bool, false)
+    }
+    let (av, bv, out_shape, out_rank) = broadcast_pair_i64(ctx, a, b)?
+    let out = Vec.with_capacity<i64>(av.len())
+    for i in 0u64..av.len() {
+        let res = if kind == 0u8 { av[i] & bv[i] } else if kind == 1u8 { av[i] | bv[i] } else { av[i] ^ bv[i] }
+        out.push(res)
+    }
+    store_i64_raw(mut ctx, out.view_of(), out_shape, out_rank)
+}
+
+fn bitwise_op_i64_scalar(mut ctx: Context, a: Tensor, scalar: i64, kind: u8) -> Tensor fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    if ma.dtype == DType.Bool {
+        let av = ctx.to_bool_vec(a)?
+        let s_bool = scalar != 0i64
+        let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+        for i in 0u64..av.len() {
+            let res = if kind == 0u8 { av[i] && s_bool } else if kind == 1u8 { av[i] || s_bool } else { av[i] != s_bool }
+            out_bytes[i] = if res { 1u8 } else { 0u8 }
+        }
+        return ctx.register_byte_tensor(move out_bytes, bucket, ma.shape, ma.rank, DType.Bool, false)
+    }
+    let av = ctx.to_i64_vec(a)?
+    let out = Vec.with_capacity<i64>(av.len())
+    for i in 0u64..av.len() {
+        let res = if kind == 0u8 { av[i] & scalar } else if kind == 1u8 { av[i] | scalar } else { av[i] ^ scalar }
+        out.push(res)
+    }
+    store_i64_raw(mut ctx, out.view_of(), ma.shape, ma.rank)
+}
+
+pub fn Context.bitwise_and_scalar(mut ctx: Context, a: Tensor, s: i64) -> Tensor fails { MarrowError } { bitwise_op_i64_scalar(mut ctx, a, s, 0u8)? }
+pub fn Context.bitwise_and_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { bitwise_op_i64_tensor(mut ctx, a, b, 0u8)? }
+pub fn Context.bitwise_or_scalar(mut ctx: Context, a: Tensor, s: i64) -> Tensor fails { MarrowError } { bitwise_op_i64_scalar(mut ctx, a, s, 1u8)? }
+pub fn Context.bitwise_or_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { bitwise_op_i64_tensor(mut ctx, a, b, 1u8)? }
+pub fn Context.bitwise_xor_scalar(mut ctx: Context, a: Tensor, s: i64) -> Tensor fails { MarrowError } { bitwise_op_i64_scalar(mut ctx, a, s, 2u8)? }
+pub fn Context.bitwise_xor_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { bitwise_op_i64_tensor(mut ctx, a, b, 2u8)? }
+
+pub fn Context.logical_and(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    let (av, bv, out_shape, out_rank) = broadcast_pair_bool(ctx, a, b)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+    for i in 0u64..av.len() { out_bytes[i] = if av[i] && bv[i] { 1u8 } else { 0u8 } }
+    ctx.register_byte_tensor(move out_bytes, bucket, out_shape, out_rank, DType.Bool, false)
+}
+
+pub fn Context.logical_or(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    let (av, bv, out_shape, out_rank) = broadcast_pair_bool(ctx, a, b)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+    for i in 0u64..av.len() { out_bytes[i] = if av[i] || bv[i] { 1u8 } else { 0u8 } }
+    ctx.register_byte_tensor(move out_bytes, bucket, out_shape, out_rank, DType.Bool, false)
+}
+
+pub fn Context.logical_xor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    let (av, bv, out_shape, out_rank) = broadcast_pair_bool(ctx, a, b)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+    for i in 0u64..av.len() { out_bytes[i] = if av[i] != bv[i] { 1u8 } else { 0u8 } }
+    ctx.register_byte_tensor(move out_bytes, bucket, out_shape, out_rank, DType.Bool, false)
+}
+
+fn cmp_f32_scalar(mut ctx: Context, a: Tensor, s: f32, op_kind: u8) -> Tensor fails { MarrowError } {
+    let ma = ctx.resolve_meta(a)?
+    let av = ctx.to_f32_vec(a)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+    for i in 0u64..av.len() {
+        let x = av[i]
+        let hit = if op_kind == 0u8 { x == s }
+            else if op_kind == 1u8 { x != s }
+            else if op_kind == 2u8 { x >= s }
+            else if op_kind == 3u8 { x <= s }
+            else if op_kind == 4u8 { x > s }
+            else { x < s }
+        out_bytes[i] = if hit { 1u8 } else { 0u8 }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, ma.shape, ma.rank, DType.Bool, false)
+}
+
+fn cmp_f32_tensor(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor fails { MarrowError } {
+    let (av, bv, out_shape, out_rank) = broadcast_pair_f32(ctx, a, b)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(av.len())
+    for i in 0u64..av.len() {
+        let x = av[i]
+        let y = bv[i]
+        let hit = if op_kind == 0u8 { x == y }
+            else if op_kind == 1u8 { x != y }
+            else if op_kind == 2u8 { x >= y }
+            else if op_kind == 3u8 { x <= y }
+            else if op_kind == 4u8 { x > y }
+            else { x < y }
+        out_bytes[i] = if hit { 1u8 } else { 0u8 }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, out_shape, out_rank, DType.Bool, false)
+}
+
+pub fn Context.eq_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 0u8)? }
+pub fn Context.eq_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 0u8)? }
+pub fn Context.ne_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 1u8)? }
+pub fn Context.ne_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 1u8)? }
+pub fn Context.ge_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 2u8)? }
+pub fn Context.ge_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 2u8)? }
+pub fn Context.le_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 3u8)? }
+pub fn Context.le_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 3u8)? }
+pub fn Context.gt_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 4u8)? }
+pub fn Context.gt_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 4u8)? }
+pub fn Context.lt_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } { cmp_f32_scalar(mut ctx, a, s, 5u8)? }
+pub fn Context.lt_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } { cmp_f32_tensor(mut ctx, a, b, 5u8)? }

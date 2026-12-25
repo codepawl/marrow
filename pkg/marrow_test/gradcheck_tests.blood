@@ -75,12 +75,30 @@ fn fwd_buggy_custom(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape
     }
 }
 
+fn fwd_exp_tanh_sig_log_sum(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let shifted = ctx.add_scalar(x, 2.0f32)?
+            let _unused = shifted
+            let a = marrow_autograd.ag_exp(mut ctx, mut tape, x)?
+            let b = marrow_autograd.ag_tanh(mut ctx, mut tape, x)?
+            let c = marrow_autograd.ag_sigmoid(mut ctx, mut tape, x)?
+            let s1 = marrow_autograd.ag_add(mut ctx, mut tape, a, b)?
+            let s2 = marrow_autograd.ag_add(mut ctx, mut tape, s1, c)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, s2)?
+        }
+    }
+}
+
 test "gradcheck_f32 passes on silu gelu rms_norm layer_norm softmax and rejects buggy custom" {
     provide { marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(77u64)
         let x = ctx.from_f32_slice([0.2f32, -0.5, 1.1, -0.9, 0.7, 0.3, -1.2, 0.4], [2u64, 4u64], true) catch { _ => { assert(false); return } }
         gradcheck_f32(mut ctx, x, fwd_silu_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
             err => { std.r#test.fail_msg("silu gradcheck failed: ${err.detail} idx=${err.index}") }
+        }
+        gradcheck_f32(mut ctx, x, fwd_exp_tanh_sig_log_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
+            err => { std.r#test.fail_msg("exp/tanh/sigmoid gradcheck failed: ${err.detail} idx=${err.index}") }
         }
         gradcheck_f32(mut ctx, x, fwd_gelu_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
             err => { std.r#test.fail_msg("gelu gradcheck failed: ${err.detail} idx=${err.index}") }
