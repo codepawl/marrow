@@ -115,6 +115,30 @@ Device-resident buffers with warmup, measured via CUDA Events (RTX 3060) and Met
 | Apple M5 (`18,186 MB` unified working set, macOS `27.3.1`, Metal 4) | `1024^3` | `0.8219` (`2.61`) | `0.1693` (`12.68`) | `0.2290` (`9.38`) |
 | Apple M5 (`18,186 MB` unified working set, macOS `27.3.1`, Metal 4) | `2048^3` | `5.1349` (`3.35`) | `1.2088` (`14.21`) | `1.2462` (`13.79`) |
 
+### Real-World End-to-End Model Benchmarks (`warmup=2`, `iters=5`, F32)
+
+All four models run zero-CPython from `.pt2` (or native `marrow_nn` for training) and match PyTorch `2.16.0` at `cosine_sim = 1.0000000` (`max_abs_diff` `2.98e-08` to `4.77e-06`). Sources: [real-model-benchmarks-macos.json](results/real-model-benchmarks-macos.json) (idle Apple M5) and [real-model-benchmarks-pc.json](results/real-model-benchmarks-pc.json) (Windows desktop with RTX 3060).
+
+**Apple M5 (macOS 27.3.1, ARM64, idle host)**. Median latency in `ms` (lower is better):
+
+| Model | Params (Weights) | PyTorch 1T | PyTorch 4T | PyTorch MPS | `marrow CpuSimd` | `marrow_cblas_sys` (Accelerate) | `marrow_metal` (Metal 4) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bge_small_en_v1_5` (`seq=128`) | `33.2M` (HF pretrained) | `10.11` | `8.73` | `6.63` | `407.56` | `103.60` (`3.9x` vs SIMD) | `82.24` (`5.0x` vs SIMD) |
+| `llama_85m_prefill` (`seq=128`, 476.6 MB `.pt2`) | `124.7M` (untied synthetic) | `28.68` | `28.26` | `10.63` | `1,567.89` | `108.26` (`14.5x` vs SIMD) | `932.03` (host-sync bound) |
+| `resnet18_224` (`1x3x224x224`) | `11.7M` (synthetic) | `9.64` | `6.28` | `2.34` | `236.67` | `38.31` (`6.2x` vs SIMD) | `51.20` (`4.6x` vs SIMD) |
+| `llama_4l_train_step` (`4L`, `d=256`, `seq=128`) | fwd+bwd+`AdamW` | `6.67` | `8.33` | `4.49` | `157.59` | `31.06` (`5.1x` vs SIMD) | `309.92` (host-sync bound) |
+
+**Windows x64 + RTX 3060 12 GB (CUDA 13.5, `cublasLt`)**. Median latency in `ms` (desktop load fluctuates, so compare `marrow` backends directly):
+
+| Model | `marrow CpuSimd` | `marrow_cuda` (`cublasLt`) | Speedup vs SIMD | Max Abs Diff | Cosine Sim |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bge_small_en_v1_5` (`33.2M`, HF pretrained) | `865.32` | `188.63` | `4.6x` | `2.00e-07` | `1.0000000` |
+| `llama_85m_prefill` (`124.7M`, untied) | `1,758.68` | `212.05` | `8.3x` | `4.05e-06` | `1.0000000` |
+| `resnet18_224` (`11.7M`, `1x3x224x224`) | `310.25` | `75.83` | `4.1x` | `4.47e-08` | `1.0000000` |
+| `llama_4l_train_step` (`4L`, `d=256`, `seq=128`) | `191.26` | `67.63` | `2.8x` | loss `2.0323 -> 0.1103` | match (`2.0475 -> 0.1143`) |
+
+**Key scientific takeaway**: swapping only `Backend` for Apple Accelerate (`marrow_cblas_sys`) cuts latency by `3.9x` to `14.5x`. That brings `Llama 124.7M` within `3.8x` of PyTorch CPU 1T (`108.3 ms` vs `28.7 ms`). Offloading tiny non-GEMM ops synchronously to Metal hurts `Llama 124.7M` (`932.0 ms`) and training (`309.9 ms`). Per-op buffer creation and `waitUntilCompleted` round-trips dominate runtime. Device-resident graph execution and vectorized `sdpa`/`LayerNorm`/`im2col` are the clear next targets.
+
 ## CLI Tooling & Migration Workflows
 
 - **Export a PyTorch model to `.pt2`**: `uv run --no-project --with torch python tools/marrow_export.py` (selective `marrow_decomp_table` preserving fused ops).

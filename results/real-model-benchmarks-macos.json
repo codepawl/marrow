@@ -1,0 +1,395 @@
+{
+  "schema": "marrow-real-model-benchmarks/v1",
+  "host": {
+    "os": "Darwin",
+    "arch": "arm64",
+    "cpu": "Apple M5",
+    "torch_version": "2.16.0",
+    "torch_threads": 4,
+    "torch_mps": true,
+    "torch_cuda": false
+  },
+  "models_meta": {
+    "bge_small_en_v1_5": {
+      "params": 33212160,
+      "weights_source": "huggingface:BAAI/bge-small-en-v1.5",
+      "seq_len": 128,
+      "ops": [
+        "add.Tensor",
+        "div.Tensor",
+        "embedding.default",
+        "gelu.default",
+        "linear.default",
+        "mul.Tensor",
+        "native_layer_norm.default",
+        "permute.default",
+        "scaled_dot_product_attention.default",
+        "select.int",
+        "sqrt.default",
+        "sum.dim_IntList",
+        "view.default"
+      ],
+      "pt2_size_mb": 127.33
+    },
+    "llama_85m_prefill": {
+      "params": 124668672,
+      "weights_source": "seeded_synthetic",
+      "seq_len": 128,
+      "ops": [
+        "add.Tensor",
+        "cat.default",
+        "clone.default",
+        "embedding.default",
+        "expand.default",
+        "linear.default",
+        "mul.Tensor",
+        "permute.default",
+        "rms_norm.default",
+        "scaled_dot_product_attention.default",
+        "silu.default",
+        "slice.Tensor",
+        "sub.Tensor",
+        "unsqueeze.default",
+        "view.default"
+      ],
+      "pt2_size_mb": 476.59
+    },
+    "resnet18_224": {
+      "params": 11689512,
+      "weights_source": "seeded_synthetic",
+      "input_shape": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "ops": [
+        "_native_batch_norm_legit_no_training.default",
+        "add.Tensor",
+        "convolution.default",
+        "linear.default",
+        "max_pool2d_with_indices.default",
+        "mean.dim",
+        "relu.default",
+        "view.default"
+      ],
+      "pt2_size_mb": 45.47
+    }
+  },
+  "parity": {
+    "bge_small_en_v1_5": {
+      "shape": [
+        1,
+        384
+      ],
+      "max_abs_diff": 1.5273690223693848e-07,
+      "mean_abs_diff": 3.974993489919143e-08,
+      "cosine_sim": 0.9999999999995296,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "llama_85m_prefill": {
+      "shape": [
+        1,
+        128,
+        32000
+      ],
+      "max_abs_diff": 1.9073486328125e-06,
+      "mean_abs_diff": 2.1737193378612574e-07,
+      "cosine_sim": 0.9999999999998632,
+      "tol": 0.001,
+      "pass": true
+    },
+    "resnet18_224": {
+      "shape": [
+        1,
+        1000
+      ],
+      "max_abs_diff": 2.9802322387695312e-08,
+      "mean_abs_diff": 6.614718550679299e-09,
+      "cosine_sim": 0.9999999999999852,
+      "tol": 0.001,
+      "pass": true
+    }
+  },
+  "benchmarks": {
+    "bge_small_en_v1_5": {
+      "pytorch_cpu_1t": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 10.105,
+        "mean_ms": 10.174,
+        "min_ms": 10.071,
+        "throughput": 12667.0,
+        "unit": "tok/s"
+      },
+      "pytorch_cpu_4t": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 8.726,
+        "mean_ms": 8.725,
+        "min_ms": 8.651,
+        "throughput": 14668.81,
+        "unit": "tok/s"
+      },
+      "pytorch_mps": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 6.634,
+        "mean_ms": 7.036,
+        "min_ms": 5.415,
+        "throughput": 19294.54,
+        "unit": "tok/s"
+      },
+      "marrow_cpusimd": {
+        "load_ms": 56.997,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 407.56,
+        "mean_ms": 407.675,
+        "min_ms": 407.029,
+        "nodes": 252,
+        "throughput": 314.06,
+        "unit": "tok/s",
+        "parity_pass": true,
+        "max_abs_diff": 1.5273690223693848e-07,
+        "cosine_sim": 0.9999999999995296
+      },
+      "marrow_cblas_sys": {
+        "load_ms": 102.545,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 103.603,
+        "mean_ms": 104.259,
+        "min_ms": 103.286,
+        "nodes": 252,
+        "throughput": 1235.49,
+        "unit": "tok/s",
+        "parity_pass": true,
+        "max_abs_diff": 1.862645149230957e-07,
+        "cosine_sim": 0.9999999999992538
+      },
+      "marrow_metal": {
+        "load_ms": 103.353,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 82.239,
+        "mean_ms": 82.279,
+        "min_ms": 82.171,
+        "nodes": 252,
+        "throughput": 1556.44,
+        "unit": "tok/s",
+        "parity_pass": true,
+        "max_abs_diff": 2.086162567138672e-07,
+        "cosine_sim": 0.9999999999990707
+      }
+    },
+    "llama_85m_prefill": {
+      "pytorch_cpu_1t": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 28.682,
+        "mean_ms": 28.688,
+        "min_ms": 28.389,
+        "throughput": 4462.73,
+        "unit": "tok/s"
+      },
+      "pytorch_cpu_4t": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 28.257,
+        "mean_ms": 28.257,
+        "min_ms": 28.17,
+        "throughput": 4529.85,
+        "unit": "tok/s"
+      },
+      "pytorch_mps": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 10.628,
+        "mean_ms": 10.626,
+        "min_ms": 10.588,
+        "throughput": 12043.66,
+        "unit": "tok/s"
+      },
+      "marrow_cpusimd": {
+        "load_ms": 206.586,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 1567.886,
+        "mean_ms": 1570.767,
+        "min_ms": 1565.82,
+        "nodes": 591,
+        "throughput": 81.64,
+        "unit": "tok/s",
+        "parity_pass": true,
+        "max_abs_diff": 1.9073486328125e-06,
+        "cosine_sim": 0.9999999999998632
+      },
+      "marrow_cblas_sys": {
+        "load_ms": 214.552,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 108.264,
+        "mean_ms": 108.618,
+        "min_ms": 108.147,
+        "nodes": 591,
+        "throughput": 1182.3,
+        "unit": "tok/s",
+        "parity_pass": true,
+        "max_abs_diff": 4.172325134277344e-06,
+        "cosine_sim": 0.9999999999996799
+      },
+      "marrow_metal": {
+        "load_ms": 213.636,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 932.034,
+        "mean_ms": 932.232,
+        "min_ms": 931.684,
+        "nodes": 591,
+        "throughput": 137.33,
+        "unit": "tok/s",
+        "parity_pass": true,
+        "max_abs_diff": 4.76837158203125e-06,
+        "cosine_sim": 0.9999999999996453
+      }
+    },
+    "resnet18_224": {
+      "pytorch_cpu_1t": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 9.636,
+        "mean_ms": 9.617,
+        "min_ms": 9.487,
+        "throughput": 103.78,
+        "unit": "img/s"
+      },
+      "pytorch_cpu_4t": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 6.281,
+        "mean_ms": 6.288,
+        "min_ms": 6.271,
+        "throughput": 159.21,
+        "unit": "img/s"
+      },
+      "pytorch_mps": {
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 2.341,
+        "mean_ms": 2.391,
+        "min_ms": 2.262,
+        "throughput": 427.17,
+        "unit": "img/s"
+      },
+      "marrow_cpusimd": {
+        "load_ms": 19.978,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 236.674,
+        "mean_ms": 236.808,
+        "min_ms": 236.451,
+        "nodes": 69,
+        "throughput": 4.23,
+        "unit": "img/s",
+        "parity_pass": true,
+        "max_abs_diff": 2.9802322387695312e-08,
+        "cosine_sim": 0.9999999999999852
+      },
+      "marrow_cblas_sys": {
+        "load_ms": 22.207,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 38.307,
+        "mean_ms": 38.431,
+        "min_ms": 38.191,
+        "nodes": 69,
+        "throughput": 26.1,
+        "unit": "img/s",
+        "parity_pass": true,
+        "max_abs_diff": 2.9802322387695312e-08,
+        "cosine_sim": 0.9999999999999817
+      },
+      "marrow_metal": {
+        "load_ms": 19.279,
+        "warmup": 2,
+        "iters": 5,
+        "median_ms": 51.201,
+        "mean_ms": 51.477,
+        "min_ms": 49.064,
+        "nodes": 69,
+        "throughput": 19.53,
+        "unit": "img/s",
+        "parity_pass": true,
+        "max_abs_diff": 3.166496753692627e-08,
+        "cosine_sim": 0.9999999999999808
+      }
+    },
+    "llama_4l_train_step": {
+      "pytorch_cpu_1t": {
+        "warmup": 3,
+        "iters": 10,
+        "median_ms": 6.665,
+        "mean_ms": 6.65,
+        "min_ms": 6.488,
+        "first_loss": 2.0475,
+        "last_loss": 0.1143,
+        "throughput": 19204.8,
+        "unit": "tok/s"
+      },
+      "pytorch_cpu_4t": {
+        "warmup": 3,
+        "iters": 10,
+        "median_ms": 8.325,
+        "mean_ms": 8.42,
+        "min_ms": 8.241,
+        "first_loss": 2.0475,
+        "last_loss": 0.1143,
+        "throughput": 15375.38,
+        "unit": "tok/s"
+      },
+      "pytorch_mps": {
+        "warmup": 3,
+        "iters": 10,
+        "median_ms": 4.488,
+        "mean_ms": 4.404,
+        "min_ms": 4.094,
+        "first_loss": 2.0545,
+        "last_loss": 0.1134,
+        "throughput": 28520.5,
+        "unit": "tok/s"
+      },
+      "marrow_cpusimd": {
+        "median_ms": 157.59,
+        "mean_ms": 157.73,
+        "min_ms": 157.412,
+        "first_loss": 2.0323,
+        "last_loss": 0.1103,
+        "params": 36,
+        "throughput": 812.23,
+        "unit": "tok/s"
+      },
+      "marrow_cblas_sys": {
+        "median_ms": 31.061,
+        "mean_ms": 31.034,
+        "min_ms": 30.654,
+        "first_loss": 2.0323,
+        "last_loss": 0.1103,
+        "params": 36,
+        "throughput": 4120.92,
+        "unit": "tok/s"
+      },
+      "marrow_metal": {
+        "median_ms": 309.923,
+        "mean_ms": 306.601,
+        "min_ms": 276.019,
+        "first_loss": 2.0323,
+        "last_loss": 0.1103,
+        "params": 36,
+        "throughput": 413.01,
+        "unit": "tok/s"
+      }
+    }
+  }
+}
