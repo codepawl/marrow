@@ -550,6 +550,7 @@ pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal
     let head_dim = qm.shape[3u64]
     let kv_heads = km.shape[1u64]
     let seq_k = km.shape[2u64]
+    let eff_scale = if scale > 0.0f32 { scale } else { (1.0f64 / std.f64.sqrt(head_dim.to_f64())).to_f32() }
     let q_stride = heads * seq_q * head_dim
     let kv_stride = kv_heads * seq_k * head_dim
     let (out_data, bucket) = ctx.pop_f32_buf(batch * q_stride)
@@ -581,7 +582,7 @@ pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal
                                     seq_k,
                                     head_dim,
                                     is_causal,
-                                    scale,
+                                    eff_scale,
                                     mut out_data[os..(os + q_stride)],
                                 )
                             }

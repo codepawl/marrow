@@ -54,9 +54,9 @@ test "static arena planner reuses non-overlapping intermediate offsets" {
             out_slot0: step + 1u64, out_slot1: PT2_NO_SLOT, out_slot2: PT2_NO_SLOT,
             has_scalar1: false, f_arg0: 0.0f32, f_arg1: 0.0f32,
             i_arg0: 0i64, i_arg1: 0i64, i_arg2: 0i64, i_arg3: 0i64, i_arg4: 0i64, i_arg5: 0i64,
-            b_arg0: false,
+            b_arg0: false, b_arg1: false, str_arg0: "",
             ints0: Vec.new<i64>(), ints1: Vec.new<i64>(), ints2: Vec.new<i64>(), ints3: Vec.new<i64>(),
-            u64s0: Vec.new<u64>(), extra_slots: Vec.new<u64>(),
+            u64s0: Vec.new<u64>(), extra_slots: Vec.new<u64>(), extra_out_slots: Vec.new<u64>(),
         })
     }
     let weights = Vec.new<(u64, marrow_core.Tensor)>()
@@ -68,4 +68,23 @@ test "static arena planner reuses non-overlapping intermediate offsets" {
     assert(offsets[0u64] == PT2_NO_SLOT)
     assert(offsets[1u64] != offsets[2u64])
     assert(offsets[3u64] == offsets[1u64])
+}
+
+test "op_name_to_id maps every op in the 197-op core ATen matrix plus Phase 7 ops" {
+    let table = marrow_core.core_aten_197_names()
+    for i in 0u64..table.len() {
+        if table.get_view(i) is .Some(raw_name) {
+            let norm = marrow_core.normalize_aten_op_name(raw_name.to_owned())
+            let op_id = op_name_to_id(norm.clone())
+            if op_id == 0u8 {
+                std.r#test.fail_msg("unmapped core ATen op: ${norm}")
+            }
+            assert(op_id > 0u8)
+        }
+    }
+    let extra = ["matmul", "relu6", "hardsigmoid", "hardswish", "softplus", "mish", "masked_fill", "tril", "triu", "logsumexp"]
+    for j in 0u64..extra.len() {
+        let name = extra[j]
+        assert(op_name_to_id(name) > 0u8)
+    }
 }

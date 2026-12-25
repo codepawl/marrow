@@ -172,12 +172,15 @@ pub struct CompiledPt2Node {
     pub i_arg4: i64
     pub i_arg5: i64
     pub b_arg0: bool
+    pub b_arg1: bool
+    pub str_arg0: str
     pub ints0: Vec<i64>
     pub ints1: Vec<i64>
     pub ints2: Vec<i64>
     pub ints3: Vec<i64>
     pub u64s0: Vec<u64>
     pub extra_slots: Vec<u64>
+    pub extra_out_slots: Vec<u64>
 }
 
 fn decode_pt2_arg(arg_node: std.json.DocNode) -> Pt2Arg {
@@ -576,7 +579,7 @@ fn find_arg_idx(node: Pt2Node, want: str) -> Option<u64> {
 }
 
 fn get_tensor_env(env: Map<str, marrow_core.Tensor>, name: str) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    env.get(name.clone()) catch {
+    env.get(name) catch {
         NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor in pt2 env: ${name}" }
     }
 }
@@ -1081,75 +1084,334 @@ fn view_opt_u64s(node: view Pt2Node, want: str) -> Vec<u64> {
     out
 }
 
-fn op_name_to_id(op: str) -> u8 {
-    if op == "linear" { 1u8 }
-    else if op == "mm" { 2u8 }
-    else if op == "bmm" { 3u8 }
-    else if op == "addmm" { 4u8 }
-    else if op == "relu" { 5u8 }
-    else if op == "silu" { 6u8 }
-    else if op == "gelu" { 7u8 }
-    else if op == "sigmoid" { 8u8 }
-    else if op == "tanh" { 9u8 }
-    else if op == "neg" { 10u8 }
-    else if op == "abs" { 11u8 }
-    else if op == "exp" { 12u8 }
-    else if op == "log" { 13u8 }
-    else if op == "sqrt" { 14u8 }
-    else if op == "rsqrt" { 15u8 }
-    else if op == "sin" { 16u8 }
-    else if op == "cos" { 17u8 }
-    else if op == "erf" { 18u8 }
-    else if op == "reciprocal" { 19u8 }
-    else if op == "elu" { 20u8 }
-    else if op == "leaky_relu" { 21u8 }
-    else if op == "hardtanh" { 22u8 }
-    else if op == "add.Tensor" || op == "add" { 23u8 }
-    else if op == "add.Scalar" { 24u8 }
-    else if op == "sub.Tensor" || op == "sub" { 25u8 }
-    else if op == "sub.Scalar" { 26u8 }
-    else if op == "mul.Tensor" || op == "mul" { 27u8 }
-    else if op == "mul.Scalar" { 28u8 }
-    else if op == "div.Tensor" || op == "div" { 29u8 }
-    else if op == "div.Scalar" { 30u8 }
-    else if op == "pow.Tensor_Scalar" { 31u8 }
-    else if op == "pow.Tensor_Tensor" { 32u8 }
-    else if op == "maximum" { 33u8 }
-    else if op == "minimum" { 34u8 }
-    else if op == "where.self" || op == "where" { 35u8 }
-    else if op == "embedding" { 36u8 }
-    else if op == "rms_norm" { 37u8 }
-    else if op == "native_layer_norm" { 38u8 }
-    else if op == "native_group_norm" { 39u8 }
-    else if op == "_native_batch_norm_legit_no_training" { 40u8 }
-    else if op == "_native_batch_norm_legit" { 41u8 }
-    else if op == "_softmax" { 42u8 }
-    else if op == "_log_softmax" { 43u8 }
-    else if op == "scaled_dot_product_attention" { 44u8 }
-    else if op == "convolution" { 45u8 }
-    else if op == "max_pool2d_with_indices" { 46u8 }
-    else if op == "avg_pool2d" { 47u8 }
-    else if op == "adaptive_avg_pool1d" { 48u8 }
-    else if op == "_adaptive_avg_pool2d" { 49u8 }
-    else if op == "view" { 50u8 }
-    else if op == "permute" { 51u8 }
-    else if op == "transpose.int" || op == "transpose" { 52u8 }
-    else if op == "expand" { 53u8 }
-    else if op == "repeat" { 54u8 }
-    else if op == "squeeze.dim" || op == "squeeze" { 55u8 }
-    else if op == "squeeze.dims" { 56u8 }
-    else if op == "unsqueeze" { 57u8 }
-    else if op == "select.int" || op == "select" { 58u8 }
-    else if op == "slice.Tensor" || op == "slice" { 59u8 }
-    else if op == "cat" { 60u8 }
-    else if op == "alias" { 61u8 }
-    else if op == "clone" { 62u8 }
-    else if op == "_to_copy" { 63u8 }
-    else if op == "mean" { 64u8 }
-    else if op == "mean.dim" { 65u8 }
-    else if op == "sum.dim_IntList" || op == "sum" { 66u8 }
-    else if op == "scalar_tensor" { 67u8 }
+fn view_opt_floats(node: view Pt2Node, want: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for i in 0u64..node.inputs.len() {
+        if node.inputs.get_view(i) is .Some(item) {
+            if item.name == want {
+                match item.arg {
+                    Pt2Arg.FloatList { values } => {
+                        for k in 0u64..values.len() { out.push(values[k]) }
+                    }
+                    Pt2Arg.FloatVal { value } => out.push(value)
+                    Pt2Arg.IntList { values } => {
+                        for k in 0u64..values.len() { out.push(values[k].to_f64()) }
+                    }
+                    _ => {}
+                }
+                return out
+            }
+        }
+    }
+    out
+}
+
+fn view_has_non_none(node: view Pt2Node, want: str) -> bool {
+    for i in 0u64..node.inputs.len() {
+        if node.inputs.get_view(i) is .Some(item) {
+            if item.name == want {
+                match item.arg {
+                    Pt2Arg.NoneVal => return false
+                    _ => return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_first_list_slot(node: view Pt2Node, mut name_to_slot: Map<str, u64>, mut next_slot: u64, want: str) -> u64 {
+    for i in 0u64..node.inputs.len() {
+        if node.inputs.get_view(i) is .Some(item) {
+            if item.name == want {
+                match item.arg {
+                    Pt2Arg.TensorList { names } => {
+                        if !names.is_empty() {
+                            if names.get_view(0u64) is .Some(tn) {
+                                return intern_slot(mut name_to_slot, mut next_slot, tn.to_owned())
+                            }
+                        }
+                    }
+                    Pt2Arg.OptTensorList { names } => {
+                        for k in 0u64..names.len() {
+                            if names.get_view(k) is .Some(.Some(tn)) {
+                                return intern_slot(mut name_to_slot, mut next_slot, tn.clone())
+                            }
+                        }
+                    }
+                    Pt2Arg.TensorRef { name } => {
+                        return intern_slot(mut name_to_slot, mut next_slot, name.clone())
+                    }
+                    _ => {}
+                }
+                return PT2_NO_SLOT
+            }
+        }
+    }
+    PT2_NO_SLOT
+}
+
+fn ensure_f32_cpu(mut ctx: marrow_core.Context, tensor: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(tensor)?
+    if meta.dtype == marrow_core.DType.F16 || meta.dtype == marrow_core.DType.Bf16 {
+        return ctx.upcast_lowp_to_f32(tensor)?
+    }
+    tensor
+}
+
+fn ensure_opt_f32_cpu(mut ctx: marrow_core.Context, maybe: Option<marrow_core.Tensor>) -> Option<marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    match maybe {
+        .Some(tensor) => .Some(ensure_f32_cpu(mut ctx, tensor)?)
+        .None => .None
+    }
+}
+
+fn parse_rounding_mode(mode_text: str) -> u8 {
+    if mode_text == "trunc" { 1u8 }
+    else if mode_text == "floor" { 2u8 }
     else { 0u8 }
+}
+
+fn parse_scatter_reduce_mode(mode_text: str) -> u8 {
+    if mode_text == "prod" { 1u8 }
+    else if mode_text == "mean" { 2u8 }
+    else if mode_text == "amax" { 3u8 }
+    else if mode_text == "amin" { 4u8 }
+    else { 0u8 }
+}
+
+pub fn op_name_to_id(op: str) -> u8 {
+    let part1 = op_name_to_id_core(op)
+    if part1 != 0u8 { return part1 }
+    let part2 = op_name_to_id_math_reduce(op)
+    if part2 != 0u8 { return part2 }
+    op_name_to_id_shape_vision(op)
+}
+
+fn op_name_to_id_core(op: str) -> u8 {
+    if op == "linear" { return 1u8 }
+    if op == "mm" { return 2u8 }
+    if op == "bmm" { return 3u8 }
+    if op == "addmm" { return 4u8 }
+    if op == "relu" { return 5u8 }
+    if op == "silu" { return 6u8 }
+    if op == "gelu" { return 7u8 }
+    if op == "sigmoid" { return 8u8 }
+    if op == "tanh" { return 9u8 }
+    if op == "neg" { return 10u8 }
+    if op == "abs" { return 11u8 }
+    if op == "exp" { return 12u8 }
+    if op == "log" { return 13u8 }
+    if op == "sqrt" { return 14u8 }
+    if op == "rsqrt" { return 15u8 }
+    if op == "sin" { return 16u8 }
+    if op == "cos" { return 17u8 }
+    if op == "erf" { return 18u8 }
+    if op == "reciprocal" { return 19u8 }
+    if op == "elu" { return 20u8 }
+    if op == "leaky_relu" { return 21u8 }
+    if op == "hardtanh" { return 22u8 }
+    if op == "add.Tensor" || op == "add" { return 23u8 }
+    if op == "add.Scalar" { return 24u8 }
+    if op == "sub.Tensor" || op == "sub" { return 25u8 }
+    if op == "sub.Scalar" { return 26u8 }
+    if op == "mul.Tensor" || op == "mul" { return 27u8 }
+    if op == "mul.Scalar" { return 28u8 }
+    if op == "div.Tensor" || op == "div" { return 29u8 }
+    if op == "div.Scalar" { return 30u8 }
+    if op == "pow.Tensor_Scalar" { return 31u8 }
+    if op == "pow.Tensor_Tensor" { return 32u8 }
+    if op == "maximum" { return 33u8 }
+    if op == "minimum" { return 34u8 }
+    if op == "where.self" || op == "where" { return 35u8 }
+    if op == "embedding" { return 36u8 }
+    if op == "rms_norm" { return 37u8 }
+    if op == "native_layer_norm" { return 38u8 }
+    if op == "native_group_norm" { return 39u8 }
+    if op == "_native_batch_norm_legit_no_training" { return 40u8 }
+    if op == "_native_batch_norm_legit" { return 41u8 }
+    if op == "_softmax" { return 42u8 }
+    if op == "_log_softmax" { return 43u8 }
+    if op == "scaled_dot_product_attention" { return 44u8 }
+    if op == "convolution" { return 45u8 }
+    if op == "max_pool2d_with_indices" { return 46u8 }
+    if op == "avg_pool2d" { return 47u8 }
+    if op == "adaptive_avg_pool1d" { return 48u8 }
+    if op == "_adaptive_avg_pool2d" { return 49u8 }
+    if op == "view" || op == "reshape" { return 50u8 }
+    if op == "permute" { return 51u8 }
+    if op == "transpose.int" || op == "transpose" { return 52u8 }
+    if op == "expand" { return 53u8 }
+    if op == "repeat" { return 54u8 }
+    if op == "squeeze.dim" || op == "squeeze" { return 55u8 }
+    if op == "squeeze.dims" { return 56u8 }
+    if op == "unsqueeze" { return 57u8 }
+    if op == "select.int" || op == "select" { return 58u8 }
+    if op == "slice.Tensor" || op == "slice" { return 59u8 }
+    if op == "cat" { return 60u8 }
+    if op == "alias" { return 61u8 }
+    if op == "clone" { return 62u8 }
+    if op == "_to_copy" { return 63u8 }
+    if op == "mean" { return 64u8 }
+    if op == "mean.dim" { return 65u8 }
+    if op == "sum.dim_IntList" || op == "sum" { return 66u8 }
+    if op == "scalar_tensor" { return 67u8 }
+    0u8
+}
+
+fn op_name_to_id_math_reduce(op: str) -> u8 {
+    // Unary math & predicates (68..89)
+    if op == "acos" { return 68u8 }
+    if op == "acosh" { return 69u8 }
+    if op == "asin" { return 70u8 }
+    if op == "asinh" { return 71u8 }
+    if op == "atan" { return 72u8 }
+    if op == "atanh" { return 73u8 }
+    if op == "bitwise_not" { return 74u8 }
+    if op == "ceil" { return 75u8 }
+    if op == "cosh" { return 76u8 }
+    if op == "expm1" { return 77u8 }
+    if op == "floor" { return 78u8 }
+    if op == "isinf" { return 79u8 }
+    if op == "isnan" { return 80u8 }
+    if op == "log10" { return 81u8 }
+    if op == "log1p" { return 82u8 }
+    if op == "log2" { return 83u8 }
+    if op == "logical_not" { return 84u8 }
+    if op == "round" { return 85u8 }
+    if op == "sign" { return 86u8 }
+    if op == "sinh" { return 87u8 }
+    if op == "tan" { return 88u8 }
+    if op == "trunc" { return 89u8 }
+    // Binary, mod, bitwise, logical, comparisons, clamp (90..120)
+    if op == "div.Tensor_mode" { return 90u8 }
+    if op == "div.Scalar_mode" { return 91u8 }
+    if op == "pow.Scalar" { return 92u8 }
+    if op == "fmod.Scalar" { return 93u8 }
+    if op == "fmod.Tensor" { return 94u8 }
+    if op == "remainder.Scalar" { return 95u8 }
+    if op == "remainder.Tensor" { return 96u8 }
+    if op == "atan2" || op == "atan2.out" { return 97u8 }
+    if op == "clamp" { return 98u8 }
+    if op == "clamp.Tensor" { return 99u8 }
+    if op == "bitwise_and.Scalar" { return 100u8 }
+    if op == "bitwise_and.Tensor" { return 101u8 }
+    if op == "bitwise_or.Scalar" { return 102u8 }
+    if op == "bitwise_or.Tensor" { return 103u8 }
+    if op == "bitwise_xor.Scalar" { return 104u8 }
+    if op == "bitwise_xor.Tensor" { return 105u8 }
+    if op == "logical_and" { return 106u8 }
+    if op == "logical_or" { return 107u8 }
+    if op == "logical_xor" { return 108u8 }
+    if op == "eq.Scalar" { return 109u8 }
+    if op == "eq.Tensor" { return 110u8 }
+    if op == "ne.Scalar" { return 111u8 }
+    if op == "ne.Tensor" { return 112u8 }
+    if op == "ge.Scalar" { return 113u8 }
+    if op == "ge.Tensor" { return 114u8 }
+    if op == "le.Scalar" { return 115u8 }
+    if op == "le.Tensor" { return 116u8 }
+    if op == "gt.Scalar" { return 117u8 }
+    if op == "gt.Tensor" { return 118u8 }
+    if op == "lt.Scalar" { return 119u8 }
+    if op == "lt.Tensor" { return 120u8 }
+    // Reductions, sorting, topk (121..136)
+    if op == "prod" { return 121u8 }
+    if op == "prod.dim_int" { return 122u8 }
+    if op == "var.dim" { return 123u8 }
+    if op == "var.correction" { return 124u8 }
+    if op == "max.dim" { return 125u8 }
+    if op == "amax" { return 126u8 }
+    if op == "min.dim" { return 127u8 }
+    if op == "amin" { return 128u8 }
+    if op == "argmax" { return 129u8 }
+    if op == "argmin" { return 130u8 }
+    if op == "any" { return 131u8 }
+    if op == "any.dim" { return 132u8 }
+    if op == "any.dims" { return 133u8 }
+    if op == "cumsum" { return 134u8 }
+    if op == "sort" { return 135u8 }
+    if op == "topk" { return 136u8 }
+    0u8
+}
+
+fn op_name_to_id_shape_vision(op: str) -> u8 {
+    // Shape, scatter, indexing, sym queries (137..160)
+    if op == "as_strided" { return 137u8 }
+    if op == "diagonal" { return 138u8 }
+    if op == "flip" { return 139u8 }
+    if op == "split_with_sizes" { return 140u8 }
+    if op == "copy" { return 141u8 }
+    if op == "resize_" { return 142u8 }
+    if op == "slice_scatter" { return 143u8 }
+    if op == "select_scatter" { return 144u8 }
+    if op == "masked_scatter" { return 145u8 }
+    if op == "index.Tensor" { return 146u8 }
+    if op == "index_put" { return 147u8 }
+    if op == "index_select" { return 148u8 }
+    if op == "gather" { return 149u8 }
+    if op == "scatter.src" { return 150u8 }
+    if op == "scatter.value" { return 151u8 }
+    if op == "scatter_add" { return 152u8 }
+    if op == "scatter_reduce.two" { return 153u8 }
+    if op == "nonzero" { return 154u8 }
+    if op == "_local_scalar_dense" { return 155u8 }
+    if op == "sym_size.int" { return 156u8 }
+    if op == "sym_stride.int" { return 157u8 }
+    if op == "sym_numel" { return 158u8 }
+    if op == "sym_storage_offset" { return 159u8 }
+    if op == "sym_is_contiguous" { return 160u8 }
+    // Creation ops (161..169)
+    if op == "empty.memory_format" { return 161u8 }
+    if op == "empty_strided" { return 162u8 }
+    if op == "full" { return 163u8 }
+    if op == "full_like" { return 164u8 }
+    if op == "fill.Scalar" { return 165u8 }
+    if op == "arange.start_step" { return 166u8 }
+    if op == "rand" { return 167u8 }
+    if op == "randn" { return 168u8 }
+    if op == "randperm" { return 169u8 }
+    // Vision, NN, pooling, padding, upsample, FFT, backward (170..197)
+    if op == "native_dropout" { return 170u8 }
+    if op == "embedding_dense_backward" { return 171u8 }
+    if op == "_embedding_bag" { return 172u8 }
+    if op == "native_layer_norm_backward" { return 173u8 }
+    if op == "native_group_norm_backward" { return 174u8 }
+    if op == "_native_batch_norm_legit.no_stats" { return 175u8 }
+    if op == "convolution_backward" { return 176u8 }
+    if op == "col2im" { return 177u8 }
+    if op == "avg_pool1d" { return 178u8 }
+    if op == "avg_pool2d_backward" { return 179u8 }
+    if op == "avg_pool3d" { return 180u8 }
+    if op == "_adaptive_avg_pool2d_backward" { return 181u8 }
+    if op == "_adaptive_avg_pool3d" { return 182u8 }
+    if op == "max_pool2d_with_indices_backward" { return 183u8 }
+    if op == "max_pool3d_with_indices" { return 184u8 }
+    if op == "constant_pad_nd" { return 185u8 }
+    if op == "reflection_pad1d" { return 186u8 }
+    if op == "reflection_pad2d" { return 187u8 }
+    if op == "reflection_pad3d" { return 188u8 }
+    if op == "replication_pad2d" { return 189u8 }
+    if op == "replication_pad3d" { return 190u8 }
+    if op == "upsample_bilinear2d.vec" || op == "upsample_bilinear2d" { return 191u8 }
+    if op == "upsample_nearest2d.vec" || op == "upsample_nearest2d" { return 192u8 }
+    if op == "grid_sampler_2d" { return 193u8 }
+    if op == "_cdist_forward" { return 194u8 }
+    if op == "_pdist_forward" { return 195u8 }
+    if op == "_fft_r2c" { return 196u8 }
+    if op == "_fft_c2r" { return 197u8 }
+    // Phase 7 & modern activations/attention helpers (198..207)
+    if op == "matmul" { return 198u8 }
+    if op == "relu6" { return 199u8 }
+    if op == "hardsigmoid" { return 200u8 }
+    if op == "hardswish" { return 201u8 }
+    if op == "softplus" { return 202u8 }
+    if op == "mish" { return 203u8 }
+    if op == "masked_fill" || op == "masked_fill.Scalar" { return 204u8 }
+    if op == "tril" { return 205u8 }
+    if op == "triu" { return 206u8 }
+    if op == "logsumexp" { return 207u8 }
+    0u8
 }
 
 fn compile_pt2_program(
@@ -1201,12 +1463,24 @@ fn compile_pt2_program(
             let i4: i64 = 0i64
             let i5: i64 = 0i64
             let b0 = false
+            let b1 = false
+            let str0 = ""
             let ints0 = Vec.new<i64>()
             let ints1 = Vec.new<i64>()
             let ints2 = Vec.new<i64>()
             let ints3 = Vec.new<i64>()
             let u64s0 = Vec.new<u64>()
             let extras = Vec.new<u64>()
+            let extra_outs = Vec.new<u64>()
+            if nv.outputs.len() > 3u64 {
+                for oi in 3u64..nv.outputs.len() {
+                    if nv.outputs.get_view(oi) is .Some(on) {
+                        extra_outs.push(intern_slot(mut name_to_slot, mut next_slot, on.to_owned()))
+                    } else {
+                        extra_outs.push(PT2_NO_SLOT)
+                    }
+                }
+            }
             if op_id == 1u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 0u64, true)
                 s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "weight", 1u64, true)
@@ -1374,6 +1648,332 @@ fn compile_pt2_program(
                 b0 = view_opt_bool(nv, "keepdim", false)
             } else if op_id == 67u8 {
                 f0 = view_opt_f64(nv, "s", 0.0f64).to_f32()
+            } else if op_id >= 68u8 && op_id <= 89u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+            } else if op_id == 90u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, true)
+                str0 = view_opt_str(nv, "rounding_mode", "none")
+            } else if op_id == 91u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "other", 1.0f64).to_f32()
+                str0 = view_opt_str(nv, "rounding_mode", "none")
+            } else if op_id == 92u8 {
+                f0 = view_opt_f64(nv, "self", 1.0f64).to_f32()
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "exponent", 1u64, true)
+            } else if op_id == 93u8 || op_id == 95u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "other", 1.0f64).to_f32()
+            } else if op_id == 94u8 || op_id == 96u8 || op_id == 97u8 || op_id == 101u8 || op_id == 103u8 || op_id == 105u8 || op_id == 106u8 || op_id == 107u8 || op_id == 108u8 || op_id == 110u8 || op_id == 112u8 || op_id == 114u8 || op_id == 116u8 || op_id == 118u8 || op_id == 120u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, true)
+            } else if op_id == 98u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "min", -3.402823466e38f64).to_f32()
+                f1 = view_opt_f64(nv, "max", 3.402823466e38f64).to_f32()
+            } else if op_id == 99u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "min", 1u64, false)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "max", 2u64, false)
+            } else if op_id == 100u8 || op_id == 102u8 || op_id == 104u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "other", 0i64)
+            } else if op_id == 109u8 || op_id == 111u8 || op_id == 113u8 || op_id == 115u8 || op_id == 117u8 || op_id == 119u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "other", 0.0f64).to_f32()
+            } else if op_id == 121u8 || op_id == 131u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+            } else if op_id == 122u8 || op_id == 132u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", -1i64)
+                b0 = view_opt_bool(nv, "keepdim", false)
+            } else if op_id == 123u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                ints0 = view_opt_ints(nv, "dim")
+                b0 = view_opt_bool(nv, "keepdim", false)
+                b1 = view_opt_bool(nv, "unbiased", true)
+            } else if op_id == 124u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                ints0 = view_opt_ints(nv, "dim")
+                b0 = view_opt_bool(nv, "keepdim", false)
+                f0 = view_opt_f64(nv, "correction", 1.0f64).to_f32()
+            } else if op_id == 125u8 || op_id == 127u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", -1i64)
+                b0 = view_opt_bool(nv, "keepdim", false)
+            } else if op_id == 126u8 || op_id == 128u8 || op_id == 133u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                ints0 = view_opt_ints(nv, "dim")
+                b0 = view_opt_bool(nv, "keepdim", false)
+            } else if op_id == 129u8 || op_id == 130u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                b1 = view_has_non_none(nv, "dim")
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                b0 = view_opt_bool(nv, "keepdim", false)
+            } else if op_id == 134u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+            } else if op_id == 135u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", -1i64)
+                b0 = view_opt_bool(nv, "descending", false)
+            } else if op_id == 136u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "k", 1i64)
+                i1 = view_opt_i64(nv, "dim", -1i64)
+                b0 = view_opt_bool(nv, "largest", true)
+                b1 = view_opt_bool(nv, "sorted", true)
+            } else if op_id == 137u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                u64s0 = view_opt_u64s(nv, "size")
+                ints0 = view_opt_ints(nv, "stride")
+                i0 = view_opt_i64(nv, "storage_offset", 0i64)
+            } else if op_id == 138u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "offset", 0i64)
+                i1 = view_opt_i64(nv, "dim1", 0i64)
+                i2 = view_opt_i64(nv, "dim2", 1i64)
+            } else if op_id == 139u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                ints0 = view_opt_ints(nv, "dims")
+            } else if op_id == 140u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                u64s0 = view_opt_u64s(nv, "split_size")
+                i0 = view_opt_i64(nv, "dim", 0i64)
+            } else if op_id == 141u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "src", 1u64, true)
+            } else if op_id == 142u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                u64s0 = view_opt_u64s(nv, "size")
+            } else if op_id == 143u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "src", 1u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                i1 = view_opt_i64(nv, "start", 0i64)
+                i2 = view_opt_i64(nv, "end", 9_223_372_036_854_775_807i64)
+                i3 = view_opt_i64(nv, "step", 1i64)
+            } else if op_id == 144u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "src", 1u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                i1 = view_opt_i64(nv, "index", 0i64)
+            } else if op_id == 145u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "mask", 1u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "source", 2u64, true)
+            } else if op_id == 146u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_first_list_slot(nv, mut name_to_slot, mut next_slot, "indices")
+            } else if op_id == 147u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_first_list_slot(nv, mut name_to_slot, mut next_slot, "indices")
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "values", 2u64, true)
+                b0 = view_opt_bool(nv, "accumulate", false)
+            } else if op_id == 148u8 || op_id == 149u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "index", 2u64, true)
+            } else if op_id == 150u8 || op_id == 152u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "index", 2u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "src", 3u64, true)
+            } else if op_id == 151u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "index", 2u64, true)
+                f0 = view_opt_f64(nv, "value", 0.0f64).to_f32()
+            } else if op_id == 153u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "index", 2u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "src", 3u64, true)
+                str0 = view_opt_str(nv, "reduce", "sum")
+                b0 = view_opt_bool(nv, "include_self", true)
+            } else if op_id == 154u8 || op_id == 155u8 || op_id == 158u8 || op_id == 159u8 || op_id == 160u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+            } else if op_id == 156u8 || op_id == 157u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "dim", 0i64)
+            } else if op_id == 161u8 {
+                u64s0 = view_opt_u64s(nv, "size")
+                i0 = view_opt_i64(nv, "dtype", 7i64)
+            } else if op_id == 162u8 {
+                u64s0 = view_opt_u64s(nv, "size")
+                ints0 = view_opt_ints(nv, "stride")
+                i0 = view_opt_i64(nv, "dtype", 7i64)
+            } else if op_id == 163u8 {
+                u64s0 = view_opt_u64s(nv, "size")
+                f0 = view_opt_f64(nv, "fill_value", 0.0f64).to_f32()
+            } else if op_id == 164u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "fill_value", 0.0f64).to_f32()
+            } else if op_id == 165u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "value", 0.0f64).to_f32()
+            } else if op_id == 166u8 {
+                f0 = view_opt_f64(nv, "start", 0.0f64).to_f32()
+                f1 = view_opt_f64(nv, "end", 0.0f64).to_f32()
+                i0 = (view_opt_f64(nv, "step", 1.0f64) * 1000000.0f64).to_i64()
+            } else if op_id == 167u8 || op_id == 168u8 {
+                u64s0 = view_opt_u64s(nv, "size")
+            } else if op_id == 169u8 {
+                i0 = view_opt_i64(nv, "n", 0i64)
+            } else if op_id == 170u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 0u64, true)
+                f0 = view_opt_f64(nv, "p", 0.5f64).to_f32()
+                b0 = view_opt_bool(nv, "train", false)
+            } else if op_id == 171u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_output", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "indices", 1u64, true)
+                i0 = view_opt_i64(nv, "num_weights", 1i64)
+                i1 = view_opt_i64(nv, "padding_idx", -1i64)
+            } else if op_id == 172u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "weight", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "indices", 1u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "offsets", 2u64, true)
+                i0 = view_opt_i64(nv, "mode", 1i64)
+            } else if op_id == 173u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_out", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 1u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "mean", 3u64, true)
+                s3 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "rstd", 4u64, true)
+                s4 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "weight", 5u64, false)
+            } else if op_id == 174u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_out", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "X", 1u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "mean", 2u64, true)
+                s3 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "rstd", 3u64, true)
+                s4 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "gamma", 4u64, false)
+                i0 = view_opt_i64(nv, "N", 1i64)
+                i1 = view_opt_i64(nv, "C", 1i64)
+                i2 = view_opt_i64(nv, "HxW", 1i64)
+                i3 = view_opt_i64(nv, "group", 1i64)
+            } else if op_id == 175u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "weight", 1u64, false)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "bias", 2u64, false)
+                b0 = view_opt_bool(nv, "training", false)
+                f0 = view_opt_f64(nv, "eps", 1e-5f64).to_f32()
+            } else if op_id == 176u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_output", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 1u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "weight", 2u64, true)
+                ints0 = view_opt_ints(nv, "stride")
+                ints1 = view_opt_ints(nv, "padding")
+                ints2 = view_opt_ints(nv, "dilation")
+                i0 = view_opt_i64(nv, "groups", 1i64)
+            } else if op_id == 177u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                let osz = view_opt_u64s(nv, "output_size")
+                let ksz = view_opt_u64s(nv, "kernel_size")
+                let pd = view_opt_u64s(nv, "padding")
+                i0 = if !osz.is_empty() { osz[0u64].to_i64() } else { 1i64 }
+                i1 = if osz.len() > 1u64 { osz[1u64].to_i64() } else { i0 }
+                i2 = if !ksz.is_empty() { ksz[0u64].to_i64() } else { 1i64 }
+                i3 = if ksz.len() > 1u64 { ksz[1u64].to_i64() } else { i2 }
+                i4 = if !pd.is_empty() { pd[0u64].to_i64() } else { 0i64 }
+                i5 = if pd.len() > 1u64 { pd[1u64].to_i64() } else { i4 }
+                ints0 = view_opt_ints(nv, "stride")
+            } else if op_id == 178u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                let ks = view_opt_u64s(nv, "kernel_size")
+                let st = view_opt_u64s(nv, "stride")
+                let pd = view_opt_u64s(nv, "padding")
+                i0 = if !ks.is_empty() { ks[0u64].to_i64() } else { 2i64 }
+                i1 = if !st.is_empty() { st[0u64].to_i64() } else { i0 }
+                i2 = if !pd.is_empty() { pd[0u64].to_i64() } else { 0i64 }
+            } else if op_id == 179u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_output", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 1u64, true)
+                let ks = view_opt_u64s(nv, "kernel_size")
+                let st = view_opt_u64s(nv, "stride")
+                let pd = view_opt_u64s(nv, "padding")
+                let kh = if !ks.is_empty() { ks[0u64].to_i64() } else { 2i64 }
+                let kw = if ks.len() > 1u64 { ks[1u64].to_i64() } else { kh }
+                let sh = if !st.is_empty() { st[0u64].to_i64() } else { kh }
+                let sw = if st.len() > 1u64 { st[1u64].to_i64() } else { sh }
+                let ph = if !pd.is_empty() { pd[0u64].to_i64() } else { 0i64 }
+                let pw = if pd.len() > 1u64 { pd[1u64].to_i64() } else { ph }
+                i0 = kh; i1 = kw; i2 = sh; i3 = sw; i4 = ph; i5 = pw
+            } else if op_id == 180u8 || op_id == 184u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                let ks = view_opt_u64s(nv, "kernel_size")
+                let st = view_opt_u64s(nv, "stride")
+                let kd = if !ks.is_empty() { ks[0u64].to_i64() } else { 2i64 }
+                let kh = if ks.len() > 1u64 { ks[1u64].to_i64() } else { kd }
+                let kw = if ks.len() > 2u64 { ks[2u64].to_i64() } else { kh }
+                let sd = if !st.is_empty() { st[0u64].to_i64() } else { kd }
+                let sh = if st.len() > 1u64 { st[1u64].to_i64() } else { sd }
+                let sw = if st.len() > 2u64 { st[2u64].to_i64() } else { sh }
+                i0 = kd; i1 = kh; i2 = kw; i3 = sd; i4 = sh; i5 = sw
+            } else if op_id == 181u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_output", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 1u64, true)
+            } else if op_id == 182u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                let sz = view_opt_u64s(nv, "output_size")
+                i0 = if !sz.is_empty() { sz[0u64].to_i64() } else { 1i64 }
+                i1 = if sz.len() > 1u64 { sz[1u64].to_i64() } else { i0 }
+                i2 = if sz.len() > 2u64 { sz[2u64].to_i64() } else { i1 }
+            } else if op_id == 183u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grad_output", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 1u64, true)
+                s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "indices", 5u64, true)
+            } else if op_id == 185u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                ints0 = view_opt_ints(nv, "pad")
+                f0 = view_opt_f64(nv, "value", 0.0f64).to_f32()
+            } else if op_id >= 186u8 && op_id <= 190u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                ints0 = view_opt_ints(nv, "padding")
+            } else if op_id == 191u8 || op_id == 192u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 0u64, true)
+                let sz = view_opt_u64s(nv, "output_size")
+                i0 = if !sz.is_empty() { sz[0u64].to_i64() } else { 0i64 }
+                i1 = if sz.len() > 1u64 { sz[1u64].to_i64() } else { i0 }
+                b0 = view_opt_bool(nv, "align_corners", false)
+                let sc = view_opt_floats(nv, "scale_factors")
+                f0 = if !sc.is_empty() { sc[0u64].to_f32() } else { -1.0f32 }
+                f1 = if sc.len() > 1u64 { sc[1u64].to_f32() } else { f0 }
+            } else if op_id == 193u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "input", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "grid", 1u64, true)
+                b0 = view_opt_bool(nv, "align_corners", false)
+            } else if op_id == 194u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "x1", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "x2", 1u64, true)
+                f0 = view_opt_f64(nv, "p", 2.0f64).to_f32()
+            } else if op_id == 195u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "p", 2.0f64).to_f32()
+            } else if op_id == 196u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+            } else if op_id == 197u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "last_dim_size", 0i64)
+            } else if op_id == 198u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, true)
+            } else if op_id == 199u8 || op_id == 200u8 || op_id == 201u8 || op_id == 203u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+            } else if op_id == 202u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                f0 = view_opt_f64(nv, "beta", 1.0f64).to_f32()
+                f1 = view_opt_f64(nv, "threshold", 20.0f64).to_f32()
+            } else if op_id == 204u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "mask", 1u64, true)
+                f0 = view_opt_f64(nv, "value", 0.0f64).to_f32()
+            } else if op_id == 205u8 || op_id == 206u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                i0 = view_opt_i64(nv, "diagonal", 0i64)
+            } else if op_id == 207u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                let dims = view_opt_ints(nv, "dim")
+                i0 = if !dims.is_empty() { dims[0u64] } else { -1i64 }
+                b0 = view_opt_bool(nv, "keepdim", false)
             }
             compiled.push(CompiledPt2Node {
                 op_id: op_id,
@@ -1381,7 +1981,9 @@ fn compile_pt2_program(
                 out_slot0: o0, out_slot1: o1, out_slot2: o2,
                 has_scalar1: has_sc1, f_arg0: f0, f_arg1: f1,
                 i_arg0: i0, i_arg1: i1, i_arg2: i2, i_arg3: i3, i_arg4: i4, i_arg5: i5,
-                b_arg0: b0, ints0: ints0, ints1: ints1, ints2: ints2, ints3: ints3, u64s0: u64s0, extra_slots: extras,
+                b_arg0: b0, b_arg1: b1, str_arg0: str0,
+                ints0: ints0, ints1: ints1, ints2: ints2, ints3: ints3, u64s0: u64s0,
+                extra_slots: extras, extra_out_slots: extra_outs,
             })
         }
     }
@@ -1402,119 +2004,173 @@ fn set_slot_out(mut slots: Vec<marrow_core.Tensor>, slot: u64, tensor: marrow_co
 
 fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_id
+    if op <= 67u8 {
+        dispatch_compiled_core(mut ctx, node, mut slots)?
+    } else if op <= 136u8 {
+        dispatch_compiled_math_reduce(mut ctx, node, mut slots)?
+    } else {
+        dispatch_compiled_shape_vision(mut ctx, node, mut slots)?
+    }
+}
+
+fn dispatch_compiled_core(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let op = node.op_id
     if op == 1u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.linear(slots[node.in_slot0], slots[node.in_slot1], opt_slot_tensor(slots.view_of(), node.in_slot2))?)
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let bias = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        set_slot_out(mut slots, node.out_slot0, ctx.linear(inp, wt, bias)?)
     } else if op == 2u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.mm(slots[node.in_slot0], slots[node.in_slot1])?)
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.mm(lhs, rhs)?)
     } else if op == 3u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.bmm(slots[node.in_slot0], slots[node.in_slot1])?)
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.bmm(lhs, rhs)?)
     } else if op == 4u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.addmm(slots[node.in_slot0], slots[node.in_slot1], slots[node.in_slot2], node.f_arg0, node.f_arg1)?)
+        let bias = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let mat1 = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let mat2 = ensure_f32_cpu(mut ctx, slots[node.in_slot2])?
+        set_slot_out(mut slots, node.out_slot0, ctx.addmm(bias, mat1, mat2, node.f_arg0, node.f_arg1)?)
     } else if op == 5u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.relu(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.relu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 6u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.silu(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.silu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 7u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.gelu(slots[node.in_slot0], node.b_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.gelu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.b_arg0)?)
     } else if op == 8u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.sigmoid(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sigmoid(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 9u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.tanh(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.tanh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 10u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.neg(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.neg(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 11u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.abs(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.abs(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 12u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.exp(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.exp(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 13u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.log(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.log(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 14u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.sqrt(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sqrt(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 15u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.rsqrt(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.rsqrt(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 16u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.sin(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sin(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 17u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.cos(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.cos(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 18u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.erf(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.erf(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 19u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.reciprocal(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.reciprocal(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 20u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.elu(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.elu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 21u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.leaky_relu(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.leaky_relu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 22u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.hardtanh(slots[node.in_slot0], node.f_arg0, node.f_arg1)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.hardtanh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0, node.f_arg1)?)
     } else if op == 23u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
         if node.has_scalar1 {
-            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(slots[node.in_slot0], node.f_arg0)?)
+            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(lhs, node.f_arg0)?)
         } else {
-            let rhs = slots[node.in_slot1]
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
             let scaled = if node.f_arg1 == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, node.f_arg1)? }
-            set_slot_out(mut slots, node.out_slot0, ctx.add(slots[node.in_slot0], scaled)?)
+            set_slot_out(mut slots, node.out_slot0, ctx.add(lhs, scaled)?)
         }
     } else if op == 24u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 25u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
         if node.has_scalar1 {
-            set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(slots[node.in_slot0], node.f_arg0)?)
+            set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(lhs, node.f_arg0)?)
         } else {
-            set_slot_out(mut slots, node.out_slot0, ctx.sub(slots[node.in_slot0], slots[node.in_slot1])?)
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            set_slot_out(mut slots, node.out_slot0, ctx.sub(lhs, rhs)?)
         }
     } else if op == 26u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 27u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
         if node.has_scalar1 {
-            set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(slots[node.in_slot0], node.f_arg0)?)
+            set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(lhs, node.f_arg0)?)
         } else {
-            set_slot_out(mut slots, node.out_slot0, ctx.mul(slots[node.in_slot0], slots[node.in_slot1])?)
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            set_slot_out(mut slots, node.out_slot0, ctx.mul(lhs, rhs)?)
         }
     } else if op == 28u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 29u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
         if node.has_scalar1 {
-            set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(slots[node.in_slot0], node.f_arg0)?)
+            set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(lhs, node.f_arg0)?)
         } else {
-            set_slot_out(mut slots, node.out_slot0, ctx.div(slots[node.in_slot0], slots[node.in_slot1])?)
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            set_slot_out(mut slots, node.out_slot0, ctx.div(lhs, rhs)?)
         }
     } else if op == 30u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 31u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.pow_scalar(slots[node.in_slot0], node.f_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.pow_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 32u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.pow_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.pow_tensor(lhs, rhs)?)
     } else if op == 33u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.maximum(slots[node.in_slot0], slots[node.in_slot1])?)
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.maximum(lhs, rhs)?)
     } else if op == 34u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.minimum(slots[node.in_slot0], slots[node.in_slot1])?)
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.minimum(lhs, rhs)?)
     } else if op == 35u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.where_self(slots[node.in_slot0], slots[node.in_slot1], slots[node.in_slot2])?)
+        let cond = slots[node.in_slot0]
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot2])?
+        set_slot_out(mut slots, node.out_slot0, ctx.where_self(cond, lhs, rhs)?)
     } else if op == 36u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.embedding(slots[node.in_slot0], slots[node.in_slot1])?)
+        let wt = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.embedding(wt, slots[node.in_slot1])?)
     } else if op == 37u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.rms_norm(slots[node.in_slot0], opt_slot_tensor(slots.view_of(), node.in_slot1), node.f_arg0)?)
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot1))?
+        set_slot_out(mut slots, node.out_slot0, ctx.rms_norm(inp, wt, node.f_arg0)?)
     } else if op == 38u8 {
-        let (y, mean, rstd) = ctx.native_layer_norm(slots[node.in_slot0], opt_slot_tensor(slots.view_of(), node.in_slot1), opt_slot_tensor(slots.view_of(), node.in_slot2), node.f_arg0)?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot1))?
+        let bias = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        let (y, mean, rstd) = ctx.native_layer_norm(inp, wt, bias, node.f_arg0)?
         set_slot_out(mut slots, node.out_slot0, y)
         set_slot_out(mut slots, node.out_slot1, mean)
         set_slot_out(mut slots, node.out_slot2, rstd)
     } else if op == 39u8 {
-        let (y, mean, rstd) = ctx.native_group_norm(slots[node.in_slot0], opt_slot_tensor(slots.view_of(), node.in_slot1), opt_slot_tensor(slots.view_of(), node.in_slot2), node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.f_arg0)?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot1))?
+        let bias = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        let (y, mean, rstd) = ctx.native_group_norm(inp, wt, bias, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.f_arg0)?
         set_slot_out(mut slots, node.out_slot0, y)
         set_slot_out(mut slots, node.out_slot1, mean)
         set_slot_out(mut slots, node.out_slot2, rstd)
     } else if op == 40u8 || op == 41u8 {
-        let (y, sm, sr) = ctx.native_batch_norm(slots[node.in_slot0], opt_slot_tensor(slots.view_of(), node.in_slot1), opt_slot_tensor(slots.view_of(), node.in_slot2), opt_slot_tensor(slots.view_of(), node.in_slot3), opt_slot_tensor(slots.view_of(), node.in_slot4), node.b_arg0, node.f_arg0)?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot1))?
+        let bias = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        let rmean = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot3))?
+        let rvar = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot4))?
+        let (y, sm, sr) = ctx.native_batch_norm(inp, wt, bias, rmean, rvar, node.b_arg0, node.f_arg0)?
         set_slot_out(mut slots, node.out_slot0, y)
         set_slot_out(mut slots, node.out_slot1, sm)
         set_slot_out(mut slots, node.out_slot2, sr)
     } else if op == 42u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.softmax(slots[node.in_slot0], node.i_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.softmax(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0)?)
     } else if op == 43u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.log_softmax(slots[node.in_slot0], node.i_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.log_softmax(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0)?)
     } else if op == 44u8 {
-        let q = slots[node.in_slot0]
+        let q = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let k = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let v = ensure_f32_cpu(mut ctx, slots[node.in_slot2])?
+        let mask_opt = opt_slot_tensor(slots.view_of(), node.in_slot3)
         let scale = if node.f_arg0 > 0.0f32 {
             node.f_arg0
         } else {
@@ -1522,19 +2178,26 @@ fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2No
             let head_dim = qm.shape[qm.rank.to_u64() - 1u64]
             (1.0f64 / std.f64.sqrt(head_dim.to_f64())).to_f32()
         }
-        set_slot_out(mut slots, node.out_slot0, ctx.sdpa_masked(q, slots[node.in_slot1], slots[node.in_slot2], opt_slot_tensor(slots.view_of(), node.in_slot3), node.b_arg0, scale)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sdpa_masked(q, k, v, mask_opt, node.b_arg0, scale)?)
     } else if op == 45u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.convolution(slots[node.in_slot0], slots[node.in_slot1], opt_slot_tensor(slots.view_of(), node.in_slot2), node.ints0.view_of(), node.ints1.view_of(), node.ints2.view_of(), node.b_arg0, node.ints3.view_of(), node.i_arg0)?)
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let bias = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        set_slot_out(mut slots, node.out_slot0, ctx.convolution(inp, wt, bias, node.ints0.view_of(), node.ints1.view_of(), node.ints2.view_of(), node.b_arg0, node.ints3.view_of(), node.i_arg0)?)
     } else if op == 46u8 {
-        let (vals, idxs) = ctx.max_pool2d_with_indices(slots[node.in_slot0], node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let (vals, idxs) = ctx.max_pool2d_with_indices(inp, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?
         set_slot_out(mut slots, node.out_slot0, vals)
         set_slot_out(mut slots, node.out_slot1, idxs)
     } else if op == 47u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.avg_pool2d(slots[node.in_slot0], node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?)
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.avg_pool2d(inp, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?)
     } else if op == 48u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool1d(slots[node.in_slot0], node.i_arg0.to_u64())?)
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool1d(inp, node.i_arg0.to_u64())?)
     } else if op == 49u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool2d(slots[node.in_slot0], node.i_arg0.to_u64(), node.i_arg1.to_u64())?)
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool2d(inp, node.i_arg0.to_u64(), node.i_arg1.to_u64())?)
     } else if op == 50u8 {
         let contig = ctx.contiguous(slots[node.in_slot0])?
         set_slot_out(mut slots, node.out_slot0, ctx.view_i64(contig, node.ints0.view_of())?)
@@ -1583,13 +2246,451 @@ fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2No
             set_slot_out(mut slots, node.out_slot0, ctx.clone_tensor(input)?)
         }
     } else if op == 64u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.mean_all(slots[node.in_slot0])?)
+        set_slot_out(mut slots, node.out_slot0, ctx.mean_all(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
     } else if op == 65u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.mean_dims(slots[node.in_slot0], node.ints0.view_of(), node.b_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.mean_dims(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), node.b_arg0)?)
     } else if op == 66u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.sum_dims(slots[node.in_slot0], node.ints0.view_of(), node.b_arg0)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sum_dims(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), node.b_arg0)?)
     } else if op == 67u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+    } else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 op_id=${op}" }
+    }
+}
+
+fn dispatch_compiled_math_reduce(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    let op = node.op_id
+    if op == 68u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.acos(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 69u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.acosh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 70u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.asin(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 71u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.asinh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 72u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.atan(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 73u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.atanh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 74u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_not(slots[node.in_slot0])?)
+    } else if op == 75u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.ceil(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 76u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.cosh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 77u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.expm1(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 78u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.floor(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 79u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.isinf(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 80u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.isnan(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 81u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.log10(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 82u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.log1p(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 83u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.log2(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 84u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.logical_not(slots[node.in_slot0])?)
+    } else if op == 85u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.round(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 86u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.sign(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 87u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.sinh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 88u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.tan(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 89u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.trunc(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 90u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.div_mode(lhs, rhs, parse_rounding_mode(node.str_arg0.clone()))?)
+    } else if op == 91u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.div_scalar_mode(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0, parse_rounding_mode(node.str_arg0.clone()))?)
+    } else if op == 92u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.pow_scalar_base(node.f_arg0, ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 93u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.fmod_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 94u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.fmod_tensor(lhs, rhs)?)
+    } else if op == 95u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.remainder_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 96u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.remainder_tensor(lhs, rhs)?)
+    } else if op == 97u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.atan2(lhs, rhs)?)
+    } else if op == 98u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.clamp(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0, node.f_arg1)?)
+    } else if op == 99u8 {
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let lo = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot1))?
+        let hi = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        set_slot_out(mut slots, node.out_slot0, ctx.clamp_tensor(inp, lo, hi)?)
+    } else if op == 100u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_and_scalar(slots[node.in_slot0], node.i_arg0)?)
+    } else if op == 101u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_and_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 102u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_or_scalar(slots[node.in_slot0], node.i_arg0)?)
+    } else if op == 103u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_or_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 104u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_xor_scalar(slots[node.in_slot0], node.i_arg0)?)
+    } else if op == 105u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.bitwise_xor_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 106u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.logical_and(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 107u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.logical_or(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 108u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.logical_xor(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 109u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.eq_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 110u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.eq_tensor(lhs, rhs)?)
+    } else if op == 111u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.ne_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 112u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.ne_tensor(lhs, rhs)?)
+    } else if op == 113u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.ge_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 114u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.ge_tensor(lhs, rhs)?)
+    } else if op == 115u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.le_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 116u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.le_tensor(lhs, rhs)?)
+    } else if op == 117u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.gt_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 118u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.gt_tensor(lhs, rhs)?)
+    } else if op == 119u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.lt_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+    } else if op == 120u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.lt_tensor(lhs, rhs)?)
+    } else if op == 121u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.prod_all(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 122u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.prod_dim(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0, node.b_arg0)?)
+    } else if op == 123u8 {
+        let corr = if node.b_arg1 { 1.0f64 } else { 0.0f64 }
+        set_slot_out(mut slots, node.out_slot0, ctx.var_dims(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), corr, node.b_arg0)?)
+    } else if op == 124u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.var_dims(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), node.f_arg0.to_f64(), node.b_arg0)?)
+    } else if op == 125u8 {
+        let (vals, idxs) = ctx.max_dim(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0, node.b_arg0)?
+        set_slot_out(mut slots, node.out_slot0, vals)
+        set_slot_out(mut slots, node.out_slot1, idxs)
+    } else if op == 126u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.amax(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), node.b_arg0)?)
+    } else if op == 127u8 {
+        let (vals, idxs) = ctx.min_dim(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0, node.b_arg0)?
+        set_slot_out(mut slots, node.out_slot0, vals)
+        set_slot_out(mut slots, node.out_slot1, idxs)
+    } else if op == 128u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.amin(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), node.b_arg0)?)
+    } else if op == 129u8 {
+        let dim_opt: Option<i64> = if node.b_arg1 { .Some(node.i_arg0) } else { .None }
+        set_slot_out(mut slots, node.out_slot0, ctx.argmax(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, dim_opt, node.b_arg0)?)
+    } else if op == 130u8 {
+        let dim_opt: Option<i64> = if node.b_arg1 { .Some(node.i_arg0) } else { .None }
+        set_slot_out(mut slots, node.out_slot0, ctx.argmin(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, dim_opt, node.b_arg0)?)
+    } else if op == 131u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.any_all(slots[node.in_slot0])?)
+    } else if op == 132u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.any_dim(slots[node.in_slot0], node.i_arg0, node.b_arg0)?)
+    } else if op == 133u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.any_dims(slots[node.in_slot0], node.ints0.view_of(), node.b_arg0)?)
+    } else if op == 134u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.cumsum(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0)?)
+    } else if op == 135u8 {
+        let (vals, idxs) = ctx.sort_dim(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0, node.b_arg0)?
+        set_slot_out(mut slots, node.out_slot0, vals)
+        set_slot_out(mut slots, node.out_slot1, idxs)
+    } else if op == 136u8 {
+        let (vals, idxs) = ctx.topk(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0.to_u64(), node.i_arg1, node.b_arg0, node.b_arg1)?
+        set_slot_out(mut slots, node.out_slot0, vals)
+        set_slot_out(mut slots, node.out_slot1, idxs)
+    } else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 op_id=${op}" }
+    }
+}
+
+fn dispatch_compiled_shape_vision(mut ctx: marrow_core.Context, node: view CompiledPt2Node, mut slots: Vec<marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let op = node.op_id
+    if op == 137u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.as_strided(slots[node.in_slot0], node.u64s0.view_of(), node.ints0.view_of(), node.i_arg0)?)
+    } else if op == 138u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.diagonal(slots[node.in_slot0], node.i_arg0, node.i_arg1, node.i_arg2)?)
+    } else if op == 139u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.flip(slots[node.in_slot0], node.ints0.view_of())?)
+    } else if op == 140u8 {
+        let parts = ctx.split_with_sizes(slots[node.in_slot0], node.u64s0.view_of(), node.i_arg0)?
+        if parts.len() > 0u64 { set_slot_out(mut slots, node.out_slot0, parts[0u64]) }
+        if parts.len() > 1u64 { set_slot_out(mut slots, node.out_slot1, parts[1u64]) }
+        if parts.len() > 2u64 { set_slot_out(mut slots, node.out_slot2, parts[2u64]) }
+        for oi in 0u64..node.extra_out_slots.len() {
+            let p_idx = oi + 3u64
+            if p_idx < parts.len() {
+                set_slot_out(mut slots, node.extra_out_slots[oi], parts[p_idx])
+            }
+        }
+    } else if op == 141u8 {
+        let dst = ctx.clone_tensor(slots[node.in_slot0])?
+        ctx.copy_from(dst, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, dst)
+    } else if op == 142u8 {
+        let target_t = slots[node.in_slot0]
+        ctx.resize_inplace(target_t, node.u64s0.view_of())?
+        set_slot_out(mut slots, node.out_slot0, target_t)
+    } else if op == 143u8 {
+        let inp = slots[node.in_slot0]
+        let meta = ctx.resolve_meta(inp)?
+        let d_u = marrow_core.normalize_dim(node.i_arg0, meta.rank)?
+        let d_len = meta.shape[d_u].to_i64()
+        let end_pos = if node.i_arg2 > d_len { d_len } else { node.i_arg2 }
+        set_slot_out(mut slots, node.out_slot0, ctx.slice_scatter(inp, slots[node.in_slot1], node.i_arg0, node.i_arg1, end_pos, node.i_arg3)?)
+    } else if op == 144u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.select_scatter(slots[node.in_slot0], slots[node.in_slot1], node.i_arg0, node.i_arg1)?)
+    } else if op == 145u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.masked_scatter(slots[node.in_slot0], slots[node.in_slot1], slots[node.in_slot2])?)
+    } else if op == 146u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.index_tensor(slots[node.in_slot0], slots[node.in_slot1])?)
+    } else if op == 147u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.index_put(slots[node.in_slot0], slots[node.in_slot1], slots[node.in_slot2], node.b_arg0)?)
+    } else if op == 148u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.index_select(slots[node.in_slot0], node.i_arg0, slots[node.in_slot1])?)
+    } else if op == 149u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.gather(slots[node.in_slot0], node.i_arg0, slots[node.in_slot1])?)
+    } else if op == 150u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.scatter_src(slots[node.in_slot0], node.i_arg0, slots[node.in_slot1], slots[node.in_slot2])?)
+    } else if op == 151u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.scatter_value(slots[node.in_slot0], node.i_arg0, slots[node.in_slot1], node.f_arg0)?)
+    } else if op == 152u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.scatter_add(slots[node.in_slot0], node.i_arg0, slots[node.in_slot1], slots[node.in_slot2])?)
+    } else if op == 153u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.scatter_reduce(slots[node.in_slot0], node.i_arg0, slots[node.in_slot1], slots[node.in_slot2], parse_scatter_reduce_mode(node.str_arg0.clone()), node.b_arg0)?)
+    } else if op == 154u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.nonzero(slots[node.in_slot0])?)
+    } else if op == 155u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.clone_tensor(slots[node.in_slot0])?)
+    } else if op == 156u8 {
+        let size_val = ctx.sym_size(slots[node.in_slot0], node.i_arg0)?
+        set_slot_out(mut slots, node.out_slot0, ctx.from_i64_slice([size_val], [1u64], false)?)
+    } else if op == 157u8 {
+        let stride_val = ctx.sym_stride(slots[node.in_slot0], node.i_arg0)?
+        set_slot_out(mut slots, node.out_slot0, ctx.from_i64_slice([stride_val], [1u64], false)?)
+    } else if op == 158u8 {
+        let numel_val = ctx.sym_numel(slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.from_i64_slice([numel_val], [1u64], false)?)
+    } else if op == 159u8 {
+        let off_val = ctx.sym_storage_offset(slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.from_i64_slice([off_val], [1u64], false)?)
+    } else if op == 160u8 {
+        let is_c = ctx.sym_is_contiguous(slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.from_bool_slice([is_c], [1u64], false)?)
+    } else if op == 161u8 {
+        let dtype = match marrow_core.DType.from_pt2_enum(node.i_arg0.to_u64()) { .Some(d) => d, .None => marrow_core.DType.F32 }
+        set_slot_out(mut slots, node.out_slot0, ctx.alloc_empty(node.u64s0.view_of(), dtype, false)?)
+    } else if op == 162u8 {
+        let dtype = match marrow_core.DType.from_pt2_enum(node.i_arg0.to_u64()) { .Some(d) => d, .None => marrow_core.DType.F32 }
+        set_slot_out(mut slots, node.out_slot0, ctx.empty_strided(node.u64s0.view_of(), node.ints0.view_of(), dtype, false)?)
+    } else if op == 163u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.full_f32(node.u64s0.view_of(), node.f_arg0, false)?)
+    } else if op == 164u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.full_like(slots[node.in_slot0], node.f_arg0, false)?)
+    } else if op == 165u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.fill_scalar(slots[node.in_slot0], node.f_arg0)?)
+    } else if op == 166u8 {
+        let step_f = node.i_arg0.to_f64() / 1000000.0f64
+        set_slot_out(mut slots, node.out_slot0, ctx.arange_f32(node.f_arg0, node.f_arg1, step_f.to_f32(), false)?)
+    } else if op == 167u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.rand_f32(node.u64s0.view_of(), false)?)
+    } else if op == 168u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.randn_f32(node.u64s0.view_of(), false)?)
+    } else if op == 169u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.randperm(node.i_arg0.to_u64(), false)?)
+    } else if op == 170u8 {
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let (out_t, mask_t) = ctx.dropout(inp, node.f_arg0, node.b_arg0)?
+        set_slot_out(mut slots, node.out_slot0, out_t)
+        set_slot_out(mut slots, node.out_slot1, mask_t)
+    } else if op == 171u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.embedding_dense_backward(grad_out, slots[node.in_slot1], node.i_arg0.to_u64(), node.i_arg1)?)
+    } else if op == 172u8 {
+        let wt = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.embedding_bag(wt, slots[node.in_slot1], slots[node.in_slot2], node.i_arg0.to_u8())?)
+    } else if op == 173u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let mean = ensure_f32_cpu(mut ctx, slots[node.in_slot2])?
+        let rstd = ensure_f32_cpu(mut ctx, slots[node.in_slot3])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot4))?
+        let (dx, dw, db) = ctx.native_layer_norm_backward(grad_out, inp, mean, rstd, wt)?
+        set_slot_out(mut slots, node.out_slot0, dx)
+        if dw is .Some(dwt) { set_slot_out(mut slots, node.out_slot1, dwt) }
+        if db is .Some(dbt) { set_slot_out(mut slots, node.out_slot2, dbt) }
+    } else if op == 174u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let mean = ensure_f32_cpu(mut ctx, slots[node.in_slot2])?
+        let rstd = ensure_f32_cpu(mut ctx, slots[node.in_slot3])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot4))?
+        let (dx, dw, db) = ctx.native_group_norm_backward(grad_out, inp, mean, rstd, wt, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64())?
+        set_slot_out(mut slots, node.out_slot0, dx)
+        if dw is .Some(dwt) { set_slot_out(mut slots, node.out_slot1, dwt) }
+        if db is .Some(dbt) { set_slot_out(mut slots, node.out_slot2, dbt) }
+    } else if op == 175u8 {
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let wt = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot1))?
+        let bias = ensure_opt_f32_cpu(mut ctx, opt_slot_tensor(slots.view_of(), node.in_slot2))?
+        let (y, sm, sr) = ctx.native_batch_norm(inp, wt, bias, .None, .None, node.b_arg0, node.f_arg0)?
+        set_slot_out(mut slots, node.out_slot0, y)
+        set_slot_out(mut slots, node.out_slot1, sm)
+        set_slot_out(mut slots, node.out_slot2, sr)
+    } else if op == 176u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        let wt = ensure_f32_cpu(mut ctx, slots[node.in_slot2])?
+        let sh = if !node.ints0.is_empty() { node.ints0[0u64].to_u64() } else { 1u64 }
+        let sw = if node.ints0.len() > 1u64 { node.ints0[1u64].to_u64() } else { sh }
+        let ph = if !node.ints1.is_empty() { node.ints1[0u64].to_u64() } else { 0u64 }
+        let pw = if node.ints1.len() > 1u64 { node.ints1[1u64].to_u64() } else { ph }
+        let dh = if !node.ints2.is_empty() { node.ints2[0u64].to_u64() } else { 1u64 }
+        let dw = if node.ints2.len() > 1u64 { node.ints2[1u64].to_u64() } else { dh }
+        let (dx, dwt, db) = ctx.convolution_backward_2d_ext(grad_out, inp, wt, sh, sw, ph, pw, dh, dw, node.i_arg0.to_u64())?
+        set_slot_out(mut slots, node.out_slot0, dx)
+        set_slot_out(mut slots, node.out_slot1, dwt)
+        set_slot_out(mut slots, node.out_slot2, db)
+    } else if op == 177u8 {
+        let sh = if !node.ints0.is_empty() { node.ints0[0u64].to_u64() } else { 1u64 }
+        let sw = if node.ints0.len() > 1u64 { node.ints0[1u64].to_u64() } else { sh }
+        set_slot_out(mut slots, node.out_slot0, ctx.col2im(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64(), sh, sw)?)
+    } else if op == 178u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.avg_pool1d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64())?)
+    } else if op == 179u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let ref_m = ctx.resolve_meta(slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.avg_pool2d_backward(grad_out, ref_m.shape[2u64], ref_m.shape[3u64], node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?)
+    } else if op == 180u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.avg_pool3d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?)
+    } else if op == 181u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let ref_m = ctx.resolve_meta(slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool2d_backward(grad_out, ref_m.shape[2u64], ref_m.shape[3u64])?)
+    } else if op == 182u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.adaptive_avg_pool3d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64())?)
+    } else if op == 183u8 {
+        let grad_out = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let ref_m = ctx.resolve_meta(slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.max_pool2d_with_indices_backward(grad_out, slots[node.in_slot2], ref_m.shape[2u64], ref_m.shape[3u64])?)
+    } else if op == 184u8 {
+        let (vals, idxs) = ctx.max_pool3d_with_indices(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0.to_u64(), node.i_arg1.to_u64(), node.i_arg2.to_u64(), node.i_arg3.to_u64(), node.i_arg4.to_u64(), node.i_arg5.to_u64())?
+        set_slot_out(mut slots, node.out_slot0, vals)
+        set_slot_out(mut slots, node.out_slot1, idxs)
+    } else if op == 185u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.constant_pad_nd(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.ints0.view_of(), node.f_arg0)?)
+    } else if op == 186u8 {
+        let pl = if node.ints0.len() > 0u64 { node.ints0[0u64] } else { 0i64 }
+        let pr = if node.ints0.len() > 1u64 { node.ints0[1u64] } else { pl }
+        set_slot_out(mut slots, node.out_slot0, ctx.reflection_pad1d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, pl, pr)?)
+    } else if op == 187u8 {
+        let pl = if node.ints0.len() > 0u64 { node.ints0[0u64] } else { 0i64 }
+        let pr = if node.ints0.len() > 1u64 { node.ints0[1u64] } else { pl }
+        let pt = if node.ints0.len() > 2u64 { node.ints0[2u64] } else { pl }
+        let pb = if node.ints0.len() > 3u64 { node.ints0[3u64] } else { pt }
+        set_slot_out(mut slots, node.out_slot0, ctx.reflection_pad2d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, pl, pr, pt, pb)?)
+    } else if op == 188u8 {
+        let pl = if node.ints0.len() > 0u64 { node.ints0[0u64] } else { 0i64 }
+        let pr = if node.ints0.len() > 1u64 { node.ints0[1u64] } else { pl }
+        let pt = if node.ints0.len() > 2u64 { node.ints0[2u64] } else { 0i64 }
+        let pb = if node.ints0.len() > 3u64 { node.ints0[3u64] } else { pt }
+        let pf = if node.ints0.len() > 4u64 { node.ints0[4u64] } else { 0i64 }
+        let pbk = if node.ints0.len() > 5u64 { node.ints0[5u64] } else { pf }
+        set_slot_out(mut slots, node.out_slot0, ctx.reflection_pad3d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, pl, pr, pt, pb, pf, pbk)?)
+    } else if op == 189u8 {
+        let pl = if node.ints0.len() > 0u64 { node.ints0[0u64] } else { 0i64 }
+        let pr = if node.ints0.len() > 1u64 { node.ints0[1u64] } else { pl }
+        let pt = if node.ints0.len() > 2u64 { node.ints0[2u64] } else { pl }
+        let pb = if node.ints0.len() > 3u64 { node.ints0[3u64] } else { pt }
+        set_slot_out(mut slots, node.out_slot0, ctx.replication_pad2d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, pl, pr, pt, pb)?)
+    } else if op == 190u8 {
+        let pl = if node.ints0.len() > 0u64 { node.ints0[0u64] } else { 0i64 }
+        let pr = if node.ints0.len() > 1u64 { node.ints0[1u64] } else { pl }
+        let pt = if node.ints0.len() > 2u64 { node.ints0[2u64] } else { 0i64 }
+        let pb = if node.ints0.len() > 3u64 { node.ints0[3u64] } else { pt }
+        let pf = if node.ints0.len() > 4u64 { node.ints0[4u64] } else { 0i64 }
+        let pbk = if node.ints0.len() > 5u64 { node.ints0[5u64] } else { pf }
+        set_slot_out(mut slots, node.out_slot0, ctx.replication_pad3d(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, pl, pr, pt, pb, pf, pbk)?)
+    } else if op == 191u8 || op == 192u8 {
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let meta = ctx.resolve_meta(inp)?
+        let out_h = if node.i_arg0 > 0i64 { node.i_arg0.to_u64() } else if node.f_arg0 > 0.0f32 { (meta.shape[2u64].to_f64() * node.f_arg0.to_f64()).to_u64() } else { meta.shape[2u64] }
+        let out_w = if node.i_arg1 > 0i64 { node.i_arg1.to_u64() } else if node.f_arg1 > 0.0f32 { (meta.shape[3u64].to_f64() * node.f_arg1.to_f64()).to_u64() } else { meta.shape[3u64] }
+        if op == 191u8 {
+            set_slot_out(mut slots, node.out_slot0, ctx.upsample_bilinear2d(inp, out_h, out_w, node.b_arg0)?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, ctx.upsample_nearest2d(inp, out_h, out_w)?)
+        }
+    } else if op == 193u8 {
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let grid = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.grid_sampler_2d(inp, grid, node.b_arg0)?)
+    } else if op == 194u8 {
+        let x1 = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let x2 = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.cdist_forward(x1, x2, node.f_arg0.to_f64())?)
+    } else if op == 195u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.pdist_forward(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0.to_f64())?)
+    } else if op == 196u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.fft_r2c(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 197u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.fft_c2r(slots[node.in_slot0], node.i_arg0.to_u64())?)
+    } else if op == 198u8 {
+        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+        set_slot_out(mut slots, node.out_slot0, ctx.matmul(lhs, rhs)?)
+    } else if op == 199u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.relu6(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 200u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.hardsigmoid(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 201u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.hardswish(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 202u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.softplus(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0, node.f_arg1)?)
+    } else if op == 203u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.mish(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?)?)
+    } else if op == 204u8 {
+        let inp = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+        set_slot_out(mut slots, node.out_slot0, ctx.masked_fill(inp, slots[node.in_slot1], node.f_arg0)?)
+    } else if op == 205u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.tril(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0)?)
+    } else if op == 206u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.triu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0)?)
+    } else if op == 207u8 {
+        set_slot_out(mut slots, node.out_slot0, ctx.logsumexp(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0, node.b_arg0)?)
     } else {
         fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 op_id=${op}" }
     }

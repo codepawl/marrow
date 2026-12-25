@@ -766,8 +766,24 @@ MARROW_API int32_t marrow_cuda_launch_flash_attn(
 #define MG_OP_SELECT_DIM1  22
 #define MG_OP_CAT2_LAST    23
 #define MG_OP_EXPAND_GQA   24
-#define MG_OP_COPY         25
-#define MG_OP_SDPA         26
+#define MG_OP_COPY               25
+#define MG_OP_SDPA               26
+#define MG_OP_SIGMOID            27
+#define MG_OP_TANH               28
+#define MG_OP_RSQRT              29
+#define MG_OP_EXP                30
+#define MG_OP_POW_SCALAR         31
+#define MG_OP_PERMUTE5D          32
+#define MG_OP_SLICE3D            33
+#define MG_OP_COPY_STRIDED3D     34
+#define MG_OP_REDUCE_AXIS        35
+#define MG_OP_AVGPOOL2D          36
+#define MG_OP_ADAPTIVE_AVGPOOL2D 37
+#define MG_OP_UPSAMPLE_NEAREST2D 38
+#define MG_OP_UPSAMPLE_BILINEAR2D 39
+#define MG_OP_GROUPNORM          40
+#define MG_OP_WHERE              41
+#define MG_OP_ADD_ROW_BIAS       42
 
 typedef struct {
     int32_t kind;
@@ -780,8 +796,9 @@ typedef struct {
     CUdeviceptr p2;
     CUdeviceptr p3;
     CUdeviceptr p4;
-    uint64_t u[10];
-    int32_t i[6];
+    CUdeviceptr p5;
+    uint64_t u[12];
+    int32_t i[8];
     float f[2];
     cublasLtMatmulDesc_t lt_desc;
     cublasLtMatrixLayout_t lay_b;
@@ -851,6 +868,23 @@ typedef struct {
     CUfunction fn_select_dim1;
     CUfunction fn_cat2_last;
     CUfunction fn_expand_gqa;
+    CUfunction fn_sigmoid;
+    CUfunction fn_tanh;
+    CUfunction fn_rsqrt;
+    CUfunction fn_exp;
+    CUfunction fn_pow_scalar;
+    CUfunction fn_permute5d;
+    CUfunction fn_slice3d;
+    CUfunction fn_copy_strided3d;
+    CUfunction fn_reduce_axis;
+    CUfunction fn_softmax_masked;
+    CUfunction fn_avg_pool2d;
+    CUfunction fn_adaptive_avg_pool2d;
+    CUfunction fn_upsample_nearest2d;
+    CUfunction fn_upsample_bilinear2d;
+    CUfunction fn_group_norm;
+    CUfunction fn_where;
+    CUfunction fn_add_row_bias;
 } MarrowCudaGraph;
 
 static void mg_track_ptr(MarrowCudaGraph* g, CUdeviceptr ptr) {
@@ -962,6 +996,23 @@ MARROW_API int32_t marrow_cg_create(
     ok |= mg_load_fn(g->mod, "k_select_dim1_f32", &g->fn_select_dim1);
     ok |= mg_load_fn(g->mod, "k_cat2_last_f32", &g->fn_cat2_last);
     ok |= mg_load_fn(g->mod, "k_expand_kv_gqa_f32", &g->fn_expand_gqa);
+    ok |= mg_load_fn(g->mod, "k_sigmoid_f32", &g->fn_sigmoid);
+    ok |= mg_load_fn(g->mod, "k_tanh_f32", &g->fn_tanh);
+    ok |= mg_load_fn(g->mod, "k_rsqrt_f32", &g->fn_rsqrt);
+    ok |= mg_load_fn(g->mod, "k_exp_f32", &g->fn_exp);
+    ok |= mg_load_fn(g->mod, "k_pow_scalar_f32", &g->fn_pow_scalar);
+    ok |= mg_load_fn(g->mod, "k_permute5d_f32", &g->fn_permute5d);
+    ok |= mg_load_fn(g->mod, "k_slice_3d_f32", &g->fn_slice3d);
+    ok |= mg_load_fn(g->mod, "k_copy_strided_3d_f32", &g->fn_copy_strided3d);
+    ok |= mg_load_fn(g->mod, "k_reduce_axis_f32", &g->fn_reduce_axis);
+    ok |= mg_load_fn(g->mod, "k_softmax_masked_f32", &g->fn_softmax_masked);
+    ok |= mg_load_fn(g->mod, "k_avg_pool2d_f32", &g->fn_avg_pool2d);
+    ok |= mg_load_fn(g->mod, "k_adaptive_avg_pool2d_f32", &g->fn_adaptive_avg_pool2d);
+    ok |= mg_load_fn(g->mod, "k_upsample_nearest2d_f32", &g->fn_upsample_nearest2d);
+    ok |= mg_load_fn(g->mod, "k_upsample_bilinear2d_f32", &g->fn_upsample_bilinear2d);
+    ok |= mg_load_fn(g->mod, "k_group_norm_f32", &g->fn_group_norm);
+    ok |= mg_load_fn(g->mod, "k_where_f32", &g->fn_where);
+    ok |= mg_load_fn(g->mod, "k_add_row_bias_f32", &g->fn_add_row_bias);
     if (ok != 0) return 49;
 
     *out_handle = (uint64_t)(uintptr_t)g;
@@ -1049,6 +1100,11 @@ MARROW_API int32_t marrow_cg_upload_bytes(uint64_t handle, const uint8_t* src, u
 MARROW_API int32_t marrow_cg_update_bytes(uint64_t dptr, const uint8_t* src, uint64_t bytes) {
     if (bytes == 0 || !src) return 0;
     return p_cuMemcpyHtoD_v2((CUdeviceptr)dptr, src, (size_t)bytes);
+}
+
+MARROW_API int32_t marrow_cg_update_f32(uint64_t dptr, const float* src, uint64_t numel) {
+    if (numel == 0 || !src) return 0;
+    return p_cuMemcpyHtoD_v2((CUdeviceptr)dptr, src, (size_t)numel * 4u);
 }
 
 static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_t compute_type, int32_t use_bias) {
@@ -1185,18 +1241,27 @@ MARROW_API int32_t marrow_cg_add_ext(
     return 0;
 }
 
-MARROW_API int32_t marrow_cg_add_sdpa(
+MARROW_API int32_t marrow_cg_add_sdpa_masked(
     uint64_t handle,
-    uint64_t d_q, uint64_t d_k, uint64_t d_v, uint64_t d_out, uint64_t d_scores,
-    uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
-    int32_t is_causal, float scale
+    uint64_t d_q, uint64_t d_k, uint64_t d_v, uint64_t d_mask, uint64_t d_out, uint64_t d_scores,
+    uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
+    int32_t is_causal, int32_t has_mask, int32_t mask_is_bool,
+    int32_t ms0, int32_t ms1, int32_t ms2, int32_t ms3,
+    float scale
 ) {
     MarrowCudaGraph* g = (MarrowCudaGraph*)(uintptr_t)handle;
     MgOp* op = mg_push_op(g, MG_OP_SDPA);
     if (!op) return -1;
-    op->p0 = d_q; op->p1 = d_k; op->p2 = d_v; op->p3 = d_out; op->p4 = d_scores;
+    op->p0 = d_q; op->p1 = d_k; op->p2 = d_v; op->p3 = d_out; op->p4 = d_scores; op->p5 = d_mask;
     op->u[0] = heads; op->u[1] = kv_heads; op->u[2] = seq_q; op->u[3] = seq_k; op->u[4] = head_dim;
+    op->u[5] = batch > 0 ? batch : 1u;
     op->i[0] = is_causal;
+    op->i[1] = has_mask;
+    op->i[2] = mask_is_bool;
+    op->i[3] = ms0;
+    op->i[4] = ms1;
+    op->i[5] = ms2;
+    op->i[6] = ms3;
     op->f[0] = scale;
     /* Pre-build Q@K^T and P@V cublasLt descriptors (reuse one per shape!). */
     int32_t ct = (g->dtype_mode == 1) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
@@ -1237,6 +1302,34 @@ MARROW_API int32_t marrow_cg_add_sdpa(
     p_cublasLtMatmulPreferenceDestroy(pref2);
     op->lt_desc2 = d2; op->lay_b2 = lb2; op->lay_a2 = la2; op->lay_c2 = lc2;
     op->algo2 = hres2.algo; op->has_lt2 = (ret2 > 0) ? 1 : 0;
+    return 0;
+}
+
+MARROW_API int32_t marrow_cg_add_sdpa(
+    uint64_t handle,
+    uint64_t d_q, uint64_t d_k, uint64_t d_v, uint64_t d_out, uint64_t d_scores,
+    uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
+    int32_t is_causal, float scale
+) {
+    return marrow_cg_add_sdpa_masked(handle, d_q, d_k, d_v, 0u, d_out, d_scores, 1u, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, 0, 0, 0, 0, 0, 0, scale);
+}
+
+MARROW_API int32_t marrow_cg_add_ext2(
+    uint64_t handle, int32_t kind,
+    uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3,
+    uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, uint64_t u4,
+    uint64_t u5, uint64_t u6, uint64_t u7, uint64_t u8, uint64_t u9,
+    int32_t i0, int32_t i1, int32_t i2, int32_t i3, int32_t i4, int32_t i5,
+    float f0
+) {
+    MarrowCudaGraph* g = (MarrowCudaGraph*)(uintptr_t)handle;
+    MgOp* op = mg_push_op(g, kind);
+    if (!op) return -1;
+    op->p0 = p0; op->p1 = p1; op->p2 = p2; op->p3 = p3;
+    op->u[0] = u0; op->u[1] = u1; op->u[2] = u2; op->u[3] = u3; op->u[4] = u4;
+    op->u[5] = u5; op->u[6] = u6; op->u[7] = u7; op->u[8] = u8; op->u[9] = u9;
+    op->i[0] = i0; op->i[1] = i1; op->i[2] = i2; op->i[3] = i3; op->i[4] = i4; op->i[5] = i5;
+    op->f[0] = f0;
     return 0;
 }
 
@@ -1404,32 +1497,119 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 break;
             }
             case MG_OP_SDPA: {
+                uint64_t batch = op->u[5] > 0 ? op->u[5] : 1u;
                 uint64_t heads = op->u[0], kv_heads = op->u[1], sq = op->u[2], sk = op->u[3], hd = op->u[4];
                 uint64_t group = heads / kv_heads;
                 float scale = op->f[0];
-                for (uint64_t h = 0; h < heads; ++h) {
-                    uint64_t kv_h = h / group;
-                    CUdeviceptr qp = op->p0 + h * sq * hd * 4u;
-                    CUdeviceptr kp = op->p1 + kv_h * sk * hd * 4u;
-                    CUdeviceptr vp = op->p2 + kv_h * sk * hd * 4u;
-                    CUdeviceptr outp = op->p3 + h * sq * hd * 4u;
-                    CUdeviceptr sp = op->p4;
-                    p_cublasLtMatmul(g_lt, op->lt_desc, &scale,
-                        (const void*)(uintptr_t)kp, op->lay_b,
-                        (const void*)(uintptr_t)qp, op->lay_a,
-                        &zero, (const void*)(uintptr_t)sp, op->lay_c,
-                        (void*)(uintptr_t)sp, op->lay_c,
-                        &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
-                    uint32_t r32 = (uint32_t)sq, c32 = (uint32_t)sk, q32 = (uint32_t)sq, cs32 = (uint32_t)op->i[0];
-                    void* smp[5] = { &sp, &r32, &c32, &q32, &cs32 };
-                    p_cuLaunchKernel(g->fn_softmax_causal, r32, 1, 1, 256, 1, 1, 0, st, smp, NULL);
-                    p_cublasLtMatmul(g_lt, op->lt_desc2, &one,
-                        (const void*)(uintptr_t)vp, op->lay_b2,
-                        (const void*)(uintptr_t)sp, op->lay_a2,
-                        &zero, (const void*)(uintptr_t)outp, op->lay_c2,
-                        (void*)(uintptr_t)outp, op->lay_c2,
-                        &op->algo2, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                uint32_t r32 = (uint32_t)sq, c32 = (uint32_t)sk, cs32 = (uint32_t)op->i[0];
+                uint32_t has_mask = (uint32_t)op->i[1], mask_is_bool = (uint32_t)op->i[2];
+                uint32_t ms0 = (uint32_t)op->i[3], ms1 = (uint32_t)op->i[4], ms2 = (uint32_t)op->i[5], ms3 = (uint32_t)op->i[6];
+                for (uint64_t b = 0; b < batch; ++b) {
+                    for (uint64_t h = 0; h < heads; ++h) {
+                        uint64_t kv_h = h / group;
+                        CUdeviceptr qp = op->p0 + (b * heads + h) * sq * hd * 4u;
+                        CUdeviceptr kp = op->p1 + (b * kv_heads + kv_h) * sk * hd * 4u;
+                        CUdeviceptr vp = op->p2 + (b * kv_heads + kv_h) * sk * hd * 4u;
+                        CUdeviceptr outp = op->p3 + (b * heads + h) * sq * hd * 4u;
+                        CUdeviceptr sp = op->p4;
+                        p_cublasLtMatmul(g_lt, op->lt_desc, &scale,
+                            (const void*)(uintptr_t)kp, op->lay_b,
+                            (const void*)(uintptr_t)qp, op->lay_a,
+                            &zero, (const void*)(uintptr_t)sp, op->lay_c,
+                            (void*)(uintptr_t)sp, op->lay_c,
+                            &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (has_mask) {
+                            uint32_t b32 = (uint32_t)b, h32 = (uint32_t)h;
+                            CUdeviceptr mf = mask_is_bool ? 0u : op->p5;
+                            CUdeviceptr mb = mask_is_bool ? op->p5 : 0u;
+                            void* smp[14] = { &sp, &mf, &mb, &r32, &c32, &cs32, &has_mask, &mask_is_bool, &b32, &h32, &ms0, &ms1, &ms2, &ms3 };
+                            p_cuLaunchKernel(g->fn_softmax_masked, r32, 1, 1, 256, 1, 1, 0, st, smp, NULL);
+                        } else {
+                            void* smp[5] = { &sp, &r32, &c32, &r32, &cs32 };
+                            p_cuLaunchKernel(g->fn_softmax_causal, r32, 1, 1, 256, 1, 1, 0, st, smp, NULL);
+                        }
+                        p_cublasLtMatmul(g_lt, op->lt_desc2, &one,
+                            (const void*)(uintptr_t)vp, op->lay_b2,
+                            (const void*)(uintptr_t)sp, op->lay_a2,
+                            &zero, (const void*)(uintptr_t)outp, op->lay_c2,
+                            (void*)(uintptr_t)outp, op->lay_c2,
+                            &op->algo2, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    }
                 }
+                break;
+            }
+            case MG_OP_SIGMOID: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_sigmoid, st, op->u[0], p); break; }
+            case MG_OP_TANH: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_tanh, st, op->u[0], p); break; }
+            case MG_OP_RSQRT: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_rsqrt, st, op->u[0], p); break; }
+            case MG_OP_EXP: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_exp, st, op->u[0], p); break; }
+            case MG_OP_POW_SCALAR: { void* p[4] = { &op->p0, &op->p1, &op->u[0], &op->f[0] }; launch_1d(g->fn_pow_scalar, st, op->u[0], p); break; }
+            case MG_OP_PERMUTE5D: {
+                uint32_t od0 = (uint32_t)op->u[1], od1 = (uint32_t)op->u[2], od2 = (uint32_t)op->u[3], od3 = (uint32_t)op->u[4], od4 = (uint32_t)op->u[5];
+                uint32_t is0 = (uint32_t)op->i[0], is1 = (uint32_t)op->i[1], is2 = (uint32_t)op->i[2], is3 = (uint32_t)op->i[3], is4 = (uint32_t)op->i[4];
+                void* p[13] = { &op->p0, &op->p1, &op->u[0], &od0, &od1, &od2, &od3, &od4, &is0, &is1, &is2, &is3, &is4 };
+                launch_1d(g->fn_permute5d, st, op->u[0], p);
+                break;
+            }
+            case MG_OP_SLICE3D: {
+                void* p[8] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &op->u[3], &op->u[4], &op->u[5] };
+                launch_1d(g->fn_slice3d, st, op->u[0] * op->u[5] * op->u[2], p);
+                break;
+            }
+            case MG_OP_COPY_STRIDED3D: {
+                void* p[7] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &op->u[3], &op->u[4] };
+                launch_1d(g->fn_copy_strided3d, st, op->u[0] * op->u[1] * op->u[4], p);
+                break;
+            }
+            case MG_OP_REDUCE_AXIS: {
+                uint32_t is_mean = (uint32_t)op->u[3];
+                void* p[6] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &is_mean };
+                launch_1d(g->fn_reduce_axis, st, op->u[0] * op->u[2], p);
+                break;
+            }
+            case MG_OP_AVGPOOL2D: {
+                uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
+                uint32_t kh = (uint32_t)op->u[4], kw = (uint32_t)op->u[5], ho = (uint32_t)op->u[6], wo = (uint32_t)op->u[7];
+                uint32_t sh = (uint32_t)op->i[0], sw = (uint32_t)op->i[1], ph = (uint32_t)op->i[2], pw = (uint32_t)op->i[3];
+                void* p[14] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &kh, &kw, &sh, &sw, &ph, &pw, &ho, &wo };
+                launch_1d(g->fn_avg_pool2d, st, (uint64_t)ba * ch * ho * wo, p);
+                break;
+            }
+            case MG_OP_ADAPTIVE_AVGPOOL2D: {
+                uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
+                uint32_t ho = (uint32_t)op->u[4], wo = (uint32_t)op->u[5];
+                void* p[8] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &ho, &wo };
+                launch_1d(g->fn_adaptive_avg_pool2d, st, (uint64_t)ba * ch * ho * wo, p);
+                break;
+            }
+            case MG_OP_UPSAMPLE_NEAREST2D: {
+                uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
+                uint32_t ho = (uint32_t)op->u[4], wo = (uint32_t)op->u[5];
+                void* p[8] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &ho, &wo };
+                launch_1d(g->fn_upsample_nearest2d, st, (uint64_t)ba * ch * ho * wo, p);
+                break;
+            }
+            case MG_OP_UPSAMPLE_BILINEAR2D: {
+                uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
+                uint32_t ho = (uint32_t)op->u[4], wo = (uint32_t)op->u[5], ac = (uint32_t)op->i[0];
+                void* p[9] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &ho, &wo, &ac };
+                launch_1d(g->fn_upsample_bilinear2d, st, (uint64_t)ba * ch * ho * wo, p);
+                break;
+            }
+            case MG_OP_GROUPNORM: {
+                uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], sp = (uint32_t)op->u[2], gr = (uint32_t)op->u[3];
+                uint32_t hw = (uint32_t)op->i[0], hb = (uint32_t)op->i[1];
+                void* p[11] = { &op->p0, &op->p1, &op->p2, &op->p3, &ba, &ch, &sp, &gr, &op->f[0], &hw, &hb };
+                p_cuLaunchKernel(g->fn_group_norm, ba * gr, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                break;
+            }
+            case MG_OP_WHERE: {
+                void* p[8] = { &op->p0, &op->p1, &op->p2, &op->p3, &op->u[0], &op->u[1], &op->u[2], &op->u[3] };
+                launch_1d(g->fn_where, st, op->u[0], p);
+                break;
+            }
+            case MG_OP_ADD_ROW_BIAS: {
+                void* p[4] = { &op->p0, &op->p1, &op->u[0], &op->u[1] };
+                launch_1d(g->fn_add_row_bias, st, op->u[0] * op->u[1], p);
                 break;
             }
             default:
@@ -1507,6 +1687,60 @@ MARROW_API int32_t marrow_cg_compile_and_run(
     if (out_min_ms) *out_min_ms = ms[0];
     free(ms);
 
+    if (host_out && out_numel > 0 && d_out != 0) {
+        p_cuMemcpyDtoH_v2(host_out, (CUdeviceptr)d_out, (size_t)out_numel * 4u);
+    }
+    return 0;
+}
+
+MARROW_API int32_t marrow_cg_compile(uint64_t handle, int32_t* out_used_graph) {
+    MarrowCudaGraph* g = (MarrowCudaGraph*)(uintptr_t)handle;
+    if (!g) return -1;
+    int32_t rc = mg_replay_ops(g);
+    if (rc != 0) return rc;
+    p_cuStreamSynchronize(g->stream);
+    g->used_graph = 0;
+    CUgraph graph = NULL;
+    if (p_cuStreamBeginCapture_v2(g->stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == 0) {
+        if (mg_replay_ops(g) == 0 && p_cuStreamEndCapture(g->stream, &graph) == 0) {
+            if (p_cuGraphInstantiateWithFlags(&g->graph_exec, graph, 0) == 0) {
+                g->graph_ready = 1;
+                g->used_graph = 1;
+            }
+            p_cuGraphDestroy(graph);
+        } else {
+            p_cuStreamEndCapture(g->stream, &graph);
+            if (graph) p_cuGraphDestroy(graph);
+        }
+    }
+    if (out_used_graph) *out_used_graph = g->used_graph;
+    return 0;
+}
+
+MARROW_API int32_t marrow_cg_run_once(
+    uint64_t handle,
+    uint64_t d_out,
+    float* host_out,
+    uint64_t out_numel,
+    double* out_elapsed_ms
+) {
+    MarrowCudaGraph* g = (MarrowCudaGraph*)(uintptr_t)handle;
+    if (!g) return -1;
+    CUevent ev0 = NULL, ev1 = NULL;
+    p_cuEventCreate(&ev0, CU_EVENT_DEFAULT);
+    p_cuEventCreate(&ev1, CU_EVENT_DEFAULT);
+    p_cuEventRecord(ev0, g->stream);
+    int32_t rc = 0;
+    if (g->graph_ready) rc = p_cuGraphLaunch(g->graph_exec, g->stream);
+    else rc = mg_replay_ops(g);
+    p_cuEventRecord(ev1, g->stream);
+    p_cuEventSynchronize(ev1);
+    float elapsed_ms = 0.0f;
+    p_cuEventElapsedTime(&elapsed_ms, ev0, ev1);
+    p_cuEventDestroy_v2(ev0);
+    p_cuEventDestroy_v2(ev1);
+    if (out_elapsed_ms) *out_elapsed_ms = (double)elapsed_ms;
+    if (rc != 0) return rc;
     if (host_out && out_numel > 0 && d_out != 0) {
         p_cuMemcpyDtoH_v2(host_out, (CUdeviceptr)d_out, (size_t)out_numel * 4u);
     }
