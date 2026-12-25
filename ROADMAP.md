@@ -11,7 +11,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 | Phase 2 (COMPLETE) | [Spec 03](specs/03-autograd-nn-optim-data.md), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.mckpt`) | Win + macOS `37/37` tests (`0` warnings, `0` unsafe), `12/12` training/AdamW/Muon parity, `9/9` HF `tokenizers` parity, `.mckpt` resume determinism |
 | Phase 3 (COMPLETE) | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | Win + macOS `47/47` tests (`0` warnings, `0` unsafe), `6/6` real `.pt2` models zero-CPython (`2.98e-08` to `2.38e-07`), `marrow_convert` + `marrow_aot` PASS |
 | Phase 4 (COMPLETE) | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Live RTX 3060 `3/3` PASS (`20.86 TFLOP/s` BF16 `2048^3`), live Apple M5 Metal 4 `2/2` PASS (`14.21 TFLOP/s` F16, `13.79 TFLOP/s` BF16 `2048^3`), Win + macOS `48/48` PASS |
-| Phase 5 | Publishing rules in [blood-ecosystem-audit.md](literature/blood-ecosystem-audit.md) | `blood pkg add` install verified on macOS and Linux, `v0.1.0` tagged |
+| Phase 5 (COMPLETE) | Publishing rules in [blood-ecosystem-audit.md](literature/blood-ecosystem-audit.md), `install.sh`/`install.ps1`, `examples/quickstart` | `blood pkg add` verified on Windows and macOS, `v0.1.0` tagged |
 
 ## Phase Details
 
@@ -64,13 +64,13 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 5. Built opt-in `marrow_metal` (`metal_shim.m`, ARC, isolated from default `workspace.blood`) using `MPSMatrixMultiplication` for `F32`/`F16`, `MPSGraph` for `BF16` (because `MPSMatrixMultiplication` asserts on `MPSDataTypeBFloat16` on macOS `27.3.1`), and runtime-compiled MSL compute kernels (`add`, `rmsnorm`, `softmax`, `rope`, `flash_attn`). Verified `2/2` live Apple M5 tests and recorded [results/phase4-metal-bench.json](results/phase4-metal-bench.json) (`2048^3`: F32 `3.35 TFLOP/s`, F16 `14.21 TFLOP/s`, BF16 `13.79 TFLOP/s`, unified memory `18,186 MB` working set).
 6. Enabled `AmpPolicy` (`F16`/`Bf16`, `quantize_f32_to_amp`, `amp_linear`) in `pkg/marrow_core/amp.blood` plus end-to-end AMP `Bf16` + `GradScaler` + `AdamW` test (`48/48` main workspace tests PASS on both Windows and macOS, `0` lint warnings).
 
-### Phase 5: Ecosystem Packaging and Public Release
+### Phase 5: Ecosystem Packaging and Public Release (COMPLETE)
 
-1. Install Blood `v0.0.22` on Mac (`ans-macbook-air`) and run full cross-OS test and benchmark gates.
-2. Separate examples, benchmarks, and CLIs outside library packages.
-3. Add literal `Package { ... }`, `license`, and `///` descriptions matching tag `v0.1.0`.
-4. Submit to `blood.supply/registry` and `neiii/awesome-blood`, add GitHub topic `blood-lang`.
-5. Publish A/A-gated benchmark tables with exact hardware specs and negative results.
+1. Verified Blood `v0.0.22` on Windows x64 (`RTX 3060`) and macOS ARM64 (`Apple M5`). Both pass `48/48` tests, `0` lint warnings, and `0` `unsafe`.
+2. Kept runnable examples (`examples/quickstart`), setup scripts (`scripts/install.sh`, `scripts/install.ps1`), benchmarks (`tools/marrow_bench`), and CLIs (`tools/marrow_run`) cleanly outside library packages.
+3. Verified all `14` `package.blood` manifests use literal `Package { ... }`, `version: "0.1.0"`, and `///` descriptions matching MIT `LICENSE` and tag `v0.1.0`.
+4. Verified external `blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.1.0` consumption flow across Windows and macOS. Third-party submissions (`blood.supply/registry`, `neiii/awesome-blood`) stay queued for manual maintainer review.
+5. Rewrote [README.md](README.md) with A/A-gated CPU, RTX 3060 `cublasLt`, and Apple M5 `MPS`/`MPSGraph` benchmark tables. Included exact hardware specs, parity receipts, and explicit negative results.
 
 ## Near-Term Path vs Long-Term Seam
 

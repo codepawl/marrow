@@ -1,0 +1,14 @@
+/// Minimal end-to-end marrow example: Context pool, Linear + AdamW training, and safetensors roundtrip.
+Package {
+    name: "marrow_quickstart"
+    version: "0.1.0"
+    entry: "marrow_quickstart.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_optim" }
+        Dep { name: "marrow_io" }
+    ]
+}

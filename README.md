@@ -1,87 +1,143 @@
-# marrow: PyTorch Rewrite and CPython-to-Blood Migration Study
+# marrow
 
-**Status**: Phase 0 Complete (Audits, `4/4` Empirical Spikes, and `4` Zero-TBD Specs Green)
-**Date**: `2026-12-25`
-**Primary Sources Audited**: `anomalyco/blood` (`v0.0.22`, `dev`, `2026-12-24`), `https://blood.supply/api/registry` (`128` packages), `pytorch/pytorch` (`main`, `2.17.0a0`), local `torch 2.16.0+cpu`, and `research/blood-llm`.
+A focused PyTorch-compatible tensor, autograd, neural network, optimizer, tokenizer, `.pt2` runtime, and GPU kernel stack written in **Blood** (`v0.0.22`).
 
-## Executive Verdict
+**Status**: `v0.1.0` (Phases 0 through 5 complete, MIT licensed, verified on Windows x64 + RTX 3060 and macOS ARM64 + Apple M5 Metal 4)
 
-Rewriting PyTorch in Blood (`marrow`) is viable for a focused tensor and training stack. The design must follow three verified facts from Blood and PyTorch source code.
+## Highlights
 
-1. **Zero ML foundation exists on `blood.supply` today.** The registry lists `128` packages (`112` official and `16` community). None provide tensors, autograd, layers, `safetensors`, ONNX, or PyTorch import. Only `bpe` and `hnsw` target ML directly. Official building blocks include `pkg/blas`, `pkg/blas/cblas`, `pkg/gguf`, `pkg/zip`, `pkg/arrow`, and `pkg/parquet`.
-2. **Training requires vendor GEMM libraries.** Pure-Blood SIMD (`std.simd`) and NVPTX fit memory-bound decode and fused elementwise kernels. Local `blood-llm` benchmarks show pure-Blood CPU trails `llama.cpp` by `5.3x` on Windows `pp512`. Custom CUDA INT8 kernels also trail `llama-bench -fa1` by `2.18x` to `2.83x`. `marrow` links `cuBLAS`/`cublasLt`, `MPS`/Accelerate, or OpenBLAS/BLIS inside opt-in FFI packages. The core keeps `caps: []` and `0 unsafe`.
-3. **Migration uses `.pt2` Core ATen plus selective decompositions.** PyTorch `native_functions.yaml` defines `2,605` schemas (`1,566` unique base ops). The Core ATen IR tag covers exactly `193` ops. Bare `torch.export.export()` emits Training IR (like `aten.linear.default`). Exporters must call `ep.run_decompositions(decomp_table=...)` before `torch.export.save()`.
+- **Pure, sandboxed core**: `marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_prof`, `marrow_test`, and `marrow_cblas` all declare `caps: []` with `0 unsafe`.
+- **Full 197-op Core ATen + fused matrix**: covers unary, binary, reductions, views, convs, pooling, padding, upsampling, and FFT. Includes `grid_sampler`, `cdist`/`pdist`, and analytic norm/conv/pool backwards.
+- **Zero steady-state heap allocations**: explicit `mut ctx: Context` backed by `std.SlotMap` and dual bucket pools (`begin_scope`/`end_scope`). `1,000` steady-state Tier-0 steps pass `@budget(max_heap_allocs: 0)`.
+- **Verified parity**: `26/26` PyTorch oracle, `12/12` training/AdamW/Muon, and `9/9` HuggingFace `tokenizers==0.22.2` exact parity. Runs `6/6` real `.pt2` models zero-CPython (`2.98e-08` to `2.38e-07` max abs diff).
+- **Real GPU backends (isolated opt-in FFI)**:
+  - `marrow_cuda`: `cublasLt` F32/F16/BF16 GEMM, `CachingAllocator`, Streams/Events, `CUDAGraph`, and **6 pure-Blood kernels lowered to NVPTX** (`vec_add`, `silu`, `rmsnorm`, `rope`, `softmax`, online-softmax causal + GQA + block-sparse `FlashAttention`).
+  - `marrow_metal`: `MPSMatrixMultiplication` (F32/F16), `MPSGraph` (BF16), and runtime-compiled MSL compute kernels (`add`, `rmsnorm`, `softmax`, `rope`, `flash_attn`) on Apple Silicon unified memory.
 
-## Headline Verified Inventory
+## Quick Install
 
-| Area | Blood (`v0.0.22`) | PyTorch (`2.17.0a0` / `2.16.0+cpu`) | Implication for `marrow` |
-| --- | --- | --- | --- |
-| Registry packages | `128` (`112` official, `16` community) | PyPI + C++ LibTorch ecosystem | Git-native `blood pkg add` and `blood.supply/registry` |
-| SIMD float and int | `28` `std.simd` namespaces (`sqrt` on all floats) | ATen AVX2/AVX-512/NEON/SVE + CUDA | Missing `f32x16`/`f64x8`, SIMD transcendentals, `bf16` |
-| Native floats | `f16`, `f32`, `f64` (no `bf16`) | `49` `ScalarType`s (`4` float, `8` FP8/6/4) | Use `@repr(transparent) struct Bf16 { bits: u16 }` |
-| Devices and GPU | CPU + `wasm32` (no native GPU target, `#267`) | `21` `DeviceType`s, `20` native backend dirs | Opt-in FFI for `cublasLt` and `MPS` (`#274` open) |
-| Operators | `pkg/blas` has `12` `f32`/`f64` ops | `2,605` schemas, `193` Core ATen IR ops | Target `193` Core ATen ops plus fused fast paths |
-| Autograd | None (`std/tape.blood` is prop-testing) | `695` `derivatives.yaml` rules, `engine.cpp` | Enum `GradNode` tape (no capturing closures) |
-| NN and Optim | None (`pkg/math` is 2D/3D graphics) | `163` `nn.modules` (`23` files), `142`/`144` `F`, `15` optim, `15` sched | Explicit LibTorch-style registration API |
-| Serialization | `pkg/gguf`, `pkg/zip`, `std.json.Doc` | `.pt2` ZIP (`archive/`), `schema.py`, `NativeRT` | Parse `.pt2` with `pkg/zip` and `std.json.Doc` |
-| Benchmarks | `6/42` suites measured, `1` qualified, `0` ML | Mature MLPerf and Inductor suites | Build A/A-gated `marrow-bench` in Phase 0 |
+Requires **Blood `v0.0.22+`** and **Clang / LLVM** (`BLOOD_CC` on Windows).
 
-## Folder Map
+### Clone and run setup
 
-```text
-marrow/
-  README.md                                    Study status, headline verdict, folder map, setup commands
-  VERIFICATION.md                              Empirical Spike A to D receipts on Blood v0.0.22 and torch 2.16.0+cpu
-  ROADMAP.md                                   Final Phases 1 to 5 implementing locked specs/01..04
-  decisions.tsv                                Append-only audit, verification, and architecture log
-  results/preliminary-verification.json        Machine-readable versions, SHA-256, parity diffs, quirks
-  literature/
-    README.md                                  Index of primary-source audit and architecture docs
-    blood-ecosystem-audit.md                   Blood v0.0.22, all 28 std.simd, all 128 registry packages, benchmarks
-    pytorch-architecture-audit.md              PyTorch 2.17.0a0, 51 submodules, 49 dtypes, 193 Core ATen ops, .pt2
-    marrow-architecture-and-migration.md       Workspace design, Context/SlotMap, scoped pools, 3 migration paths
-    port-and-build-checklist.md                51-submodule port ledger, CPython ML deps, 10 new Blood systems
-  specs/
-    README.md                                  Spec index and locked Blood v0.0.22 conventions
-    01-core-memory-and-tensor.md               DType, StoragePool, Context, key_raw, Bf16, Philox, Backend
-    02-core-aten-197-op-matrix.md              All 193 Core ATen IR ops plus 4 preserved fused ops
-    03-autograd-nn-optim-data.md               Autograd, CustomBackwardFn, nn, optim, data, tokenizer
-    04-serialization-pt2-interop-and-gpu.md    .pt2, PyTree, safetensors, .mckpt, cdylib, CUDA, Metal
-  spikes/                                      Runnable Spike A to D probes (build outputs gitignored)
+macOS / Linux:
+
+```bash
+git clone https://github.com/codepawl/marrow.git
+cd marrow
+./scripts/install.sh
 ```
 
-## Key Architectural Decisions
-
-- **Explicit `mut ctx: Context` over `service MarrowCtx`.** Blood `layer` blocks cannot capture `mut` borrows (`layer_captures_borrow`) and force `Shared<Mutex<T>>` locks on every call. `marrow` passes `mut ctx: Context` (backed by `std.SlotMap`) explicitly and keeps `service Backend` stateless.
-- **Multi-package workspace isolation.** `marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, and `marrow_io` stay `caps: []` with `0 unsafe`. FFI packages (`marrow_cblas`, `marrow_cuda`, `marrow_metal`, `marrow_py`) sit in separate manifests to prevent Windows root FFI authority leaks.
-- **Selective `.pt2` decomposition plus `std.json.Doc`.** Export keeps fused `aten.linear`, `aten.scaled_dot_product_attention`, `aten.rms_norm`, and `aten.silu`. Other ops lower to Core ATen `193`. Blood parses `.pt2` JSON via `std.json.Doc`.
-- **Three parallel migration paths.** `.pt2` runs exported PyTorch graphs without CPython. `safetensors`/`GGUF` plus native `marrow_nn` supports pure-Blood training. `marrow_py` (`cdylib` plus DLPack) runs continuous parity tests against `torch`.
-
-## Phase 0 Status and Reproduction Commands
-
-Windows PC (`an-2`) now runs verified Blood `v0.0.22` (`D:\tools\blood-0.0.22\bin\blood.exe`), LLVM `21.1.8`, CUDA `13.5`, and `torch 2.16.0+cpu`. Mac (`ans-macbook-air`) is reachable via `ssh mac` with Apple Clang `21.0.0` (Blood not yet installed). See [VERIFICATION.md](VERIFICATION.md) for all four spike results.
-
-1. Refresh the live `blood.supply` package snapshot:
+Windows (PowerShell 5.1+):
 
 ```powershell
-curl.exe -sS --max-time 15 "https://blood.supply/api/registry" -o registry.json
+git clone https://github.com/codepawl/marrow.git
+cd marrow
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1
 ```
 
-It writes the `128`-entry JSON registry catalog.
+Both scripts run `blood check` and `blood test`, build release binaries (`build/marrow_run` and `build/marrow_bench`), detect CUDA or Apple Silicon Metal, and print the exact opt-in GPU verification command.
 
-2. Verify local PyTorch `nn.modules` and `nn.functional` counts:
+### Add packages to an existing Blood project
 
-```powershell
-uv run --no-project --with torch python -c "import torch, torch.nn.modules as nm; print(torch.__version__, len(nm.__all__))"
+Pull individual `marrow` packages directly from GitHub pinned to `v0.1.0`:
+
+```bash
+blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.1.0
+blood pkg add github:codepawl/marrow --name=marrow_autograd --path=pkg/marrow_autograd --tag=v0.1.0
+blood pkg add github:codepawl/marrow --name=marrow_nn --path=pkg/marrow_nn --tag=v0.1.0
+blood pkg add github:codepawl/marrow --name=marrow_optim --path=pkg/marrow_optim --tag=v0.1.0
+blood pkg add github:codepawl/marrow --name=marrow_io --path=pkg/marrow_io --tag=v0.1.0
+blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_tokenizer --tag=v0.1.0
 ```
 
-It prints `2.16.0+cpu 163`.
+See [examples/quickstart/README.md](examples/quickstart/README.md) for a minimal runnable MLP training + `safetensors` export example.
 
-3. Check code and tests from the repository root:
+## Package Matrix
 
-```powershell
-blood check
-blood lint
-```
+Platform-specific FFI packages sit outside root `workspace.blood` so cross-OS builds stay clean and authority never leaks into core packages.
 
-It exits `0` with zero lint findings.
+| Package | Default Workspace | `caps` | `unsafe` | Purpose |
+| --- | --- | --- | --- | --- |
+| `marrow_core` | Yes | `[]` | `0` | Tensor metadata, `StoragePool`, `Context`, `Bf16`/`Complex64`, `Philox4x32-10`, `AmpPolicy`, `197` ops |
+| `marrow_autograd` | Yes | `[]` | `0` | Topological reverse-mode tape, `CustomBackwardFn`, hooks, version checks, `Philox` checkpointing |
+| `marrow_nn` | Yes | `[]` | `0` | `ModuleRegistry`, dotted `StateDict`, `Linear`, `LoRALinear`, `Conv2d`, norms, `TransformerBlock`, losses, 15 inits |
+| `marrow_optim` | Yes | `[]` | `0` | `SGD`, `AdamW`, `Adafactor`, `Muon` (5-step Newton-Schulz), `GradScaler`, LR schedulers, state dicts |
+| `marrow_io` | Yes | `[]` | `0` | `safetensors`, `GGUF` (`F32`/`F16`/`Q8_0`), `.mckpt` resume bundles, `.npy`, `.pt2` reader & interpreter |
+| `marrow_tokenizer` | Yes | `[]` | `0` | HuggingFace `tokenizer.json` (BPE, Unigram Viterbi, WordPiece, chat templates) |
+| `marrow_prof` | Yes | `[]` | `0` | Perfetto / Chrome Trace JSON exporter |
+| `marrow_test` | Yes | `[]` | `0` | `assert_close` (exact PyTorch dtype tolerances) and `gradcheck` |
+| `marrow_cblas` | Yes | `[]` | `0` | Pure-Blood `blas.Ref` backend adapter |
+| `marrow_data` | Yes | `[.Fs, .Scheduler]` | `0` | `TensorDataset`, `CsvDataset`, `Philox` samplers, parallel `DataLoader`, atomic `.mckpt` file IO |
+| `marrow_py` | Yes | `[]` (cdylib FFI) | `0` | Zero-copy C ABI + `DLPack` oracle library for PyTorch/HF differential testing |
+| `marrow_cblas_sys` | Opt-in | `[]` (FFI) | `0` | Native LP64 CBLAS (`Accelerate` on macOS, `OpenBLAS` on Linux) |
+| `marrow_cuda` | Opt-in | `[]` (FFI) | `0` | `cublasLt` F32/F16/BF16, `CachingAllocator`, Streams/Events, `CUDAGraph`, Blood-to-NVPTX kernels |
+| `marrow_metal` | Opt-in | `[]` (FFI) | `0` | Apple Silicon `MPS` (F32/F16), `MPSGraph` (BF16), runtime MSL compute & FlashAttention |
+
+## Verification Receipts
+
+All numbers come directly from committed JSON receipts in [results/](results/).
+
+| Suite | Receipt | Result |
+| --- | --- | --- |
+| Workspace unit & integration tests | `blood test` (Windows x64 + macOS ARM64) | `48/48` PASS, `0` lint warnings, `0` unsafe |
+| PyTorch numerical oracle (`torch 2.16.0+cpu`) | [phase1-oracle-parity.json](results/phase1-oracle-parity.json) | `26/26` PASS (`bf16` RNE bit-exact on non-NaN) |
+| Training, `AdamW`, and `Muon` Newton-Schulz parity | [phase2-training-parity.json](results/phase2-training-parity.json) | `12/12` PASS (`2.98e-08` to `1.31e-06` max abs diff) |
+| HuggingFace `tokenizers==0.22.2` parity | [phase2-tokenizer-parity.json](results/phase2-tokenizer-parity.json) | `9/9` PASS exact `encode()` and `decode()` |
+| Real `.pt2` zero-CPython execution + `marrow_convert` + `marrow_aot` | [phase3-pt2-parity.json](results/phase3-pt2-parity.json) | `6/6` models PASS (`2.98e-08` to `2.38e-07`), AOT `5.96e-08` |
+| Live CUDA (`cublasLt` + NVPTX + `CUDAGraph`) | [phase4-cuda-bench.json](results/phase4-cuda-bench.json) | `3/3` PASS on RTX 3060 (SM `8.6`, CUDA `13.5`) |
+| Live Metal (`MPS` + `MPSGraph` + MSL FlashAttention) | [phase4-metal-bench.json](results/phase4-metal-bench.json) | `2/2` PASS on Apple M5 (macOS `27.3.1`, Metal 4) |
+
+## Benchmarks
+
+### CPU A/A-Gated Microbenchmarks (Apple M5, macOS 27.3.1, ARM64)
+
+Gate: `25` samples, raw `CV < 5.0%`, `heap_allocs_delta == 0`. Source: [phase1-bench-aa-macos.json](results/phase1-bench-aa-macos.json) (`all_gates_pass: true`).
+
+| Kernel | Median A (ns) | Raw CV (%) | A/A Ratio | Heap Allocs | Gate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `add_f32_64k_cpusimd` | `5,955.2` | `0.79` | `1.002` | `0` | PASS |
+| `rmsnorm_f32_128x768_cpusimd` | `15,391.1` | `0.71` | `0.961` | `0` | PASS |
+| `softmax_f32_128x512_cpusimd` | `101,927.1` | `1.19` | `0.998` | `0` | PASS |
+| `gemm_f32_128x128x128_cpusimd` | `217,833.4` | `0.73` | `0.997` | `0` | PASS |
+| `gemm_f32_128x128x128_blasref` | `935,203.1` | `1.14` | `0.993` | `0` | PASS |
+| `gemm_f32_256x256x256_cpusimd` | `1,876,166.8` | `0.38` | `0.998` | `0` | PASS |
+| `steady_scope_100_steps` | `366.8` | `1.27` | `0.998` | `0` | PASS |
+
+### GPU Device-Resident GEMM Throughput
+
+Device-resident buffers with warmup, measured via CUDA Events (RTX 3060) and Metal GPU timestamps (Apple M5).
+
+| Hardware | Shape | F32 ms (TFLOP/s) | F16 ms (TFLOP/s) | BF16 ms (TFLOP/s) |
+| --- | --- | ---: | ---: | ---: |
+| NVIDIA RTX 3060 12 GB (SM `8.6`, CUDA `13.5`, `cublasLt`) | `1024^3` | `0.3275` (`6.56`) | `0.1342` (`16.01`) | `0.1260` (`17.05`) |
+| NVIDIA RTX 3060 12 GB (SM `8.6`, CUDA `13.5`, `cublasLt`) | `2048^3` | `2.4150` (`7.11`) | `0.8273` (`20.77`) | `0.8236` (`20.86`) |
+| Apple M5 (`18,186 MB` unified working set, macOS `27.3.1`, Metal 4) | `1024^3` | `0.8219` (`2.61`) | `0.1693` (`12.68`) | `0.2290` (`9.38`) |
+| Apple M5 (`18,186 MB` unified working set, macOS `27.3.1`, Metal 4) | `2048^3` | `5.1349` (`3.35`) | `1.2088` (`14.21`) | `1.2462` (`13.79`) |
+
+## CLI Tooling & Migration Workflows
+
+- **Export a PyTorch model to `.pt2`**: `uv run --no-project --with torch python tools/marrow_export.py` (selective `marrow_decomp_table` preserving fused ops).
+- **Run `.pt2` zero-CPython with Perfetto trace**: `build/marrow_run <model.pt2> <inputs_dir> <outputs_dir> <trace.json>`.
+- **Convert legacy `.pt`/`.pth` safely**: `uv run --no-project --with torch python tools/marrow_convert.py` (`weights_only=True` to `.safetensors`/`.mckpt`).
+- **AOT compile `.pt2` to native Blood**: `uv run --no-project --with torch python tools/marrow_aot.py`.
+- **Compile pure-Blood kernels to SM `8.6` cubin**: `uv run --no-project python tools/marrow_nvptx.py` then `uv run --no-project python tools/run_cuda_checks.py`.
+- **Run live Apple Silicon Metal checks**: `/usr/bin/python3 tools/run_metal_checks.py`.
+
+## Negative Results and Known Caveats
+
+- **Windows CPU A/A noise**: [phase1-bench-aa.json](results/phase1-bench-aa.json) ran under ~49% desktop load and failed the `5.0%` CV gate (`9.6%` to `30.5%` CV). All `7` kernels kept `heap_allocs_delta: 0`. We kept the `5.0%` gate intact and use idle Apple Silicon for qualified CPU A/A numbers.
+- **Windows LP64 OpenBLAS missing**: `pkg/blas/cblas` fails to link on Windows with `undefined symbol: cblas_sgemm`. The default workspace uses pure-Blood `marrow_cblas` (`blas.Ref`), while `marrow_cblas_sys` stays opt-in (verified `1/1` PASS with Apple Accelerate on macOS ARM64).
+- **`MPSMatrixMultiplication` BF16 assertion**: on macOS `27.3.1`, `MPSMatrixMultiplication` aborts when given `MPSDataTypeBFloat16`. `marrow_metal` routes BF16 GEMM through `MPSGraph` (`matrixMultiplicationWithPrimaryTensor:secondaryTensor:name:`) while keeping F32/F16 on `MPSMatrixMultiplication`.
+- **`bf16` NaN bit pattern**: `marrow_core.Bf16` canonicalizes quiet NaN to `0x7FC0`, whereas PyTorch `2.16.0+cpu` on x86 emits `0xFFFF` (`270/270` non-NaN test values are bit-exact).
+- **Blood `v0.0.22` struct `fn(...)` rows**: Blood rejects `needs`/`fails` inside struct `fn(...)` fields, so `CustomBackwardFn` returns `Result` values directly.
+- **Ecosystem registry submission**: `blood.supply/registry` and `awesome-blood` PRs are intentionally not auto-submitted until reviewed by the maintainer.
+
+## Documentation and Design Records
+
+- [ROADMAP.md](ROADMAP.md): Phase 0 through Phase 5 status and long-term upgrade seams
+- [VERIFICATION.md](VERIFICATION.md): Phase 0 empirical spike receipts
+- [specs/README.md](specs/README.md): Locked specifications (`01` through `04`, including the full `197`-op matrix)
+- [literature/README.md](literature/README.md): Primary-source Blood and PyTorch audits
+- [decisions.tsv](decisions.tsv): Append-only architectural and experimental decision log
+- [LICENSE](LICENSE): MIT

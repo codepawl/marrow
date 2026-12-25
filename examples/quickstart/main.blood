@@ -1,0 +1,67 @@
+/// Train a tiny 2-layer MLP on synthetic targets and serialize weights to safetensors bytes.
+namespace marrow_quickstart
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(42u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = marrow_nn.ModuleRegistry.new()
+        let root = reg.add_module("model")
+
+        let fc1 = marrow_nn.Linear.new(mut ctx, mut reg, "fc1", 4u64, 8u64, true) catch { _ => { return 1u8 } }
+        let fc2 = marrow_nn.Linear.new(mut ctx, mut reg, "fc2", 8u64, 2u64, true) catch { _ => { return 1u8 } }
+        reg.register_child(root, "fc1", fc1.mod_id)
+        reg.register_child(root, "fc2", fc2.mod_id)
+
+        let params = reg.parameters(root)
+        for p in params {
+            ctx.set_requires_grad(p, true) catch { _ => { return 2u8 } }
+            ctx.pin(p) catch { _ => { return 2u8 } }
+        }
+        let opt = marrow_optim.AdamW.new(ctx, params, 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { return 2u8 } }
+
+        let x_data = [
+            1.0f32, 0.5f32, -0.5f32, 0.25f32,
+            -0.5f32, 1.0f32, 0.25f32, -1.0f32,
+        ]
+        let y_data = [
+            0.5f32, -0.5f32,
+            -0.25f32, 0.75f32,
+        ]
+        let x = ctx.from_f32_slice(x_data, [2u64, 4u64], false) catch { _ => { return 3u8 } }
+        let y = ctx.from_f32_slice(y_data, [2u64, 2u64], false) catch { _ => { return 3u8 } }
+        ctx.pin(x) catch { _ => { return 3u8 } }
+        ctx.pin(y) catch { _ => { return 3u8 } }
+
+        let first_loss: f32 = 0.0f32
+        let last_loss: f32 = 0.0f32
+        for step in 0u64..20u64 {
+            let scope_mark = ctx.begin_scope()
+            opt.zero_grad(mut ctx) catch { _ => { return 4u8 } }
+            for p in params {
+                ctx.set_grad_node(p, marrow_core.NO_GRAD_NODE) catch { _ => { return 4u8 } }
+            }
+            tape.clear()
+            let h1 = fc1.forward(mut ctx, mut tape, x) catch { _ => { return 5u8 } }
+            let a1 = marrow_autograd.ag_relu(mut ctx, mut tape, h1) catch { _ => { return 5u8 } }
+            let pred = fc2.forward(mut ctx, mut tape, a1) catch { _ => { return 5u8 } }
+            let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y) catch { _ => { return 5u8 } }
+            let lv = ctx.to_f32_vec(loss) catch { _ => { return 5u8 } }
+            if step == 0u64 { first_loss = lv[0u64] }
+            last_loss = lv[0u64]
+            tape.backward(mut ctx, loss, .None, false) catch { _ => { return 6u8 } }
+            opt.step(mut ctx) catch { _ => { return 7u8 } }
+            ctx.end_scope(scope_mark)
+        }
+
+        let sd = reg.state_dict(root)
+        let bytes = marrow_io.write_safetensors(ctx, sd) catch { _ => { return 8u8 } }
+
+        let l0_s = ""
+        let l1_s = ""
+        std.text.push_f64(mut l0_s, first_loss.to_f64(), 5u8)
+        std.text.push_f64(mut l1_s, last_loss.to_f64(), 5u8)
+        std.sys.Stdio.write_out("marrow quickstart ok | loss ${l0_s} -> ${l1_s} | safetensors=${bytes.len()} bytes\n") catch { _ => {} }
+    }
+    0u8
+}
