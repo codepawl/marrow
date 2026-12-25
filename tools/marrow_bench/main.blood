@@ -115,7 +115,7 @@ fn fill_ramp(len: u64, scale: f32) -> Vec<f32> {
 
 fn run_add_bench(num_samples: u64) -> BenchResult {
     let n: u64 = 65536u64
-    let iters: u64 = 1000u64
+    let iters: u64 = 2500u64
     let a = fill_ramp(n, 0.01f32)
     let b = fill_ramp(n, 0.02f32)
     let out = fill_ramp(n, 0.0f32)
@@ -123,8 +123,8 @@ fn run_add_bench(num_samples: u64) -> BenchResult {
     let samples_a2 = Vec.with_capacity<f64>(num_samples)
     let alloc_delta: u64 = 0u64
     provide { marrow_core.Backend.CpuSimd } {
-        // Warmup
-        for _w in 0u64..20u64 {
+        // Warmup to stabilize CPU frequency scaling before timing the first kernel.
+        for _w in 0u64..1000u64 {
             marrow_core.Backend.add_f32(a, b, mut out)
             let _bb = out[0u64].black_box()
         }
@@ -410,6 +410,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
     }
     let num_samples: u64 = 25u64
+    // Pre-warm CPU frequency governor and caches with compute + memory work before timing.
+    let _prewarm_gemm = run_gemm_bench("prewarm", 128u64, 5u64, 2u64, false)
+    let _prewarm_add = run_add_bench(3u64)
     let results = Vec.new<BenchResult>()
     results.push(run_add_bench(num_samples))
     results.push(run_rmsnorm_bench(num_samples))

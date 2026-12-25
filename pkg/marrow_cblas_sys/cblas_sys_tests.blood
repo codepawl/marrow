@@ -10,7 +10,7 @@ test "Cblas gemm matches CpuSimd across transpose flags alpha beta and 128x128" 
     provide { marrow_core.Backend.CpuSimd } {
         marrow_core.Backend.gemm_f32(false, false, 2u64, 2u64, 3u64, 1.5f32, a, 3u64, b, 2u64, 0.5f32, mut c_simd, 2u64)
     }
-    provide { Cblas } {
+    provide { blas.cblas.Sys, blas.cblas.Live, Cblas } {
         marrow_core.Backend.gemm_f32(false, false, 2u64, 2u64, 3u64, 1.5f32, a, 3u64, b, 2u64, 0.5f32, mut c_sys, 2u64)
     }
     for i in 0u64..4u64 {
@@ -22,7 +22,7 @@ test "Cblas gemm matches CpuSimd across transpose flags alpha beta and 128x128" 
     provide { marrow_core.Backend.CpuSimd } {
         marrow_core.Backend.gemm_f32(false, true, 2u64, 2u64, 3u64, 1.0f32, a, 3u64, b, 3u64, 0.0f32, mut c_simd_t, 2u64)
     }
-    provide { Cblas } {
+    provide { blas.cblas.Sys, blas.cblas.Live, Cblas } {
         marrow_core.Backend.gemm_f32(false, true, 2u64, 2u64, 3u64, 1.0f32, a, 3u64, b, 3u64, 0.0f32, mut c_sys_t, 2u64)
     }
     for i in 0u64..4u64 {
@@ -46,7 +46,7 @@ test "Cblas gemm matches CpuSimd across transpose flags alpha beta and 128x128" 
     provide { marrow_core.Backend.CpuSimd } {
         marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, mat_a, dim, mat_b, dim, 0.0f32, mut out_simd, dim)
     }
-    provide { Cblas } {
+    provide { blas.cblas.Sys, blas.cblas.Live, Cblas } {
         marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, mat_a, dim, mat_b, dim, 0.0f32, mut out_sys, dim)
     }
     for i in 0u64..(dim * dim) {

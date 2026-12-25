@@ -1,7 +1,7 @@
 /// Native LP64 CBLAS layer bridging `marrow_core.Backend` to `blas.cblas.Live`.
 namespace marrow_cblas_sys
 
-pub layer Cblas: marrow_core.Backend {
+pub layer Cblas: marrow_core.Backend needs { blas.Blas } {
     fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) {
         provide { marrow_core.Backend.CpuSimd } {
             marrow_core.Backend.add_f32(lhs, rhs, mut out)
@@ -29,8 +29,16 @@ pub layer Cblas: marrow_core.Backend {
     fn gemm_f32(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64) {
         let ta = if trans_a { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
         let tb = if trans_b { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
-        provide { blas.cblas.Live } {
-            let _res = try { blas.Blas.sgemm(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)? } catch { _ => () }
+        let blas_ok = try {
+            blas.Blas.sgemm(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)?
+            true
+        } catch {
+            blas.Error.InvalidStride { .. } | blas.Error.InvalidLeadingDim { .. } | blas.Error.BufferTooSmall { .. } | blas.Error.DimensionOverflow => false
+        }
+        if !blas_ok {
+            provide { marrow_core.Backend.CpuSimd } {
+                marrow_core.Backend.gemm_f32(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+            }
         }
     }
 

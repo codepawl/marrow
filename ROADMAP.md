@@ -7,7 +7,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 | Phase | Spec Contracts Implemented | Primary Gate |
 | --- | --- | --- |
 | **Phase 0 (COMPLETE)** | [VERIFICATION.md](VERIFICATION.md), [specs/01..04](specs/README.md) | `4/4` spikes green on Blood `v0.0.22` + `torch 2.16.0+cpu` |
-| Phase 1 (COMPLETE, bench noisy-host) | [Spec 01](specs/01-core-memory-and-tensor.md), [Spec 02](specs/02-core-aten-197-op-matrix.md) (Tier-0), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`safetensors`/`GGUF`/`marrow_py`) | `13/13` Blood tests (`0` steady heap allocs), `26/26` PyTorch `2.16.0+cpu` parity green, `0` lint findings; `marrow_bench` `all_gates_pass: false` under ~49% desktop CPU load (re-run on idle host) |
+| Phase 1 (COMPLETE) | [Spec 01](specs/01-core-memory-and-tensor.md), [Spec 02](specs/02-core-aten-197-op-matrix.md) (Tier-0), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`safetensors`/`GGUF`/`marrow_py`) | Win + macOS `13/13` tests (`0` steady heap allocs), `26/26` PyTorch parity, `0` lint findings, macOS A/A `7/7` PASS (`0.38%` to `1.27%` CV), Apple Accelerate `1/1` PASS |
 | Phase 2 | [Spec 03](specs/03-autograd-nn-optim-data.md), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.mckpt`) | End-to-end training parity, `gradcheck` green, HF `tokenizer.json` parity |
 | Phase 3 | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | `5+` real `.pt2` models running zero-CPython at parity |
 | Phase 4 | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Competitive GPU train and infer throughput vs PyTorch CUDA/MPS |
@@ -22,7 +22,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 - Passed all `4` spikes recorded in [VERIFICATION.md](VERIFICATION.md) and [results/preliminary-verification.json](results/preliminary-verification.json).
 - Locked all `4` zero-TBD specs under [specs/](specs/README.md), including the complete `197`-op matrix.
 
-### Phase 1: Core Tensor, Memory Pool, BLAS, and Zero-Copy Oracle (COMPLETE, idle-host bench pending)
+### Phase 1: Core Tensor, Memory Pool, BLAS, and Zero-Copy Oracle (COMPLETE)
 
 1. Scaffolded standalone `marrow` multi-package workspace (`workspace.blood`) keeping `marrow_core`, `marrow_io`, and `marrow_test` at `caps: []` with `0 unsafe`. Removed `license` from `package.blood` because Blood `v0.0.22` rejects that field.
 2. Implemented [Spec 01](specs/01-core-memory-and-tensor.md): `DType`, `Device`, `Bf16` (RNE + canonical quiet NaN `0x7FC0`), `Complex64`, `SliceArg`, `Philox4x32-10`, and dual `CpuF32`/`CpuBytes` `Storage` bucket pools (`Vec<Vec<Vec<f32>>>`, `Vec<Vec<Vec<u8>>>`).
@@ -33,7 +33,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 7. Implemented zero-`unsafe` `marrow_py` `cdylib` (`build/marrow_py.dll`, `build/marrow_py.h`) and `DLPack` structs. Verified `26/26` zero-copy parity cases green against `torch 2.16.0+cpu` in [results/phase1-oracle-parity.json](results/phase1-oracle-parity.json).
 8. Implemented `marrow_test.assert_close` using exact `_DTYPE_PRECISIONS` from [Spec 01](specs/01-core-memory-and-tensor.md).
 9. Kept `marrow_cblas` (`blas.Ref`) in the default workspace. `blas.cblas` fails linking on Windows `an-2` (`undefined symbol: cblas_sgemm`). Added opt-in `pkg/marrow_cblas_sys` for macOS/Linux LP64 Accelerate/OpenBLAS.
-10. Built `tools/marrow_bench` (`0` lint findings, `heap_allocs_delta: 0` on all `7` kernels). [results/phase1-bench-aa.json](results/phase1-bench-aa.json) shows `cv_pct` of `9.6%` to `30.5%` under ~49% desktop CPU load (even pinned to P-core CPU 2 or 4). The `CV < 5%` gate remains open for an idle-host rerun.
+10. Built `tools/marrow_bench` (`0` lint findings, `heap_allocs_delta: 0` on all `7` kernels). macOS ARM64 receipt [results/phase1-bench-aa-macos.json](results/phase1-bench-aa-macos.json) passes `7/7` (`cv_pct` `0.38%` to `1.27%`, `all_gates_pass: true`). Windows receipt [results/phase1-bench-aa.json](results/phase1-bench-aa.json) ran under ~49% desktop load (`cv_pct` `9.6%` to `30.5%`). Native Apple Accelerate (`pkg/marrow_cblas_sys`) also passed `1/1` on macOS ARM64 (`cblas_sgemm` parity `< 1e-4`).
 
 ### Phase 2: Autograd, Native `nn`, Optimizers, Data, and Tokenizer
 
