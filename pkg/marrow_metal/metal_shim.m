@@ -3189,18 +3189,30 @@ static NSString *const kMarrowTrainMslSource = @
 "    if (hi >= 0 && hi < long(p.h_in) && wi >= 0 && wi < long(p.w_in)) v = inp[((n * p.c_in + ci) * p.h_in + ulong(hi)) * p.w_in + ulong(wi)];\n"
 "    col[idx] = v;\n"
 "}\n"
-"kernel void mt_col2im_nhwc_f32(device const float* col [[buffer(0)]], device atomic_uint* dx [[buffer(1)]], constant MtIm2ColP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
-"    ulong k_dim = p.c_in * p.kh * p.kw; ulong m_dim = p.batch * p.h_out * p.w_out;\n"
-"    ulong idx = ulong(gid); if (idx >= m_dim * k_dim) return;\n"
-"    ulong ck = idx % k_dim; ulong cm = idx / k_dim;\n"
-"    ulong kwi = ck % p.kw; ulong tk = ck / p.kw; ulong khi = tk % p.kh; ulong ci = tk / p.kh;\n"
-"    ulong wo = cm % p.w_out; ulong tm = cm / p.w_out; ulong ho = tm % p.h_out; ulong n = tm / p.h_out;\n"
-"    long hi = long(ho) * long(p.sh) - long(p.ph) + long(khi);\n"
-"    long wi = long(wo) * long(p.sw) - long(p.pw) + long(kwi);\n"
-"    if (hi >= 0 && hi < long(p.h_in) && wi >= 0 && wi < long(p.w_in)) {\n"
-"        ulong off = ((n * p.c_in + ci) * p.h_in + ulong(hi)) * p.w_in + ulong(wi);\n"
-"        mt_atomic_add_f32(&dx[off], col[idx]);\n"
+"kernel void mt_col2im_nhwc_f32(device const float* col [[buffer(0)]], device float* dx [[buffer(1)]], constant MtIm2ColP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong total = p.batch * p.c_in * p.h_in * p.w_in;\n"
+"    ulong idx = ulong(gid); if (idx >= total) return;\n"
+"    ulong wi = idx % p.w_in; ulong t = idx / p.w_in;\n"
+"    ulong hi = t % p.h_in; t /= p.h_in;\n"
+"    ulong ci = t % p.c_in; ulong n = t / p.c_in;\n"
+"    ulong k_dim = p.c_in * p.kh * p.kw;\n"
+"    float acc = 0.0f;\n"
+"    for (ulong khi = 0; khi < p.kh; ++khi) {\n"
+"        long h_num = long(hi) + long(p.ph) - long(khi);\n"
+"        if (h_num < 0 || (h_num % long(p.sh)) != 0) continue;\n"
+"        ulong ho = ulong(h_num / long(p.sh));\n"
+"        if (ho >= p.h_out) continue;\n"
+"        for (ulong kwi = 0; kwi < p.kw; ++kwi) {\n"
+"            long w_num = long(wi) + long(p.pw) - long(kwi);\n"
+"            if (w_num < 0 || (w_num % long(p.sw)) != 0) continue;\n"
+"            ulong wo = ulong(w_num / long(p.sw));\n"
+"            if (wo >= p.w_out) continue;\n"
+"            ulong cm = (n * p.h_out + ho) * p.w_out + wo;\n"
+"            ulong ck = (ci * p.kh + khi) * p.kw + kwi;\n"
+"            acc += col[cm * k_dim + ck];\n"
+"        }\n"
 "    }\n"
+"    dx[idx] = acc;\n"
 "}\n"
 "struct MtLayP { ulong batch; ulong ch; ulong hw; int has_bias; };\n"
 "kernel void mt_nhwc_to_nchw_bias_f32(device const float* inp [[buffer(0)]], device const float* bias [[buffer(1)]], device float* out [[buffer(2)]], constant MtLayP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
@@ -3249,11 +3261,20 @@ static NSString *const kMarrowTrainMslSource = @
 "    float inv_d = 1.0f / denom; float coeff = p.loss_scale / float(p.rows);\n"
 "    for (ulong v = ulong(tid); v < p.vocab; v += 256) { float pr = exp(logits[base + v] - rmax) * inv_d; if (v == ulong(tgt)) pr -= 1.0f; dlogits[base + v] = pr * coeff; }\n"
 "}\n"
-"kernel void mt_grad_norm_sq_check_f32(device const float* g [[buffer(0)]], device atomic_uint* norm_sq [[buffer(1)]], device atomic_uint* found_inf [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
-"    ulong i = ulong(gid); if (i >= n) return;\n"
-"    float v = g[i];\n"
-"    if (!isfinite(v)) { atomic_exchange_explicit(&found_inf[0], 1u, memory_order_relaxed); return; }\n"
-"    mt_atomic_add_f32(&norm_sq[0], v * v);\n"
+"kernel void mt_grad_norm_sq_check_f32(device const float* g [[buffer(0)]], device atomic_uint* norm_sq [[buffer(1)]], device atomic_uint* found_inf [[buffer(2)]], constant ulong& n [[buffer(3)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint num_groups [[threadgroups_per_grid]]) {\n"
+"    threadgroup float smem[256];\n"
+"    float acc = 0.0f; uint bad = 0u;\n"
+"    ulong idx = ulong(bid) * 256ul + ulong(tid);\n"
+"    ulong stride = ulong(num_groups) * 256ul;\n"
+"    for (ulong i = idx; i < n; i += stride) {\n"
+"        float v = g[i];\n"
+"        if (!isfinite(v)) bad = 1u;\n"
+"        else acc += v * v;\n"
+"    }\n"
+"    if (bad != 0u) atomic_exchange_explicit(&found_inf[0], 1u, memory_order_relaxed);\n"
+"    smem[tid] = acc; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"    if (tid == 0 && smem[0] > 0.0f) mt_atomic_add_f32(&norm_sq[0], smem[0]);\n"
 "}\n"
 "kernel void mt_grad_unscale_clip_f32(device float* g [[buffer(0)]], constant float& scale [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "    if (ulong(gid) < n) g[gid] *= scale;\n"
@@ -3736,11 +3757,10 @@ void marrow_metal_train_im2col_nhwc(uint64_t inp, uint64_t col, uint64_t b, uint
     mt_disp_1d(e, g_mt_im2col, b * ho * wo * ci * kh * kw);
 }
 void marrow_metal_train_col2im_nhwc(uint64_t col, uint64_t dx, uint64_t b, uint64_t ci, uint64_t hi, uint64_t wi, uint64_t kh, uint64_t kw, uint64_t ho, uint64_t wo, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
-    marrow_metal_train_zero(dx, b * ci * hi * wi);
     struct { uint64_t b, ci, hi, wi, kh, kw, ho, wo; int32_t sh, sw, ph, pw; } p = { b, ci, hi, wi, kh, kw, ho, wo, sh, sw, ph, pw };
     id<MTLComputeCommandEncoder> e = mt_enc();
     [e setBuffer:mt_buf(col) offset:0 atIndex:0]; [e setBuffer:mt_buf(dx) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
-    mt_disp_1d(e, g_mt_col2im, b * ho * wo * ci * kh * kw);
+    mt_disp_1d(e, g_mt_col2im, b * ci * hi * wi);
 }
 void marrow_metal_train_nhwc_to_nchw_bias(uint64_t inp, uint64_t bias, int32_t hb, uint64_t out, uint64_t b, uint64_t ch, uint64_t hw) {
     struct { uint64_t b, ch, hw; int32_t hb; } p = { b, ch, hw, hb };
@@ -3789,10 +3809,13 @@ void marrow_metal_train_ce_fwd_bwd(uint64_t logits, uint64_t targets, uint64_t d
     mt_disp_groups(e, g_mt_ce_fb, rows);
 }
 void marrow_metal_train_grad_norm_sq_check(uint64_t g, uint64_t norm_sq, uint64_t found_inf, uint64_t n) {
+    if (n == 0) return;
+    uint64_t groups = (n + 255u) / 256u;
+    if (groups > 64u) groups = 64u;
     id<MTLComputeCommandEncoder> e = mt_enc();
     [e setBuffer:mt_buf(g) offset:0 atIndex:0]; [e setBuffer:mt_buf(norm_sq) offset:0 atIndex:1];
     [e setBuffer:mt_buf(found_inf) offset:0 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
-    mt_disp_1d(e, g_mt_gnorm, n);
+    mt_disp_groups(e, g_mt_gnorm, groups);
 }
 void marrow_metal_train_grad_unscale_clip(uint64_t g, float s, uint64_t n) {
     id<MTLComputeCommandEncoder> e = mt_enc();
