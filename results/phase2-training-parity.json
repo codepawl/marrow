@@ -1,0 +1,69 @@
+{
+  "schema": "marrow-phase2a-training-parity/v1",
+  "torch_version": "2.16.0+cpu",
+  "dll_path": "build/marrow_py.dll",
+  "total_cases": 12,
+  "all_pass": true,
+  "cases": [
+    {
+      "case": "mlp_step0_loss",
+      "max_abs_diff": 9.5367431640625e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_final_loss",
+      "max_abs_diff": 9.5367431640625e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_step0_dw1",
+      "max_abs_diff": 1.1920928955078125e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_step0_db1",
+      "max_abs_diff": 1.1920928955078125e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_step0_dw2",
+      "max_abs_diff": 1.1920928955078125e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_step0_db2",
+      "max_abs_diff": 2.9802322387695312e-08,
+      "pass": true
+    },
+    {
+      "case": "mlp_5step_w1",
+      "max_abs_diff": 4.76837158203125e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_5step_b1",
+      "max_abs_diff": 2.384185791015625e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_5step_w2",
+      "max_abs_diff": 4.76837158203125e-07,
+      "pass": true
+    },
+    {
+      "case": "mlp_5step_b2",
+      "max_abs_diff": 7.152557373046875e-07,
+      "pass": true
+    },
+    {
+      "case": "muon_polar_4x8",
+      "max_abs_diff": 6.854534149169922e-07,
+      "pass": true
+    },
+    {
+      "case": "muon_polar_8x4",
+      "max_abs_diff": 1.3113021850585938e-06,
+      "pass": true
+    }
+  ]
+}

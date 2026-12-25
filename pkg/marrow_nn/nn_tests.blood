@@ -1,0 +1,87 @@
+/// Unit tests for marrow_nn: ModuleRegistry, 15 inits, LoRALinear, TransformerBlock, and clip_grad_norm_.
+namespace marrow_nn
+
+test "ModuleRegistry dotted names and strict load_state_dict" {
+    let ctx = marrow_core.Context.default(1u64)
+    let reg = ModuleRegistry.new()
+    let root = reg.add_module("model")
+    let fc1 = Linear.new(mut ctx, mut reg, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
+    let fc2 = Linear.new(mut ctx, mut reg, "fc2", 6u64, 3u64, true) catch { _ => { assert(false); return } }
+    reg.register_child(root, "fc1", fc1.mod_id)
+    reg.register_child(root, "fc2", fc2.mod_id)
+
+    let sd = reg.state_dict(root)
+    assert(sd.contains("fc1.weight"))
+    assert(sd.contains("fc1.bias"))
+    assert(sd.contains("fc2.weight"))
+    assert(sd.contains("fc2.bias"))
+
+    // Missing key rejected under strict = true
+    let partial = Map.new<str, marrow_core.Tensor>()
+    partial.insert("fc1.weight", fc1.weight)
+    let rejected = try { reg.load_state_dict(mut ctx, root, partial, true)?; false } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        other => {
+            std.r#test.fail_msg("expected InvalidArchive, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(rejected)
+}
+
+test "orthogonal_ produces near-orthonormal rows and eye_ sets diagonal" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(42u64)
+        let w = ctx.zeros([4u64, 8u64], marrow_core.DType.F32, true) catch { _ => { assert(false); return } }
+        orthogonal_(mut ctx, w, 1.0f32) catch { _ => { assert(false); return } }
+        let wt = ctx.transpose(w, 0i64, 1i64) catch { _ => { assert(false); return } }
+        let gram = ctx.mm(w, wt) catch { _ => { assert(false); return } }
+        let gv = ctx.to_f32_vec(gram) catch { _ => { assert(false); return } }
+        for r in 0u64..4u64 {
+            for c in 0u64..4u64 {
+                let want = if r == c { 1.0f32 } else { 0.0f32 }
+                assert(std.f32.abs(gv[r * 4u64 + c] - want) < 1e-4f32)
+            }
+        }
+    }
+}
+
+test "LoRALinear preserves base output at init and routes grad only to lora adapters" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(7u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let base_w = ctx.randn_f32([3u64, 4u64], true) catch { _ => { assert(false); return } }
+        let lora = LoRALinear.new(mut ctx, mut reg, "lora", base_w, .None, 2u64, 4.0f32) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([2u64, 4u64], false) catch { _ => { assert(false); return } }
+
+        let y_base = ctx.linear(x, base_w, .None) catch { _ => { assert(false); return } }
+        let y_lora = lora.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+        let bv = ctx.to_f32_vec(y_base) catch { _ => { assert(false); return } }
+        let lv = ctx.to_f32_vec(y_lora) catch { _ => { assert(false); return } }
+        for i in 0u64..bv.len() {
+            assert(std.f32.abs(bv[i] - lv[i]) < 1e-5f32)
+        }
+        let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, y_lora) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let base_g = ctx.get_grad(base_w) catch { _ => { assert(false); return } }
+        let lb_g = ctx.get_grad(lora.lora_b) catch { _ => { assert(false); return } }
+        assert(base_g.is_none())
+        assert(lb_g.is_some())
+    }
+}
+
+test "TransformerBlock forward and backward produce gradients on all params" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(99u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let blk = TransformerBlock.new(mut ctx, mut reg, "blk0", 8u64, 16u64, 2u64, 2u64, 1e-5f32) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([3u64, 8u64], false) catch { _ => { assert(false); return } }
+        let out = blk.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+        let loss = marrow_autograd.ag_mean_all(mut ctx, mut tape, out) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let norm = clip_grad_norm_(mut ctx, reg.parameters(blk.mod_id), 0.5f32) catch { _ => { assert(false); return } }
+        assert(norm > 0.0f32)
+    }
+}

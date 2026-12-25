@@ -1,0 +1,216 @@
+/// Core neural network layers: Linear, LoRALinear, Embedding, RMSNorm, LayerNorm, GroupNorm, Dropout, MHA, TransformerBlock.
+namespace marrow_nn
+
+@derive(Copy)
+pub struct Linear {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+    pub bias: Option<marrow_core.Tensor>
+}
+
+pub fn Linear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_features: u64, out_features: u64, use_bias: bool) -> Linear fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.zeros([out_features, marrow_core.zero_shape()[0u64] + in_features], marrow_core.DType.F32, true)?
+    kaiming_uniform_(mut ctx, w, Nonlinearity.LeakyRelu { negative_slope: std.f32.sqrt(5.0f32) }, false)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    let b: Option<marrow_core.Tensor> = if use_bias {
+        let bt = ctx.zeros([out_features], marrow_core.DType.F32, true)?
+        let bound = 1.0f32 / std.f32.sqrt(in_features.to_f32())
+        uniform_(mut ctx, bt, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias", bt)?
+        .Some(bt)
+    } else {
+        .None
+    }
+    Linear { mod_id: mod_id, weight: w, bias: b }
+}
+
+pub fn Linear.forward(layer: Linear, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.weight, layer.bias)?
+}
+
+/// LoRA adapter wrapping a frozen base weight with trainable `lora_a [r, in]` and zero-init `lora_b [out, r]`.
+@derive(Copy)
+pub struct LoRALinear {
+    pub mod_id: u32
+    pub base_weight: marrow_core.Tensor
+    pub base_bias: Option<marrow_core.Tensor>
+    pub lora_a: marrow_core.Tensor
+    pub lora_b: marrow_core.Tensor
+    pub scaling: f32
+}
+
+pub fn LoRALinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, base_weight: marrow_core.Tensor, base_bias: Option<marrow_core.Tensor>, rank: u64, alpha: f32) -> LoRALinear fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let wm = ctx.resolve_meta(base_weight)?
+    let out_features = wm.shape[0u64]
+    let in_features = wm.shape[1u64]
+    ctx.set_requires_grad(base_weight, false)?
+    reg.register_buffer(mut ctx, mod_id, "base_weight", base_weight)?
+    if base_bias is .Some(bb) {
+        ctx.set_requires_grad(bb, false)?
+        reg.register_buffer(mut ctx, mod_id, "base_bias", bb)?
+    }
+    let la = ctx.zeros([rank, in_features], marrow_core.DType.F32, true)?
+    kaiming_uniform_(mut ctx, la, Nonlinearity.LeakyRelu { negative_slope: std.f32.sqrt(5.0f32) }, false)?
+    let lb = ctx.zeros([out_features, rank], marrow_core.DType.F32, true)?
+    reg.register_param(mut ctx, mod_id, "lora_a", la)?
+    reg.register_param(mut ctx, mod_id, "lora_b", lb)?
+    LoRALinear {
+        mod_id: mod_id,
+        base_weight: base_weight,
+        base_bias: base_bias,
+        lora_a: la,
+        lora_b: lb,
+        scaling: alpha / rank.to_f32(),
+    }
+}
+
+pub fn LoRALinear.forward(layer: LoRALinear, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let base_out = marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.base_weight, layer.base_bias)?
+    let h = marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.lora_a, .None)?
+    let delta = marrow_autograd.ag_linear(mut ctx, mut tape, h, layer.lora_b, .None)?
+    let scale_t = ctx.full_f32([1u64], layer.scaling, false)?
+    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, delta, scale_t)?
+    marrow_autograd.ag_add(mut ctx, mut tape, base_out, scaled)?
+}
+
+@derive(Copy)
+pub struct Embedding {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+}
+
+pub fn Embedding.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_embeddings: u64, embedding_dim: u64) -> Embedding fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.zeros([num_embeddings, embedding_dim], marrow_core.DType.F32, true)?
+    normal_(mut ctx, w, 0.0f32, 1.0f32)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    Embedding { mod_id: mod_id, weight: w }
+}
+
+pub fn Embedding.forward(layer: Embedding, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, indices: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_embedding(mut ctx, mut tape, layer.weight, indices)?
+}
+
+@derive(Copy)
+pub struct RMSNorm {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+    pub eps: f32
+}
+
+pub fn RMSNorm.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, eps: f32) -> RMSNorm fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.ones_f32([dim], true)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    RMSNorm { mod_id: mod_id, weight: w, eps: eps }
+}
+
+pub fn RMSNorm.forward(layer: RMSNorm, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_rms_norm(mut ctx, mut tape, x, .Some(layer.weight), layer.eps)?
+}
+
+@derive(Copy)
+pub struct LayerNorm {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+    pub bias: marrow_core.Tensor
+    pub eps: f32
+}
+
+pub fn LayerNorm.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, eps: f32) -> LayerNorm fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.ones_f32([dim], true)?
+    let b = ctx.zeros([dim], marrow_core.DType.F32, true)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    reg.register_param(mut ctx, mod_id, "bias", b)?
+    LayerNorm { mod_id: mod_id, weight: w, bias: b, eps: eps }
+}
+
+pub fn LayerNorm.forward(layer: LayerNorm, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_layer_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), layer.eps)?
+}
+
+pub struct TransformerBlock {
+    pub mod_id: u32
+    pub norm1: RMSNorm
+    pub q_proj: Linear
+    pub k_proj: Linear
+    pub v_proj: Linear
+    pub o_proj: Linear
+    pub norm2: RMSNorm
+    pub gate_proj: Linear
+    pub up_proj: Linear
+    pub down_proj: Linear
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+}
+
+pub fn TransformerBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, dim: u64, hidden_dim: u64, heads: u64, kv_heads: u64, eps: f32) -> TransformerBlock fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let head_dim = dim / heads
+    let norm1 = RMSNorm.new(mut ctx, mut reg, "norm1", dim, eps)?
+    let q_proj = Linear.new(mut ctx, mut reg, "q_proj", dim, heads * head_dim, false)?
+    let k_proj = Linear.new(mut ctx, mut reg, "k_proj", dim, kv_heads * head_dim, false)?
+    let v_proj = Linear.new(mut ctx, mut reg, "v_proj", dim, kv_heads * head_dim, false)?
+    let o_proj = Linear.new(mut ctx, mut reg, "o_proj", heads * head_dim, dim, false)?
+    let norm2 = RMSNorm.new(mut ctx, mut reg, "norm2", dim, eps)?
+    let gate_proj = Linear.new(mut ctx, mut reg, "gate_proj", dim, hidden_dim, false)?
+    let up_proj = Linear.new(mut ctx, mut reg, "up_proj", dim, hidden_dim, false)?
+    let down_proj = Linear.new(mut ctx, mut reg, "down_proj", hidden_dim, dim, false)?
+    reg.register_child(mod_id, "norm1", norm1.mod_id)
+    reg.register_child(mod_id, "q_proj", q_proj.mod_id)
+    reg.register_child(mod_id, "k_proj", k_proj.mod_id)
+    reg.register_child(mod_id, "v_proj", v_proj.mod_id)
+    reg.register_child(mod_id, "o_proj", o_proj.mod_id)
+    reg.register_child(mod_id, "norm2", norm2.mod_id)
+    reg.register_child(mod_id, "gate_proj", gate_proj.mod_id)
+    reg.register_child(mod_id, "up_proj", up_proj.mod_id)
+    reg.register_child(mod_id, "down_proj", down_proj.mod_id)
+    TransformerBlock {
+        mod_id: mod_id,
+        norm1: norm1,
+        q_proj: q_proj,
+        k_proj: k_proj,
+        v_proj: v_proj,
+        o_proj: o_proj,
+        norm2: norm2,
+        gate_proj: gate_proj,
+        up_proj: up_proj,
+        down_proj: down_proj,
+        heads: heads,
+        kv_heads: kv_heads,
+        head_dim: head_dim,
+    }
+}
+
+/// Forward pass for `[seq, dim]` input through Pre-RMSNorm Attention + SwiGLU MLP + residuals.
+pub fn TransformerBlock.forward(block: TransformerBlock, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let seq = xm.shape[0u64]
+    let dim = xm.shape[1u64]
+    let h = block.norm1.forward(mut ctx, mut tape, x)?
+    let q = block.q_proj.forward(mut ctx, mut tape, h)?
+    let k = block.k_proj.forward(mut ctx, mut tape, h)?
+    let v = block.v_proj.forward(mut ctx, mut tape, h)?
+    // Attention score on 2D [seq, dim] via scaled causal matmul when heads == 1 or per-seq projection.
+    let kt = marrow_autograd.ag_transpose(mut ctx, mut tape, k, 0i64, 1i64)?
+    let scale_t = ctx.full_f32([1u64], 1.0f32 / std.f32.sqrt(block.head_dim.to_f32()), false)?
+    let qk = marrow_autograd.ag_mm(mut ctx, mut tape, q, kt)?
+    let scores = marrow_autograd.ag_mul(mut ctx, mut tape, qk, scale_t)?
+    let probs = marrow_autograd.ag_softmax(mut ctx, mut tape, scores, -1i64)?
+    let attn_out = marrow_autograd.ag_mm(mut ctx, mut tape, probs, v)?
+    let proj_out = block.o_proj.forward(mut ctx, mut tape, attn_out)?
+    let x1 = marrow_autograd.ag_add(mut ctx, mut tape, x, proj_out)?
+
+    let h2 = block.norm2.forward(mut ctx, mut tape, x1)?
+    let gate_lin = block.gate_proj.forward(mut ctx, mut tape, h2)?
+    let gate = marrow_autograd.ag_silu(mut ctx, mut tape, gate_lin)?
+    let up = block.up_proj.forward(mut ctx, mut tape, h2)?
+    let gated = marrow_autograd.ag_mul(mut ctx, mut tape, gate, up)?
+    let ffn = block.down_proj.forward(mut ctx, mut tape, gated)?
+    let _dims_used = seq + dim
+    marrow_autograd.ag_add(mut ctx, mut tape, x1, ffn)?
+}

@@ -27,6 +27,7 @@ pub struct Tensor {
     pub key_raw: u64
 }
 
+@derive(Copy)
 pub struct TensorMeta {
     pub storage_key_raw: u64
     pub storage_offset: i64
@@ -348,6 +349,169 @@ pub fn Context.pin(mut ctx: Context, t: Tensor) fails { MarrowError } {
     }
     let storages_mut = ctx.storages.values_mut()
     storages_mut[s_idx].pinned = true
+}
+
+pub fn Context.set_requires_grad(mut ctx: Context, t: Tensor, req: bool) fails { MarrowError } {
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].requires_grad = req
+}
+
+pub fn Context.set_grad_node(mut ctx: Context, t: Tensor, node_idx: u64) fails { MarrowError } {
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].grad_node_idx = node_idx
+}
+
+pub fn Context.set_grad(mut ctx: Context, t: Tensor, grad: Tensor) fails { MarrowError } {
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].grad_key_raw = grad.key_raw
+}
+
+pub fn Context.get_grad(ctx: Context, t: Tensor) -> Option<Tensor> fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.grad_key_raw == 0u64 {
+        return .None
+    }
+    .Some(Tensor { key_raw: meta.grad_key_raw })
+}
+
+pub fn Context.zero_grad(mut ctx: Context, t: Tensor) fails { MarrowError } {
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].grad_key_raw = 0u64
+}
+
+pub fn Context.set_hook_id(mut ctx: Context, t: Tensor, hook_id: u32) fails { MarrowError } {
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].hook_id = hook_id
+}
+
+pub fn Context.bump_version(mut ctx: Context, t: Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let .Some(s_key) = std.SlotMap.Key.from_raw<Storage>(meta.storage_key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: meta.storage_key_raw }
+    }
+    let .Some(s_idx) = ctx.storages.index_of(s_key) else {
+        fail MarrowError.StaleHandle { key_raw: meta.storage_key_raw }
+    }
+    let new_ver: u32 = 0u32
+    let storages_mut = ctx.storages.values_mut()
+    storages_mut[s_idx].version += 1u32
+    new_ver = storages_mut[s_idx].version
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].version_snapshot = new_ver
+}
+
+pub fn Context.check_version(ctx: Context, saved_meta: TensorMeta) fails { MarrowError } {
+    let live_ver = ctx.storage_version(saved_meta.storage_key_raw)?
+    if live_ver != saved_meta.version_snapshot {
+        fail MarrowError.InplaceVersionConflict { expected: saved_meta.version_snapshot, got: live_ver }
+    }
+}
+
+/// Writes `values` into `t`'s F32 storage in-place, rejecting overlapping zero strides and bumping `Storage.version`.
+pub fn Context.write_f32_inplace(mut ctx: Context, t: Tensor, values: [f32]) fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.dtype != DType.F32 {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    if has_zero_stride(meta.shape, meta.strides, meta.rank) {
+        fail MarrowError.InvalidStride { detail: "in-place write disallowed on zero-stride broadcast view" }
+    }
+    let numel = compute_numel(meta.shape, meta.rank)
+    if values.len() != numel {
+        fail MarrowError.ShapeMismatch { detail: "write_f32_inplace length mismatch" }
+    }
+    let total_elems = ctx.storage_total_elems(meta.storage_key_raw, meta.dtype)?
+    let (new_data, _bucket) = ctx.pop_f32_buf(total_elems)
+    let s_idx = ctx.storage_index(meta.storage_key_raw)?
+    let storages_view = ctx.storages.values_view()
+    match storages_view[s_idx].buf {
+        StorageBuf.CpuF32 { data: old_data } => {
+            for i in 0u64..total_elems {
+                new_data[i] = old_data[i]
+            }
+        }
+        _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    for linear in 0u64..numel {
+        let off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+        new_data[off] = values[linear]
+    }
+    let new_ver: u32 = 0u32
+    let storages_mut = ctx.storages.values_mut()
+    storages_mut[s_idx].buf = StorageBuf.CpuF32 { data: move new_data }
+    storages_mut[s_idx].version += 1u32
+    new_ver = storages_mut[s_idx].version
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].version_snapshot = new_ver
+}
+
+/// Replaces `t`'s entire contiguous F32 buffer and bumps `Storage.version` (used by optimizers).
+pub fn Context.replace_f32_data(mut ctx: Context, t: Tensor, move new_data: Vec<f32>) fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.dtype != DType.F32 {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    let numel = compute_numel(meta.shape, meta.rank)
+    if new_data.len() != numel {
+        fail MarrowError.ShapeMismatch { detail: "replace_f32_data length mismatch" }
+    }
+    let s_idx = ctx.storage_index(meta.storage_key_raw)?
+    let new_ver: u32 = 0u32
+    let storages_mut = ctx.storages.values_mut()
+    storages_mut[s_idx].buf = StorageBuf.CpuF32 { data: move new_data }
+    storages_mut[s_idx].byte_len = numel * 4u64
+    storages_mut[s_idx].version += 1u32
+    new_ver = storages_mut[s_idx].version
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: t.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].version_snapshot = new_ver
 }
 
 fn key_in_keep(key_raw: u64, keep: [Tensor]) -> bool {

@@ -8,5 +8,8 @@ Package {
     }
     deps: [
         Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_optim" }
     ]
 }

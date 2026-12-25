@@ -1,0 +1,96 @@
+/// Learning rate schedulers and AMP GradScaler (Spec 03 §3.2, `caps: []`, zero `unsafe`).
+namespace marrow_optim
+
+pub fn cosine_annealing_lr(base_lr: f32, min_lr: f32, step: u64, total_steps: u64) -> f32 {
+    if total_steps == 0u64 || step >= total_steps {
+        return min_lr
+    }
+    let pi = 3.141592653589793f32
+    let progress = step.to_f32() / total_steps.to_f32()
+    min_lr + 0.5f32 * (base_lr - min_lr) * (1.0f32 + std.f32.cos(pi * progress))
+}
+
+pub fn step_lr(base_lr: f32, gamma: f32, step: u64, step_size: u64) -> f32 {
+    if step_size == 0u64 {
+        return base_lr
+    }
+    let exp = (step / step_size).to_f32()
+    base_lr * std.f32.pow(gamma, exp)
+}
+
+pub fn linear_warmup_lr(base_lr: f32, start_factor: f32, step: u64, warmup_steps: u64) -> f32 {
+    if warmup_steps == 0u64 || step >= warmup_steps {
+        return base_lr
+    }
+    let frac = step.to_f32() / warmup_steps.to_f32()
+    base_lr * (start_factor + (1.0f32 - start_factor) * frac)
+}
+
+pub fn exponential_lr(base_lr: f32, gamma: f32, step: u64) -> f32 {
+    base_lr * std.f32.pow(gamma, step.to_f32())
+}
+
+@derive(Copy)
+pub struct GradScaler {
+    pub scale: f32
+    pub growth_factor: f32
+    pub backoff_factor: f32
+    pub growth_interval: u64
+    pub growth_tracker: u64
+    pub enabled: bool
+}
+
+pub fn GradScaler.new(enabled: bool) -> GradScaler {
+    GradScaler {
+        scale: 65536.0f32,
+        growth_factor: 2.0f32,
+        backoff_factor: 0.5f32,
+        growth_interval: 2000u64,
+        growth_tracker: 0u64,
+        enabled: enabled,
+    }
+}
+
+pub fn GradScaler.scale_loss(scaler: GradScaler, loss: f32) -> f32 {
+    if scaler.enabled { loss * scaler.scale } else { loss }
+}
+
+/// Checks parameter grads for inf/nan; unscales finite grads in place and returns `true` iff step may run.
+pub fn GradScaler.unscale_and_check(mut scaler: GradScaler, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) -> bool fails { marrow_core.MarrowError } {
+    if !scaler.enabled {
+        return true
+    }
+    let found_inf = false
+    for i in 0u64..params.len() {
+        if ctx.get_grad(params[i])? is .Some(g) {
+            let gv = ctx.to_f32_vec(g)?
+            for j in 0u64..gv.len() {
+                let v = gv[j]
+                if v != v || (v - v != 0.0f32) {
+                    found_inf = true
+                }
+            }
+        }
+    }
+    if found_inf {
+        scaler.scale = scaler.scale * scaler.backoff_factor
+        scaler.growth_tracker = 0u64
+        return false
+    }
+    let inv_s = 1.0f32 / scaler.scale
+    for i in 0u64..params.len() {
+        if ctx.get_grad(params[i])? is .Some(g) {
+            let gv = ctx.to_f32_vec(g)?
+            for elem in mut gv {
+                elem = elem * inv_s
+            }
+            ctx.replace_f32_data(g, move gv)?
+        }
+    }
+    scaler.growth_tracker += 1u64
+    if scaler.growth_tracker >= scaler.growth_interval {
+        scaler.scale = scaler.scale * scaler.growth_factor
+        scaler.growth_tracker = 0u64
+    }
+    true
+}

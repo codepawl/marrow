@@ -1,0 +1,10 @@
+/// Explicit ModuleRegistry, core neural network layers, LoRALinear, losses, 15 inits, and utils (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_nn"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+    ]
+}

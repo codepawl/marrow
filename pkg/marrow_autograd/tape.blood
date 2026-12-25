@@ -1,0 +1,212 @@
+/// Enum-based autograd tape, custom backward registry, hooks, and Philox checkpointing (`caps: []`, zero `unsafe`).
+namespace marrow_autograd
+
+@derive(Copy, Eq)
+pub enum UnaryKind {
+    Neg
+    Exp
+    Log
+    Sqrt
+    Tanh
+    Sigmoid
+    Relu
+    Silu
+    GeluApprox
+    GeluExact
+    PowScalar { p: f32 }
+}
+
+@derive(Copy, Eq)
+pub enum BinaryKind {
+    Add
+    Sub
+    Mul
+    Div
+}
+
+@derive(Copy)
+pub struct CustomBackwardFn {
+    pub func: fn(mut marrow_core.Context, u64, marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError>
+}
+
+@derive(Copy)
+pub struct TensorHookFn {
+    pub func: fn(mut marrow_core.Context, marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
+}
+
+@derive(Copy)
+pub struct CheckpointForwardFn {
+    pub func: fn(mut marrow_core.Context, mut Tape, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
+}
+
+pub struct SavedTensor {
+    pub tensor: marrow_core.Tensor
+    pub meta: marrow_core.TensorMeta
+}
+
+pub fn save_tensor(ctx: marrow_core.Context, t: marrow_core.Tensor) -> SavedTensor fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    SavedTensor { tensor: t, meta: meta }
+}
+
+pub enum GradNode {
+    Released
+    AccumulateGrad { leaf: marrow_core.Tensor }
+    Unary { op: UnaryKind, input: SavedTensor, saved_out: SavedTensor }
+    Binary { op: BinaryKind, lhs: SavedTensor, rhs: SavedTensor }
+    MatMul { lhs: SavedTensor, rhs: SavedTensor }
+    Bmm { lhs: SavedTensor, rhs: SavedTensor }
+    Addmm { bias: SavedTensor, lhs: SavedTensor, rhs: SavedTensor, beta: f32, alpha: f32 }
+    Linear { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor> }
+    RmsNorm { input: SavedTensor, weight: Option<SavedTensor>, eps: f32 }
+    LayerNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, eps: f32 }
+    Softmax { saved_out: SavedTensor, input_node: u64, dim: i64 }
+    LogSoftmax { saved_out: SavedTensor, input_node: u64, dim: i64 }
+    Embedding { weight: SavedTensor, indices: SavedTensor }
+    SumAll { input: SavedTensor }
+    MeanAll { input: SavedTensor }
+    SumDim { input: SavedTensor, dim: i64, keepdim: bool }
+    View { input: SavedTensor }
+    Transpose { input: SavedTensor, dim0: i64, dim1: i64 }
+    Dropout { input_node: u64, mask: SavedTensor, scale: f32 }
+    CrossEntropy { logits: SavedTensor, targets: SavedTensor, ignore_index: i64, label_smoothing: f32 }
+    MseLoss { pred: SavedTensor, target: SavedTensor }
+    L1Loss { pred: SavedTensor, target: SavedTensor }
+    BceWithLogits { logits: SavedTensor, target: SavedTensor }
+    Custom { op_id: u32, payload_id: u64, inputs: Vec<SavedTensor> }
+    Checkpoint { fn_id: u32, saved_rng: marrow_core.PhiloxState, inputs: Vec<SavedTensor> }
+}
+
+pub fn clone_marrow_error(err: marrow_core.MarrowError) -> marrow_core.MarrowError {
+    match err {
+        marrow_core.MarrowError.ShapeMismatch { detail } => marrow_core.MarrowError.ShapeMismatch { detail: detail.clone() }
+        marrow_core.MarrowError.DTypeMismatch { expected, got } => marrow_core.MarrowError.DTypeMismatch { expected: expected, got: got }
+        marrow_core.MarrowError.DeviceMismatch { expected, got } => marrow_core.MarrowError.DeviceMismatch { expected: expected, got: got }
+        marrow_core.MarrowError.OutOfBounds { index, size } => marrow_core.MarrowError.OutOfBounds { index: index, size: size }
+        marrow_core.MarrowError.InvalidStride { detail } => marrow_core.MarrowError.InvalidStride { detail: detail.clone() }
+        marrow_core.MarrowError.StaleHandle { key_raw } => marrow_core.MarrowError.StaleHandle { key_raw: key_raw }
+        marrow_core.MarrowError.InplaceVersionConflict { expected, got } => marrow_core.MarrowError.InplaceVersionConflict { expected: expected, got: got }
+        marrow_core.MarrowError.UnsupportedOp { name } => marrow_core.MarrowError.UnsupportedOp { name: name.clone() }
+        marrow_core.MarrowError.InvalidArchive { detail } => marrow_core.MarrowError.InvalidArchive { detail: detail.clone() }
+        marrow_core.MarrowError.Io { detail } => marrow_core.MarrowError.Io { detail: detail.clone() }
+    }
+}
+
+pub fn clone_saved_vec(src: [SavedTensor]) -> Vec<SavedTensor> {
+    let out = Vec.with_capacity<SavedTensor>(src.len())
+    for i in 0u64..src.len() {
+        out.push(SavedTensor { tensor: src[i].tensor, meta: src[i].meta })
+    }
+    out
+}
+
+pub fn clone_grad_node(node: GradNode) -> GradNode {
+    match node {
+        GradNode.Released => GradNode.Released
+        GradNode.AccumulateGrad { leaf } => GradNode.AccumulateGrad { leaf: leaf }
+        GradNode.Unary { op, input, saved_out } => GradNode.Unary { op: op, input: input, saved_out: saved_out }
+        GradNode.Binary { op, lhs, rhs } => GradNode.Binary { op: op, lhs: lhs, rhs: rhs }
+        GradNode.MatMul { lhs, rhs } => GradNode.MatMul { lhs: lhs, rhs: rhs }
+        GradNode.Bmm { lhs, rhs } => GradNode.Bmm { lhs: lhs, rhs: rhs }
+        GradNode.Addmm { bias, lhs, rhs, beta, alpha } => GradNode.Addmm { bias: bias, lhs: lhs, rhs: rhs, beta: beta, alpha: alpha }
+        GradNode.Linear { input, weight, bias } => GradNode.Linear { input: input, weight: weight, bias: bias }
+        GradNode.RmsNorm { input, weight, eps } => GradNode.RmsNorm { input: input, weight: weight, eps: eps }
+        GradNode.LayerNorm { input, weight, bias, eps } => GradNode.LayerNorm { input: input, weight: weight, bias: bias, eps: eps }
+        GradNode.Softmax { saved_out, input_node, dim } => GradNode.Softmax { saved_out: saved_out, input_node: input_node, dim: dim }
+        GradNode.LogSoftmax { saved_out, input_node, dim } => GradNode.LogSoftmax { saved_out: saved_out, input_node: input_node, dim: dim }
+        GradNode.Embedding { weight, indices } => GradNode.Embedding { weight: weight, indices: indices }
+        GradNode.SumAll { input } => GradNode.SumAll { input: input }
+        GradNode.MeanAll { input } => GradNode.MeanAll { input: input }
+        GradNode.SumDim { input, dim, keepdim } => GradNode.SumDim { input: input, dim: dim, keepdim: keepdim }
+        GradNode.View { input } => GradNode.View { input: input }
+        GradNode.Transpose { input, dim0, dim1 } => GradNode.Transpose { input: input, dim0: dim0, dim1: dim1 }
+        GradNode.Dropout { input_node, mask, scale } => GradNode.Dropout { input_node: input_node, mask: mask, scale: scale }
+        GradNode.CrossEntropy { logits, targets, ignore_index, label_smoothing } => GradNode.CrossEntropy { logits: logits, targets: targets, ignore_index: ignore_index, label_smoothing: label_smoothing }
+        GradNode.MseLoss { pred, target } => GradNode.MseLoss { pred: pred, target: target }
+        GradNode.L1Loss { pred, target } => GradNode.L1Loss { pred: pred, target: target }
+        GradNode.BceWithLogits { logits, target } => GradNode.BceWithLogits { logits: logits, target: target }
+        GradNode.Custom { op_id, payload_id, inputs } => GradNode.Custom { op_id: op_id, payload_id: payload_id, inputs: clone_saved_vec(inputs) }
+        GradNode.Checkpoint { fn_id, saved_rng, inputs } => GradNode.Checkpoint { fn_id: fn_id, saved_rng: saved_rng, inputs: clone_saved_vec(inputs) }
+    }
+}
+
+pub struct Tape {
+    pub nodes: Vec<GradNode>
+    pub grad_enabled: bool
+    pub custom_ops: Vec<CustomBackwardFn>
+    pub tensor_hooks: Vec<TensorHookFn>
+    pub checkpoint_fns: Vec<CheckpointForwardFn>
+}
+
+pub fn Tape.new() -> Tape {
+    Tape {
+        nodes: Vec.with_capacity<GradNode>(128u64),
+        grad_enabled: true,
+        custom_ops: Vec.new<CustomBackwardFn>(),
+        tensor_hooks: Vec.new<TensorHookFn>(),
+        checkpoint_fns: Vec.new<CheckpointForwardFn>(),
+    }
+}
+
+pub fn Tape.clear(mut tape: Tape) {
+    tape.nodes.clear()
+}
+
+pub fn Tape.set_grad_enabled(mut tape: Tape, enabled: bool) {
+    tape.grad_enabled = enabled
+}
+
+pub fn Tape.push_node(mut tape: Tape, move node: GradNode) -> u64 {
+    let idx = tape.nodes.len()
+    tape.nodes.push(move node)
+    idx
+}
+
+pub fn Tape.ensure_leaf_node(mut tape: Tape, mut ctx: marrow_core.Context, t: marrow_core.Tensor) -> u64 fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if !meta.requires_grad {
+        return marrow_core.NO_GRAD_NODE
+    }
+    if meta.grad_node_idx != marrow_core.NO_GRAD_NODE {
+        return meta.grad_node_idx
+    }
+    let idx = tape.push_node(GradNode.AccumulateGrad { leaf: t })
+    ctx.set_grad_node(t, idx)?
+    idx
+}
+
+pub fn Tape.register_custom_op(mut tape: Tape, func: fn(mut marrow_core.Context, u64, marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError>) -> u32 {
+    let op_id = tape.custom_ops.len().to_u32()
+    tape.custom_ops.push(CustomBackwardFn { func: func })
+    op_id
+}
+
+/// Registers a tensor backward hook returning a 1-based hook ID (0 means no hook).
+pub fn Tape.register_tensor_hook(mut tape: Tape, mut ctx: marrow_core.Context, t: marrow_core.Tensor, func: fn(mut marrow_core.Context, marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError>) -> u32 fails { marrow_core.MarrowError } {
+    tape.tensor_hooks.push(TensorHookFn { func: func })
+    let hook_id = tape.tensor_hooks.len().to_u32()
+    ctx.set_hook_id(t, hook_id)?
+    hook_id
+}
+
+pub fn Tape.register_checkpoint_fn(mut tape: Tape, func: fn(mut marrow_core.Context, mut Tape, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>) -> u32 {
+    let fn_id = tape.checkpoint_fns.len().to_u32()
+    tape.checkpoint_fns.push(CheckpointForwardFn { func: func })
+    fn_id
+}
+
+pub fn needs_grad_any(ctx: marrow_core.Context, tensors: [marrow_core.Tensor]) -> bool fails { marrow_core.MarrowError } {
+    for i in 0u64..tensors.len() {
+        if ctx.resolve_meta(tensors[i])?.requires_grad {
+            return true
+        }
+    }
+    false
+}
+
+pub fn mark_output_grad(mut ctx: marrow_core.Context, mut tape: Tape, out: marrow_core.Tensor, move node: GradNode) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let idx = tape.push_node(move node)
+    ctx.set_requires_grad(out, true)?
+    ctx.set_grad_node(out, idx)?
+    out
+}

@@ -1,0 +1,156 @@
+/// Explicit LibTorch-style ModuleRegistry and dotted StateDict (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+pub struct NamedParam {
+    pub name: str
+    pub tensor: marrow_core.Tensor
+}
+
+pub struct ModuleMeta {
+    pub name: str
+    pub training: bool
+    pub params: Vec<NamedParam>
+    pub buffers: Vec<NamedParam>
+    pub children: Vec<(str, u32)>
+    pub fwd_hook_id: u32
+    pub bwd_hook_id: u32
+}
+
+pub struct ModuleRegistry {
+    pub modules: Vec<ModuleMeta>
+}
+
+pub fn ModuleRegistry.new() -> ModuleRegistry {
+    ModuleRegistry { modules: Vec.new<ModuleMeta>() }
+}
+
+pub fn ModuleRegistry.add_module(mut reg: ModuleRegistry, move name: str) -> u32 {
+    let id = reg.modules.len().to_u32()
+    reg.modules.push(ModuleMeta {
+        name: move name,
+        training: true,
+        params: Vec.new<NamedParam>(),
+        buffers: Vec.new<NamedParam>(),
+        children: Vec.new<(str, u32)>(),
+        fwd_hook_id: 0u32,
+        bwd_hook_id: 0u32,
+    })
+    id
+}
+
+pub fn ModuleRegistry.register_param(mut reg: ModuleRegistry, mut ctx: marrow_core.Context, mod_id: u32, move name: str, tensor: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    ctx.set_requires_grad(tensor, true)?
+    ctx.pin(tensor)?
+    let idx = mod_id.to_u64()
+    let m_arr = reg.modules.view_of_mut()
+    m_arr[idx].params.push(NamedParam { name: move name, tensor: tensor })
+}
+
+pub fn ModuleRegistry.register_buffer(mut reg: ModuleRegistry, mut ctx: marrow_core.Context, mod_id: u32, move name: str, tensor: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    ctx.pin(tensor)?
+    let idx = mod_id.to_u64()
+    let m_arr = reg.modules.view_of_mut()
+    m_arr[idx].buffers.push(NamedParam { name: move name, tensor: tensor })
+}
+
+pub fn ModuleRegistry.register_child(mut reg: ModuleRegistry, parent_id: u32, move key: str, child_id: u32) {
+    let idx = parent_id.to_u64()
+    let m_arr = reg.modules.view_of_mut()
+    m_arr[idx].children.push((move key, child_id))
+}
+
+fn collect_named(reg: ModuleRegistry, mod_id: u32, prefix: str, include_buffers: bool, mut out: Vec<NamedParam>) {
+    let idx = mod_id.to_u64()
+    if reg.modules.get_view(idx) is .Some(m) {
+        for i in 0u64..m.params.len() {
+            if m.params.get_view(i) is .Some(p) {
+                let full_name = if prefix.is_empty() { p.name.clone() } else { "${prefix}.${p.name}" }
+                out.push(NamedParam { name: full_name, tensor: p.tensor })
+            }
+        }
+        if include_buffers {
+            for i in 0u64..m.buffers.len() {
+                if m.buffers.get_view(i) is .Some(b) {
+                    let full_name = if prefix.is_empty() { b.name.clone() } else { "${prefix}.${b.name}" }
+                    out.push(NamedParam { name: full_name, tensor: b.tensor })
+                }
+            }
+        }
+        for i in 0u64..m.children.len() {
+            if m.children.get_view(i) is .Some(ch) {
+                let child_prefix = if prefix.is_empty() { ch.0.clone() } else { "${prefix}.${ch.0}" }
+                collect_named(reg, ch.1, child_prefix, include_buffers, mut out)
+            }
+        }
+    }
+}
+
+pub fn ModuleRegistry.named_parameters(reg: ModuleRegistry, root_id: u32) -> Vec<NamedParam> {
+    let out = Vec.new<NamedParam>()
+    collect_named(reg, root_id, "", false, mut out)
+    out
+}
+
+pub fn ModuleRegistry.parameters(reg: ModuleRegistry, root_id: u32) -> Vec<marrow_core.Tensor> {
+    let named = reg.named_parameters(root_id)
+    let out = Vec.with_capacity<marrow_core.Tensor>(named.len())
+    for i in 0u64..named.len() {
+        if named.get_view(i) is .Some(p) {
+            out.push(p.tensor)
+        }
+    }
+    out
+}
+
+pub fn ModuleRegistry.state_dict(reg: ModuleRegistry, root_id: u32) -> Map<str, marrow_core.Tensor> {
+    let named = Vec.new<NamedParam>()
+    collect_named(reg, root_id, "", true, mut named)
+    let map = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..named.len() {
+        if named.get_view(i) is .Some(p) {
+            map.insert(p.name.clone(), p.tensor)
+        }
+    }
+    map
+}
+
+pub fn ModuleRegistry.load_state_dict(reg: ModuleRegistry, mut ctx: marrow_core.Context, root_id: u32, incoming: Map<str, marrow_core.Tensor>, strict: bool) fails { marrow_core.MarrowError } {
+    let current = reg.state_dict(root_id)
+    let cur_keys = current.keys_view()
+    for i in 0u64..cur_keys.len() {
+        let key = cur_keys[i].clone()
+        if incoming.lookup(key.clone()) is .Some(src_t) {
+            let dst_t = current.get(key.clone()) catch {
+                NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing current key: ${key}" }
+            }
+            let src_vals = ctx.to_f32_vec(src_t)?
+            ctx.write_f32_inplace(dst_t, src_vals)?
+        } else if strict {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing key in state_dict: ${key}" }
+        }
+    }
+    if strict {
+        let in_keys = incoming.keys_view()
+        for i in 0u64..in_keys.len() {
+            let key = in_keys[i].clone()
+            if !current.contains(key.clone()) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected key in state_dict: ${key}" }
+            }
+        }
+    }
+}
+
+pub fn ModuleRegistry.set_training(mut reg: ModuleRegistry, root_id: u32, training: bool) {
+    let idx = root_id.to_u64()
+    let child_ids = Vec.new<u32>()
+    let m_arr = reg.modules.view_of_mut()
+    m_arr[idx].training = training
+    for i in 0u64..m_arr[idx].children.len() {
+        if m_arr[idx].children.get_view(i) is .Some(ch) {
+            child_ids.push(ch.1)
+        }
+    }
+    for i in 0u64..child_ids.len() {
+        reg.set_training(child_ids[i], training)
+    }
+}

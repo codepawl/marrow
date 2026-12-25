@@ -1,0 +1,669 @@
+/// Reverse-mode topological autograd engine matching Spec 03 §1.2 (`caps: []`, zero `unsafe`).
+namespace marrow_autograd
+
+fn push_if_valid(mut stack: Vec<u64>, node_idx: u64) {
+    if node_idx != marrow_core.NO_GRAD_NODE {
+        stack.push(node_idx)
+    }
+}
+
+fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
+    match node {
+        GradNode.Released => {}
+        GradNode.AccumulateGrad { .. } => {}
+        GradNode.Unary { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Binary { lhs, rhs, .. } => {
+            push_if_valid(mut stack, lhs.meta.grad_node_idx)
+            push_if_valid(mut stack, rhs.meta.grad_node_idx)
+        }
+        GradNode.MatMul { lhs, rhs } => {
+            push_if_valid(mut stack, lhs.meta.grad_node_idx)
+            push_if_valid(mut stack, rhs.meta.grad_node_idx)
+        }
+        GradNode.Bmm { lhs, rhs } => {
+            push_if_valid(mut stack, lhs.meta.grad_node_idx)
+            push_if_valid(mut stack, rhs.meta.grad_node_idx)
+        }
+        GradNode.Addmm { bias, lhs, rhs, .. } => {
+            push_if_valid(mut stack, bias.meta.grad_node_idx)
+            push_if_valid(mut stack, lhs.meta.grad_node_idx)
+            push_if_valid(mut stack, rhs.meta.grad_node_idx)
+        }
+        GradNode.Linear { input, weight, bias } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, weight.meta.grad_node_idx)
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.RmsNorm { input, weight, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            if weight is .Some(w) { push_if_valid(mut stack, w.meta.grad_node_idx) }
+        }
+        GradNode.LayerNorm { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            if weight is .Some(w) { push_if_valid(mut stack, w.meta.grad_node_idx) }
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.Softmax { input_node, .. } => push_if_valid(mut stack, input_node)
+        GradNode.LogSoftmax { input_node, .. } => push_if_valid(mut stack, input_node)
+        GradNode.Embedding { weight, .. } => push_if_valid(mut stack, weight.meta.grad_node_idx)
+        GradNode.SumAll { input } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.MeanAll { input } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.SumDim { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.View { input } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Transpose { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Dropout { input_node, .. } => push_if_valid(mut stack, input_node)
+        GradNode.CrossEntropy { logits, .. } => push_if_valid(mut stack, logits.meta.grad_node_idx)
+        GradNode.MseLoss { pred, target } => {
+            push_if_valid(mut stack, pred.meta.grad_node_idx)
+            push_if_valid(mut stack, target.meta.grad_node_idx)
+        }
+        GradNode.L1Loss { pred, target } => {
+            push_if_valid(mut stack, pred.meta.grad_node_idx)
+            push_if_valid(mut stack, target.meta.grad_node_idx)
+        }
+        GradNode.BceWithLogits { logits, target } => {
+            push_if_valid(mut stack, logits.meta.grad_node_idx)
+            push_if_valid(mut stack, target.meta.grad_node_idx)
+        }
+        GradNode.Custom { inputs, .. } => {
+            for i in 0u64..inputs.len() {
+                push_if_valid(mut stack, inputs[i].meta.grad_node_idx)
+            }
+        }
+        GradNode.Checkpoint { inputs, .. } => {
+            for i in 0u64..inputs.len() {
+                push_if_valid(mut stack, inputs[i].meta.grad_node_idx)
+            }
+        }
+    }
+}
+
+fn add_grad_to_node(mut ctx: marrow_core.Context, mut node_grads: Vec<u64>, mut deps: Vec<u32>, mut ready: Vec<u64>, target_node: u64, grad: marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if target_node == marrow_core.NO_GRAD_NODE {
+        return ()
+    }
+    let existing = node_grads[target_node]
+    if existing == marrow_core.NO_GRAD_NODE {
+        node_grads[target_node] = grad.key_raw
+    } else {
+        let prev = marrow_core.Tensor { key_raw: existing }
+        let sum = ctx.add(prev, grad)?
+        node_grads[target_node] = sum.key_raw
+    }
+    if deps[target_node] > 0u32 {
+        deps[target_node] -= 1u32
+        if deps[target_node] == 0u32 {
+            ready.push(target_node)
+        }
+    }
+}
+
+fn compute_unary_grad(mut ctx: marrow_core.Context, op: UnaryKind, input: SavedTensor, saved_out: SavedTensor, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    ctx.check_version(input.meta)?
+    ctx.check_version(saved_out.meta)?
+    let xv = ctx.to_f32_vec(input.tensor)?
+    let yv = ctx.to_f32_vec(saved_out.tensor)?
+    let gv = ctx.to_f32_vec(g)?
+    let out = Vec.with_capacity<f32>(gv.len())
+    for i in 0u64..gv.len() {
+        let x = xv[i]
+        let y = yv[i]
+        let gi = gv[i]
+        let dx = match op {
+            UnaryKind.Neg => -gi
+            UnaryKind.Exp => gi * y
+            UnaryKind.Log => gi / x
+            UnaryKind.Sqrt => 0.5f32 * gi / y
+            UnaryKind.Tanh => gi * (1.0f32 - y * y)
+            UnaryKind.Sigmoid => gi * y * (1.0f32 - y)
+            UnaryKind.Relu => if x > 0.0f32 { gi } else { 0.0f32 }
+            UnaryKind.Silu => {
+                let sig = 1.0f32 / (1.0f32 + std.f32.exp(-x))
+                gi * sig * (1.0f32 + x * (1.0f32 - sig))
+            }
+            UnaryKind.GeluApprox => {
+                let k = 0.7978845608028654f32
+                let u = k * (x + 0.044715f32 * x * x * x)
+                let t = std.f32.tanh(u)
+                let du = k * (1.0f32 + 0.134145f32 * x * x)
+                gi * (0.5f32 * (1.0f32 + t) + 0.5f32 * x * (1.0f32 - t * t) * du)
+            }
+            UnaryKind.GeluExact => {
+                let inv_sqrt2 = 0.7071067811865475f32
+                let cdf = 0.5f32 * (1.0f32 + std.f32.erf(x * inv_sqrt2))
+                let pdf = 0.3989422804014327f32 * std.f32.exp(-0.5f32 * x * x)
+                gi * (cdf + x * pdf)
+            }
+            UnaryKind.PowScalar { p } => gi * p * std.f32.pow(x, p - 1.0f32)
+        }
+        out.push(dx)
+    }
+    ctx.from_f32_slice(out, input.meta.shape[0u64..input.meta.rank.to_u64()], false)?
+}
+
+pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let loss_meta = ctx.resolve_meta(loss)?
+    let root_idx = loss_meta.grad_node_idx
+    if root_idx == marrow_core.NO_GRAD_NODE {
+        return ()
+    }
+    let seed_grad = match grad_output {
+        .Some(g) => g
+        .None => ctx.ones_f32(loss_meta.shape[0u64..loss_meta.rank.to_u64()], false)?
+    }
+    let n_nodes = tape.nodes.len()
+    let deps = Vec.with_capacity<u32>(n_nodes)
+    let visited = Vec.with_capacity<bool>(n_nodes)
+    let node_grads = Vec.with_capacity<u64>(n_nodes)
+    for _i in 0u64..n_nodes {
+        deps.push(0u32)
+        visited.push(false)
+        node_grads.push(marrow_core.NO_GRAD_NODE)
+    }
+
+    // Pass 1: count incoming edges over reachable subgraph.
+    let walk = Vec.with_capacity<u64>(n_nodes)
+    walk.push(root_idx)
+    visited[root_idx] = true
+    let parents_buf = Vec.new<u64>()
+    while walk.len() > 0u64 {
+        let cur = walk.pop() catch { NotFound => break }
+        parents_buf.clear()
+        if tape.nodes.get_view(cur) is .Some(node_ref) {
+            push_node_parents(mut parents_buf, node_ref)
+        }
+        for pi in 0u64..parents_buf.len() {
+            let p_idx = parents_buf[pi]
+            deps[p_idx] += 1u32
+            if !visited[p_idx] {
+                visited[p_idx] = true
+                walk.push(p_idx)
+            }
+        }
+    }
+
+    // Pass 2: reverse topological execution.
+    node_grads[root_idx] = seed_grad.key_raw
+    let ready = Vec.with_capacity<u64>(n_nodes)
+    ready.push(root_idx)
+    let prev_grad_flag = tape.grad_enabled
+    tape.grad_enabled = false
+
+    while ready.len() > 0u64 {
+        let cur = ready.pop() catch { NotFound => break }
+        let g_raw = node_grads[cur]
+        if g_raw == marrow_core.NO_GRAD_NODE {
+            continue
+        }
+        let g = marrow_core.Tensor { key_raw: g_raw }
+        let node = if retain_graph {
+            clone_grad_node(tape.nodes[cur])
+        } else {
+            std.Vec.replace(mut tape.nodes, cur, GradNode.Released) catch { NotFound => GradNode.Released }
+        }
+
+        match node {
+            GradNode.Released => {}
+            GradNode.AccumulateGrad { leaf } => {
+                let l_meta = ctx.resolve_meta(leaf)?
+                let final_g = if l_meta.hook_id != 0u32 {
+                    let h_idx = (l_meta.hook_id - 1u32).to_u64()
+                    let h_entry = tape.tensor_hooks[h_idx]
+                    let h_fn = h_entry.func
+                    match h_fn(mut ctx, g) {
+                        .Ok(val) => val
+                        .Err(err) => fail clone_marrow_error(err)
+                    }
+                } else {
+                    g
+                }
+                match ctx.get_grad(leaf)? {
+                    .Some(prev_g) => {
+                        let sum_g = ctx.add(prev_g, final_g)?
+                        ctx.pin(sum_g)?
+                        ctx.set_grad(leaf, sum_g)?
+                    }
+                    .None => {
+                        let cloned = ctx.clone_tensor(final_g)?
+                        ctx.pin(cloned)?
+                        ctx.set_grad(leaf, cloned)?
+                    }
+                }
+            }
+            GradNode.Unary { op, input, saved_out } => {
+                let dx = compute_unary_grad(mut ctx, op, input, saved_out, g)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+            }
+            GradNode.Binary { op, lhs, rhs } => {
+                ctx.check_version(lhs.meta)?
+                ctx.check_version(rhs.meta)?
+                if lhs.meta.requires_grad {
+                    let raw_dl = match op {
+                        BinaryKind.Add => g
+                        BinaryKind.Sub => g
+                        BinaryKind.Mul => ctx.mul(g, rhs.tensor)?
+                        BinaryKind.Div => ctx.div(g, rhs.tensor)?
+                    }
+                    let dl = ctx.sum_to_size(raw_dl, lhs.meta.shape, lhs.meta.rank)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lhs.meta.grad_node_idx, dl)?
+                }
+                if rhs.meta.requires_grad {
+                    let raw_dr = match op {
+                        BinaryKind.Add => g
+                        BinaryKind.Sub => ctx.neg(g)?
+                        BinaryKind.Mul => ctx.mul(g, lhs.tensor)?
+                        BinaryKind.Div => {
+                            let neg_ga = ctx.neg(ctx.mul(g, lhs.tensor)?)?
+                            let b2 = ctx.mul(rhs.tensor, rhs.tensor)?
+                            ctx.div(neg_ga, b2)?
+                        }
+                    }
+                    let dr = ctx.sum_to_size(raw_dr, rhs.meta.shape, rhs.meta.rank)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rhs.meta.grad_node_idx, dr)?
+                }
+            }
+            GradNode.MatMul { lhs, rhs } => {
+                ctx.check_version(lhs.meta)?
+                ctx.check_version(rhs.meta)?
+                if lhs.meta.requires_grad {
+                    let bt = ctx.transpose(rhs.tensor, 0i64, 1i64)?
+                    let dl = ctx.mm(g, bt)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lhs.meta.grad_node_idx, dl)?
+                }
+                if rhs.meta.requires_grad {
+                    let at = ctx.transpose(lhs.tensor, 0i64, 1i64)?
+                    let dr = ctx.mm(at, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rhs.meta.grad_node_idx, dr)?
+                }
+            }
+            GradNode.Bmm { lhs, rhs } => {
+                ctx.check_version(lhs.meta)?
+                ctx.check_version(rhs.meta)?
+                if lhs.meta.requires_grad {
+                    let bt = ctx.transpose(rhs.tensor, 1i64, 2i64)?
+                    let dl = ctx.bmm(g, bt)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lhs.meta.grad_node_idx, dl)?
+                }
+                if rhs.meta.requires_grad {
+                    let at = ctx.transpose(lhs.tensor, 1i64, 2i64)?
+                    let dr = ctx.bmm(at, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rhs.meta.grad_node_idx, dr)?
+                }
+            }
+            GradNode.Addmm { bias, lhs, rhs, beta, alpha } => {
+                ctx.check_version(lhs.meta)?
+                ctx.check_version(rhs.meta)?
+                if bias.meta.requires_grad {
+                    let scaled = ctx.mul_scalar(g, beta)?
+                    let db = ctx.sum_to_size(scaled, bias.meta.shape, bias.meta.rank)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bias.meta.grad_node_idx, db)?
+                }
+                if lhs.meta.requires_grad {
+                    let bt = ctx.transpose(rhs.tensor, 0i64, 1i64)?
+                    let dl = ctx.mul_scalar(ctx.mm(g, bt)?, alpha)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lhs.meta.grad_node_idx, dl)?
+                }
+                if rhs.meta.requires_grad {
+                    let at = ctx.transpose(lhs.tensor, 0i64, 1i64)?
+                    let dr = ctx.mul_scalar(ctx.mm(at, g)?, alpha)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rhs.meta.grad_node_idx, dr)?
+                }
+            }
+            GradNode.Linear { input, weight, bias } => {
+                ctx.check_version(input.meta)?
+                ctx.check_version(weight.meta)?
+                let in_dim = input.meta.shape[input.meta.rank.to_u64() - 1u64]
+                let out_dim = weight.meta.shape[0u64]
+                let total_in = marrow_core.compute_numel(input.meta.shape, input.meta.rank)
+                let rows = total_in / in_dim
+                let gc = ctx.contiguous(g)?
+                let g2d = ctx.view(gc, [rows, out_dim])?
+                if input.meta.requires_grad {
+                    let dx2d = ctx.mm(g2d, weight.tensor)?
+                    let dx = ctx.view(dx2d, input.meta.shape[0u64..input.meta.rank.to_u64()])?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+                if weight.meta.requires_grad {
+                    let ic = ctx.contiguous(input.tensor)?
+                    let x2d = ctx.view(ic, [rows, in_dim])?
+                    let gt = ctx.transpose(g2d, 0i64, 1i64)?
+                    let dw = ctx.mm(gt, x2d)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dw)?
+                }
+                if bias is .Some(b) {
+                    if b.meta.requires_grad {
+                        let db = ctx.sum_dim(g2d, 0i64, false)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, b.meta.grad_node_idx, db)?
+                    }
+                }
+            }
+            GradNode.RmsNorm { input, weight, eps } => {
+                ctx.check_version(input.meta)?
+                let xv = ctx.to_f32_vec(input.tensor)?
+                let gv = ctx.to_f32_vec(g)?
+                let cols = input.meta.shape[input.meta.rank.to_u64() - 1u64]
+                let rows = xv.len() / cols
+                let has_w = weight.is_some()
+                let wv = match weight {
+                    .Some(w) => {
+                        ctx.check_version(w.meta)?
+                        ctx.to_f32_vec(w.tensor)?
+                    }
+                    .None => Vec.new<f32>()
+                }
+                let dx_v = Vec.with_capacity<f32>(xv.len())
+                for _i in 0u64..xv.len() { dx_v.push(0.0f32) }
+                let dw_v = Vec.with_capacity<f32>(cols)
+                for _i in 0u64..cols { dw_v.push(0.0f32) }
+                for r in 0u64..rows {
+                    let off = r * cols
+                    let sum_sq: f64 = 0.0f64
+                    for c in 0u64..cols {
+                        let x = xv[off + c].to_f64()
+                        sum_sq += x * x
+                    }
+                    let inv_rms = 1.0f64 / std.f64.sqrt(sum_sq / cols.to_f64() + eps.to_f64())
+                    let dot_gx: f64 = 0.0f64
+                    for c in 0u64..cols {
+                        let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                        let gi = gv[off + c].to_f64()
+                        let xi = xv[off + c].to_f64()
+                        dot_gx += gi * wc * xi
+                        if has_w {
+                            dw_v[c] = dw_v[c] + (gi * xi * inv_rms).to_f32()
+                        }
+                    }
+                    let coeff = (inv_rms * inv_rms * inv_rms) * dot_gx / cols.to_f64()
+                    for c in 0u64..cols {
+                        let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                        let gi = gv[off + c].to_f64()
+                        let xi = xv[off + c].to_f64()
+                        dx_v[off + c] = (gi * wc * inv_rms - xi * coeff).to_f32()
+                    }
+                }
+                if input.meta.requires_grad {
+                    let dx = ctx.from_f32_slice(dx_v, input.meta.shape[0u64..input.meta.rank.to_u64()], false)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+                if weight is .Some(w) {
+                    if w.meta.requires_grad {
+                        let dw = ctx.from_f32_slice(dw_v, [cols], false)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, w.meta.grad_node_idx, dw)?
+                    }
+                }
+            }
+            GradNode.LayerNorm { input, weight, bias, eps } => {
+                ctx.check_version(input.meta)?
+                let xv = ctx.to_f32_vec(input.tensor)?
+                let gv = ctx.to_f32_vec(g)?
+                let cols = input.meta.shape[input.meta.rank.to_u64() - 1u64]
+                let rows = xv.len() / cols
+                let has_w = weight.is_some()
+                let wv = match weight {
+                    .Some(w) => { ctx.check_version(w.meta)?; ctx.to_f32_vec(w.tensor)? }
+                    .None => Vec.new<f32>()
+                }
+                let dx_v = Vec.with_capacity<f32>(xv.len())
+                for _i in 0u64..xv.len() { dx_v.push(0.0f32) }
+                let dw_v = Vec.with_capacity<f32>(cols)
+                let db_v = Vec.with_capacity<f32>(cols)
+                for _i in 0u64..cols { dw_v.push(0.0f32); db_v.push(0.0f32) }
+                let inv_n = 1.0f64 / cols.to_f64()
+                for r in 0u64..rows {
+                    let off = r * cols
+                    let sum: f64 = 0.0f64
+                    for c in 0u64..cols { sum += xv[off + c].to_f64() }
+                    let mean = sum * inv_n
+                    let var_s: f64 = 0.0f64
+                    for c in 0u64..cols {
+                        let d = xv[off + c].to_f64() - mean
+                        var_s += d * d
+                    }
+                    let rstd = 1.0f64 / std.f64.sqrt(var_s * inv_n + eps.to_f64())
+                    let sum_dy: f64 = 0.0f64
+                    let sum_dy_xhat: f64 = 0.0f64
+                    for c in 0u64..cols {
+                        let xhat = (xv[off + c].to_f64() - mean) * rstd
+                        let gi = gv[off + c].to_f64()
+                        let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                        let dy = gi * wc
+                        sum_dy += dy
+                        sum_dy_xhat += dy * xhat
+                        dw_v[c] = dw_v[c] + (gi * xhat).to_f32()
+                        db_v[c] = db_v[c] + gi.to_f32()
+                    }
+                    for c in 0u64..cols {
+                        let xhat = (xv[off + c].to_f64() - mean) * rstd
+                        let gi = gv[off + c].to_f64()
+                        let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                        let dy = gi * wc
+                        dx_v[off + c] = (rstd * inv_n * (cols.to_f64() * dy - sum_dy - xhat * sum_dy_xhat)).to_f32()
+                    }
+                }
+                if input.meta.requires_grad {
+                    let dx = ctx.from_f32_slice(dx_v, input.meta.shape[0u64..input.meta.rank.to_u64()], false)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+                if weight is .Some(w) {
+                    if w.meta.requires_grad {
+                        let dw = ctx.from_f32_slice(dw_v, [cols], false)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, w.meta.grad_node_idx, dw)?
+                    }
+                }
+                if bias is .Some(b) {
+                    if b.meta.requires_grad {
+                        let db = ctx.from_f32_slice(db_v, [cols], false)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, b.meta.grad_node_idx, db)?
+                    }
+                }
+            }
+            GradNode.Softmax { saved_out, input_node, dim } => {
+                ctx.check_version(saved_out.meta)?
+                let gy = ctx.mul(g, saved_out.tensor)?
+                let sum_gy = ctx.sum_dim(gy, dim, true)?
+                let diff = ctx.sub(g, sum_gy)?
+                let dx = ctx.mul(saved_out.tensor, diff)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input_node, dx)?
+            }
+            GradNode.LogSoftmax { saved_out, input_node, dim } => {
+                ctx.check_version(saved_out.meta)?
+                let sum_g = ctx.sum_dim(g, dim, true)?
+                let probs = ctx.exp(saved_out.tensor)?
+                let dx = ctx.sub(g, ctx.mul(probs, sum_g)?)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input_node, dx)?
+            }
+            GradNode.Embedding { weight, indices } => {
+                ctx.check_version(weight.meta)?
+                let vocab = weight.meta.shape[0u64]
+                let dim = weight.meta.shape[1u64]
+                let gv = ctx.to_f32_vec(g)?
+                let iv = ctx.to_i64_vec(indices.tensor)?
+                let dw_v = Vec.with_capacity<f32>(vocab * dim)
+                for _i in 0u64..(vocab * dim) { dw_v.push(0.0f32) }
+                for r in 0u64..iv.len() {
+                    let tid = iv[r].to_u64()
+                    let dst = tid * dim
+                    let src = r * dim
+                    for c in 0u64..dim {
+                        dw_v[dst + c] = dw_v[dst + c] + gv[src + c]
+                    }
+                }
+                let dw = ctx.from_f32_slice(dw_v, [vocab, dim], false)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dw)?
+            }
+            GradNode.SumAll { input } => {
+                let gv = ctx.to_f32_vec(g)?
+                let dx = ctx.full_f32(input.meta.shape[0u64..input.meta.rank.to_u64()], gv[0u64], false)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+            }
+            GradNode.MeanAll { input } => {
+                let numel = marrow_core.compute_numel(input.meta.shape, input.meta.rank)
+                let gv = ctx.to_f32_vec(g)?
+                let dx = ctx.full_f32(input.meta.shape[0u64..input.meta.rank.to_u64()], gv[0u64] / numel.to_f32(), false)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+            }
+            GradNode.SumDim { input, dim, keepdim } => {
+                let g_kept = if keepdim { g } else { ctx.unsqueeze(g, dim)? }
+                let expanded = ctx.expand(g_kept, input.meta.shape[0u64..input.meta.rank.to_u64()])?
+                let dx = ctx.clone_tensor(expanded)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+            }
+            GradNode.View { input } => {
+                let gc = ctx.contiguous(g)?
+                let dx = ctx.view(gc, input.meta.shape[0u64..input.meta.rank.to_u64()])?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+            }
+            GradNode.Transpose { input, dim0, dim1 } => {
+                let dx = ctx.transpose(g, dim0, dim1)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+            }
+            GradNode.Dropout { input_node, mask, scale } => {
+                let dx = ctx.mul_scalar(ctx.mul(g, mask.tensor)?, scale)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input_node, dx)?
+            }
+            GradNode.CrossEntropy { logits, targets, ignore_index, label_smoothing } => {
+                ctx.check_version(logits.meta)?
+                let n_rows = logits.meta.shape[0u64]
+                let n_classes = logits.meta.shape[1u64]
+                let probs = ctx.softmax(logits.tensor, -1i64)?
+                let pv = ctx.to_f32_vec(probs)?
+                let tv = ctx.to_i64_vec(targets.tensor)?
+                let gv = ctx.to_f32_vec(g)?
+                let valid_count: f64 = 0.0f64
+                for r in 0u64..n_rows {
+                    if tv[r] != ignore_index { valid_count += 1.0f64 }
+                }
+                let scale = if valid_count > 0.0f64 { gv[0u64].to_f64() / valid_count } else { 0.0f64 }
+                let ls = label_smoothing.to_f64()
+                let inv_c = 1.0f64 / n_classes.to_f64()
+                let dx_v = Vec.with_capacity<f32>(n_rows * n_classes)
+                for r in 0u64..n_rows {
+                    let tgt = tv[r]
+                    if tgt == ignore_index {
+                        for _c in 0u64..n_classes { dx_v.push(0.0f32) }
+                    } else {
+                        for c in 0u64..n_classes {
+                            let one_hot = if c.to_i64() == tgt { 1.0f64 } else { 0.0f64 }
+                            let target_prob = (1.0f64 - ls) * one_hot + ls * inv_c
+                            dx_v.push(((pv[r * n_classes + c].to_f64() - target_prob) * scale).to_f32())
+                        }
+                    }
+                }
+                let dx = ctx.from_f32_slice(dx_v, [n_rows, n_classes], false)?
+                add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, logits.meta.grad_node_idx, dx)?
+            }
+            GradNode.MseLoss { pred, target } => {
+                ctx.check_version(pred.meta)?
+                ctx.check_version(target.meta)?
+                let numel = marrow_core.compute_numel(pred.meta.shape, pred.meta.rank).to_f32()
+                let gv = ctx.to_f32_vec(g)?
+                let factor = 2.0f32 * gv[0u64] / numel
+                let diff = ctx.sub(pred.tensor, target.tensor)?
+                let dp = ctx.mul_scalar(diff, factor)?
+                if pred.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, pred.meta.grad_node_idx, dp)?
+                }
+                if target.meta.requires_grad {
+                    let dt = ctx.neg(dp)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, target.meta.grad_node_idx, dt)?
+                }
+            }
+            GradNode.L1Loss { pred, target } => {
+                ctx.check_version(pred.meta)?
+                ctx.check_version(target.meta)?
+                let pv = ctx.to_f32_vec(pred.tensor)?
+                let tv = ctx.to_f32_vec(target.tensor)?
+                let gv = ctx.to_f32_vec(g)?
+                let scale = gv[0u64] / pv.len().to_f32()
+                let dp_v = Vec.with_capacity<f32>(pv.len())
+                for i in 0u64..pv.len() {
+                    let d = pv[i] - tv[i]
+                    let s = if d > 0.0f32 { 1.0f32 } else if d < 0.0f32 { -1.0f32 } else { 0.0f32 }
+                    dp_v.push(s * scale)
+                }
+                let dp = ctx.from_f32_slice(dp_v, pred.meta.shape[0u64..pred.meta.rank.to_u64()], false)?
+                if pred.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, pred.meta.grad_node_idx, dp)?
+                }
+                if target.meta.requires_grad {
+                    let dt = ctx.neg(dp)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, target.meta.grad_node_idx, dt)?
+                }
+            }
+            GradNode.BceWithLogits { logits, target } => {
+                ctx.check_version(logits.meta)?
+                ctx.check_version(target.meta)?
+                let lv = ctx.to_f32_vec(logits.tensor)?
+                let tv = ctx.to_f32_vec(target.tensor)?
+                let gv = ctx.to_f32_vec(g)?
+                let scale = gv[0u64] / lv.len().to_f32()
+                let dl_v = Vec.with_capacity<f32>(lv.len())
+                let dt_v = Vec.with_capacity<f32>(lv.len())
+                for i in 0u64..lv.len() {
+                    let sig = 1.0f32 / (1.0f32 + std.f32.exp(-lv[i]))
+                    dl_v.push((sig - tv[i]) * scale)
+                    dt_v.push(-lv[i] * scale)
+                }
+                if logits.meta.requires_grad {
+                    let dl = ctx.from_f32_slice(dl_v, logits.meta.shape[0u64..logits.meta.rank.to_u64()], false)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, logits.meta.grad_node_idx, dl)?
+                }
+                if target.meta.requires_grad {
+                    let dt = ctx.from_f32_slice(dt_v, target.meta.shape[0u64..target.meta.rank.to_u64()], false)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, target.meta.grad_node_idx, dt)?
+                }
+            }
+            GradNode.Custom { op_id, payload_id, inputs } => {
+                let entry = tape.custom_ops[op_id.to_u64()]
+                let func = entry.func
+                let grads = match func(mut ctx, payload_id, g) {
+                    .Ok(val) => val
+                    .Err(err) => fail clone_marrow_error(err)
+                }
+                let grad_keys = Vec.with_capacity<u64>(grads.len())
+                for i in 0u64..grads.len() {
+                    grad_keys.push(grads[i].key_raw)
+                }
+                for i in 0u64..inputs.len() {
+                    if i < grad_keys.len() && inputs[i].meta.requires_grad {
+                        let gi = marrow_core.Tensor { key_raw: grad_keys[i] }
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, inputs[i].meta.grad_node_idx, gi)?
+                    }
+                }
+            }
+            GradNode.Checkpoint { fn_id, saved_rng, inputs } => {
+                // Recompute forward inside a nested ScopeMark with exact PhiloxState replay.
+                let cur_rng = ctx.get_rng_state()
+                ctx.set_rng_state(saved_rng)
+                let local_mark = ctx.begin_scope()
+                let local_tape = Tape.new()
+                let local_inputs = Vec.with_capacity<marrow_core.Tensor>(inputs.len())
+                for i in 0u64..inputs.len() {
+                    let clone_in = ctx.clone_tensor(inputs[i].tensor)?
+                    ctx.set_requires_grad(clone_in, inputs[i].meta.requires_grad)?
+                    local_inputs.push(clone_in)
+                }
+                let f_fn = tape.checkpoint_fns[fn_id.to_u64()].func
+                let local_out = match f_fn(mut ctx, mut local_tape, local_inputs) {
+                    .Ok(val) => val
+                    .Err(err) => fail clone_marrow_error(err)
+                }
+                local_tape.backward(mut ctx, local_out, .Some(g), false)?
+                ctx.set_rng_state(cur_rng)
+                // Promote leaf grads out of the nested scope before reclaiming intermediates.
+                let saved_grads = Vec.with_capacity<marrow_core.Tensor>(inputs.len())
+                for i in 0u64..inputs.len() {
+                    if inputs[i].meta.requires_grad {
+                        if ctx.get_grad(local_inputs[i])? is .Some(lg) {
+                            let cloned_g = ctx.clone_tensor(lg)?
+                            saved_grads.push(cloned_g)
+                            add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, inputs[i].meta.grad_node_idx, cloned_g)?
+                        }
+                    }
+                }
+                ctx.end_step_keep(local_mark, saved_grads)
+            }
+        }
+    }
+    tape.grad_enabled = prev_grad_flag
+}

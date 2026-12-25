@@ -1,6 +1,9 @@
 Workspace {
     members: [
         "pkg/marrow_core",
+        "pkg/marrow_autograd",
+        "pkg/marrow_nn",
+        "pkg/marrow_optim",
         "pkg/marrow_io",
         "pkg/marrow_test",
         "pkg/marrow_cblas",

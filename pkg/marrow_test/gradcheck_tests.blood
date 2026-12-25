@@ -1,0 +1,105 @@
+/// Unit tests running finite-difference gradcheck on core differentiable ops and catching a buggy custom backward.
+namespace marrow_test
+
+fn fwd_silu_sum(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let y = marrow_autograd.ag_silu(mut ctx, mut tape, x)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, y)?
+        }
+    }
+}
+
+fn fwd_gelu_sum(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let y = marrow_autograd.ag_gelu(mut ctx, mut tape, x, true)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, y)?
+        }
+    }
+}
+
+fn fwd_rmsnorm_sum(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let w = ctx.from_f32_slice([1.2f32, -0.7, 0.5, 1.8], [4u64], false)?
+            let y = marrow_autograd.ag_rms_norm(mut ctx, mut tape, x, .Some(w), 1e-5f32)?
+            let weights = ctx.from_f32_slice([0.3f32, -1.1, 0.7, 0.4, -0.5, 0.9, 1.3, -0.2], [2u64, 4u64], false)?
+            let prod = marrow_autograd.ag_mul(mut ctx, mut tape, y, weights)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, prod)?
+        }
+    }
+}
+
+fn fwd_layernorm_sum(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let w = ctx.from_f32_slice([1.1f32, 0.6, -0.8, 1.4], [4u64], false)?
+            let b = ctx.from_f32_slice([0.1f32, -0.2, 0.3, -0.1], [4u64], false)?
+            let y = marrow_autograd.ag_layer_norm(mut ctx, mut tape, x, .Some(w), .Some(b), 1e-5f32)?
+            let weights = ctx.from_f32_slice([0.4f32, -0.9, 0.6, 0.2, -0.3, 1.1, 0.8, -0.5], [2u64, 4u64], false)?
+            let prod = marrow_autograd.ag_mul(mut ctx, mut tape, y, weights)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, prod)?
+        }
+    }
+}
+
+fn fwd_softmax_weighted(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let p = marrow_autograd.ag_softmax(mut ctx, mut tape, x, -1i64)?
+            let weights = ctx.from_f32_slice([0.5f32, -1.2, 0.8, 0.3, 1.0, -0.4, 0.2, -0.7], [2u64, 4u64], false)?
+            let prod = marrow_autograd.ag_mul(mut ctx, mut tape, p, weights)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, prod)?
+        }
+    }
+}
+
+fn buggy_bwd(mut ctx: marrow_core.Context, _payload_id: u64, grad_out: marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError> {
+    try {
+        let wrong = ctx.mul_scalar(grad_out, 5.0f32)?
+        let out = Vec.new<marrow_core.Tensor>()
+        out.push(wrong)
+        out
+    }
+}
+
+fn fwd_buggy_custom(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let op_id = tape.register_custom_op(buggy_bwd)
+            let raw_out = ctx.mul_scalar(x, 2.0f32)?
+            let y = marrow_autograd.ag_custom(mut ctx, mut tape, op_id, 0u64, [x], raw_out)?
+            marrow_autograd.ag_sum_all(mut ctx, mut tape, y)?
+        }
+    }
+}
+
+test "gradcheck_f32 passes on silu gelu rms_norm layer_norm softmax and rejects buggy custom" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(77u64)
+        let x = ctx.from_f32_slice([0.2f32, -0.5, 1.1, -0.9, 0.7, 0.3, -1.2, 0.4], [2u64, 4u64], true) catch { _ => { assert(false); return } }
+        gradcheck_f32(mut ctx, x, fwd_silu_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
+            err => { std.r#test.fail_msg("silu gradcheck failed: ${err.detail} idx=${err.index}") }
+        }
+        gradcheck_f32(mut ctx, x, fwd_gelu_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
+            err => { std.r#test.fail_msg("gelu gradcheck failed: ${err.detail} idx=${err.index}") }
+        }
+        gradcheck_f32(mut ctx, x, fwd_rmsnorm_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
+            err => { std.r#test.fail_msg("rmsnorm gradcheck failed: ${err.detail} idx=${err.index}") }
+        }
+        gradcheck_f32(mut ctx, x, fwd_layernorm_sum, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
+            err => { std.r#test.fail_msg("layernorm gradcheck failed: ${err.detail} idx=${err.index}") }
+        }
+        gradcheck_f32(mut ctx, x, fwd_softmax_weighted, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32) catch {
+            err => { std.r#test.fail_msg("softmax gradcheck failed: ${err.detail} idx=${err.index}") }
+        }
+        let caught = try {
+            gradcheck_f32(mut ctx, x, fwd_buggy_custom, GRADCHECK_EPS_F32, GRADCHECK_ATOL_F32, GRADCHECK_RTOL_F32)?
+            false
+        } catch {
+            GradcheckError { .. } => true
+        }
+        assert(caught)
+    }
+}

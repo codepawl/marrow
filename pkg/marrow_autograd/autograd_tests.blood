@@ -1,0 +1,126 @@
+/// Unit tests for marrow_autograd: ops, hooks, custom backward, version conflicts, and Philox checkpoint replay.
+namespace marrow_autograd
+
+fn custom_double_bwd(mut ctx: marrow_core.Context, _payload_id: u64, grad_out: marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError> {
+    try {
+        let out = ctx.mul_scalar(grad_out, 2.0f32)?
+        let grads = Vec.new<marrow_core.Tensor>()
+        grads.push(out)
+        grads
+    }
+}
+
+fn hook_scale_3x(mut ctx: marrow_core.Context, grad: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    try {
+        ctx.mul_scalar(grad, 3.0f32)?
+    }
+}
+
+fn ckpt_dropout_relu(mut ctx: marrow_core.Context, mut tape: Tape, inputs: [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let d = ag_dropout(mut ctx, mut tape, inputs[0u64], 0.3f32, true)?
+            let r = ag_relu(mut ctx, mut tape, d)?
+            ag_sum_all(mut ctx, mut tape, r)?
+        }
+    }
+}
+
+test "autograd basic math matmul and hook" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([2.0f32, 3.0], [2u64], true) catch { _ => { assert(false); return } }
+        let w = ctx.from_f32_slice([4.0f32, 5.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w, true) catch { _ => { assert(false); return } }
+        let _h = tape.register_tensor_hook(mut ctx, x, hook_scale_3x) catch { _ => { assert(false); return } }
+
+        let y = ag_mul(mut ctx, mut tape, x, w) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+
+        let .Some(gx) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gx_v = ctx.to_f32_vec(gx) catch { _ => { assert(false); return } }
+        // Hook scales grad by 3x: [4*3, 5*3] = [12, 15]
+        assert(std.f32.abs(gx_v[0u64] - 12.0f32) < 1e-5f32)
+        assert(std.f32.abs(gx_v[1u64] - 15.0f32) < 1e-5f32)
+
+        let .Some(gw) = (ctx.get_grad(w) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gw_v = ctx.to_f32_vec(gw) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(gw_v[0u64] - 2.0f32) < 1e-5f32)
+        assert(std.f32.abs(gw_v[1u64] - 3.0f32) < 1e-5f32)
+
+        // Eager release cleared saved node
+        assert(tape.nodes[0u64] is GradNode.Released)
+    }
+}
+
+test "autograd detects inplace version conflict on saved tensor" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(2u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([1.0f32, 2.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let y = ag_mul(mut ctx, mut tape, x, x) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        // Mutate x in-place before backward
+        ctx.write_f32_inplace(x, [9.0f32, 9.0]) catch { _ => { assert(false); return } }
+        let conflict = try { tape.backward(mut ctx, loss, .None, false)?; false } catch {
+            marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+            other => {
+                std.r#test.fail_msg("expected InplaceVersionConflict, got ${std.text.show(other)}")
+                false
+            }
+        }
+        assert(conflict)
+    }
+}
+
+test "autograd custom backward fn registry works" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(3u64)
+        let tape = Tape.new()
+        let op_id = tape.register_custom_op(custom_double_bwd)
+        let x = ctx.from_f32_slice([3.0f32, 4.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let raw_out = ctx.mul_scalar(x, 2.0f32) catch { _ => { assert(false); return } }
+        let y = ag_custom(mut ctx, mut tape, op_id, 0u64, [x], raw_out) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(gx) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gx_v = ctx.to_f32_vec(gx) catch { _ => { assert(false); return } }
+        assert(gx_v[0u64] == 2.0f32 && gx_v[1u64] == 2.0f32)
+    }
+}
+
+test "autograd checkpoint replays philox dropout identically" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(2026u64)
+        let tape = Tape.new()
+        let fn_id = tape.register_checkpoint_fn(ckpt_dropout_relu)
+        let x1 = ctx.from_f32_slice([1.0f32, -0.5, 2.0, 0.75, -1.2, 3.0, 0.1, 1.5], [8u64], true) catch { _ => { assert(false); return } }
+        let x2 = ctx.from_f32_slice([1.0f32, -0.5, 2.0, 0.75, -1.2, 3.0, 0.1, 1.5], [8u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x1, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x2, true) catch { _ => { assert(false); return } }
+
+        let saved_rng = ctx.get_rng_state()
+        let loss_ref = match ckpt_dropout_relu(mut ctx, mut tape, [x1]) {
+            .Ok(val) => val
+            .Err(err) => { std.r#test.fail_msg("ckpt ref failed: ${std.text.show(err)}"); return }
+        }
+        tape.backward(mut ctx, loss_ref, .None, false) catch { _ => { assert(false); return } }
+        let .Some(g1) = (ctx.get_grad(x1) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let g1_v = ctx.to_f32_vec(g1) catch { _ => { assert(false); return } }
+
+        ctx.set_rng_state(saved_rng)
+        let loss_ckpt = ag_checkpoint(mut ctx, mut tape, fn_id, [x2]) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss_ckpt, .None, false) catch { _ => { assert(false); return } }
+        let .Some(g2) = (ctx.get_grad(x2) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let g2_v = ctx.to_f32_vec(g2) catch { _ => { assert(false); return } }
+
+        for i in 0u64..8u64 {
+            assert(g1_v[i] == g2_v[i])
+        }
+    }
+}

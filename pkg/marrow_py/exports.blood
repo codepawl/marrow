@@ -239,3 +239,141 @@ pub fn marrow_dlpack_validate(device: DLDevice, dtype: DLDataType, ndim: i32) ->
     }
     0i32
 }
+
+fn copy_vec_into_slice(src: [f32], mut dst: [f32]) {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    for i in 0u64..n {
+        dst[i] = src[i]
+    }
+}
+
+fn train_mlp_inner(
+    mut w1_io: [f32],
+    mut b1_io: [f32],
+    mut w2_io: [f32],
+    mut b2_io: [f32],
+    inputs: [f32],
+    targets: [i64],
+    batch: u64,
+    in_dim: u64,
+    hidden_dim: u64,
+    out_dim: u64,
+    steps: u64,
+    lr: f32,
+    weight_decay: f32,
+    mut dw1_out: [f32],
+    mut db1_out: [f32],
+    mut dw2_out: [f32],
+    mut db2_out: [f32],
+    mut losses_out: [f32],
+) fails { marrow_core.MarrowError } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.new(20261225u64, 512u64, 512u64, 512u64)
+        let w1 = ctx.from_f32_slice(w1_io, [hidden_dim, in_dim], true)?
+        let b1 = ctx.from_f32_slice(b1_io, [hidden_dim], true)?
+        let w2 = ctx.from_f32_slice(w2_io, [out_dim, hidden_dim], true)?
+        let b2 = ctx.from_f32_slice(b2_io, [out_dim], true)?
+        let x = ctx.from_f32_slice(inputs, [batch, in_dim], true)?
+        let y = ctx.from_i64_slice(targets, [batch], true)?
+        ctx.set_requires_grad(w1, true)?
+        ctx.set_requires_grad(b1, true)?
+        ctx.set_requires_grad(w2, true)?
+        ctx.set_requires_grad(b2, true)?
+
+        let opt = marrow_optim.AdamW.new(ctx, [w1, b1, w2, b2], lr, 0.9f32, 0.999f32, 1e-8f32, weight_decay, true)?
+        let tape = marrow_autograd.Tape.new()
+        let step0_loss: f32 = 0.0f32
+        let last_loss: f32 = 0.0f32
+        let mark = ctx.begin_scope()
+        for step_idx in 0u64..steps {
+            opt.zero_grad(mut ctx)?
+            ctx.set_grad_node(w1, marrow_core.NO_GRAD_NODE)?
+            ctx.set_grad_node(b1, marrow_core.NO_GRAD_NODE)?
+            ctx.set_grad_node(w2, marrow_core.NO_GRAD_NODE)?
+            ctx.set_grad_node(b2, marrow_core.NO_GRAD_NODE)?
+            tape.clear()
+
+            let h_lin = marrow_autograd.ag_linear(mut ctx, mut tape, x, w1, .Some(b1))?
+            let h = marrow_autograd.ag_relu(mut ctx, mut tape, h_lin)?
+            let logits = marrow_autograd.ag_linear(mut ctx, mut tape, h, w2, .Some(b2))?
+            let loss = marrow_nn.cross_entropy_loss(mut ctx, mut tape, logits, y, -100i64, 0.0f32)?
+            let loss_val = (ctx.to_f32_vec(loss)?)[0u64]
+            if step_idx == 0u64 { step0_loss = loss_val }
+            last_loss = loss_val
+            tape.backward(mut ctx, loss, .None, false)?
+            if step_idx == 0u64 {
+                if ctx.get_grad(w1)? is .Some(g) { copy_vec_into_slice(ctx.to_f32_vec(g)?, mut dw1_out) }
+                if ctx.get_grad(b1)? is .Some(g) { copy_vec_into_slice(ctx.to_f32_vec(g)?, mut db1_out) }
+                if ctx.get_grad(w2)? is .Some(g) { copy_vec_into_slice(ctx.to_f32_vec(g)?, mut dw2_out) }
+                if ctx.get_grad(b2)? is .Some(g) { copy_vec_into_slice(ctx.to_f32_vec(g)?, mut db2_out) }
+            }
+            opt.step(mut ctx)?
+            ctx.end_scope(mark)
+        }
+        copy_vec_into_slice(ctx.to_f32_vec(w1)?, mut w1_io)
+        copy_vec_into_slice(ctx.to_f32_vec(b1)?, mut b1_io)
+        copy_vec_into_slice(ctx.to_f32_vec(w2)?, mut w2_io)
+        copy_vec_into_slice(ctx.to_f32_vec(b2)?, mut b2_io)
+        losses_out[0u64] = step0_loss
+        losses_out[1u64] = last_loss
+    }
+}
+
+@export("marrow_train_mlp_adamw_f32")
+pub fn marrow_train_mlp_adamw_f32(
+    mut w1_io: [f32],
+    mut b1_io: [f32],
+    mut w2_io: [f32],
+    mut b2_io: [f32],
+    inputs: [f32],
+    targets: [i64],
+    batch: u64,
+    in_dim: u64,
+    hidden_dim: u64,
+    out_dim: u64,
+    steps: u64,
+    lr: f32,
+    weight_decay: f32,
+    mut dw1_out: [f32],
+    mut db1_out: [f32],
+    mut dw2_out: [f32],
+    mut db2_out: [f32],
+    mut losses_out: [f32],
+) -> i32 {
+    if steps == 0u64 || losses_out.len() < 2u64 {
+        return 1i32
+    }
+    let ok = try {
+        train_mlp_inner(
+            mut w1_io, mut b1_io, mut w2_io, mut b2_io,
+            inputs, targets, batch, in_dim, hidden_dim, out_dim,
+            steps, lr, weight_decay,
+            mut dw1_out, mut db1_out, mut dw2_out, mut db2_out, mut losses_out,
+        )?
+        true
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. }
+        | marrow_core.MarrowError.DTypeMismatch { .. }
+        | marrow_core.MarrowError.DeviceMismatch { .. }
+        | marrow_core.MarrowError.OutOfBounds { .. }
+        | marrow_core.MarrowError.InvalidStride { .. }
+        | marrow_core.MarrowError.StaleHandle { .. }
+        | marrow_core.MarrowError.InplaceVersionConflict { .. }
+        | marrow_core.MarrowError.UnsupportedOp { .. }
+        | marrow_core.MarrowError.InvalidArchive { .. }
+        | marrow_core.MarrowError.Io { .. } => false
+    }
+    if ok { 0i32 } else { 2i32 }
+}
+
+@export("marrow_muon_polar_f32")
+pub fn marrow_muon_polar_f32(grad: [f32], mut out: [f32], rows: u64, cols: u64, steps: u64) -> i32 {
+    if grad.len() < rows * cols || out.len() < rows * cols {
+        return 1i32
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        let orth = marrow_optim.newton_schulz_polar_f32(grad, rows, cols, steps)
+        copy_vec_into_slice(orth, mut out)
+    }
+    0i32
+}

@@ -1,0 +1,93 @@
+/// Unit tests for marrow_optim: SGD, AdamW, Adafactor, Muon Newton-Schulz, schedulers, and GradScaler.
+namespace marrow_optim
+
+test "Muon Newton-Schulz polar produces near-orthonormal matrix" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(11u64)
+        let g = ctx.randn_f32([4u64, 8u64], false) catch { _ => { assert(false); return } }
+        let gv = ctx.to_f32_vec(g) catch { _ => { assert(false); return } }
+        let orth = newton_schulz_polar_f32(gv, 4u64, 8u64, 5u64)
+        let gram = Vec.with_capacity<f32>(16u64)
+        for _i in 0u64..16u64 { gram.push(0.0f32) }
+        marrow_core.Backend.gemm_f32(false, true, 4u64, 4u64, 8u64, 1.0f32, orth, 8u64, orth, 8u64, 0.0f32, mut gram, 4u64)
+        for r in 0u64..4u64 {
+            for c in 0u64..4u64 {
+                let val = gram[r * 4u64 + c]
+                if r == c {
+                    assert(val > 0.4f32 && val < 1.3f32)
+                } else {
+                    assert(std.f32.abs(val) < 0.25f32)
+                }
+            }
+        }
+    }
+}
+
+test "AdamW and SGD and Muon reduce quadratic loss over 20 steps" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(2026u64)
+        let w_adam = ctx.from_f32_slice([3.0f32, -2.0, 1.5, -4.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let w_sgd = ctx.from_f32_slice([3.0f32, -2.0, 1.5, -4.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let w_muon = ctx.from_f32_slice([3.0f32, -2.0, 1.5, -4.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let target = ctx.zeros([2u64, 2u64], marrow_core.DType.F32, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w_adam, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w_sgd, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w_muon, true) catch { _ => { assert(false); return } }
+
+        let adam = AdamW.new(ctx, [w_adam], 0.2f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { assert(false); return } }
+        let sgd = SGD.new([w_sgd], 0.2f32, 0.9f32, 0.0f32, 0.0f32, true)
+        let muon = Muon.new(ctx, [w_muon], 0.2f32, 0.95f32) catch { _ => { assert(false); return } }
+
+        let tape = marrow_autograd.Tape.new()
+        let last_adam: f32 = 100.0f32
+        let last_sgd: f32 = 100.0f32
+        let last_muon: f32 = 100.0f32
+        for _step in 0u64..20u64 {
+            adam.zero_grad(mut ctx) catch { _ => { assert(false); return } }
+            sgd.zero_grad(mut ctx) catch { _ => { assert(false); return } }
+            muon.zero_grad(mut ctx) catch { _ => { assert(false); return } }
+            ctx.set_grad_node(w_adam, marrow_core.NO_GRAD_NODE) catch { _ => { assert(false); return } }
+            ctx.set_grad_node(w_sgd, marrow_core.NO_GRAD_NODE) catch { _ => { assert(false); return } }
+            ctx.set_grad_node(w_muon, marrow_core.NO_GRAD_NODE) catch { _ => { assert(false); return } }
+            tape.clear()
+
+            let la = marrow_autograd.ag_mse_loss(mut ctx, mut tape, w_adam, target) catch { _ => { assert(false); return } }
+            last_adam = (ctx.to_f32_vec(la) catch { _ => { assert(false); return } })[0u64]
+            tape.backward(mut ctx, la, .None, false) catch { _ => { assert(false); return } }
+            adam.step(mut ctx) catch { _ => { assert(false); return } }
+
+            let ls = marrow_autograd.ag_mse_loss(mut ctx, mut tape, w_sgd, target) catch { _ => { assert(false); return } }
+            last_sgd = (ctx.to_f32_vec(ls) catch { _ => { assert(false); return } })[0u64]
+            tape.backward(mut ctx, ls, .None, false) catch { _ => { assert(false); return } }
+            sgd.step(mut ctx) catch { _ => { assert(false); return } }
+
+            let lm = marrow_autograd.ag_mse_loss(mut ctx, mut tape, w_muon, target) catch { _ => { assert(false); return } }
+            last_muon = (ctx.to_f32_vec(lm) catch { _ => { assert(false); return } })[0u64]
+            tape.backward(mut ctx, lm, .None, false) catch { _ => { assert(false); return } }
+            muon.step(mut ctx) catch { _ => { assert(false); return } }
+        }
+        assert(last_adam < 1.0f32)
+        assert(last_sgd < 1.0f32)
+        assert(last_muon < 2.0f32)
+    }
+}
+
+test "GradScaler backs off on inf and grows after interval" {
+    let ctx = marrow_core.Context.default(5u64)
+    let p = ctx.from_f32_slice([1.0f32, 2.0], [2u64], true) catch { _ => { assert(false); return } }
+    let g_inf = ctx.from_f32_slice([std.f32.from_bits(0x7F80_0000u32), 1.0], [2u64], true) catch { _ => { assert(false); return } }
+    ctx.set_grad(p, g_inf) catch { _ => { assert(false); return } }
+    let scaler = GradScaler.new(true)
+    scaler.growth_interval = 2u64
+    let ok1 = scaler.unscale_and_check(mut ctx, [p]) catch { _ => { assert(false); return } }
+    assert(!ok1)
+    assert(scaler.scale == 32768.0f32)
+
+    let g_ok = ctx.from_f32_slice([32768.0f32, 65536.0f32], [2u64], true) catch { _ => { assert(false); return } }
+    ctx.set_grad(p, g_ok) catch { _ => { assert(false); return } }
+    assert(scaler.unscale_and_check(mut ctx, [p]) catch { _ => { assert(false); return } })
+    let g_after = ctx.to_f32_vec(g_ok) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(g_after[0u64] - 1.0f32) < 1e-5f32)
+    assert(scaler.unscale_and_check(mut ctx, [p]) catch { _ => { assert(false); return } })
+    assert(scaler.scale == 65536.0f32)
+}

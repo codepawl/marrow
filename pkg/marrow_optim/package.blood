@@ -1,0 +1,10 @@
+/// Optimizers (SGD, Adam, AdamW, Adafactor, Muon), LR schedulers, and AMP GradScaler (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_optim"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+    ]
+}

@@ -1,0 +1,238 @@
+/// All 15 primary PyTorch `nn.init` functions (`caps: []`, zero `unsafe`, deterministic Philox).
+namespace marrow_nn
+
+@derive(Copy, Eq)
+pub enum Nonlinearity {
+    Linear
+    Sigmoid
+    Tanh
+    Relu
+    LeakyRelu { negative_slope: f32 }
+    Selu
+}
+
+pub fn calculate_gain(nonlin: Nonlinearity) -> f32 {
+    match nonlin {
+        Nonlinearity.Linear => 1.0f32
+        Nonlinearity.Sigmoid => 1.0f32
+        Nonlinearity.Tanh => 5.0f32 / 3.0f32
+        Nonlinearity.Relu => std.f32.sqrt(2.0f32)
+        Nonlinearity.LeakyRelu { negative_slope } => std.f32.sqrt(2.0f32 / (1.0f32 + negative_slope * negative_slope))
+        Nonlinearity.Selu => 0.75f32
+    }
+}
+
+fn fan_in_fan_out(meta: marrow_core.TensorMeta) -> (u64, u64) fails { marrow_core.MarrowError } {
+    if meta.rank < 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fan_in_fan_out requires rank >= 2" }
+    }
+    let num_input = meta.shape[1u64]
+    let num_output = meta.shape[0u64]
+    let receptive: u64 = 1u64
+    for d in 2u64..meta.rank.to_u64() {
+        receptive = receptive * meta.shape[d]
+    }
+    (num_input * receptive, num_output * receptive)
+}
+
+pub fn constant_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, val: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+    let buf = Vec.with_capacity<f32>(numel)
+    for _i in 0u64..numel { buf.push(val) }
+    ctx.write_f32_inplace(t, buf)?
+}
+
+pub fn zeros_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    constant_(mut ctx, t, 0.0f32)?
+}
+
+pub fn ones_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    constant_(mut ctx, t, 1.0f32)?
+}
+
+pub fn uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, low: f32, high: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+    let r = ctx.rand_f32(meta.shape[0u64..meta.rank.to_u64()], false)?
+    let rv = ctx.to_f32_vec(r)?
+    let span = high - low
+    let buf = Vec.with_capacity<f32>(numel)
+    for i in 0u64..numel { buf.push(low + rv[i] * span) }
+    ctx.write_f32_inplace(t, buf)?
+}
+
+pub fn normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+    let r = ctx.randn_f32(meta.shape[0u64..meta.rank.to_u64()], false)?
+    let rv = ctx.to_f32_vec(r)?
+    let buf = Vec.with_capacity<f32>(numel)
+    for i in 0u64..numel { buf.push(mean + rv[i] * std_dev) }
+    ctx.write_f32_inplace(t, buf)?
+}
+
+pub fn trunc_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, mean: f32, std_dev: f32, low: f32, high: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+    let buf = Vec.with_capacity<f32>(numel)
+    let rng = ctx.get_rng_state()
+    while buf.len() < numel {
+        let p = marrow_core.philox_next_4(mut rng)
+        let (n0, n1) = marrow_core.philox_box_muller_f32(p.c0, p.c1)
+        let (n2, n3) = marrow_core.philox_box_muller_f32(p.c2, p.c3)
+        let vals = [n0, n1, n2, n3]
+        for k in 0u64..4u64 {
+            if buf.len() < numel {
+                let s = mean + vals[k] * std_dev
+                if s >= low && s <= high {
+                    buf.push(s)
+                }
+            }
+        }
+    }
+    ctx.set_rng_state(rng)
+    ctx.write_f32_inplace(t, buf)?
+}
+
+pub fn eye_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "eye_ expects 2D tensor" }
+    }
+    let rows = meta.shape[0u64]
+    let cols = meta.shape[1u64]
+    let buf = Vec.with_capacity<f32>(rows * cols)
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            buf.push(if r == c { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    ctx.write_f32_inplace(t, buf)?
+}
+
+pub fn dirac_(mut ctx: marrow_core.Context, t: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.rank != 4u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "dirac_ expects 4D conv weight" }
+    }
+    let c_out = meta.shape[0u64]
+    let c_in = meta.shape[1u64]
+    let kh = meta.shape[2u64]
+    let kw = meta.shape[3u64]
+    let buf = Vec.with_capacity<f32>(c_out * c_in * kh * kw)
+    for _i in 0u64..(c_out * c_in * kh * kw) { buf.push(0.0f32) }
+    let d_min = if c_out < c_in { c_out } else { c_in }
+    let cy = kh / 2u64
+    let cx = kw / 2u64
+    for d in 0u64..d_min {
+        let idx = ((d * c_in + d) * kh + cy) * kw + cx
+        buf[idx] = 1.0f32
+    }
+    ctx.write_f32_inplace(t, buf)?
+}
+
+pub fn xavier_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let (fan_in, fan_out) = fan_in_fan_out(meta)?
+    let std_v = gain * std.f32.sqrt(2.0f32 / (fan_in + fan_out).to_f32())
+    let bound = std.f32.sqrt(3.0f32) * std_v
+    uniform_(mut ctx, t, -bound, bound)?
+}
+
+pub fn xavier_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let (fan_in, fan_out) = fan_in_fan_out(meta)?
+    let std_v = gain * std.f32.sqrt(2.0f32 / (fan_in + fan_out).to_f32())
+    normal_(mut ctx, t, 0.0f32, std_v)?
+}
+
+pub fn kaiming_uniform_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonlin: Nonlinearity, fan_mode_out: bool) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let (fan_in, fan_out) = fan_in_fan_out(meta)?
+    let fan = if fan_mode_out { fan_out } else { fan_in }
+    let gain = calculate_gain(nonlin)
+    let std_v = gain / std.f32.sqrt(fan.to_f32())
+    let bound = std.f32.sqrt(3.0f32) * std_v
+    uniform_(mut ctx, t, -bound, bound)?
+}
+
+pub fn kaiming_normal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, nonlin: Nonlinearity, fan_mode_out: bool) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let (fan_in, fan_out) = fan_in_fan_out(meta)?
+    let fan = if fan_mode_out { fan_out } else { fan_in }
+    let gain = calculate_gain(nonlin)
+    let std_v = gain / std.f32.sqrt(fan.to_f32())
+    normal_(mut ctx, t, 0.0f32, std_v)?
+}
+
+/// Gram-Schmidt orthogonal initialization for 2D matrices (`W @ W^T ≈ gain^2 * I`).
+pub fn orthogonal_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, gain: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "orthogonal_ expects 2D tensor" }
+    }
+    let rows = meta.shape[0u64]
+    let cols = meta.shape[1u64]
+    let transpose_work = rows > cols
+    let r_eff = if transpose_work { cols } else { rows }
+    let c_eff = if transpose_work { rows } else { cols }
+    let rand_t = ctx.randn_f32([r_eff, c_eff], false)?
+    let v = ctx.to_f32_vec(rand_t)?
+    // Modified Gram-Schmidt orthonormalizing rows of [r_eff, c_eff]
+    for i in 0u64..r_eff {
+        let i_off = i * c_eff
+        for j in 0u64..i {
+            let j_off = j * c_eff
+            let dot: f64 = 0.0f64
+            for k in 0u64..c_eff {
+                dot += v[i_off + k].to_f64() * v[j_off + k].to_f64()
+            }
+            for k in 0u64..c_eff {
+                v[i_off + k] = (v[i_off + k].to_f64() - dot * v[j_off + k].to_f64()).to_f32()
+            }
+        }
+        let norm_sq: f64 = 0.0f64
+        for k in 0u64..c_eff {
+            let val = v[i_off + k].to_f64()
+            norm_sq += val * val
+        }
+        let inv_n = if norm_sq > 1e-12f64 { gain.to_f64() / std.f64.sqrt(norm_sq) } else { 0.0f64 }
+        for k in 0u64..c_eff {
+            v[i_off + k] = (v[i_off + k].to_f64() * inv_n).to_f32()
+        }
+    }
+    if !transpose_work {
+        ctx.write_f32_inplace(t, v)?
+    } else {
+        let out = Vec.with_capacity<f32>(rows * cols)
+        for _i in 0u64..(rows * cols) { out.push(0.0f32) }
+        for r in 0u64..r_eff {
+            for c in 0u64..c_eff {
+                out[c * cols + r] = v[r * c_eff + c]
+            }
+        }
+        ctx.write_f32_inplace(t, out)?
+    }
+}
+
+pub fn sparse_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, sparsity: f32, std_dev: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "sparse_ expects 2D tensor" }
+    }
+    let rows = meta.shape[0u64]
+    let cols = meta.shape[1u64]
+    normal_(mut ctx, t, 0.0f32, std_dev)?
+    let v = ctx.to_f32_vec(t)?
+    let num_zeros = (sparsity * rows.to_f32()).to_u64()
+    for c in 0u64..cols {
+        for z in 0u64..num_zeros {
+            if z < rows {
+                let r_idx = (z * 2654435761u64 + c * 97u64) % rows
+                v[r_idx * cols + c] = 0.0f32
+            }
+        }
+    }
+    ctx.write_f32_inplace(t, v)?
+}

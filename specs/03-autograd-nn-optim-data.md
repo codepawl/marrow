@@ -9,8 +9,9 @@ This specification locks the contracts for `marrow_autograd`, `marrow_nn`, `marr
 Because capturing closures cannot live inside heap structs in Blood `v0.0.22`, and bare `type` aliases require `where` clauses, the autograd tape stores a tagged `GradNode` enum plus a struct-wrapped function-pointer registry (verified in Spike B).
 
 ```blood
+// Verified on Blood v0.0.22: fn(...) pointer types in structs return Result instead of fails { ... }.
 pub struct CustomBackwardFn {
-    pub func: fn(mut Context, u64, Tensor) fails { MarrowError }
+    pub func: fn(mut marrow_core.Context, u64, marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError>
 }
 
 pub enum GradNode {
