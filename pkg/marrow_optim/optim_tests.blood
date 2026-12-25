@@ -109,3 +109,43 @@ test "multi_step warm_restarts one_cycle and ReduceLROnPlateau" {
     assert(std.f32.abs(plateau.step(1.0f32) - 0.01f32) < 1e-6f32)
     assert(std.f32.abs(plateau.step(1.0f32) - 0.005f32) < 1e-6f32)
 }
+
+test "AMP bf16 plus GradScaler and AdamW trains while keeping F32 master weights" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(314u64)
+        let policy = marrow_core.AmpPolicy.bf16()
+        let scaler = GradScaler.new(true)
+        let w = ctx.from_f32_slice([2.0f32, -1.5, 0.75, -3.0], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w, true) catch { _ => { assert(false); return } }
+        let x = ctx.from_f32_slice([1.0f32, 0.5, -0.5, 1.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let target = ctx.zeros([2u64, 2u64], marrow_core.DType.F32, false) catch { _ => { assert(false); return } }
+        let opt = AdamW.new(ctx, [w], 0.15f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { assert(false); return } }
+        let tape = marrow_autograd.Tape.new()
+        let first_loss: f32 = 0.0f32
+        let last_loss: f32 = 0.0f32
+        for step in 0u64..10u64 {
+            opt.zero_grad(mut ctx) catch { _ => { assert(false); return } }
+            ctx.set_grad_node(w, marrow_core.NO_GRAD_NODE) catch { _ => { assert(false); return } }
+            tape.clear()
+            let x_amp = ctx.quantize_f32_to_amp(x, policy) catch { _ => { assert(false); return } }
+            let w_amp = ctx.quantize_f32_to_amp(w, policy) catch { _ => { assert(false); return } }
+            let y_pred = ctx.mm(x_amp, w_amp) catch { _ => { assert(false); return } }
+            let _unused = y_pred
+            let pred = marrow_autograd.ag_mm(mut ctx, mut tape, x_amp, w) catch { _ => { assert(false); return } }
+            let normed = marrow_autograd.ag_rms_norm(mut ctx, mut tape, pred, .None, 1e-5f32) catch { _ => { assert(false); return } }
+            let _norm_meta = ctx.resolve_meta(normed) catch { _ => { assert(false); return } }
+            let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, target) catch { _ => { assert(false); return } }
+            let lv = (ctx.to_f32_vec(loss) catch { _ => { assert(false); return } })[0u64]
+            if step == 0u64 { first_loss = lv }
+            last_loss = lv
+            let scaled_loss = ctx.from_f32_slice([scaler.scale], [], false) catch { _ => { assert(false); return } }
+            tape.backward(mut ctx, loss, .Some(scaled_loss), false) catch { _ => { assert(false); return } }
+            let ok = scaler.unscale_and_check(mut ctx, [w]) catch { _ => { assert(false); return } }
+            assert(ok)
+            opt.step(mut ctx) catch { _ => { assert(false); return } }
+        }
+        let w_meta = ctx.resolve_meta(w) catch { _ => { assert(false); return } }
+        assert(w_meta.dtype == marrow_core.DType.F32)
+        assert(last_loss < first_loss)
+    }
+}

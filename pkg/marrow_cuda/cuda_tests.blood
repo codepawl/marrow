@@ -1,0 +1,163 @@
+/// Live RTX 3060 tests for `marrow_cuda`: `cublasLt` F32/F16/BF16, `CachingAllocator`, `CudaGraph`, and Blood->NVPTX kernels.
+namespace marrow_cuda
+
+test "cublasLt F32 F16 BF16 GEMM matches CpuSimd on live GPU" {
+    provide { CudaSys, Cuda } {
+        let major: i32 = 0i32
+        let minor: i32 = 0i32
+        let vram_mb: u64 = 0u64
+        assert(CudaSys.device_info(mut major, mut minor, mut vram_mb) == 0i32)
+        assert(major >= 7i32 && vram_mb >= 1024u64)
+
+        let m: u64 = 64u64
+        let n: u64 = 96u64
+        let k: u64 = 48u64
+        let a = Vec.with_capacity<f32>(m * k)
+        let b = Vec.with_capacity<f32>(k * n)
+        let c_gpu = Vec.with_capacity<f32>(m * n)
+        let c_cpu = Vec.with_capacity<f32>(m * n)
+        for i in 0u64..(m * k) { a.push(((i % 13u64).to_f32() - 6.0f32) * 0.1f32) }
+        for i in 0u64..(k * n) { b.push(((i % 11u64).to_f32() - 5.0f32) * 0.1f32) }
+        for _i in 0u64..(m * n) { c_gpu.push(0.0f32); c_cpu.push(0.0f32) }
+
+        marrow_core.Backend.gemm_f32(false, false, m, n, k, 1.0f32, a.view_of(), k, b.view_of(), n, 0.0f32, mut c_gpu, n)
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.gemm_f32(false, false, m, n, k, 1.0f32, a.view_of(), k, b.view_of(), n, 0.0f32, mut c_cpu, n)
+        }
+        for i in 0u64..(m * n) {
+            assert(std.f32.abs(c_gpu[i] - c_cpu[i]) < 1e-3f32)
+        }
+
+        // F16 (code 0) and BF16 (code 1) Tensor Core cublasLt paths
+        let c_f16 = Vec.with_capacity<f32>(m * n)
+        let c_bf16 = Vec.with_capacity<f32>(m * n)
+        for _i in 0u64..(m * n) { c_f16.push(0.0f32); c_bf16.push(0.0f32) }
+        assert(CudaSys.gemm_lowp(0i32, 0i32, 0i32, m.to_i64(), n.to_i64(), k.to_i64(), a.view_of(), b.view_of(), mut c_f16) == 0i32)
+        assert(CudaSys.gemm_lowp(1i32, 0i32, 0i32, m.to_i64(), n.to_i64(), k.to_i64(), a.view_of(), b.view_of(), mut c_bf16) == 0i32)
+        for i in 0u64..(m * n) {
+            assert(std.f32.abs(c_f16[i] - c_cpu[i]) < 5e-2f32)
+            assert(std.f32.abs(c_bf16[i] - c_cpu[i]) < 8e-2f32)
+        }
+    }
+}
+
+test "CachingAllocator reuses splits records stream event and CudaGraph replays" {
+    provide { CudaSys } {
+        let alloc = CachingAllocator.new()
+        let p1 = alloc.alloc(8192u64) catch { _ => { assert(false); return } }
+        alloc.free(p1)
+        // Reallocate half size -> triggers block split + reuse.
+        let p2 = alloc.alloc(2048u64) catch { _ => { assert(false); return } }
+        assert(p2 == p1)
+        assert(alloc.reuse_count == 1u64)
+        assert(alloc.split_count == 1u64)
+        alloc.free(p2)
+
+        // Stream, Event, and CudaGraph capture/launch smoke test.
+        let stream: u64 = 0u64
+        let ev: u64 = 0u64
+        assert(CudaSys.stream_create(mut stream) == 0i32)
+        assert(CudaSys.event_create(mut ev) == 0i32)
+        let host_in = [1.0f32, 2.0, 3.0, 4.0]
+        let host_out = [0.0f32, 0.0, 0.0, 0.0]
+        assert(CudaSys.h2d_async(p2, host_in, 16u64, stream) == 0i32)
+        assert(CudaSys.event_record(ev, stream) == 0i32)
+        alloc.record_stream(p2, ev)
+        assert(CudaSys.stream_sync(stream) == 0i32)
+        assert(CudaSys.event_query(ev) == 0i32)
+
+        // Capture a tiny graph (empty/memcpy) and launch it live.
+        let graph_exec: u64 = 0u64
+        assert(CudaSys.graph_begin(stream) == 0i32)
+        assert(CudaSys.d2h_async(mut host_out, p2, 16u64, stream) == 0i32)
+        assert(CudaSys.graph_end(stream, mut graph_exec) == 0i32)
+        assert(CudaSys.graph_launch(graph_exec, stream) == 0i32)
+        assert(CudaSys.stream_sync(stream) == 0i32)
+        assert(host_out[0u64] == 1.0f32 && host_out[3u64] == 4.0f32)
+
+        assert(CudaSys.graph_destroy(graph_exec) == 0i32)
+        assert(CudaSys.event_destroy(ev) == 0i32)
+        assert(CudaSys.stream_destroy(stream) == 0i32)
+        alloc.flush_unused()
+    }
+}
+
+test "Blood-lowered NVPTX kernels vec_add rmsnorm softmax and FlashAttention match CPU" {
+    provide { CudaSys } {
+        let mod_h: u64 = 0u64
+        let load_rc = CudaSys.load_module_file(c"marrow_cuda_kernels.cubin", mut mod_h)
+        if load_rc != 0i32 {
+            std.r#test.fail_msg("load_module_file failed rc=${load_rc}")
+            return
+        }
+
+        // vec_add
+        let a = [1.0f32, -2.0, 3.5, 4.25]
+        let b = [0.5f32, 2.0, -1.5, 0.75]
+        let out_va = [0.0f32, 0.0, 0.0, 0.0]
+        assert(CudaSys.launch_vec_add(mod_h, a, b, mut out_va, 4u64) == 0i32)
+        assert(std.f32.abs(out_va[0u64] - 1.5f32) < 1e-5f32 && std.f32.abs(out_va[2u64] - 2.0f32) < 1e-5f32)
+
+        // rmsnorm
+        let rn_in = [1.0f32, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -0.5]
+        let rn_w = [1.2f32, -0.5, 0.8, 1.5]
+        let rn_gpu = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let rn_cpu = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert(CudaSys.launch_rmsnorm(mod_h, rn_in, rn_w, mut rn_gpu, 2u64, 4u64, 1e-5f32) == 0i32)
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.rmsnorm_f32(rn_in[0u64..4u64], rn_w, 1e-5f32, mut rn_cpu[0u64..4u64])
+            marrow_core.Backend.rmsnorm_f32(rn_in[4u64..8u64], rn_w, 1e-5f32, mut rn_cpu[4u64..8u64])
+        }
+        for i in 0u64..8u64 { assert(std.f32.abs(rn_gpu[i] - rn_cpu[i]) < 1e-4f32) }
+
+        // softmax
+        let sm_gpu = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let sm_cpu = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        assert(CudaSys.launch_softmax(mod_h, rn_in, mut sm_gpu, 2u64, 4u64) == 0i32)
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.softmax_f32(rn_in, 2u64, 4u64, mut sm_cpu)
+        }
+        for i in 0u64..8u64 { assert(std.f32.abs(sm_gpu[i] - sm_cpu[i]) < 1e-4f32) }
+
+        // Online-softmax FlashAttention (causal + GQA heads=4 kv_heads=2)
+        let heads: u64 = 4u64
+        let kv_heads: u64 = 2u64
+        let seq_q: u64 = 4u64
+        let seq_k: u64 = 4u64
+        let head_dim: u64 = 4u64
+        let q = Vec.with_capacity<f32>(heads * seq_q * head_dim)
+        let k = Vec.with_capacity<f32>(kv_heads * seq_k * head_dim)
+        let v = Vec.with_capacity<f32>(kv_heads * seq_k * head_dim)
+        let fa_gpu = Vec.with_capacity<f32>(heads * seq_q * head_dim)
+        let fa_cpu = Vec.with_capacity<f32>(heads * seq_q * head_dim)
+        for i in 0u64..(heads * seq_q * head_dim) {
+            q.push(((i % 7u64).to_f32() - 3.0f32) * 0.25f32)
+            fa_gpu.push(0.0f32)
+            fa_cpu.push(0.0f32)
+        }
+        for i in 0u64..(kv_heads * seq_k * head_dim) {
+            k.push(((i % 5u64).to_f32() - 2.0f32) * 0.3f32)
+            v.push(((i % 9u64).to_f32() - 4.0f32) * 0.2f32)
+        }
+        let dummy_mask = [1u32, 1u32, 1u32, 1u32]
+        let scale = 0.5f32
+        assert(CudaSys.launch_flash_attn(mod_h, q.view_of(), k.view_of(), v.view_of(), dummy_mask, mut fa_gpu, heads, kv_heads, seq_q, seq_k, head_dim, 1u32, 0u32, 2u64, scale) == 0i32)
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.sdpa_f32(q.view_of(), k.view_of(), v.view_of(), heads, kv_heads, seq_q, seq_k, head_dim, true, scale, mut fa_cpu)
+        }
+        for i in 0u64..(heads * seq_q * head_dim) {
+            assert(std.f32.abs(fa_gpu[i] - fa_cpu[i]) < 1e-4f32)
+        }
+
+        // FlexAttention block-sparse mask smoke check (mask out upper blocks)
+        let sparse_mask = [1u32, 0u32, 1u32, 1u32]
+        let fa_sparse = Vec.with_capacity<f32>(heads * seq_q * head_dim)
+        for _i in 0u64..(heads * seq_q * head_dim) { fa_sparse.push(0.0f32) }
+        assert(CudaSys.launch_flash_attn(mod_h, q.view_of(), k.view_of(), v.view_of(), sparse_mask, mut fa_sparse, heads, kv_heads, seq_q, seq_k, head_dim, 1u32, 1u32, 2u64, scale) == 0i32)
+        for i in 0u64..(heads * seq_q * head_dim) {
+            assert(std.f32.abs(fa_sparse[i] - fa_cpu[i]) < 1e-4f32)
+        }
+
+        assert(CudaSys.unload_module(mod_h) == 0i32)
+    }
+}

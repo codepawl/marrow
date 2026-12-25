@@ -1,0 +1,45 @@
+{
+  "sm": "8.6",
+  "vram_mb": 12287,
+  "results": [
+    {
+      "dtype": "F32",
+      "dim": 1024,
+      "avg_ms": 0.3275,
+      "tflops": 6.56
+    },
+    {
+      "dtype": "F16",
+      "dim": 1024,
+      "avg_ms": 0.1342,
+      "tflops": 16.01
+    },
+    {
+      "dtype": "BF16",
+      "dim": 1024,
+      "avg_ms": 0.126,
+      "tflops": 17.05
+    },
+    {
+      "dtype": "F32",
+      "dim": 2048,
+      "avg_ms": 2.415,
+      "tflops": 7.11
+    },
+    {
+      "dtype": "F16",
+      "dim": 2048,
+      "avg_ms": 0.8273,
+      "tflops": 20.77
+    },
+    {
+      "dtype": "BF16",
+      "dim": 2048,
+      "avg_ms": 0.8236,
+      "tflops": 20.86
+    }
+  ],
+  "backend": "cublasLt + Blood->NVPTX (SM 8.6)",
+  "cuda_version": "13.5",
+  "tests_passed": true
+}

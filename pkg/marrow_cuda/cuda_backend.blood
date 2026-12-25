@@ -1,0 +1,88 @@
+/// `CudaSys` FFI service, `Cuda` layer for `marrow_core.Backend`, and Stream/Event/Graph/Module helpers.
+namespace marrow_cuda
+
+pub extern service CudaSys {
+    fn init() -> i32 = "marrow_cuda_init"
+    fn device_info(mut out_major: i32, mut out_minor: i32, mut out_vram_mb: u64) -> i32 = "marrow_cuda_device_info"
+    fn malloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_cuda_malloc"
+    fn free(dptr: u64) -> i32 = "marrow_cuda_free"
+    fn malloc_host(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_cuda_malloc_host"
+    fn free_host(hptr: u64) -> i32 = "marrow_cuda_free_host"
+    fn stream_create(mut out_stream: u64) -> i32 = "marrow_cuda_stream_create"
+    fn stream_destroy(stream: u64) -> i32 = "marrow_cuda_stream_destroy"
+    fn stream_sync(stream: u64) -> i32 = "marrow_cuda_stream_sync"
+    fn event_create(mut out_event: u64) -> i32 = "marrow_cuda_event_create"
+    fn event_destroy(ev: u64) -> i32 = "marrow_cuda_event_destroy"
+    fn event_record(ev: u64, stream: u64) -> i32 = "marrow_cuda_event_record"
+    fn stream_wait_event(stream: u64, ev: u64) -> i32 = "marrow_cuda_stream_wait_event"
+    fn event_query(ev: u64) -> i32 = "marrow_cuda_event_query"
+    fn h2d_async(dst_dev: u64, @ptr src_host: [f32], bytes: u64, stream: u64) -> i32 = "marrow_cuda_h2d_async"
+    fn d2h_async(@ptr mut dst_host: [f32], src_dev: u64, bytes: u64, stream: u64) -> i32 = "marrow_cuda_d2h_async"
+    fn graph_begin(stream: u64) -> i32 = "marrow_cuda_graph_begin"
+    fn graph_end(stream: u64, mut out_exec: u64) -> i32 = "marrow_cuda_graph_end"
+    fn graph_launch(exec: u64, stream: u64) -> i32 = "marrow_cuda_graph_launch"
+    fn graph_destroy(exec: u64) -> i32 = "marrow_cuda_graph_destroy"
+    fn gemm_f32(
+        trans_a: i32, trans_b: i32,
+        m: i64, n: i64, k: i64,
+        alpha: f32,
+        @ptr a: [f32], lda: i64,
+        @ptr b: [f32], ldb: i64,
+        beta: f32,
+        @ptr mut c: [f32], ldc: i64,
+    ) -> i32 = "marrow_cuda_gemm_f32"
+    fn gemm_lowp(
+        dtype_code: i32, trans_a: i32, trans_b: i32,
+        m: i64, n: i64, k: i64,
+        @ptr a: [f32], @ptr b: [f32], @ptr mut c: [f32],
+    ) -> i32 = "marrow_cuda_gemm_lowp"
+    fn bench_gemm(dtype_code: i32, m: i64, n: i64, k: i64, iters: i32, mut out_ms: f64) -> i32 = "marrow_cuda_bench_gemm"
+    fn load_module(@ptr cubin: [u8], len: u64, mut out_mod: u64) -> i32 = "marrow_cuda_load_module"
+    fn load_module_file(path: std.ffi.CStr, mut out_mod: u64) -> i32 = "marrow_cuda_load_module_file"
+    fn unload_module(mod_handle: u64) -> i32 = "marrow_cuda_unload_module"
+    fn launch_vec_add(mod_handle: u64, @ptr a: [f32], @ptr b: [f32], @ptr mut out: [f32], n: u64) -> i32 = "marrow_cuda_launch_vec_add"
+    fn launch_rmsnorm(mod_handle: u64, @ptr inp: [f32], @ptr w: [f32], @ptr mut out: [f32], rows: u64, cols: u64, eps: f32) -> i32 = "marrow_cuda_launch_rmsnorm"
+    fn launch_softmax(mod_handle: u64, @ptr inp: [f32], @ptr mut out: [f32], rows: u64, cols: u64) -> i32 = "marrow_cuda_launch_softmax"
+    fn launch_flash_attn(
+        mod_handle: u64,
+        @ptr q: [f32], @ptr k: [f32], @ptr v: [f32], @ptr mask: [u32], @ptr mut out: [f32],
+        heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64,
+        is_causal: u32, use_block_mask: u32, block_size: u64, scale: f32,
+    ) -> i32 = "marrow_cuda_launch_flash_attn"
+}
+
+pub layer Cuda: marrow_core.Backend needs { CudaSys } {
+    fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.add_f32(lhs, rhs, mut out) }
+    }
+    fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.rmsnorm_f32(input, weight, eps, mut out) }
+    }
+    fn layernorm_f32(input: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32], mut mean_out: [f32], mut rstd_out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.layernorm_f32(input, weight, bias, eps, mut out, mut mean_out, mut rstd_out) }
+    }
+    fn softmax_f32(input: [f32], rows: u64, cols: u64, mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.softmax_f32(input, rows, cols, mut out) }
+    }
+    fn gemm_f32(
+        trans_a: bool, trans_b: bool,
+        m: u64, n: u64, k: u64,
+        alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64,
+        beta: f32, mut c: [f32], ldc: u64,
+    ) {
+        let ta: i32 = if trans_a { 1i32 } else { 0i32 }
+        let tb: i32 = if trans_b { 1i32 } else { 0i32 }
+        let rc = CudaSys.gemm_f32(ta, tb, m.to_i64(), n.to_i64(), k.to_i64(), alpha, a, lda.to_i64(), b, ldb.to_i64(), beta, mut c, ldc.to_i64())
+        if rc != 0i32 {
+            provide { marrow_core.Backend.CpuSimd } {
+                marrow_core.Backend.gemm_f32(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+            }
+        }
+    }
+    fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.sdpa_f32(q, k, v, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, scale, mut out) }
+    }
+    fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.conv2d_f32(input, weight, bias, cfg_ints, mut out) }
+    }
+}

@@ -1,0 +1,149 @@
+/// CUDA CachingAllocator (small `<= 1 MiB` / large `> 1 MiB`, split, `record_stream`, OOM flush + retry) (Spec 04 §4).
+namespace marrow_cuda
+
+pub const SMALL_POOL_LIMIT_BYTES: u64 = 1_048_576u64
+
+@derive(Copy)
+pub struct CachedBlock {
+    pub ptr: u64
+    pub size: u64
+    pub in_use: bool
+    pub stream_event: u64
+}
+
+pub struct CachingAllocator {
+    pub small_blocks: Vec<CachedBlock>
+    pub large_blocks: Vec<CachedBlock>
+    pub total_allocated_bytes: u64
+    pub oom_retries: u64
+    pub split_count: u64
+    pub reuse_count: u64
+}
+
+pub fn CachingAllocator.new() -> CachingAllocator {
+    CachingAllocator {
+        small_blocks: Vec.new<CachedBlock>(),
+        large_blocks: Vec.new<CachedBlock>(),
+        total_allocated_bytes: 0u64,
+        oom_retries: 0u64,
+        split_count: 0u64,
+        reuse_count: 0u64,
+    }
+}
+
+fn align_512(bytes: u64) -> u64 {
+    if bytes == 0u64 { return 512u64 }
+    ((bytes + 511u64) / 512u64) * 512u64
+}
+
+fn try_pop_pool(mut pool: Vec<CachedBlock>, need: u64, mut split_count: u64, mut reuse_count: u64) -> (Option<u64>, u64, u64) needs { CudaSys } {
+    for i in 0u64..pool.len() {
+        let block = pool[i]
+        if block.in_use { continue }
+        if block.stream_event != 0u64 {
+            if CudaSys.event_query(block.stream_event) != 0i32 {
+                continue
+            }
+        }
+        if block.size >= need {
+            let ptr = block.ptr
+            if block.size >= need * 2u64 {
+                pool[i] = CachedBlock { ptr: ptr, size: need, in_use: true, stream_event: 0u64 }
+                pool.push(CachedBlock { ptr: ptr + need, size: block.size - need, in_use: false, stream_event: 0u64 })
+                split_count += 1u64
+            } else {
+                pool[i] = CachedBlock { ptr: ptr, size: block.size, in_use: true, stream_event: 0u64 }
+            }
+            reuse_count += 1u64
+            return (.Some(ptr), split_count, reuse_count)
+        }
+    }
+    (.None, split_count, reuse_count)
+}
+
+pub fn CachingAllocator.alloc(mut allocator: CachingAllocator, raw_bytes: u64) -> u64 needs { CudaSys } fails { marrow_core.MarrowError } {
+    let need = align_512(raw_bytes)
+    let is_small = need <= SMALL_POOL_LIMIT_BYTES
+    let (hit, sc, rc) = if is_small {
+        try_pop_pool(mut allocator.small_blocks, need, mut allocator.split_count, mut allocator.reuse_count)
+    } else {
+        try_pop_pool(mut allocator.large_blocks, need, mut allocator.split_count, mut allocator.reuse_count)
+    }
+    allocator.split_count = sc
+    allocator.reuse_count = rc
+    if hit is .Some(ptr) {
+        return ptr
+    }
+    let out_ptr: u64 = 0u64
+    let status = CudaSys.malloc(need, mut out_ptr)
+    if status != 0i32 {
+        allocator.flush_unused()
+        allocator.oom_retries += 1u64
+        let retry_status = CudaSys.malloc(need, mut out_ptr)
+        if retry_status != 0i32 {
+            fail marrow_core.MarrowError.Io { detail: "cuda malloc failed after OOM flush" }
+        }
+    }
+    let entry = CachedBlock { ptr: out_ptr, size: need, in_use: true, stream_event: 0u64 }
+    if is_small { allocator.small_blocks.push(entry) } else { allocator.large_blocks.push(entry) }
+    allocator.total_allocated_bytes += need
+    out_ptr
+}
+
+pub fn CachingAllocator.free(mut allocator: CachingAllocator, ptr: u64) {
+    for i in 0u64..allocator.small_blocks.len() {
+        if allocator.small_blocks[i].ptr == ptr {
+            let b = allocator.small_blocks[i]
+            allocator.small_blocks[i] = CachedBlock { ptr: b.ptr, size: b.size, in_use: false, stream_event: b.stream_event }
+            return ()
+        }
+    }
+    for i in 0u64..allocator.large_blocks.len() {
+        if allocator.large_blocks[i].ptr == ptr {
+            let b = allocator.large_blocks[i]
+            allocator.large_blocks[i] = CachedBlock { ptr: b.ptr, size: b.size, in_use: false, stream_event: b.stream_event }
+            return ()
+        }
+    }
+}
+
+pub fn CachingAllocator.record_stream(mut allocator: CachingAllocator, ptr: u64, event: u64) {
+    for i in 0u64..allocator.small_blocks.len() {
+        if allocator.small_blocks[i].ptr == ptr {
+            let b = allocator.small_blocks[i]
+            allocator.small_blocks[i] = CachedBlock { ptr: b.ptr, size: b.size, in_use: b.in_use, stream_event: event }
+            return ()
+        }
+    }
+    for i in 0u64..allocator.large_blocks.len() {
+        if allocator.large_blocks[i].ptr == ptr {
+            let b = allocator.large_blocks[i]
+            allocator.large_blocks[i] = CachedBlock { ptr: b.ptr, size: b.size, in_use: b.in_use, stream_event: event }
+            return ()
+        }
+    }
+}
+
+pub fn CachingAllocator.flush_unused(mut allocator: CachingAllocator) needs { CudaSys } {
+    let keep_small = Vec.new<CachedBlock>()
+    for i in 0u64..allocator.small_blocks.len() {
+        let b = allocator.small_blocks[i]
+        if b.in_use {
+            keep_small.push(b)
+        } else {
+            let _rc = CudaSys.free(b.ptr)
+        }
+    }
+    allocator.small_blocks = move keep_small
+
+    let keep_large = Vec.new<CachedBlock>()
+    for i in 0u64..allocator.large_blocks.len() {
+        let b = allocator.large_blocks[i]
+        if b.in_use {
+            keep_large.push(b)
+        } else {
+            let _rc = CudaSys.free(b.ptr)
+        }
+    }
+    allocator.large_blocks = move keep_large
+}

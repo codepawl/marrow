@@ -1,0 +1,19 @@
+/// Opt-in CUDA + `cublasLt` + NVPTX Backend package (Windows/Linux, isolated from default workspace).
+Package {
+    name: "marrow_cuda"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+    ]
+    ffi: Ffi {
+        symbols: ["marrow_cuda_*"]
+        windows: Link {
+            c_sources: ["cuda_shim.c"]
+        }
+        linux: Link {
+            c_sources: ["cuda_shim.c"]
+            libs: ["dl"]
+        }
+    }
+}

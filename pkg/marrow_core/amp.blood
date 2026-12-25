@@ -1,0 +1,62 @@
+/// Automatic Mixed Precision (AMP) policy keeping norms, softmax, losses, and master weights in F32 (Spec 03 §3.2).
+namespace marrow_core
+
+@derive(Copy, Eq, Show)
+pub enum AmpDType {
+    F16
+    Bf16
+}
+
+@derive(Copy, Eq)
+pub struct AmpPolicy {
+    pub enabled: bool
+    pub dtype: AmpDType
+}
+
+pub fn AmpPolicy.disabled() -> AmpPolicy {
+    AmpPolicy { enabled: false, dtype: AmpDType.Bf16 }
+}
+
+pub fn AmpPolicy.bf16() -> AmpPolicy {
+    AmpPolicy { enabled: true, dtype: AmpDType.Bf16 }
+}
+
+pub fn AmpPolicy.f16() -> AmpPolicy {
+    AmpPolicy { enabled: true, dtype: AmpDType.F16 }
+}
+
+/// Round-trips an F32 tensor through Bf16 or F16 when AMP is enabled (exact compute-precision rounding).
+pub fn Context.quantize_f32_to_amp(mut ctx: Context, t: Tensor, policy: AmpPolicy) -> Tensor fails { MarrowError } {
+    if !policy.enabled {
+        return t
+    }
+    let meta = ctx.resolve_meta(t)?
+    if meta.dtype != DType.F32 {
+        return t
+    }
+    let src = ctx.to_f32_vec(t)?
+    let (out_data, bucket) = ctx.pop_f32_buf(src.len())
+    match policy.dtype {
+        AmpDType.Bf16 => {
+            for i in 0u64..src.len() {
+                out_data[i] = Bf16.from_f32_rne(src[i]).to_f32()
+            }
+        }
+        AmpDType.F16 => {
+            for i in 0u64..src.len() {
+                out_data[i] = src[i].to_f16().to_f32()
+            }
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+/// Runs `linear` with AMP low-precision operand rounding while preserving F32 master weights and bias.
+pub fn Context.amp_linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>, policy: AmpPolicy) -> Tensor needs { Backend } fails { MarrowError } {
+    if !policy.enabled {
+        return ctx.linear(input, weight, bias)?
+    }
+    let q_in = ctx.quantize_f32_to_amp(input, policy)?
+    let q_w = ctx.quantize_f32_to_amp(weight, policy)?
+    ctx.linear(q_in, q_w, bias)?
+}

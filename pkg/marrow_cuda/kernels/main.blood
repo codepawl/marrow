@@ -1,0 +1,204 @@
+/// Pure-Blood GPU kernels (`vec_add`, `silu`, `rmsnorm`, `rope`, `softmax`, online-softmax `FlashAttention` + FlexAttention mask).
+namespace marrow_cuda_kernels
+
+pub extern service Gpu {
+    fn tid_x() -> u32 = "__blood_gpu_tid_x"
+    fn bid_x() -> u32 = "__blood_gpu_bid_x"
+    fn bdim_x() -> u32 = "__blood_gpu_bdim_x"
+    fn ld_f32(addr: u64) -> f32 = "__blood_gpu_ld_f32"
+    fn st_f32(addr: u64, value: f32) = "__blood_gpu_st_f32"
+    fn ld_u32(addr: u64) -> u32 = "__blood_gpu_ld_u32"
+    fn exp_f32(value: f32) -> f32 = "__blood_gpu_exp_f32"
+    fn sqrt_f32(value: f32) -> f32 = "__blood_gpu_sqrt_f32"
+}
+
+pub fn k_vec_add_f32(a_ptr: u64, b_ptr: u64, out_ptr: u64, length: u64) -> u8 needs { Gpu } {
+    let tid = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if tid < length {
+        let off = tid * 4u64
+        Gpu.st_f32(out_ptr + off, Gpu.ld_f32(a_ptr + off) + Gpu.ld_f32(b_ptr + off))
+    }
+    0u8
+}
+
+pub fn k_silu_f32(in_ptr: u64, out_ptr: u64, length: u64) -> u8 needs { Gpu } {
+    let tid = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if tid < length {
+        let off = tid * 4u64
+        let x = Gpu.ld_f32(in_ptr + off)
+        let sig = 1.0f32 / (1.0f32 + Gpu.exp_f32(-x))
+        Gpu.st_f32(out_ptr + off, x * sig)
+    }
+    0u8
+}
+
+pub fn k_rmsnorm_f32(in_ptr: u64, w_ptr: u64, out_ptr: u64, rows: u64, cols: u64, eps: f32) -> u8 needs { Gpu } {
+    let row = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if row < rows {
+        let base = row * cols
+        let sum_sq: f32 = 0.0f32
+        let col: u64 = 0u64
+        while col < cols {
+            let v = Gpu.ld_f32(in_ptr + (base + col) * 4u64)
+            sum_sq = sum_sq + v * v
+            col = col + 1u64
+        }
+        let inv_rms = 1.0f32 / Gpu.sqrt_f32(sum_sq / cols.to_f32() + eps)
+        let out_col: u64 = 0u64
+        while out_col < cols {
+            let x = Gpu.ld_f32(in_ptr + (base + out_col) * 4u64)
+            let w = Gpu.ld_f32(w_ptr + out_col * 4u64)
+            Gpu.st_f32(out_ptr + (base + out_col) * 4u64, x * inv_rms * w)
+            out_col = out_col + 1u64
+        }
+    }
+    0u8
+}
+
+pub fn k_rope_f32(in_ptr: u64, cos_ptr: u64, sin_ptr: u64, out_ptr: u64, rows: u64, half_dim: u64) -> u8 needs { Gpu } {
+    let tid = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    let total = rows * half_dim
+    if tid < total {
+        let row = tid / half_dim
+        let d = tid % half_dim
+        let dim = half_dim * 2u64
+        let base = row * dim
+        let x0 = Gpu.ld_f32(in_ptr + (base + d) * 4u64)
+        let x1 = Gpu.ld_f32(in_ptr + (base + half_dim + d) * 4u64)
+        let c = Gpu.ld_f32(cos_ptr + tid * 4u64)
+        let s = Gpu.ld_f32(sin_ptr + tid * 4u64)
+        Gpu.st_f32(out_ptr + (base + d) * 4u64, x0 * c - x1 * s)
+        Gpu.st_f32(out_ptr + (base + half_dim + d) * 4u64, x0 * s + x1 * c)
+    }
+    0u8
+}
+
+pub fn k_softmax_f32(in_ptr: u64, out_ptr: u64, rows: u64, cols: u64) -> u8 needs { Gpu } {
+    let row = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if row < rows {
+        let base = row * cols
+        let row_max = Gpu.ld_f32(in_ptr + base * 4u64)
+        let col: u64 = 1u64
+        while col < cols {
+            let v = Gpu.ld_f32(in_ptr + (base + col) * 4u64)
+            if v > row_max { row_max = v }
+            col = col + 1u64
+        }
+        let sum_exp: f32 = 0.0f32
+        let col2: u64 = 0u64
+        while col2 < cols {
+            let e = Gpu.exp_f32(Gpu.ld_f32(in_ptr + (base + col2) * 4u64) - row_max)
+            Gpu.st_f32(out_ptr + (base + col2) * 4u64, e)
+            sum_exp = sum_exp + e
+            col2 = col2 + 1u64
+        }
+        let inv_sum = 1.0f32 / sum_exp
+        let col3: u64 = 0u64
+        while col3 < cols {
+            let addr = out_ptr + (base + col3) * 4u64
+            Gpu.st_f32(addr, Gpu.ld_f32(addr) * inv_sum)
+            col3 = col3 + 1u64
+        }
+    }
+    0u8
+}
+
+/// Online-softmax FlashAttention kernel supporting causal mask, GQA (`kv_heads <= heads`), and FlexAttention block-sparse mask.
+pub fn k_flash_attn_f32(
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    mask_ptr: u64,
+    out_ptr: u64,
+    heads: u64,
+    kv_heads: u64,
+    seq_q: u64,
+    seq_k: u64,
+    head_dim: u64,
+    is_causal: u32,
+    use_block_mask: u32,
+    block_size: u64,
+    scale: f32,
+) -> u8 needs { Gpu } {
+    let tid = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    let total = heads * seq_q
+    if tid < total {
+        let head = tid / seq_q
+        let q_pos = tid % seq_q
+        let group_ratio = heads / kv_heads
+        let kv_head = head / group_ratio
+        let q_base = (head * seq_q + q_pos) * head_dim
+        let out_base = q_base
+        let k_blocks = (seq_k + block_size - 1u64) / block_size
+
+        // Zero output accumulator in global memory slot.
+        let d0: u64 = 0u64
+        while d0 < head_dim {
+            Gpu.st_f32(out_ptr + (out_base + d0) * 4u64, 0.0f32)
+            d0 = d0 + 1u64
+        }
+
+        let running_max = -1.0e30f32
+        let running_sum: f32 = 0.0f32
+        let k_pos: u64 = 0u64
+        while k_pos < seq_k {
+            let skip = false
+            if is_causal != 0u32 && k_pos > q_pos {
+                skip = true
+            }
+            if !skip && use_block_mask != 0u32 && block_size > 0u64 {
+                let qb = q_pos / block_size
+                let kb = k_pos / block_size
+                let m_val = Gpu.ld_u32(mask_ptr + (qb * k_blocks + kb) * 4u64)
+                if m_val == 0u32 {
+                    skip = true
+                }
+            }
+            if !skip {
+                let k_base = (kv_head * seq_k + k_pos) * head_dim
+                let dot: f32 = 0.0f32
+                let d: u64 = 0u64
+                while d < head_dim {
+                    dot = dot + Gpu.ld_f32(q_ptr + (q_base + d) * 4u64) * Gpu.ld_f32(k_ptr + (k_base + d) * 4u64)
+                    d = d + 1u64
+                }
+                let score = dot * scale
+                let new_max = if score > running_max { score } else { running_max }
+                let alpha = Gpu.exp_f32(running_max - new_max)
+                let beta = Gpu.exp_f32(score - new_max)
+                running_sum = running_sum * alpha + beta
+                let d2: u64 = 0u64
+                while d2 < head_dim {
+                    let addr = out_ptr + (out_base + d2) * 4u64
+                    let prev = Gpu.ld_f32(addr)
+                    let v_elem = Gpu.ld_f32(v_ptr + (k_base + d2) * 4u64)
+                    Gpu.st_f32(addr, prev * alpha + v_elem * beta)
+                    d2 = d2 + 1u64
+                }
+                running_max = new_max
+            }
+            k_pos = k_pos + 1u64
+        }
+        if running_sum > 0.0f32 {
+            let inv_l = 1.0f32 / running_sum
+            let d3: u64 = 0u64
+            while d3 < head_dim {
+                let addr = out_ptr + (out_base + d3) * 4u64
+                Gpu.st_f32(addr, Gpu.ld_f32(addr) * inv_l)
+                d3 = d3 + 1u64
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { marrow_cuda_kernels.Gpu } {
+        let _r0 = k_vec_add_f32(0u64, 0u64, 0u64, 0u64)
+        let _r1 = k_silu_f32(0u64, 0u64, 0u64)
+        let _r2 = k_rmsnorm_f32(0u64, 0u64, 0u64, 0u64, 0u64, 1e-5f32)
+        let _r3 = k_rope_f32(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _r4 = k_softmax_f32(0u64, 0u64, 0u64, 0u64)
+        k_flash_attn_f32(0u64, 0u64, 0u64, 0u64, 0u64, 1u64, 1u64, 0u64, 0u64, 1u64, 0u32, 0u32, 1u64, 1.0f32)
+    }
+}
