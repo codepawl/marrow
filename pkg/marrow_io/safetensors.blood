@@ -174,7 +174,7 @@ pub fn write_safetensors(ctx: marrow_core.Context, tensors: Map<str, marrow_core
         let raw = ctx.to_raw_bytes(t)?
         let end_off = offset + raw.len()
         header_bytes.push_str("\"")
-        header_bytes.push_str(name)
+        marrow_core.push_json_escaped(mut header_bytes, name)
         header_bytes.push_str("\":{\"dtype\":\"")
         header_bytes.push_str(meta.dtype.to_safetensors_name())
         header_bytes.push_str("\",\"shape\":[")

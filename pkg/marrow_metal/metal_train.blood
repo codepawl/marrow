@@ -11,8 +11,10 @@ pub extern service MetalTrainSys {
     fn sync() -> i32 = "marrow_metal_train_sync"
     fn h2d_f32(dst: u64, @ptr src: [f32], numel: u64) -> i32 = "marrow_metal_train_h2d_f32"
     fn h2d_u32(dst: u64, @ptr src: [u32], numel: u64) -> i32 = "marrow_metal_train_h2d_u32"
+    fn h2d_bytes(dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "marrow_metal_train_h2d_bytes"
     fn d2h_f32(@ptr mut dst: [f32], src: u64, numel: u64) -> i32 = "marrow_metal_train_d2h_f32"
     fn d2h_u32(@ptr mut dst: [u32], src: u64, numel: u64) -> i32 = "marrow_metal_train_d2h_u32"
+    fn d2h_bytes(@ptr mut dst: [u8], src: u64, bytes: u64) -> i32 = "marrow_metal_train_d2h_bytes"
     fn d2d(dst: u64, src: u64, bytes: u64) -> i32 = "marrow_metal_train_d2d"
     fn gemm_f32(ta: i32, tb: i32, m: u64, n: u64, k: u64, alpha: f32, a: u64, b: u64, beta: f32, c: u64, prec: i32) -> i32 = "marrow_metal_train_gemm_f32"
     fn zero(out: u64, n: u64) = "marrow_metal_train_zero"
@@ -80,6 +82,20 @@ pub layer MetalTransfer: marrow_core.DeviceTransfer needs { MetalTrainSys } {
         let rc = MetalTrainSys.d2h_f32(mut dst, src_ptr, dst.len())
         if rc != 0i32 {
             return .Err(marrow_core.MarrowError.Io { detail: "metal train d2h failed: ${rc}" })
+        }
+        .Ok(())
+    }
+    fn h2d_bytes(_device: marrow_core.Device, dst_ptr: u64, src: [u8]) -> Result<(), marrow_core.MarrowError> {
+        let rc = MetalTrainSys.h2d_bytes(dst_ptr, src, src.len())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal train h2d_bytes failed: ${rc}" })
+        }
+        .Ok(())
+    }
+    fn d2h_bytes(_device: marrow_core.Device, src_ptr: u64, mut dst: [u8]) -> Result<(), marrow_core.MarrowError> {
+        let rc = MetalTrainSys.d2h_bytes(mut dst, src_ptr, dst.len())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "metal train d2h_bytes failed: ${rc}" })
         }
         .Ok(())
     }

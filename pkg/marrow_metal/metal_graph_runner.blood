@@ -22,6 +22,7 @@ pub extern service MetalGraphSys {
     fn add_ext2(handle: u64, kind: i32, p0: u64, p1: u64, p2: u64, p3: u64, u0: u64, u1: u64, u2: u64, u3: u64, u4: u64, u5: u64, u6: u64, u7: u64, u8_arg: u64, u9_arg: u64, i0: i32, i1: i32, i2: i32, i3: i32, i4: i32, i5: i32, f0: f32) -> i32 = "marrow_mg_add_ext2"
     fn add_sdpa(handle: u64, d_q: u64, d_k: u64, d_v: u64, d_out: u64, d_scores: u64, heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: i32, scale: f32) -> i32 = "marrow_mg_add_sdpa"
     fn add_sdpa_masked(handle: u64, d_q: u64, d_k: u64, d_v: u64, d_mask: u64, d_out: u64, d_scores: u64, batch: u64, heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: i32, has_mask: i32, mask_is_bool: i32, ms0: i32, ms1: i32, ms2: i32, ms3: i32, scale: f32) -> i32 = "marrow_mg_add_sdpa_masked"
+    /// Primes the Metal command pipeline (`mmg_run_one_cb` warms `MPSGraphExecutable` and PSOs; Metal has no CUDA Graph equivalent).
     fn compile(handle: u64) -> i32 = "marrow_mg_compile"
     fn run_once(handle: u64, d_out: u64, @ptr mut host_out: [f32], out_numel: u64, mut out_elapsed_ms: f64) -> i32 = "marrow_mg_run_once"
     fn compile_and_run(handle: u64, d_out: u64, @ptr mut host_out: [f32], out_numel: u64, warmup: i32, iters: i32, mut out_median_ms: f64, mut out_min_ms: f64) -> i32 = "marrow_mg_compile_and_run"
@@ -962,6 +963,8 @@ fn emit_metal_node(
     -99i32
 }
 
+/// Compiles a static-arena Metal session and runs one warmup command buffer to prime
+/// `MPSGraphExecutable` and compute pipeline caches (Metal has no CUDA Graph capture API).
 pub fn MetalGraphSession.compile(
     prog: marrow_io.Pt2Program,
     mut ctx: marrow_core.Context,

@@ -8,8 +8,10 @@ pub extern service CudaTrainSys {
     fn live_allocs() -> u64 = "marrow_cuda_train_live_allocs"
     fn h2d_f32(dst: u64, @ptr src: [f32], numel: u64) -> i32 = "marrow_cuda_train_h2d_f32"
     fn h2d_u32(dst: u64, @ptr src: [u32], numel: u64) -> i32 = "marrow_cuda_train_h2d_u32"
+    fn h2d_bytes(dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "marrow_cuda_train_h2d_bytes"
     fn d2h_f32(@ptr mut dst: [f32], src: u64, numel: u64) -> i32 = "marrow_cuda_train_d2h_f32"
     fn d2h_u32(@ptr mut dst: [u32], src: u64, numel: u64) -> i32 = "marrow_cuda_train_d2h_u32"
+    fn d2h_bytes(@ptr mut dst: [u8], src: u64, bytes: u64) -> i32 = "marrow_cuda_train_d2h_bytes"
     fn d2d(dst: u64, src: u64, bytes: u64) -> i32 = "marrow_cuda_train_d2d"
     fn sync() -> i32 = "marrow_cuda_train_sync"
     fn event_ms(mut out_ev: u64) -> i32 = "marrow_cuda_train_event_ms"
@@ -90,6 +92,20 @@ pub layer CudaTransfer: marrow_core.DeviceTransfer needs { CudaTrainSys } {
         let rc = CudaTrainSys.d2h_f32(mut dst, src_ptr, dst.len())
         if rc != 0i32 {
             return .Err(marrow_core.MarrowError.Io { detail: "cuda train d2h failed: ${rc}" })
+        }
+        .Ok(())
+    }
+    fn h2d_bytes(_device: marrow_core.Device, dst_ptr: u64, src: [u8]) -> Result<(), marrow_core.MarrowError> {
+        let rc = CudaTrainSys.h2d_bytes(dst_ptr, src, src.len())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "cuda train h2d_bytes failed: ${rc}" })
+        }
+        .Ok(())
+    }
+    fn d2h_bytes(_device: marrow_core.Device, src_ptr: u64, mut dst: [u8]) -> Result<(), marrow_core.MarrowError> {
+        let rc = CudaTrainSys.d2h_bytes(mut dst, src_ptr, dst.len())
+        if rc != 0i32 {
+            return .Err(marrow_core.MarrowError.Io { detail: "cuda train d2h_bytes failed: ${rc}" })
         }
         .Ok(())
     }

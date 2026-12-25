@@ -37,7 +37,7 @@ pub fn encode_checkpoint_meta_json(meta: CheckpointMeta) -> str {
     out.push_str(",\"philox_offset\":")
     out.push_u64(meta.philox_offset)
     out.push_str(",\"scheduler_state\":{\"name\":\"")
-    out.push_str(meta.scheduler_name)
+    marrow_core.push_json_escaped(mut out, meta.scheduler_name)
     out.push_str("\",\"last_step\":")
     out.push_u64(meta.scheduler_last_step)
     out.push_str("}}")
@@ -100,6 +100,9 @@ pub fn parse_checkpoint_meta_json(bytes: [u8]) -> CheckpointMeta fails { marrow_
     }
 }
 
+pub const MAX_MCKPT_ENTRY_BYTES: u64 = 1_073_741_824u64
+pub const MAX_MCKPT_ARCHIVE_BYTES: u64 = 4_294_967_295u64
+
 pub fn write_mckpt_bytes(
     ctx: marrow_core.Context,
     weights: Map<str, marrow_core.Tensor>,
@@ -109,6 +112,14 @@ pub fn write_mckpt_bytes(
     let weights_bytes = write_safetensors(ctx, weights)?
     let optim_bytes = write_safetensors(ctx, optim_state)?
     let meta_json = encode_checkpoint_meta_json(meta)
+    let meta_bytes = std.bytes.of_str(meta_json)
+
+    if weights_bytes.len() > MAX_MCKPT_ENTRY_BYTES || optim_bytes.len() > MAX_MCKPT_ENTRY_BYTES || meta_bytes.len() > MAX_MCKPT_ENTRY_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt entry exceeds 1 GiB limit" }
+    }
+    if weights_bytes.len() + optim_bytes.len() + meta_bytes.len() > MAX_MCKPT_ARCHIVE_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt archive exceeds 4 GiB limit" }
+    }
 
     let archive = zip.Archive.new()
     archive.put("weights.safetensors", weights_bytes.view_of(), zip.Method.Stored) catch {
@@ -117,11 +128,14 @@ pub fn write_mckpt_bytes(
     archive.put("optim.safetensors", optim_bytes.view_of(), zip.Method.Stored) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack optim.safetensors" }
     }
-    let meta_bytes = std.bytes.of_str(meta_json)
     archive.put("meta.json", meta_bytes.view_of(), zip.Method.Stored) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack meta.json" }
     }
-    archive.to_bytes()
+    let out_bytes = archive.to_bytes()
+    if out_bytes.len() > MAX_MCKPT_ARCHIVE_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt archive exceeds 4 GiB limit" }
+    }
+    out_bytes
 }
 
 pub fn read_mckpt_bytes(

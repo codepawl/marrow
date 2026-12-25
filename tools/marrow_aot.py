@@ -109,12 +109,28 @@ def _format_i64_list(values: list[int]) -> str:
     return "[" + ", ".join(f"{value}i64" for value in values) + "]"
 
 
+def _opt_float(arg_map: dict, key: str, default: float) -> float:
+    entry = arg_map.get(key, ("none", None))
+    if entry[0] in ("float", "int") and entry[1] is not None:
+        return float(entry[1])
+    return default
+
+
+def _load_pt2_json(pt2_path: Path) -> dict:
+    with zipfile.ZipFile(pt2_path, "r") as archive:
+        entries = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")]
+        if not entries:
+            raise ValueError(f"Missing model JSON inside .pt2 archive: {pt2_path}")
+        return json.loads(archive.read(entries[0]).decode("utf-8"))
+
+
 @dataclass
 class ArenaPlan:
     naive_bytes: int
     arena_bytes: int
     savings_pct: float
     intermediate_count: int
+    has_symbolic_dims: bool = False
 
 
 def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
@@ -143,12 +159,23 @@ def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
     defs: dict[str, int] = {}
     last_use: dict[str, int] = {}
     sizes: dict[str, int] = {}
+    has_symbolic_dims = False
 
     def tensor_bytes(name: str) -> int:
+        nonlocal has_symbolic_dims
         meta = tensor_values.get(name, {})
-        dims = [int(item.get("as_int", 1)) for item in meta.get("sizes", []) if "as_int" in item]
-        if not dims:
+        raw_sizes = meta.get("sizes", [])
+        if not raw_sizes:
             return 0
+        dims: list[int] = []
+        for item in raw_sizes:
+            if isinstance(item, dict) and "as_int" in item:
+                dims.append(int(item["as_int"]))
+            elif isinstance(item, dict) and "as_sym_int" in item and isinstance(item["as_sym_int"], dict) and "as_int" in item["as_sym_int"]:
+                dims.append(int(item["as_sym_int"]["as_int"]))
+            else:
+                has_symbolic_dims = True
+                dims.append(1)
         numel = 1
         for dim in dims:
             numel *= max(1, dim)
@@ -203,7 +230,13 @@ def compute_static_arena_plan(model_json: dict) -> ArenaPlan:
         active.append((end, cursor, placed_end))
 
     savings = ((naive - peak) / naive * 100.0) if naive > 0 else 0.0
-    return ArenaPlan(naive_bytes=naive, arena_bytes=peak, savings_pct=savings, intermediate_count=len(sizes))
+    return ArenaPlan(
+        naive_bytes=naive,
+        arena_bytes=peak,
+        savings_pct=savings,
+        intermediate_count=len(sizes),
+        has_symbolic_dims=has_symbolic_dims,
+    )
 
 
 @dataclass
@@ -223,9 +256,10 @@ class FoldSpec:
 
 
 def find_conv_bn_folds(model_json: dict) -> list[FoldSpec]:
-    """Identify eligible eval-mode Conv2d + BatchNorm2d pairs (for all groups >= 1) for exact compile-time folding."""
+    """Identify eligible eval-mode F32 Conv2d + BatchNorm2d pairs (for all groups >= 1) for exact compile-time folding."""
     graph_module = model_json["graph_module"]
     signature = graph_module["signature"]
+    tensor_values = graph_module["graph"].get("tensor_values", {})
     nodes = graph_module["graph"]["nodes"]
 
     arg_to_param: dict[str, str] = {}
@@ -252,6 +286,14 @@ def find_conv_bn_folds(model_json: dict) -> list[FoldSpec]:
     folds: list[FoldSpec] = []
     conv_targets = {"convolution.default", "conv2d.default"}
     bn_targets = {"batch_norm.default", "_native_batch_norm_legit_no_training.default", "native_batch_norm.default"}
+
+    def _is_f32_arg(arg_name: str | None) -> bool:
+        if arg_name is None:
+            return True
+        meta = tensor_values.get(arg_name)
+        if meta is None:
+            return True
+        return int(meta.get("dtype", 7)) == 7
 
     for node_index in range(len(nodes) - 1):
         conv_node = nodes[node_index]
@@ -298,8 +340,19 @@ def find_conv_bn_folds(model_json: dict) -> list[FoldSpec]:
         extra_used = any(name is not None and use_counts.get(name, 0) > 0 for name in bn_outs[1:])
         if extra_used:
             continue
+        # Skip Conv+BN folding when any involved tensor is non-F32 (such as F16 or BF16).
+        fold_arg_names = [
+            weight_arg[1],
+            bias_arg[1] if bias_arg[0] == "tensor" else None,
+            mean_arg[1],
+            var_arg[1],
+            bn_w_arg[1] if bn_w_arg[0] == "tensor" else None,
+            bn_b_arg[1] if bn_b_arg[0] == "tensor" else None,
+        ]
+        if not all(_is_f32_arg(name) for name in fold_arg_names):
+            continue
         bn_out = bn_outs[0]
-        eps = float(bn_args.get("eps", ("float", 1e-5))[1] or 1e-5)
+        eps = _opt_float(bn_args, "eps", 1e-5)
         weight_param = arg_to_param[weight_arg[1]]
         folds.append(
             FoldSpec(
@@ -329,28 +382,52 @@ def _write_f32_list(values: list[float]) -> bytes:
     return struct.pack(f"<{len(values)}f", *values)
 
 
-def write_folded_safetensors(pt2_path: Path, output_path: Path, folds: list[FoldSpec]) -> dict:
+def _read_weights_from_archive(archive: zipfile.ZipFile) -> dict[str, tuple[list[int], bytes, str]]:
+    model_entries = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")]
+    if not model_entries:
+        raise ValueError("Missing model JSON inside .pt2 archive")
+    prefix = model_entries[0].split("/")[0]
+    cfg_entries = [name for name in archive.namelist() if name.endswith("_weights_config.json")]
+    if not cfg_entries:
+        raise ValueError("Missing weights_config JSON inside .pt2 archive")
+    weights_cfg = json.loads(archive.read(cfg_entries[0]).decode("utf-8"))["config"]
+    tensors: dict[str, tuple[list[int], bytes, str]] = {}
+    for name, entry in weights_cfg.items():
+        blob = archive.read(f"{prefix}/data/weights/{entry['path_name']}")
+        shape = [int(dim["as_int"]) for dim in entry["tensor_meta"]["sizes"]]
+        dtype_code = int(entry["tensor_meta"].get("dtype", 7))
+        st_dtype = {
+            1: "U8", 2: "I8", 3: "I16", 4: "I32", 5: "I64",
+            6: "F16", 7: "F32", 8: "F64", 12: "BOOL",
+            13: "BF16", 28: "U16", 34: "U32", 35: "U64",
+        }.get(dtype_code, "F32")
+        tensors[name] = (shape, blob, st_dtype)
+    return tensors
+
+
+def write_folded_safetensors(
+    pt2_path: Path,
+    output_path: Path,
+    folds: list[FoldSpec],
+    archive: zipfile.ZipFile | None = None,
+) -> dict:
     """Apply exact Conv+BN weight/bias folding (including depthwise/grouped) and write `.safetensors`."""
-    with zipfile.ZipFile(pt2_path, "r") as archive:
-        model_entry = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")][0]
-        prefix = model_entry.split("/")[0]
-        weights_cfg_entry = [name for name in archive.namelist() if name.endswith("_weights_config.json")][0]
-        weights_cfg = json.loads(archive.read(weights_cfg_entry).decode("utf-8"))["config"]
-        tensors: dict[str, tuple[list[int], bytes, str]] = {}
-        for name, entry in weights_cfg.items():
-            blob = archive.read(f"{prefix}/data/weights/{entry['path_name']}")
-            shape = [int(dim["as_int"]) for dim in entry["tensor_meta"]["sizes"]]
-            dtype_code = int(entry["tensor_meta"].get("dtype", 7))
-            st_dtype = {
-                1: "U8", 2: "I8", 3: "I16", 4: "I32", 5: "I64",
-                6: "F16", 7: "F32", 8: "F64", 12: "BOOL",
-                13: "BF16", 28: "U16", 34: "U32", 35: "U64",
-            }.get(dtype_code, "F32")
-            tensors[name] = (shape, blob, st_dtype)
+    if archive is not None:
+        tensors = _read_weights_from_archive(archive)
+    else:
+        with zipfile.ZipFile(pt2_path, "r") as opened_archive:
+            tensors = _read_weights_from_archive(opened_archive)
 
     dropped_keys: set[str] = set()
+    applied_folds = 0
     for fold in folds:
         weight_shape, weight_blob, weight_dtype = tensors[fold.weight_param]
+        fold_keys = [fold.weight_param, fold.bn_mean_buffer, fold.bn_var_buffer]
+        for opt_key in (fold.bias_param, fold.bn_weight_param, fold.bn_bias_param):
+            if opt_key is not None:
+                fold_keys.append(opt_key)
+        if any(tensors[key][2] != "F32" for key in fold_keys):
+            raise ValueError(f"Conv+BN folding requires F32 tensors for {fold.weight_param}")
         out_channels = weight_shape[0]
         kernel_elems = len(weight_blob) // (4 * out_channels)
         weights = _read_f32_list(weight_blob)
@@ -379,6 +456,7 @@ def write_folded_safetensors(pt2_path: Path, output_path: Path, folds: list[Fold
             dropped_keys.add(fold.bn_bias_param)
         dropped_keys.add(fold.bn_mean_buffer)
         dropped_keys.add(fold.bn_var_buffer)
+        applied_folds += 1
 
     header: dict[str, dict] = {}
     chunks: list[bytes] = []
@@ -394,14 +472,13 @@ def write_folded_safetensors(pt2_path: Path, output_path: Path, folds: list[Fold
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks))
-    return {"output_path": str(output_path), "folded_bn_layers": len(folds), "dropped_keys": len(dropped_keys), "bytes": offset + len(header_bytes) + 8}
+    return {"output_path": str(output_path), "folded_bn_layers": applied_folds, "dropped_keys": len(dropped_keys), "bytes": offset + len(header_bytes) + 8}
 
 
-def analyze_pt2_aot(pt2_path: Path) -> dict:
+def analyze_pt2_aot(pt2_path: Path, model_json: dict | None = None) -> dict:
     """Inspect a `.pt2` archive and return Conv+BN folding and static arena stats."""
-    with zipfile.ZipFile(pt2_path, "r") as archive:
-        model_entry = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")][0]
-        model_json = json.loads(archive.read(model_entry).decode("utf-8"))
+    if model_json is None:
+        model_json = _load_pt2_json(pt2_path)
     folds = find_conv_bn_folds(model_json)
     arena = compute_static_arena_plan(model_json)
     node_count = len(model_json["graph_module"]["graph"]["nodes"])
@@ -419,6 +496,7 @@ def analyze_pt2_aot(pt2_path: Path) -> dict:
         "arena_naive_bytes": arena.naive_bytes,
         "arena_peak_bytes": arena.arena_bytes,
         "arena_savings_pct": round(arena.savings_pct, 2),
+        "arena_has_symbolic_dims": arena.has_symbolic_dims,
         "intermediate_tensors": arena.intermediate_count,
     }
 
@@ -449,11 +527,23 @@ def _pt2_dtype_name(code: int) -> str:
     return table.get(code, "F32")
 
 
-def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", fold_conv_bn: bool = True) -> str:
+def _emit_lookup_lines(indent: str, ident: str, kind_label: str, key_name: str) -> list[str]:
+    return [
+        f'{indent}let {ident} = weights.get("{key_name}") catch {{',
+        f'{indent}    NotFound => fail marrow_core.MarrowError.InvalidArchive {{ detail: "missing {kind_label} {key_name}" }}',
+        f"{indent}}}",
+    ]
+
+
+def emit_static_blood_module(
+    pt2_path: Path,
+    namespace_name: str = "aot_model",
+    fold_conv_bn: bool = True,
+    model_json: dict | None = None,
+) -> str:
     """Emit a pure-Blood source file implementing topological forward pass with verified `marrow_core` signatures."""
-    with zipfile.ZipFile(pt2_path, "r") as archive:
-        model_entry = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")][0]
-        model_json = json.loads(archive.read(model_entry).decode("utf-8"))
+    if model_json is None:
+        model_json = _load_pt2_json(pt2_path)
 
     graph_module = model_json["graph_module"]
     signature = graph_module["signature"]
@@ -462,6 +552,12 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
     folds = find_conv_bn_folds(model_json) if fold_conv_bn else []
     arena = compute_static_arena_plan(model_json)
     use_counts = _collect_use_counts(nodes)
+
+    output_names: list[str] = []
+    for spec in signature["output_specs"]:
+        if "user_output" in spec and "as_tensor" in spec["user_output"]["arg"]:
+            output_names.append(spec["user_output"]["arg"]["as_tensor"]["name"])
+    output_name_set = set(output_names)
 
     fold_by_conv = {fold.conv_index: fold for fold in folds}
     skip_bn_indices = {fold.bn_index for fold in folds}
@@ -476,18 +572,8 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
         dropped_params.add(fold.bn_mean_buffer)
         dropped_params.add(fold.bn_var_buffer)
 
-    lines = [
-        f"/// Auto-generated static AOT v2 forward graph from {pt2_path.name} (marrow-aot).",
-        f"/// Conv+BN folded: {len(folds)} | Static arena: {arena.arena_bytes} B vs {arena.naive_bytes} B naive ({arena.savings_pct:.1f}% saved).",
-        f"namespace {namespace_name}",
-        "",
-        "pub fn forward(",
-        "    mut ctx: marrow_core.Context,",
-        "    weights: Map<str, marrow_core.Tensor>,",
-        "    user_inputs: [marrow_core.Tensor],",
-        ") -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {",
-    ]
-
+    weight_lookups: list[tuple[str, str, str]] = []
+    user_input_bindings: list[tuple[str, int]] = []
     user_index = 0
     for spec in signature["input_specs"]:
         if "parameter" in spec:
@@ -495,38 +581,32 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
             param_name = spec["parameter"]["parameter_name"]
             if param_name in dropped_params:
                 continue
-            ident = sanitize_ident(arg_name)
-            lines.append(f'    let {ident} = weights.get("{param_name}") catch {{')
-            lines.append(f'        NotFound => fail marrow_core.MarrowError.InvalidArchive {{ detail: "missing weight {param_name}" }}')
-            lines.append("    }")
+            if use_counts.get(arg_name, 0) == 0 and arg_name not in output_name_set:
+                continue
+            weight_lookups.append((arg_name, "weight", param_name))
         elif "buffer" in spec:
             arg_name = spec["buffer"]["arg"]["name"]
             buffer_name = spec["buffer"]["buffer_name"]
             if buffer_name in dropped_params:
                 continue
-            ident = sanitize_ident(arg_name)
-            lines.append(f'    let {ident} = weights.get("{buffer_name}") catch {{')
-            lines.append(f'        NotFound => fail marrow_core.MarrowError.InvalidArchive {{ detail: "missing buffer {buffer_name}" }}')
-            lines.append("    }")
+            if use_counts.get(arg_name, 0) == 0 and arg_name not in output_name_set:
+                continue
+            weight_lookups.append((arg_name, "buffer", buffer_name))
         elif "tensor_constant" in spec:
             arg_name = spec["tensor_constant"]["arg"]["name"]
             constant_name = spec["tensor_constant"]["tensor_constant_name"]
-            ident = sanitize_ident(arg_name)
-            lines.append(f'    let {ident} = weights.get("{constant_name}") catch {{')
-            lines.append(f'        NotFound => fail marrow_core.MarrowError.InvalidArchive {{ detail: "missing constant {constant_name}" }}')
-            lines.append("    }")
+            if use_counts.get(arg_name, 0) == 0 and arg_name not in output_name_set:
+                continue
+            weight_lookups.append((arg_name, "constant", constant_name))
         elif "user_input" in spec:
             arg_name = spec["user_input"]["arg"]["as_tensor"]["name"]
-            ident = sanitize_ident(arg_name)
-            lines.append(f"    let {ident} = user_inputs[{user_index}u64]")
+            user_input_bindings.append((arg_name, user_index))
             user_index += 1
 
     for fold in folds:
-        bias_ident = sanitize_ident(fold.folded_bias_key)
-        lines.append(f'    let {bias_ident} = weights.get("{fold.folded_bias_key}") catch {{')
-        lines.append(f'        NotFound => fail marrow_core.MarrowError.InvalidArchive {{ detail: "missing folded bias {fold.folded_bias_key}" }}')
-        lines.append("    }")
+        weight_lookups.append((fold.folded_bias_key, "folded bias", fold.folded_bias_key))
 
+    emitted_nodes: list[dict] = []
     for node_index, node in enumerate(nodes):
         if node_index in skip_bn_indices:
             continue
@@ -540,10 +620,30 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
             entry = arg_map.get(key, ("none", None))
             return f".Some({sanitize_ident(entry[1])})" if entry[0] == "tensor" else ".None"
 
+        node_uses: list[str] = []
+        fold = fold_by_conv.get(node_index) if target in ("convolution.default", "conv2d.default") else None
+        for item in node.get("inputs", []):
+            if fold is not None and item["name"] == "bias":
+                continue
+            kind, value = extract_arg_value(item["arg"])
+            if kind == "tensor":
+                node_uses.append(value)
+            elif kind == "tensors":
+                node_uses.extend(value)
+            elif kind == "opt_tensors":
+                node_uses.extend(name for name in value if name is not None)
+        if fold is not None:
+            node_uses.append(fold.folded_bias_key)
+
+        node_defs: list[str] = []
+        node_lines: list[str] = []
+
         if target == "linear.default":
             input_id = sanitize_ident(arg_map["input"][1])
             weight_id = sanitize_ident(arg_map["weight"][1])
-            lines.append(f"    let {out_id} = ctx.linear({input_id}, {weight_id}, {opt_tensor_expr('bias')})?")
+            node_lines.append(f"    let {out_id} = ctx.linear({input_id}, {weight_id}, {opt_tensor_expr('bias')})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("convolution.default", "conv2d.default"):
             input_id = sanitize_ident(arg_map["input"][1])
             weight_id = sanitize_ident(arg_map["weight"][1])
@@ -553,25 +653,27 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
             transposed = bool(arg_map.get("transposed", ("bool", False))[1])
             out_pad_vals = arg_map.get("output_padding", ("ints", [0, 0]))[1]
             groups = int(arg_map.get("groups", ("int", 1))[1] or 1)
-            fold = fold_by_conv.get(node_index)
             if fold is not None:
                 bias_expr = f".Some({sanitize_ident(fold.folded_bias_key)})"
                 out_id = sanitize_ident(fold.bn_out)
+                node_defs.append(fold.bn_out)
             else:
                 bias_expr = opt_tensor_expr("bias")
+                if first_out != f"_unused_{node_index}":
+                    node_defs.append(first_out)
             input_meta = tensor_values.get(arg_map["input"][1], {})
             input_rank = len(input_meta.get("sizes", [])) or 4
             if input_rank == 4 and not transposed:
                 stride_h, stride_w = _pair_i64(stride_vals, 1)
                 pad_h, pad_w = _pair_i64(pad_vals, 0)
                 dil_h, dil_w = _pair_i64(dilation_vals, 1)
-                lines.append(
+                node_lines.append(
                     f"    let {out_id} = ctx.conv2d({input_id}, {weight_id}, {bias_expr}, "
                     f"{stride_h}i64, {stride_w}i64, {pad_h}i64, {pad_w}i64, {dil_h}i64, {dil_w}i64, {groups}i64)?"
                 )
             else:
                 transposed_lit = "true" if transposed else "false"
-                lines.append(
+                node_lines.append(
                     f"    let {out_id} = ctx.convolution({input_id}, {weight_id}, {bias_expr}, "
                     f"{_format_i64_list(stride_vals)}, {_format_i64_list(pad_vals)}, {_format_i64_list(dilation_vals)}, "
                     f"{transposed_lit}, {_format_i64_list(out_pad_vals)}, {groups}i64)?"
@@ -582,81 +684,116 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
             raw_stride = arg_map.get("stride", ("ints", []))[1]
             stride_h, stride_w = _pair_i64(raw_stride if raw_stride else [kernel_h, kernel_w], kernel_h)
             pad_h, pad_w = _pair_i64(arg_map.get("padding", ("ints", [0, 0]))[1], 0)
-            idx_out = sanitize_ident(out_names[1]) if len(out_names) > 1 and out_names[1] is not None else f"_pool_idx_{node_index}"
-            lines.append(
+            has_idx = len(out_names) > 1 and out_names[1] is not None
+            idx_out = sanitize_ident(out_names[1]) if has_idx else f"_pool_idx_{node_index}"
+            node_lines.append(
                 f"    let ({out_id}, {idx_out}) = ctx.max_pool2d_with_indices({self_id}, "
                 f"{kernel_h}u64, {kernel_w}u64, {stride_h}u64, {stride_w}u64, {pad_h}u64, {pad_w}u64)?"
             )
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
+            if has_idx:
+                node_defs.append(out_names[1])
         elif target == "avg_pool2d.default":
             self_id = sanitize_ident(arg_map["self"][1])
             kernel_h, kernel_w = _pair_i64(arg_map.get("kernel_size", ("ints", [2, 2]))[1], 2)
             raw_stride = arg_map.get("stride", ("ints", []))[1]
             stride_h, stride_w = _pair_i64(raw_stride if raw_stride else [kernel_h, kernel_w], kernel_h)
             pad_h, pad_w = _pair_i64(arg_map.get("padding", ("ints", [0, 0]))[1], 0)
-            lines.append(
+            node_lines.append(
                 f"    let {out_id} = ctx.avg_pool2d({self_id}, "
                 f"{kernel_h}u64, {kernel_w}u64, {stride_h}u64, {stride_w}u64, {pad_h}u64, {pad_w}u64)?"
             )
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "_adaptive_avg_pool2d.default":
             self_id = sanitize_ident(arg_map["self"][1])
             out_h, out_w = _pair_i64(arg_map.get("output_size", ("ints", [1, 1]))[1], 1)
-            lines.append(f"    let {out_id} = ctx.adaptive_avg_pool2d({self_id}, {out_h}u64, {out_w}u64)?")
+            node_lines.append(f"    let {out_id} = ctx.adaptive_avg_pool2d({self_id}, {out_h}u64, {out_w}u64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "adaptive_avg_pool1d.default":
             self_id = sanitize_ident(arg_map["self"][1])
             out_len = arg_map.get("output_size", ("ints", [1]))[1][0]
-            lines.append(f"    let {out_id} = ctx.adaptive_avg_pool1d({self_id}, {out_len}u64)?")
+            node_lines.append(f"    let {out_id} = ctx.adaptive_avg_pool1d({self_id}, {out_len}u64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "mean.default":
-            lines.append(f"    let {out_id} = ctx.mean_all({sanitize_ident(arg_map['self'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.mean_all({sanitize_ident(arg_map['self'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "mean.dim":
             self_id = sanitize_ident(arg_map["self"][1])
             dim_vals = arg_map.get("dim", ("ints", [-1]))[1]
             keepdim = "true" if arg_map.get("keepdim", ("bool", False))[1] else "false"
-            lines.append(f"    let {out_id} = ctx.mean_dims({self_id}, {_format_i64_list(dim_vals)}, {keepdim})?")
+            node_lines.append(f"    let {out_id} = ctx.mean_dims({self_id}, {_format_i64_list(dim_vals)}, {keepdim})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "sum.dim_IntList":
             self_id = sanitize_ident(arg_map["self"][1])
             dim_vals = arg_map.get("dim", ("ints", [-1]))[1]
             keepdim = "true" if arg_map.get("keepdim", ("bool", False))[1] else "false"
-            lines.append(f"    let {out_id} = ctx.sum_dims({self_id}, {_format_i64_list(dim_vals)}, {keepdim})?")
+            node_lines.append(f"    let {out_id} = ctx.sum_dims({self_id}, {_format_i64_list(dim_vals)}, {keepdim})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("view.default", "reshape.default"):
             self_id = sanitize_ident(arg_map["self"][1])
             size_vals = arg_map.get("size", arg_map.get("shape", ("ints", [])))[1]
             contig_id = f"_ctg_{node_index}"
-            lines.append(f"    let {contig_id} = ctx.contiguous({self_id})?")
-            lines.append(f"    let {out_id} = ctx.view_i64({contig_id}, {_format_i64_list(size_vals)})?")
+            node_lines.append(f"    let {contig_id} = ctx.contiguous({self_id})?")
+            node_lines.append(f"    let {out_id} = ctx.view_i64({contig_id}, {_format_i64_list(size_vals)})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "permute.default":
             self_id = sanitize_ident(arg_map["self"][1])
             dim_vals = arg_map["dims"][1]
-            lines.append(f"    let {out_id} = ctx.permute({self_id}, {_format_i64_list(dim_vals)})?")
+            node_lines.append(f"    let {out_id} = ctx.permute({self_id}, {_format_i64_list(dim_vals)})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("transpose.int", "transpose.default"):
             self_id = sanitize_ident(arg_map["self"][1])
             dim0 = int(arg_map.get("dim0", ("int", 0))[1])
             dim1 = int(arg_map.get("dim1", ("int", 1))[1])
-            lines.append(f"    let {out_id} = ctx.transpose({self_id}, {dim0}i64, {dim1}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.transpose({self_id}, {dim0}i64, {dim1}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "expand.default":
             self_id = sanitize_ident(arg_map["self"][1])
             size_vals = [abs(int(axis_value)) for axis_value in arg_map["size"][1]]
-            lines.append(f"    let {out_id} = ctx.expand({self_id}, {_format_u64_list(size_vals)})?")
+            node_lines.append(f"    let {out_id} = ctx.expand({self_id}, {_format_u64_list(size_vals)})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "repeat.default":
             self_id = sanitize_ident(arg_map["self"][1])
             rep_vals = [int(axis_value) for axis_value in arg_map["repeats"][1]]
-            lines.append(f"    let {out_id} = ctx.repeat_tensor({self_id}, {_format_u64_list(rep_vals)})?")
+            node_lines.append(f"    let {out_id} = ctx.repeat_tensor({self_id}, {_format_u64_list(rep_vals)})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("squeeze.dim", "squeeze.default"):
             self_id = sanitize_ident(arg_map["self"][1])
             dim_val = int(arg_map.get("dim", ("int", 0))[1])
-            lines.append(f"    let {out_id} = ctx.squeeze({self_id}, {dim_val}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.squeeze({self_id}, {dim_val}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "squeeze.dims":
             self_id = sanitize_ident(arg_map["self"][1])
             dim_vals = arg_map.get("dim", ("ints", []))[1]
-            lines.append(f"    let {out_id} = ctx.squeeze_dims({self_id}, {_format_i64_list(dim_vals)})?")
+            node_lines.append(f"    let {out_id} = ctx.squeeze_dims({self_id}, {_format_i64_list(dim_vals)})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "unsqueeze.default":
             self_id = sanitize_ident(arg_map["self"][1])
             dim_val = int(arg_map.get("dim", ("int", 0))[1])
-            lines.append(f"    let {out_id} = ctx.unsqueeze({self_id}, {dim_val}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.unsqueeze({self_id}, {dim_val}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("select.int", "select.default"):
             self_id = sanitize_ident(arg_map["self"][1])
             dim_val = int(arg_map.get("dim", ("int", 0))[1])
             sel_index = int(arg_map.get("index", ("int", 0))[1])
-            lines.append(f"    let {out_id} = ctx.select_int({self_id}, {dim_val}i64, {sel_index}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.select_int({self_id}, {dim_val}i64, {sel_index}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("slice.Tensor", "slice.default"):
             self_id = sanitize_ident(arg_map["self"][1])
             dim_val = int(arg_map.get("dim", ("int", 0))[1])
@@ -667,151 +804,429 @@ def emit_static_blood_module(pt2_path: Path, namespace_name: str = "aot_model", 
             dim_var = f"_dim_{node_index}"
             len_var = f"_len_{node_index}"
             end_var = f"_end_{node_index}"
-            lines.append(f"    let {meta_var} = ctx.resolve_meta({self_id})?")
-            lines.append(f"    let {dim_var} = marrow_core.normalize_dim({dim_val}i64, {meta_var}.rank)?")
-            lines.append(f"    let {len_var} = {meta_var}.shape[{dim_var}].to_i64()")
-            lines.append(f"    let {end_var} = if {end_raw}i64 > {len_var} {{ {len_var} }} else {{ {end_raw}i64 }}")
-            lines.append(f"    let {out_id} = ctx.slice_dim({self_id}, {dim_val}i64, {start_val}i64, {end_var}, {step_val}i64)?")
+            node_lines.append(f"    let {meta_var} = ctx.resolve_meta({self_id})?")
+            node_lines.append(f"    let {dim_var} = marrow_core.normalize_dim({dim_val}i64, {meta_var}.rank)?")
+            node_lines.append(f"    let {len_var} = {meta_var}.shape[{dim_var}].to_i64()")
+            node_lines.append(f"    let {end_var} = if {end_raw}i64 > {len_var} {{ {len_var} }} else {{ {end_raw}i64 }}")
+            node_lines.append(f"    let {out_id} = ctx.slice_dim({self_id}, {dim_val}i64, {start_val}i64, {end_var}, {step_val}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "cat.default":
             tensor_names = arg_map["tensors"][1]
             dim_val = int(arg_map.get("dim", ("int", 0))[1])
             elems = ", ".join(sanitize_ident(name) for name in tensor_names)
-            lines.append(f"    let {out_id} = ctx.cat([{elems}], {dim_val}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.cat([{elems}], {dim_val}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "clone.default":
-            lines.append(f"    let {out_id} = ctx.clone_tensor({sanitize_ident(arg_map['self'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.clone_tensor({sanitize_ident(arg_map['self'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "alias.default":
-            lines.append(f"    let {out_id} = ctx.alias_tensor({sanitize_ident(arg_map['self'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.alias_tensor({sanitize_ident(arg_map['self'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "_to_copy.default":
             self_id = sanitize_ident(arg_map["self"][1])
             dtype_entry = arg_map.get("dtype", ("none", None))
             if dtype_entry[0] == "int":
                 dtype_name = _pt2_dtype_name(int(dtype_entry[1]))
-                lines.append(f"    let {out_id} = ctx.to_dtype({self_id}, marrow_core.DType.{dtype_name})?")
+                node_lines.append(f"    let {out_id} = ctx.to_dtype({self_id}, marrow_core.DType.{dtype_name})?")
             else:
-                lines.append(f"    let {out_id} = ctx.clone_tensor({self_id})?")
+                node_lines.append(f"    let {out_id} = ctx.clone_tensor({self_id})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "addmm.default":
             bias_id = sanitize_ident(arg_map["self"][1])
             mat1_id = sanitize_ident(arg_map["mat1"][1])
             mat2_id = sanitize_ident(arg_map["mat2"][1])
-            beta = float(arg_map.get("beta", ("float", 1.0))[1] or 1.0)
-            alpha = float(arg_map.get("alpha", ("float", 1.0))[1] or 1.0)
-            lines.append(f"    let {out_id} = ctx.addmm({bias_id}, {mat1_id}, {mat2_id}, {beta}f32, {alpha}f32)?")
+            beta = _opt_float(arg_map, "beta", 1.0)
+            alpha = _opt_float(arg_map, "alpha", 1.0)
+            node_lines.append(f"    let {out_id} = ctx.addmm({bias_id}, {mat1_id}, {mat2_id}, {beta}f32, {alpha}f32)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "mm.default":
-            lines.append(f"    let {out_id} = ctx.mm({sanitize_ident(arg_map['self'][1])}, {sanitize_ident(arg_map['mat2'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.mm({sanitize_ident(arg_map['self'][1])}, {sanitize_ident(arg_map['mat2'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "bmm.default":
-            lines.append(f"    let {out_id} = ctx.bmm({sanitize_ident(arg_map['self'][1])}, {sanitize_ident(arg_map['mat2'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.bmm({sanitize_ident(arg_map['self'][1])}, {sanitize_ident(arg_map['mat2'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "matmul.default":
-            lines.append(f"    let {out_id} = ctx.matmul({sanitize_ident(arg_map['self'][1])}, {sanitize_ident(arg_map['other'][1])})?")
-        elif target in ("relu.default", "silu.default", "sigmoid.default", "tanh.default", "neg.default", "sqrt.default", "rsqrt.default", "exp.default", "abs.default"):
+            node_lines.append(f"    let {out_id} = ctx.matmul({sanitize_ident(arg_map['self'][1])}, {sanitize_ident(arg_map['other'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
+        elif target in (
+            "relu.default", "silu.default", "sigmoid.default", "tanh.default",
+            "neg.default", "sqrt.default", "rsqrt.default", "exp.default", "abs.default",
+            "reciprocal.default", "log.default", "sin.default", "cos.default",
+            "erf.default", "floor.default", "ceil.default", "round.default", "sign.default",
+        ):
             op_name = target.split(".")[0]
-            lines.append(f"    let {out_id} = ctx.{op_name}({sanitize_ident(arg_map['self'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.{op_name}({sanitize_ident(arg_map['self'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "gelu.default":
             approx = "true" if arg_map.get("approximate", ("str", "none"))[1] == "tanh" else "false"
-            lines.append(f"    let {out_id} = ctx.gelu({sanitize_ident(arg_map['self'][1])}, {approx})?")
+            node_lines.append(f"    let {out_id} = ctx.gelu({sanitize_ident(arg_map['self'][1])}, {approx})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "_softmax.default":
             dim_val = int(arg_map.get("dim", ("int", -1))[1])
-            lines.append(f"    let {out_id} = ctx.softmax({sanitize_ident(arg_map['self'][1])}, {dim_val}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.softmax({sanitize_ident(arg_map['self'][1])}, {dim_val}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "_log_softmax.default":
             dim_val = int(arg_map.get("dim", ("int", -1))[1])
-            lines.append(f"    let {out_id} = ctx.log_softmax({sanitize_ident(arg_map['self'][1])}, {dim_val}i64)?")
+            node_lines.append(f"    let {out_id} = ctx.log_softmax({sanitize_ident(arg_map['self'][1])}, {dim_val}i64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "embedding.default":
-            lines.append(f"    let {out_id} = ctx.embedding({sanitize_ident(arg_map['weight'][1])}, {sanitize_ident(arg_map['indices'][1])})?")
+            node_lines.append(f"    let {out_id} = ctx.embedding({sanitize_ident(arg_map['weight'][1])}, {sanitize_ident(arg_map['indices'][1])})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "rms_norm.default":
             input_id = sanitize_ident(arg_map["input"][1])
-            eps = float(arg_map.get("eps", ("float", 1e-6))[1] or 1e-6)
-            lines.append(f"    let {out_id} = ctx.rms_norm({input_id}, {opt_tensor_expr('weight')}, {eps}f32)?")
+            eps = _opt_float(arg_map, "eps", 1e-6)
+            node_lines.append(f"    let {out_id} = ctx.rms_norm({input_id}, {opt_tensor_expr('weight')}, {eps}f32)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target in ("native_layer_norm.default", "layer_norm.default"):
             input_id = sanitize_ident(arg_map["input"][1])
-            eps = float(arg_map.get("eps", ("float", 1e-5))[1] or 1e-5)
+            eps = _opt_float(arg_map, "eps", 1e-5)
             extra_used = any(name is not None and use_counts.get(name, 0) > 0 for name in out_names[1:])
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
             if extra_used:
-                mean_id = sanitize_ident(out_names[1]) if len(out_names) > 1 and out_names[1] else f"_ln_m_{node_index}"
-                rstd_id = sanitize_ident(out_names[2]) if len(out_names) > 2 and out_names[2] else f"_ln_r_{node_index}"
-                lines.append(f"    let ({out_id}, {mean_id}, {rstd_id}) = ctx.native_layer_norm({input_id}, {opt_tensor_expr('weight')}, {opt_tensor_expr('bias')}, {eps}f32)?")
+                has_m = len(out_names) > 1 and out_names[1] is not None
+                has_r = len(out_names) > 2 and out_names[2] is not None
+                mean_id = sanitize_ident(out_names[1]) if has_m else f"_ln_m_{node_index}"
+                rstd_id = sanitize_ident(out_names[2]) if has_r else f"_ln_r_{node_index}"
+                node_lines.append(f"    let ({out_id}, {mean_id}, {rstd_id}) = ctx.native_layer_norm({input_id}, {opt_tensor_expr('weight')}, {opt_tensor_expr('bias')}, {eps}f32)?")
+                if has_m:
+                    node_defs.append(out_names[1])
+                if has_r:
+                    node_defs.append(out_names[2])
             else:
-                lines.append(f"    let {out_id} = ctx.layer_norm({input_id}, {opt_tensor_expr('weight')}, {opt_tensor_expr('bias')}, {eps}f32)?")
+                node_lines.append(f"    let {out_id} = ctx.layer_norm({input_id}, {opt_tensor_expr('weight')}, {opt_tensor_expr('bias')}, {eps}f32)?")
         elif target == "native_group_norm.default":
             input_id = sanitize_ident(arg_map["input"][1])
             batch = int(arg_map.get("N", ("int", 1))[1])
             channels = int(arg_map.get("C", ("int", 1))[1])
             spatial = int(arg_map.get("HxW", ("int", 1))[1])
             groups = int(arg_map.get("group", ("int", 1))[1])
-            eps = float(arg_map.get("eps", ("float", 1e-5))[1] or 1e-5)
-            mean_id = sanitize_ident(out_names[1]) if len(out_names) > 1 and out_names[1] else f"_gn_m_{node_index}"
-            rstd_id = sanitize_ident(out_names[2]) if len(out_names) > 2 and out_names[2] else f"_gn_r_{node_index}"
-            lines.append(
+            eps = _opt_float(arg_map, "eps", 1e-5)
+            has_m = len(out_names) > 1 and out_names[1] is not None
+            has_r = len(out_names) > 2 and out_names[2] is not None
+            mean_id = sanitize_ident(out_names[1]) if has_m else f"_gn_m_{node_index}"
+            rstd_id = sanitize_ident(out_names[2]) if has_r else f"_gn_r_{node_index}"
+            node_lines.append(
                 f"    let ({out_id}, {mean_id}, {rstd_id}) = ctx.native_group_norm("
                 f"{input_id}, {opt_tensor_expr('weight')}, {opt_tensor_expr('bias')}, "
                 f"{batch}u64, {channels}u64, {spatial}u64, {groups}u64, {eps}f32)?"
             )
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
+            if has_m:
+                node_defs.append(out_names[1])
+            if has_r:
+                node_defs.append(out_names[2])
         elif target in ("_native_batch_norm_legit_no_training.default", "_native_batch_norm_legit.default"):
             input_id = sanitize_ident(arg_map["input"][1])
             training = "true" if (target == "_native_batch_norm_legit.default" and arg_map.get("training", ("bool", False))[1]) else "false"
-            eps = float(arg_map.get("eps", ("float", 1e-5))[1] or 1e-5)
-            sm_id = sanitize_ident(out_names[1]) if len(out_names) > 1 and out_names[1] else f"_bn_m_{node_index}"
-            sr_id = sanitize_ident(out_names[2]) if len(out_names) > 2 and out_names[2] else f"_bn_r_{node_index}"
-            lines.append(
+            eps = _opt_float(arg_map, "eps", 1e-5)
+            has_m = len(out_names) > 1 and out_names[1] is not None
+            has_r = len(out_names) > 2 and out_names[2] is not None
+            sm_id = sanitize_ident(out_names[1]) if has_m else f"_bn_m_{node_index}"
+            sr_id = sanitize_ident(out_names[2]) if has_r else f"_bn_r_{node_index}"
+            node_lines.append(
                 f"    let ({out_id}, {sm_id}, {sr_id}) = ctx.native_batch_norm("
                 f"{input_id}, {opt_tensor_expr('weight')}, {opt_tensor_expr('bias')}, "
                 f"{opt_tensor_expr('running_mean')}, {opt_tensor_expr('running_var')}, {training}, {eps}f32)?"
             )
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
+            if has_m:
+                node_defs.append(out_names[1])
+            if has_r:
+                node_defs.append(out_names[2])
         elif target == "scaled_dot_product_attention.default":
             query_id = sanitize_ident(arg_map["query"][1])
             key_id = sanitize_ident(arg_map["key"][1])
             value_id = sanitize_ident(arg_map["value"][1])
             mask_expr = opt_tensor_expr("attn_mask")
             is_causal = "true" if arg_map.get("is_causal", ("bool", False))[1] else "false"
-            scale_entry = arg_map.get("scale", ("none", None))
-            scale_val = float(scale_entry[1]) if scale_entry[0] == "float" else -1.0
-            lines.append(f"    let {out_id} = ctx.sdpa_masked({query_id}, {key_id}, {value_id}, {mask_expr}, {is_causal}, {scale_val}f32)?")
+            scale_val = _opt_float(arg_map, "scale", -1.0)
+            node_lines.append(f"    let {out_id} = ctx.sdpa_masked({query_id}, {key_id}, {value_id}, {mask_expr}, {is_causal}, {scale_val}f32)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "upsample_bilinear2d.vec":
             input_entry = arg_map.get("input", arg_map.get("self"))
             self_id = sanitize_ident(input_entry[1])
             out_h, out_w = _pair_i64(arg_map.get("output_size", ("ints", [0, 0]))[1], 0)
             align_corners = "true" if arg_map.get("align_corners", ("bool", False))[1] else "false"
-            lines.append(f"    let {out_id} = ctx.upsample_bilinear2d({self_id}, {out_h}u64, {out_w}u64, {align_corners})?")
+            node_lines.append(f"    let {out_id} = ctx.upsample_bilinear2d({self_id}, {out_h}u64, {out_w}u64, {align_corners})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "upsample_nearest2d.vec":
             input_entry = arg_map.get("input", arg_map.get("self"))
             self_id = sanitize_ident(input_entry[1])
             out_h, out_w = _pair_i64(arg_map.get("output_size", ("ints", [0, 0]))[1], 0)
-            lines.append(f"    let {out_id} = ctx.upsample_nearest2d({self_id}, {out_h}u64, {out_w}u64)?")
+            node_lines.append(f"    let {out_id} = ctx.upsample_nearest2d({self_id}, {out_h}u64, {out_w}u64)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "constant_pad_nd.default":
             self_id = sanitize_ident(arg_map["self"][1])
             pad_vals = arg_map.get("pad", ("ints", []))[1]
-            fill_val = float(arg_map.get("value", ("float", 0.0))[1] or 0.0)
-            lines.append(f"    let {out_id} = ctx.constant_pad_nd({self_id}, {_format_i64_list(pad_vals)}, {fill_val}f32)?")
+            fill_val = _opt_float(arg_map, "value", 0.0)
+            node_lines.append(f"    let {out_id} = ctx.constant_pad_nd({self_id}, {_format_i64_list(pad_vals)}, {fill_val}f32)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "where.self":
             cond_id = sanitize_ident(arg_map["condition"][1])
             lhs_id = sanitize_ident(arg_map["self"][1])
             rhs_id = sanitize_ident(arg_map["other"][1])
-            lines.append(f"    let {out_id} = ctx.where_self({cond_id}, {lhs_id}, {rhs_id})?")
+            node_lines.append(f"    let {out_id} = ctx.where_self({cond_id}, {lhs_id}, {rhs_id})?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "pow.Tensor_Scalar":
             self_id = sanitize_ident(arg_map["self"][1])
-            exponent = float(arg_map.get("exponent", ("float", 1.0))[1] or 1.0)
-            lines.append(f"    let {out_id} = ctx.pow_scalar({self_id}, {exponent}f32)?")
+            exponent = _opt_float(arg_map, "exponent", 1.0)
+            node_lines.append(f"    let {out_id} = ctx.pow_scalar({self_id}, {exponent}f32)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         elif target == "scalar_tensor.default":
-            scalar_val = float(arg_map.get("s", ("float", 0.0))[1] or 0.0)
-            lines.append(f"    let {out_id} = ctx.scalar_tensor_f32({scalar_val}f32, false)?")
-        elif target in ("add.Tensor", "sub.Tensor", "mul.Tensor", "div.Tensor"):
+            scalar_val = _opt_float(arg_map, "s", 0.0)
+            node_lines.append(f"    let {out_id} = ctx.scalar_tensor_f32({scalar_val}f32, false)?")
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
+        elif target in ("add.Tensor", "sub.Tensor", "mul.Tensor", "div.Tensor", "rsub.Tensor", "add.Scalar", "sub.Scalar", "mul.Scalar", "div.Scalar", "rsub.Scalar"):
             op_name = target.split(".")[0]
-            lhs_id = sanitize_ident(arg_map["self"][1])
-            other = arg_map["other"]
-            if other[0] == "tensor":
-                lines.append(f"    let {out_id} = ctx.{op_name}({lhs_id}, {sanitize_ident(other[1])})?")
+            self_entry = arg_map["self"]
+            other_entry = arg_map["other"]
+            alpha = _opt_float(arg_map, "alpha", 1.0)
+            self_is_tensor = self_entry[0] == "tensor"
+            other_is_tensor = other_entry[0] == "tensor"
+
+            if self_is_tensor and other_is_tensor:
+                lhs_id = sanitize_ident(self_entry[1])
+                rhs_id = sanitize_ident(other_entry[1])
+                if op_name == "rsub":
+                    lhs_id, rhs_id = rhs_id, lhs_id
+                    op_name = "sub"
+                if op_name in ("add", "sub") and alpha != 1.0:
+                    scaled_id = f"_alpha_{node_index}"
+                    node_lines.append(f"    let {scaled_id} = ctx.mul_scalar({rhs_id}, {alpha}f32)?")
+                    node_lines.append(f"    let {out_id} = ctx.{op_name}({lhs_id}, {scaled_id})?")
+                else:
+                    node_lines.append(f"    let {out_id} = ctx.{op_name}({lhs_id}, {rhs_id})?")
+            elif self_is_tensor and not other_is_tensor:
+                lhs_id = sanitize_ident(self_entry[1])
+                scalar_val = float(other_entry[1])
+                if op_name == "rsub":
+                    scaled_id = f"_rsub_{node_index}"
+                    node_lines.append(f"    let {scaled_id} = ctx.mul_scalar({lhs_id}, {-alpha}f32)?")
+                    node_lines.append(f"    let {out_id} = ctx.add_scalar({scaled_id}, {scalar_val}f32)?")
+                else:
+                    if op_name in ("add", "sub"):
+                        scalar_val *= alpha
+                    node_lines.append(f"    let {out_id} = ctx.{op_name}_scalar({lhs_id}, {scalar_val}f32)?")
+            elif not self_is_tensor and other_is_tensor:
+                scalar_val = float(self_entry[1])
+                rhs_id = sanitize_ident(other_entry[1])
+                if op_name == "add":
+                    if alpha == 1.0:
+                        node_lines.append(f"    let {out_id} = ctx.add_scalar({rhs_id}, {scalar_val}f32)?")
+                    else:
+                        scaled_id = f"_alpha_{node_index}"
+                        node_lines.append(f"    let {scaled_id} = ctx.mul_scalar({rhs_id}, {alpha}f32)?")
+                        node_lines.append(f"    let {out_id} = ctx.add_scalar({scaled_id}, {scalar_val}f32)?")
+                elif op_name == "sub":
+                    if alpha == -1.0:
+                        node_lines.append(f"    let {out_id} = ctx.add_scalar({rhs_id}, {scalar_val}f32)?")
+                    else:
+                        scaled_id = f"_rsub_{node_index}"
+                        node_lines.append(f"    let {scaled_id} = ctx.mul_scalar({rhs_id}, {-alpha}f32)?")
+                        node_lines.append(f"    let {out_id} = ctx.add_scalar({scaled_id}, {scalar_val}f32)?")
+                elif op_name == "rsub":
+                    node_lines.append(f"    let {out_id} = ctx.sub_scalar({rhs_id}, {alpha * scalar_val}f32)?")
+                elif op_name == "mul":
+                    node_lines.append(f"    let {out_id} = ctx.mul_scalar({rhs_id}, {scalar_val}f32)?")
+                elif op_name == "div":
+                    num_id = f"_num_{node_index}"
+                    node_lines.append(f"    let {num_id} = ctx.full_like({rhs_id}, {scalar_val}f32, false)?")
+                    node_lines.append(f"    let {out_id} = ctx.div({num_id}, {rhs_id})?")
             else:
-                lines.append(f"    let {out_id} = ctx.{op_name}_scalar({lhs_id}, {float(other[1])}f32)?")
-        elif target in ("add.Scalar", "sub.Scalar", "mul.Scalar", "div.Scalar"):
-            op_name = target.split(".")[0]
-            lhs_id = sanitize_ident(arg_map["self"][1])
-            lines.append(f"    let {out_id} = ctx.{op_name}_scalar({lhs_id}, {float(arg_map['other'][1])}f32)?")
+                lhs_val = float(self_entry[1])
+                rhs_val = float(other_entry[1])
+                if op_name == "add":
+                    res_val = lhs_val + alpha * rhs_val
+                elif op_name == "sub":
+                    res_val = lhs_val - alpha * rhs_val
+                elif op_name == "rsub":
+                    res_val = rhs_val - alpha * lhs_val
+                elif op_name == "mul":
+                    res_val = lhs_val * rhs_val
+                else:
+                    res_val = lhs_val / rhs_val
+                node_lines.append(f"    let {out_id} = ctx.scalar_tensor_f32({res_val}f32, false)?")
+
+            if first_out != f"_unused_{node_index}":
+                node_defs.append(first_out)
         else:
             raise ValueError(f"marrow-aot v2 does not yet lower target: {target}")
 
+        emitted_nodes.append({"uses": node_uses, "defs": node_defs, "lines": node_lines})
+
+    sym_note = " (symbolic dims: lower-bound estimate)" if arena.has_symbolic_dims else ""
+    lines = [
+        f"/// Auto-generated static AOT v2 forward graph from {pt2_path.name} (marrow-aot).",
+        f"/// Conv+BN folded: {len(folds)} | Static arena: {arena.arena_bytes} B vs {arena.naive_bytes} B naive ({arena.savings_pct:.1f}% saved){sym_note}.",
+        f"namespace {namespace_name}",
+        "",
+    ]
+
+    if len(emitted_nodes) <= 40:
+        lines.extend([
+            "pub fn forward(",
+            "    mut ctx: marrow_core.Context,",
+            "    weights: Map<str, marrow_core.Tensor>,",
+            "    user_inputs: [marrow_core.Tensor],",
+            ") -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {",
+        ])
+        for arg_name, kind_label, key_name in weight_lookups:
+            lines.extend(_emit_lookup_lines("    ", sanitize_ident(arg_name), kind_label, key_name))
+        for arg_name, u_idx in user_input_bindings:
+            lines.append(f"    let {sanitize_ident(arg_name)} = user_inputs[{u_idx}u64]")
+        for entry in emitted_nodes:
+            lines.extend(entry["lines"])
+        lines.append("    let outputs = Vec.new<marrow_core.Tensor>()")
+        for out_name in output_names:
+            lines.append(f"    outputs.push({sanitize_ident(out_name)})")
+        lines.append("    outputs")
+        lines.append("}")
+        lines.append("")
+        return "\n".join(lines)
+
+    chunk_size = 32
+    chunks = [emitted_nodes[i : i + chunk_size] for i in range(0, len(emitted_nodes), chunk_size)]
+    num_chunks = len(chunks)
+
+    chunk_uses_ordered: list[list[str]] = []
+    chunk_defs_ordered: list[list[str]] = []
+    chunk_defs_sets: list[set[str]] = []
+    chunk_uses_sets: list[set[str]] = []
+    for chunk in chunks:
+        c_defs: list[str] = []
+        c_defs_set: set[str] = set()
+        c_uses: list[str] = []
+        c_uses_set: set[str] = set()
+        for entry in chunk:
+            for u_name in entry["uses"]:
+                if u_name not in c_defs_set and u_name not in c_uses_set:
+                    c_uses.append(u_name)
+                    c_uses_set.add(u_name)
+            for d_name in entry["defs"]:
+                if d_name not in c_defs_set:
+                    c_defs.append(d_name)
+                    c_defs_set.add(d_name)
+        chunk_uses_ordered.append(c_uses)
+        chunk_defs_ordered.append(c_defs)
+        chunk_defs_sets.append(c_defs_set)
+        chunk_uses_sets.append(c_uses_set)
+
+    weight_lookup_map = {arg_name: (kind_label, key_name) for arg_name, kind_label, key_name in weight_lookups}
+    chunk_local_weights: list[list[str]] = [[] for _ in range(num_chunks)]
+    chunk_local_weight_sets: list[set[str]] = [set() for _ in range(num_chunks)]
+    forward_shared_weights: list[str] = []
+    for arg_name, _kind_label, _key_name in weight_lookups:
+        using_chunks = [ci for ci in range(num_chunks) if arg_name in chunk_uses_sets[ci]]
+        if not using_chunks and arg_name not in output_name_set:
+            continue
+        if len(using_chunks) == 1 and arg_name not in output_name_set:
+            ci = using_chunks[0]
+            chunk_local_weights[ci].append(arg_name)
+            chunk_local_weight_sets[ci].add(arg_name)
+        else:
+            forward_shared_weights.append(arg_name)
+
+    chunk_live_ins: list[list[str]] = []
+    chunk_live_outs: list[list[str]] = []
+    for ci in range(num_chunks):
+        live_in = [name for name in chunk_uses_ordered[ci] if name not in chunk_local_weight_sets[ci]]
+        future_uses: set[str] = set(output_name_set)
+        for c2 in range(ci + 1, num_chunks):
+            future_uses.update(chunk_uses_sets[c2])
+        live_out = [name for name in chunk_defs_ordered[ci] if name in future_uses]
+        chunk_live_ins.append(live_in)
+        chunk_live_outs.append(live_out)
+
+        local_ws = chunk_local_weights[ci]
+        if len(live_out) == 0:
+            ret_type = "()"
+        elif len(live_out) == 1:
+            ret_type = "marrow_core.Tensor"
+        else:
+            ret_type = "Vec<marrow_core.Tensor>"
+
+        params = ["    mut ctx: marrow_core.Context,"]
+        if local_ws:
+            params.append("    weights: Map<str, marrow_core.Tensor>,")
+        for in_name in live_in:
+            params.append(f"    {sanitize_ident(in_name)}: marrow_core.Tensor,")
+        lines.append(f"fn forward_chunk_{ci}(")
+        lines.extend(params)
+        lines.append(f") -> {ret_type} needs {{ marrow_core.Backend }} fails {{ marrow_core.MarrowError }} {{")
+        for w_name in local_ws:
+            kind_label, key_name = weight_lookup_map[w_name]
+            lines.extend(_emit_lookup_lines("    ", sanitize_ident(w_name), kind_label, key_name))
+        for entry in chunks[ci]:
+            lines.extend(entry["lines"])
+        if len(live_out) == 1:
+            lines.append(f"    {sanitize_ident(live_out[0])}")
+        elif len(live_out) > 1:
+            lines.append("    let _chunk_outputs = Vec.new<marrow_core.Tensor>()")
+            for out_name in live_out:
+                lines.append(f"    _chunk_outputs.push({sanitize_ident(out_name)})")
+            lines.append("    _chunk_outputs")
+        lines.append("}")
+        lines.append("")
+
+    lines.extend([
+        "pub fn forward(",
+        "    mut ctx: marrow_core.Context,",
+        "    weights: Map<str, marrow_core.Tensor>,",
+        "    user_inputs: [marrow_core.Tensor],",
+        ") -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {",
+    ])
+    for w_name in forward_shared_weights:
+        kind_label, key_name = weight_lookup_map[w_name]
+        lines.extend(_emit_lookup_lines("    ", sanitize_ident(w_name), kind_label, key_name))
+    for arg_name, u_idx in user_input_bindings:
+        lines.append(f"    let {sanitize_ident(arg_name)} = user_inputs[{u_idx}u64]")
+
+    for ci in range(num_chunks):
+        call_args = ["mut ctx"]
+        if chunk_local_weights[ci]:
+            call_args.append("weights")
+        for in_name in chunk_live_ins[ci]:
+            call_args.append(sanitize_ident(in_name))
+        call_expr = f"forward_chunk_{ci}({', '.join(call_args)})?"
+        live_out = chunk_live_outs[ci]
+        if len(live_out) == 0:
+            lines.append(f"    {call_expr}")
+        elif len(live_out) == 1:
+            lines.append(f"    let {sanitize_ident(live_out[0])} = {call_expr}")
+        else:
+            res_var = f"_chunk_res_{ci}"
+            lines.append(f"    let {res_var} = {call_expr}")
+            for out_idx, out_name in enumerate(live_out):
+                lines.append(f"    let {sanitize_ident(out_name)} = {res_var}[{out_idx}u64]")
+
     lines.append("    let outputs = Vec.new<marrow_core.Tensor>()")
-    for spec in signature["output_specs"]:
-        if "user_output" in spec and "as_tensor" in spec["user_output"]["arg"]:
-            out_id = sanitize_ident(spec["user_output"]["arg"]["as_tensor"]["name"])
-            lines.append(f"    outputs.push({out_id})")
+    for out_name in output_names:
+        lines.append(f"    outputs.push({sanitize_ident(out_name)})")
     lines.append("    outputs")
     lines.append("}")
     lines.append("")
@@ -828,17 +1243,45 @@ def main() -> int:
     parser.add_argument("--no-fold", action="store_true")
     args = parser.parse_args()
 
-    analysis = analyze_pt2_aot(args.pt2_path)
-    source = emit_static_blood_module(args.pt2_path, args.namespace, fold_conv_bn=not args.no_fold)
-    args.output_blood.parent.mkdir(parents=True, exist_ok=True)
-    args.output_blood.write_text(source, encoding="utf-8")
-
-    if args.fold_weights is not None:
+    try:
         with zipfile.ZipFile(args.pt2_path, "r") as archive:
-            model_entry = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")][0]
-            model_json = json.loads(archive.read(model_entry).decode("utf-8"))
-        folds = find_conv_bn_folds(model_json) if not args.no_fold else []
-        analysis["folded_safetensors"] = write_folded_safetensors(args.pt2_path, args.fold_weights, folds)
+            entries = [name for name in archive.namelist() if "/models/" in name and name.endswith(".json")]
+            if not entries:
+                print(f"error: missing model JSON inside .pt2 archive: {args.pt2_path}", file=sys.stderr)
+                return 1
+            model_json = json.loads(archive.read(entries[0]).decode("utf-8"))
+            analysis = analyze_pt2_aot(args.pt2_path, model_json=model_json)
+            if analysis["arena_has_symbolic_dims"]:
+                print(
+                    "warning: .pt2 graph contains symbolic dimensions; static arena size is a lower-bound estimate",
+                    file=sys.stderr,
+                )
+            source = emit_static_blood_module(
+                args.pt2_path,
+                args.namespace,
+                fold_conv_bn=not args.no_fold,
+                model_json=model_json,
+            )
+            args.output_blood.parent.mkdir(parents=True, exist_ok=True)
+            args.output_blood.write_text(source, encoding="utf-8")
+
+            if args.fold_weights is not None:
+                folds = find_conv_bn_folds(model_json) if not args.no_fold else []
+                analysis["folded_safetensors"] = write_folded_safetensors(
+                    args.pt2_path,
+                    args.fold_weights,
+                    folds,
+                    archive=archive,
+                )
+    except FileNotFoundError:
+        print(f"error: .pt2 file not found: {args.pt2_path}", file=sys.stderr)
+        return 1
+    except zipfile.BadZipFile:
+        print(f"error: invalid .pt2 zip archive: {args.pt2_path}", file=sys.stderr)
+        return 1
+    except (ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(f"error: failed to process .pt2 archive {args.pt2_path}: {exc}", file=sys.stderr)
+        return 1
 
     if args.report_json is not None:
         args.report_json.parent.mkdir(parents=True, exist_ok=True)

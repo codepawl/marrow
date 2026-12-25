@@ -336,7 +336,25 @@ def export_module_to_pt2(
     return ops
 
 
-def _load_custom_module(module_file: Path, class_name: str, shape_spec: str) -> tuple[nn.Module, tuple]:
+def _parse_shape_specs(shape_spec: str) -> list[list[int]]:
+    groups = [group.strip() for group in shape_spec.split("|") if group.strip()]
+    if not groups:
+        raise ValueError("Empty --shape specification")
+    parsed: list[list[int]] = []
+    for group in groups:
+        dims = [int(part.strip()) for part in group.split(",") if part.strip()]
+        if not dims:
+            raise ValueError(f"Invalid shape group: {group!r}")
+        parsed.append(dims)
+    return parsed
+
+
+def _load_custom_module(
+    module_file: Path,
+    class_name: str,
+    shape_spec: str,
+    input_dtypes: str = "f32",
+) -> tuple[nn.Module, tuple]:
     spec = importlib.util.spec_from_file_location("marrow_user_module", module_file)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Could not load module from {module_file}")
@@ -344,21 +362,40 @@ def _load_custom_module(module_file: Path, class_name: str, shape_spec: str) -> 
     spec.loader.exec_module(module)
     cls = getattr(module, class_name)
     model = cls().eval()
-    dims = [int(part) for part in shape_spec.split(",") if part.strip()]
-    return model, (torch.randn(*dims),)
+    shape_groups = _parse_shape_specs(shape_spec)
+    dtype_tokens = [tok.strip().lower() for tok in input_dtypes.split(",") if tok.strip()] or ["f32"]
+    if len(dtype_tokens) == 1 and len(shape_groups) > 1:
+        dtype_tokens = dtype_tokens * len(shape_groups)
+    if len(dtype_tokens) != len(shape_groups):
+        raise ValueError(f"--input-dtype count ({len(dtype_tokens)}) must match --shape count ({len(shape_groups)})")
+    inputs: list[torch.Tensor] = []
+    for dims, dt in zip(shape_groups, dtype_tokens):
+        if dt == "i64":
+            inputs.append(torch.randint(0, 16, tuple(dims), dtype=torch.int64))
+        elif dt == "f32":
+            inputs.append(torch.randn(*dims, dtype=torch.float32))
+        else:
+            raise ValueError(f"Unsupported --input-dtype {dt!r}; expected f32 or i64")
+    return model, tuple(inputs)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export PyTorch modules to marrow .pt2 with selective decomposition.")
-    parser.add_argument("--dump-preserved", action="store_true")
-    parser.add_argument("--dump-ops", action="store_true")
-    parser.add_argument("--builtin", choices=("resnet18", "vit", "unet", "convnext", "transformer", "audio_conv1d", "moe_topk", "padded_bert", "bf16_mlp"))
-    parser.add_argument("--module-file", type=Path, default=None)
-    parser.add_argument("--class", dest="class_name", default=None)
-    parser.add_argument("--shape", default=None)
-    parser.add_argument("--dtype", choices=("f32", "f16", "bf16"), default="f32")
-    parser.add_argument("--out", type=Path, default=None)
-    parser.add_argument("--save-input", type=Path, default=None)
+    parser.add_argument("--dump-preserved", action="store_true", help="Print preserved fused ATen targets and decomposition count as JSON, then exit.")
+    parser.add_argument("--dump-ops", action="store_true", help="Print the 197 Core ATen op matrix, or include exported ops in JSON output.")
+    parser.add_argument(
+        "--builtin",
+        choices=("resnet18", "vit", "unet", "convnext", "transformer", "audio_conv1d", "moe_topk", "padded_bert", "bf16_mlp"),
+        help="Export a built-in reference PyTorch model.",
+    )
+    parser.add_argument("--module-file", type=Path, default=None, help="Path to a Python file containing a custom torch.nn.Module.")
+    parser.add_argument("--class", dest="class_name", default=None, help="Class name inside --module-file to instantiate.")
+    parser.add_argument("--shape", default=None, help="Input shape(s), e.g. 2,3,16,16 or 1,8|1,8 for multiple inputs.")
+    parser.add_argument("--shapes", nargs="+", default=None, help="Alternative multi-input shapes, e.g. --shapes 1,8 1,8.")
+    parser.add_argument("--input-dtype", default="f32", help="Input dtype(s) for --module-file (f32 or i64, comma-separated for multiple inputs).")
+    parser.add_argument("--dtype", choices=("f32", "f16", "bf16"), default="f32", help="Model parameter and floating-input precision (default: f32).")
+    parser.add_argument("--out", type=Path, default=None, help="Output .pt2 archive path (default: build/<model>.pt2).")
+    parser.add_argument("--save-input", type=Path, default=None, help="Save the first example input tensor as .npy (bf16 saves as float32 .npy).")
     args = parser.parse_args()
 
     table = build_marrow_decomp_table()
@@ -369,12 +406,16 @@ def main() -> int:
         print(json.dumps({"core_ops_count": len(CORE_ATEN_OPS), "preserved": list(PRESERVED_FUSED_TARGETS), "ops": sorted(CORE_ATEN_OPS)}, indent=2))
         return 0
 
+    shape_spec = args.shape
+    if args.shapes:
+        shape_spec = "|".join(args.shapes)
+
     if args.builtin:
         model, example_inputs = build_builtin_model(args.builtin)
-    elif args.module_file and args.class_name and args.shape:
-        model, example_inputs = _load_custom_module(args.module_file, args.class_name, args.shape)
+    elif args.module_file and args.class_name and shape_spec:
+        model, example_inputs = _load_custom_module(args.module_file, args.class_name, shape_spec, args.input_dtype)
     else:
-        parser.error("Provide --builtin, --module-file/--class/--shape, --dump-preserved, or --dump-ops.")
+        parser.error("Provide --builtin, --module-file/--class/--shape(s), --dump-preserved, or --dump-ops.")
 
     dtype_map = {"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16}
     target_dtype = dtype_map[args.dtype]
@@ -387,13 +428,25 @@ def main() -> int:
 
     output_path = args.out or Path(f"build/{args.builtin or args.class_name}.pt2")
     ops = export_module_to_pt2(model, example_inputs, output_path)
+    saved_input_dtype: str | None = None
     if args.save_input is not None:
         args.save_input.parent.mkdir(parents=True, exist_ok=True)
         first_input = example_inputs[0]
-        input_array = first_input.float().numpy() if first_input.dtype == torch.bfloat16 else first_input.numpy()
+        if first_input.dtype == torch.bfloat16:
+            input_array = first_input.float().numpy()
+            saved_input_dtype = "f32"
+            print(
+                f"note: --save-input wrote bf16 input as float32 .npy ({args.save_input}) because NumPy .npy lacks native bfloat16",
+                file=sys.stderr,
+            )
+        else:
+            input_array = first_input.numpy()
+            saved_input_dtype = str(input_array.dtype)
         np.save(args.save_input, input_array)
 
     result = {"out": str(output_path), "dtype": args.dtype, "op_count": len(ops)}
+    if saved_input_dtype is not None:
+        result["saved_input_dtype"] = saved_input_dtype
     if args.dump_ops:
         result["ops"] = ops
     print(json.dumps(result, indent=2))

@@ -1,0 +1,209 @@
+/// Black-box QA regression tests for marrow_io (Items #2, #13, #32f).
+namespace marrow_io
+
+fn build_alpha_pt2_zip(model_json: str) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    archive.put("m/archive_format", std.bytes.of_str("pt2").view_of(), zip.Method.Stored) catch { _ => {} }
+    archive.put("m/archive_version", std.bytes.of_str("0").view_of(), zip.Method.Stored) catch { _ => {} }
+    archive.put("m/byteorder", std.bytes.of_str("little").view_of(), zip.Method.Stored) catch { _ => {} }
+    archive.put("m/models/model.json", std.bytes.of_str(model_json).view_of(), zip.Method.Stored) catch { _ => {} }
+    archive.to_bytes()
+}
+
+test "qa_reg #2 pt2 sub.Tensor add.Tensor rsub alpha handling on compiled and interpreter paths" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(602u64)
+        let x = ctx.from_f32_slice([10.0f32, 20.0], [2u64], false) catch { _ => { assert(false); return } }
+        let y = ctx.from_f32_slice([3.0f32, 4.0], [2u64], false) catch { _ => { assert(false); return } }
+
+        // 1. Compiled path via Pt2Program.load + Pt2Program.run:
+        // t0 = sub.Tensor(x, y, alpha=2.0) => [10 - 6, 20 - 8] = [4, 12]
+        // t1 = add.Tensor(t0, y, alpha=0.5) => [4 + 1.5, 12 + 2.0] = [5.5, 14.0]
+        // t2 = rsub.Tensor(y, t1, alpha=2.0) => t1 - 2.0 * y = [5.5 - 6.0, 14.0 - 8.0] = [-0.5, 6.0]
+        let model_json = "{\"graph_module\":{\"signature\":{\"input_specs\":[{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}},{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"y\"}}}}],\"output_specs\":[{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"t2\"}}}}]},\"graph\":{\"nodes\":[{\"target\":\"torch.ops.aten.sub.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"y\"}}},{\"name\":\"alpha\",\"arg\":{\"as_float\":2.0}}],\"outputs\":[{\"as_tensor\":{\"name\":\"t0\"}}]},{\"target\":\"torch.ops.aten.add.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_tensor\":{\"name\":\"t0\"}}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"y\"}}},{\"name\":\"alpha\",\"arg\":{\"as_float\":0.5}}],\"outputs\":[{\"as_tensor\":{\"name\":\"t1\"}}]},{\"target\":\"torch.ops.aten.rsub.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_tensor\":{\"name\":\"y\"}}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"t1\"}}},{\"name\":\"alpha\",\"arg\":{\"as_float\":2.0}}],\"outputs\":[{\"as_tensor\":{\"name\":\"t2\"}}]}]}}}"
+        let archive = build_alpha_pt2_zip(model_json)
+        let prog = Pt2Program.load(mut ctx, archive.view_of(), false) catch { _ => { assert(false); return } }
+        let outs = prog.run(mut ctx, [x, y]) catch { _ => { assert(false); return } }
+        assert(outs.len() == 1u64)
+        let ov = ctx.to_f32_vec(outs[0u64]) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(ov[0u64] - (-0.5f32)) < 1e-5f32)
+        assert(std.f32.abs(ov[1u64] - 6.0f32) < 1e-5f32)
+
+        // 2. Interpreter path via dispatch_pt2_node:
+        let env = Map.new<str, marrow_core.Tensor>()
+        env.insert("x", x)
+        env.insert("y", y)
+        let sub_node = Pt2Node {
+            target: "aten.sub.Tensor",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.TensorRef { name: "x" } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.TensorRef { name: "y" } },
+                Pt2NamedInput { name: "alpha", arg: Pt2Arg.FloatVal { value: 2.0f64 } },
+            ],
+            outputs: ["s_out"],
+        }
+        dispatch_pt2_node(mut ctx, sub_node, mut env) catch { _ => { assert(false); return } }
+        let s_out = env.get("s_out") catch { _ => { assert(false); return } }
+        let sv = ctx.to_f32_vec(s_out) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(sv[0u64] - 4.0f32) < 1e-5f32)
+        assert(std.f32.abs(sv[1u64] - 12.0f32) < 1e-5f32)
+
+        let rsub_s = Pt2Node {
+            target: "aten.rsub.Scalar",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.TensorRef { name: "y" } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.FloatVal { value: 10.0f64 } },
+                Pt2NamedInput { name: "alpha", arg: Pt2Arg.FloatVal { value: 2.0f64 } },
+            ],
+            outputs: ["rs_out"],
+        }
+        dispatch_pt2_node(mut ctx, rsub_s, mut env) catch { _ => { assert(false); return } }
+        let rs_out = env.get("rs_out") catch { _ => { assert(false); return } }
+        let rsv = ctx.to_f32_vec(rs_out) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(rsv[0u64] - 4.0f32) < 1e-5f32)
+        assert(std.f32.abs(rsv[1u64] - 2.0f32) < 1e-5f32)
+    }
+}
+
+test "qa_reg #13 safetensors and mckpt JSON escaping round-trip special chars" {
+    let ctx = marrow_core.Context.default(613u64)
+    let tricky_key = "layer.\"w\"\\path\nline\ttab\u{0001}end"
+    let t = ctx.from_f32_slice([1.5f32, -2.5], [2u64], false) catch { _ => { assert(false); return } }
+    let map = Map.new<str, marrow_core.Tensor>()
+    map.insert(tricky_key.clone(), t)
+
+    let st_blob = write_safetensors(ctx, map) catch { _ => { assert(false); return } }
+    let loaded = read_safetensors(mut ctx, st_blob, false) catch { _ => { assert(false); return } }
+    let lt = loaded.get(tricky_key.clone()) catch { _ => { assert(false); return } }
+    let lv = ctx.to_f32_vec(lt) catch { _ => { assert(false); return } }
+    assert(lv[0u64] == 1.5f32 && lv[1u64] == -2.5f32)
+
+    let meta = CheckpointMeta {
+        step: 10u64,
+        epoch: 2u64,
+        lr: 0.001f64,
+        grad_scaler: 1024.0f64,
+        philox_seed: 42u64,
+        philox_offset: 8u64,
+        scheduler_name: tricky_key.clone(),
+        scheduler_last_step: 9u64,
+    }
+    let meta_json = encode_checkpoint_meta_json(meta)
+    let parsed = parse_checkpoint_meta_json(std.bytes.of_str(meta_json).view_of()) catch { _ => { assert(false); return } }
+    assert(parsed.scheduler_name == tricky_key)
+    assert(parsed.step == 10u64 && parsed.epoch == 2u64)
+}
+
+test "qa_reg #32f mckpt size limit constants and write/read round-trip" {
+    assert(MAX_MCKPT_ENTRY_BYTES == 1_073_741_824u64)
+    assert(MAX_MCKPT_ARCHIVE_BYTES == 4_294_967_295u64)
+
+    let ctx = marrow_core.Context.default(632u64)
+    let w = ctx.from_f32_slice([3.0f32, -1.0], [2u64], false) catch { _ => { assert(false); return } }
+    let m = ctx.from_f32_slice([0.1f32, 0.2], [2u64], false) catch { _ => { assert(false); return } }
+    let w_map = Map.new<str, marrow_core.Tensor>()
+    w_map.insert("w", w)
+    let o_map = Map.new<str, marrow_core.Tensor>()
+    o_map.insert("m", m)
+    let meta = CheckpointMeta {
+        step: 5u64, epoch: 1u64, lr: 1e-3f64, grad_scaler: 65536.0f64,
+        philox_seed: 1u64, philox_offset: 2u64, scheduler_name: "cosine", scheduler_last_step: 5u64,
+    }
+    let ckpt = write_mckpt_bytes(ctx, w_map, o_map, meta) catch { _ => { assert(false); return } }
+    let bundle = read_mckpt_bytes(mut ctx, ckpt.view_of(), false) catch { _ => { assert(false); return } }
+    assert(bundle.meta.step == 5u64 && bundle.meta.scheduler_name == "cosine")
+    assert(bundle.weights.contains("w") && bundle.optim_state.contains("m"))
+}
+
+test "qa_reg challenger1 pt2 scalar-LHS binary ops on compiled and interpreter paths" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(641u64)
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0], [3u64], false) catch { _ => { assert(false); return } }
+
+        // Compiled path (Pt2Program.load -> compile_pt2_program -> Pt2Program.run):
+        // s0 = sub.Tensor(10.0, x, alpha=-2.5) = 10.0 - (-2.5) * x = [12.5, 15.0, 17.5]
+        // s1 = add.Tensor(5.0, x, alpha=2.0) = 5.0 + 2.0 * x = [7.0, 9.0, 11.0]
+        // s2 = mul.Tensor(3.0, x) = [3.0, 6.0, 9.0]
+        // s3 = div.Tensor(12.0, x) = [12.0, 6.0, 4.0]
+        // s4 = rsub.Tensor(2.0, x, alpha=-1.5) = x - (-1.5) * 2.0 = [4.0, 5.0, 6.0]
+        let model_json = "{\"graph_module\":{\"signature\":{\"input_specs\":[{\"user_input\":{\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}}],\"output_specs\":[{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"s0\"}}}},{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"s1\"}}}},{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"s2\"}}}},{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"s3\"}}}},{\"user_output\":{\"arg\":{\"as_tensor\":{\"name\":\"s4\"}}}}]},\"graph\":{\"nodes\":[{\"target\":\"torch.ops.aten.sub.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_float\":10.0}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"alpha\",\"arg\":{\"as_float\":-2.5}}],\"outputs\":[{\"as_tensor\":{\"name\":\"s0\"}}]},{\"target\":\"torch.ops.aten.add.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_float\":5.0}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"alpha\",\"arg\":{\"as_float\":2.0}}],\"outputs\":[{\"as_tensor\":{\"name\":\"s1\"}}]},{\"target\":\"torch.ops.aten.mul.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_float\":3.0}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}],\"outputs\":[{\"as_tensor\":{\"name\":\"s2\"}}]},{\"target\":\"torch.ops.aten.div.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_float\":12.0}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}}],\"outputs\":[{\"as_tensor\":{\"name\":\"s3\"}}]},{\"target\":\"torch.ops.aten.rsub.Tensor\",\"inputs\":[{\"name\":\"self\",\"arg\":{\"as_float\":2.0}},{\"name\":\"other\",\"arg\":{\"as_tensor\":{\"name\":\"x\"}}},{\"name\":\"alpha\",\"arg\":{\"as_float\":-1.5}}],\"outputs\":[{\"as_tensor\":{\"name\":\"s4\"}}]}]}}}"
+        let archive = build_alpha_pt2_zip(model_json)
+        let prog = Pt2Program.load(mut ctx, archive.view_of(), false) catch { _ => { assert(false); return } }
+        let outs = prog.run(mut ctx, [x]) catch { _ => { assert(false); return } }
+        assert(outs.len() == 5u64)
+
+        let v0 = ctx.to_f32_vec(outs[0u64]) catch { _ => { assert(false); return } }
+        let v1 = ctx.to_f32_vec(outs[1u64]) catch { _ => { assert(false); return } }
+        let v2 = ctx.to_f32_vec(outs[2u64]) catch { _ => { assert(false); return } }
+        let v3 = ctx.to_f32_vec(outs[3u64]) catch { _ => { assert(false); return } }
+        let v4 = ctx.to_f32_vec(outs[4u64]) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(v0[0u64] - 12.5f32) < 1e-5f32 && std.f32.abs(v0[2u64] - 17.5f32) < 1e-5f32)
+        assert(std.f32.abs(v1[0u64] - 7.0f32) < 1e-5f32 && std.f32.abs(v1[2u64] - 11.0f32) < 1e-5f32)
+        assert(std.f32.abs(v2[0u64] - 3.0f32) < 1e-5f32 && std.f32.abs(v2[2u64] - 9.0f32) < 1e-5f32)
+        assert(std.f32.abs(v3[0u64] - 12.0f32) < 1e-5f32 && std.f32.abs(v3[2u64] - 4.0f32) < 1e-5f32)
+        assert(std.f32.abs(v4[0u64] - 4.0f32) < 1e-5f32 && std.f32.abs(v4[2u64] - 6.0f32) < 1e-5f32)
+
+        // Interpreter path (dispatch_pt2_node) for all 5 scalar-LHS ops:
+        let env = Map.new<str, marrow_core.Tensor>()
+        env.insert("x", x)
+        let n_sub = Pt2Node {
+            target: "aten.sub.Tensor",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.FloatVal { value: 10.0f64 } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.TensorRef { name: "x" } },
+                Pt2NamedInput { name: "alpha", arg: Pt2Arg.FloatVal { value: -2.5f64 } },
+            ],
+            outputs: ["i0"],
+        }
+        let n_add = Pt2Node {
+            target: "aten.add.Tensor",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.FloatVal { value: 5.0f64 } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.TensorRef { name: "x" } },
+                Pt2NamedInput { name: "alpha", arg: Pt2Arg.FloatVal { value: 2.0f64 } },
+            ],
+            outputs: ["i1"],
+        }
+        let n_mul = Pt2Node {
+            target: "aten.mul.Tensor",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.FloatVal { value: 3.0f64 } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.TensorRef { name: "x" } },
+            ],
+            outputs: ["i2"],
+        }
+        let n_div = Pt2Node {
+            target: "aten.div.Tensor",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.FloatVal { value: 12.0f64 } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.TensorRef { name: "x" } },
+            ],
+            outputs: ["i3"],
+        }
+        let n_rsub = Pt2Node {
+            target: "aten.rsub.Tensor",
+            inputs: [
+                Pt2NamedInput { name: "self", arg: Pt2Arg.FloatVal { value: 2.0f64 } },
+                Pt2NamedInput { name: "other", arg: Pt2Arg.TensorRef { name: "x" } },
+                Pt2NamedInput { name: "alpha", arg: Pt2Arg.FloatVal { value: -1.5f64 } },
+            ],
+            outputs: ["i4"],
+        }
+        dispatch_pt2_node(mut ctx, n_sub, mut env) catch { _ => { assert(false); return } }
+        dispatch_pt2_node(mut ctx, n_add, mut env) catch { _ => { assert(false); return } }
+        dispatch_pt2_node(mut ctx, n_mul, mut env) catch { _ => { assert(false); return } }
+        dispatch_pt2_node(mut ctx, n_div, mut env) catch { _ => { assert(false); return } }
+        dispatch_pt2_node(mut ctx, n_rsub, mut env) catch { _ => { assert(false); return } }
+
+        let iv0 = ctx.to_f32_vec(env.get("i0") catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let iv1 = ctx.to_f32_vec(env.get("i1") catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let iv2 = ctx.to_f32_vec(env.get("i2") catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let iv3 = ctx.to_f32_vec(env.get("i3") catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let iv4 = ctx.to_f32_vec(env.get("i4") catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(iv0[0u64] - 12.5f32) < 1e-5f32 && std.f32.abs(iv0[2u64] - 17.5f32) < 1e-5f32)
+        assert(std.f32.abs(iv1[0u64] - 7.0f32) < 1e-5f32 && std.f32.abs(iv1[2u64] - 11.0f32) < 1e-5f32)
+        assert(std.f32.abs(iv2[0u64] - 3.0f32) < 1e-5f32 && std.f32.abs(iv2[2u64] - 9.0f32) < 1e-5f32)
+        assert(std.f32.abs(iv3[0u64] - 12.0f32) < 1e-5f32 && std.f32.abs(iv3[2u64] - 4.0f32) < 1e-5f32)
+        assert(std.f32.abs(iv4[0u64] - 4.0f32) < 1e-5f32 && std.f32.abs(iv4[2u64] - 6.0f32) < 1e-5f32)
+    }
+}

@@ -1,0 +1,106 @@
+/// Live RTX 3060 black-box QA regression tests for marrow_cuda (Items #3, #8, #25, Open Q6).
+namespace marrow_cuda
+
+test "qa_reg #3 CachingAllocator split hold flush coalesce and event destroy" {
+    provide { CudaSys } {
+        let alloc = CachingAllocator.new()
+        let p1 = alloc.alloc(8192u64) catch { _ => { assert(false); return } }
+        assert(alloc.total_allocated_bytes == 8192u64)
+        alloc.free(p1)
+
+        // Split 8192 into 2048 (in_use) + 6144 (free tail)
+        let p2 = alloc.alloc(2048u64) catch { _ => { assert(false); return } }
+        assert(p2 == p1)
+
+        // Record a stream event on p2 and flush while p2 is still held -> must NOT free base_ptr
+        let stream: u64 = 0u64
+        let ev: u64 = 0u64
+        assert(CudaSys.stream_create(mut stream) == 0i32)
+        assert(CudaSys.event_create(mut ev) == 0i32)
+        assert(CudaSys.event_record(ev, stream) == 0i32)
+        alloc.record_stream(p2, ev)
+        assert(CudaSys.stream_sync(stream) == 0i32)
+
+        alloc.flush_unused()
+        assert(alloc.total_allocated_bytes == 8192u64)
+
+        // Free p2 -> flush_unused destroys event, coalesces [2048, 6144] -> 8192, frees base_ptr
+        alloc.free(p2)
+        alloc.flush_unused()
+        assert(alloc.total_allocated_bytes == 0u64)
+        assert(alloc.small_blocks.len() == 0u64)
+        assert(CudaSys.stream_destroy(stream) == 0i32)
+    }
+}
+
+fn check_cuda_raw_dtype(mut ctx: marrow_core.Context, dims: [u64], dtype: marrow_core.DType, raw_vals: [u8]) needs { marrow_core.DeviceTransfer } {
+    let cpu_t = ctx.from_raw_bytes(raw_vals, dims, dtype, false) catch { _ => { assert(false); return } }
+    let gpu_t = ctx.to_device(cpu_t, marrow_core.Device.Cuda { index: 0u8 }) catch { _ => { assert(false); return } }
+    let gm = ctx.resolve_meta(gpu_t) catch { _ => { assert(false); return } }
+    assert(gm.dtype == dtype && gm.device == marrow_core.Device.Cuda { index: 0u8 })
+    let back_t = ctx.to_cpu(gpu_t) catch { _ => { assert(false); return } }
+    let bm = ctx.resolve_meta(back_t) catch { _ => { assert(false); return } }
+    assert(bm.dtype == dtype && bm.device == marrow_core.Device.Cpu)
+    let back_raw = ctx.to_raw_bytes(back_t) catch { _ => { assert(false); return } }
+    assert(back_raw.len() == raw_vals.len())
+    for i in 0u64..raw_vals.len() {
+        assert(back_raw[i] == raw_vals[i])
+    }
+}
+
+test "qa_reg #8 CudaTransfer raw-byte round-trip for I64 F16 Bf16 Bool" {
+    provide { CudaTrainSys, CudaTransfer } {
+        cuda_train_init_path("marrow_cuda_train_ops.cubin") catch { _ => { assert(false); return } }
+        let ctx = marrow_core.Context.default(808u64)
+        let mark = ctx.begin_scope()
+        // I64 (2 elems = 16 bytes)
+        check_cuda_raw_dtype(mut ctx, [2u64], marrow_core.DType.I64, [
+            0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x01,
+            0xFEu8, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+        ])
+        // F16 (3 elems = 6 bytes)
+        check_cuda_raw_dtype(mut ctx, [3u64], marrow_core.DType.F16, [0x00u8, 0x3C, 0x00, 0x40, 0x00, 0xC0])
+        // Bf16 (3 elems = 6 bytes)
+        check_cuda_raw_dtype(mut ctx, [3u64], marrow_core.DType.Bf16, [0x80u8, 0x3F, 0x00, 0x40, 0x80, 0xBF])
+        // Bool (4 elems = 4 bytes)
+        check_cuda_raw_dtype(mut ctx, [4u64], marrow_core.DType.Bool, [1u8, 0u8, 1u8, 0u8])
+        ctx.end_scope_device(mark)
+    }
+}
+
+test "qa_reg #25 open_q6 TR_POOL_MAX > 4096 live_allocs==0 and TR_GEMM_CACHE_MAX > 256 LRU eviction" {
+    provide { CudaTrainSys } {
+        cuda_train_init_path("marrow_cuda_train_ops.cubin") catch { _ => { assert(false); return } }
+        let base_live = CudaTrainSys.live_allocs()
+        let ptrs = Vec.with_capacity<u64>(4150u64)
+        for _i in 0u64..4150u64 {
+            let p: u64 = 0u64
+            assert(CudaTrainSys.alloc(256u64, mut p) == 0i32)
+            ptrs.push(p)
+        }
+        assert(CudaTrainSys.live_allocs() == base_live + 4150u64)
+        for i in 0u64..4150u64 {
+            CudaTrainSys.free(ptrs[i])
+        }
+        assert(CudaTrainSys.live_allocs() == base_live)
+
+        // Exercise > 256 distinct GEMM shapes to trigger LRU eviction in TR_GEMM_CACHE_MAX (256)
+        let pa: u64 = 0u64
+        let pb: u64 = 0u64
+        let pc: u64 = 0u64
+        assert(CudaTrainSys.alloc(64u64 * 300u64 * 4u64, mut pa) == 0i32)
+        assert(CudaTrainSys.alloc(64u64 * 300u64 * 4u64, mut pb) == 0i32)
+        assert(CudaTrainSys.alloc(300u64 * 300u64 * 4u64, mut pc) == 0i32)
+        CudaTrainSys.zero(pa, 64u64 * 300u64)
+        CudaTrainSys.zero(pb, 64u64 * 300u64)
+        for s in 1u64..271u64 {
+            let n = s
+            assert(CudaTrainSys.gemm_f32(0i32, 0i32, 8u64, n, 8u64, 1.0f32, pa, pb, 0.0f32, pc, 0i32) == 0i32)
+        }
+        assert(CudaTrainSys.sync() == 0i32)
+        CudaTrainSys.free(pa)
+        CudaTrainSys.free(pb)
+        CudaTrainSys.free(pc)
+        assert(CudaTrainSys.live_allocs() == base_live)
+    }
+}

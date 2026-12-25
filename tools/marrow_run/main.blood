@@ -1,16 +1,78 @@
 /// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench]`.
 namespace marrow_run
 
-fn parse_u64_arg(text: str, fallback: u64) -> u64 {
+fn parse_u64_strict(text: str) -> Option<u64> {
     let bytes = std.bytes.of_str(text)
-    if bytes.is_empty() { return fallback }
-    let acc: u64 = 0u64
-    for i in 0u64..bytes.len() {
-        let ch = bytes[i]
-        if ch < 48u8 || ch > 57u8 { return fallback }
-        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    if bytes.is_empty() { return .None }
+    for idx in 0u64..bytes.len() {
+        let ch = bytes[idx]
+        if ch < 48u8 || ch > 57u8 { return .None }
     }
-    acc
+    let parsed = std.text.parse_u64(text) catch {
+        _ => return .None
+    }
+    .Some(parsed)
+}
+
+fn format_expect_shape(expect: view marrow_io.Pt2InputExpect) -> str {
+    if !expect.has_shape { return "[unknown]" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for dim_idx in 0u64..expect.shape.len() {
+        if dim_idx > 0u64 { out.push_str(", ") }
+        if expect.shape[dim_idx] is .Some(dim_val) {
+            out.push_u64(dim_val)
+        } else {
+            out.push_str("?")
+        }
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn dtype_label(dtype: marrow_core.DType) -> str {
+    match dtype {
+        marrow_core.DType.F32 => "F32"
+        marrow_core.DType.F64 => "F64"
+        marrow_core.DType.F16 => "F16"
+        marrow_core.DType.Bf16 => "Bf16"
+        marrow_core.DType.I64 => "I64"
+        marrow_core.DType.I32 => "I32"
+        marrow_core.DType.I16 => "I16"
+        marrow_core.DType.I8 => "I8"
+        marrow_core.DType.U8 => "U8"
+        marrow_core.DType.U16 => "U16"
+        marrow_core.DType.U32 => "U32"
+        marrow_core.DType.U64 => "U64"
+        marrow_core.DType.Bool => "Bool"
+        marrow_core.DType.C64 => "C64"
+    }
+}
+
+fn format_expect_dtype(expect: view marrow_io.Pt2InputExpect) -> str {
+    match expect.dtype {
+        .Some(dtype) => dtype_label(dtype)
+        .None => "unknown"
+    }
+}
+
+fn format_meta_shape(meta: marrow_core.TensorMeta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for dim_idx in 0u64..meta.rank.to_u64() {
+        if dim_idx > 0u64 { out.push_str(", ") }
+        out.push_u64(meta.shape[dim_idx])
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn usage_line() -> str {
+    "usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]"
+}
+
+fn help_text() -> str {
+    "marrow_run 0.2.0 - Native zero-CPython CPU (.pt2) model runner\n\nusage:\n  marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]\n\noptions:\n  --in <file.npy>      Input tensor (.npy <f4 or <i8), repeatable in signature order\n  --out <file.npy>     Output tensor path (.npy), repeatable in signature order\n  --trace <trace.json> Write Perfetto JSON trace to path\n  --warmup <N>         Number of warmup iterations (default: 0)\n  --iters <M>          Number of timed iterations >= 1 (default: 1)\n  --bench              Print benchmark summary JSON to stdout\n  --version, -V, -v    Print version and exit\n  --help, -h           Print this help and exit\n\nnote:\n  Executes exported .pt2 graphs on CPU only (Backend.CpuSimd).\n  Bf16/F16 models accept F32 .npy inputs with automatic CPU upcast (warns on stderr).\n"
 }
 
 fn load_pt2_file(mut ctx: marrow_core.Context, model_path: str) -> marrow_io.Pt2Program needs { std.sys.Fs } fails { marrow_core.MarrowError } {
@@ -45,42 +107,80 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let idx: u64 = 0u64
     while idx < args.len() {
         let arg = args[idx].clone()
-        if arg == "--in" && idx + 1u64 < args.len() {
+        if arg == "--in" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("missing value for --in")
+                return 2u8
+            }
             input_paths.push(args[idx + 1u64].clone())
             idx += 2u64
-        } else if arg == "--out" && idx + 1u64 < args.len() {
+        } else if arg == "--out" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("missing value for --out")
+                return 2u8
+            }
             output_paths.push(args[idx + 1u64].clone())
             idx += 2u64
-        } else if arg == "--trace" && idx + 1u64 < args.len() {
+        } else if arg == "--trace" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("missing value for --trace")
+                return 2u8
+            }
             trace_path = args[idx + 1u64].clone()
             idx += 2u64
-        } else if arg == "--warmup" && idx + 1u64 < args.len() {
-            warmup = parse_u64_arg(args[idx + 1u64].clone(), 0u64)
+        } else if arg == "--warmup" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("missing value for --warmup")
+                return 2u8
+            }
+            let raw_warmup = args[idx + 1u64].clone()
+            let .Some(parsed_warmup) = parse_u64_strict(raw_warmup.clone()) else {
+                std.sys.Stdio.eprintln("invalid integer for --warmup: ${raw_warmup}")
+                return 2u8
+            }
+            warmup = parsed_warmup
             idx += 2u64
-        } else if arg == "--iters" && idx + 1u64 < args.len() {
-            let parsed = parse_u64_arg(args[idx + 1u64].clone(), 1u64)
-            iters = if parsed == 0u64 { 1u64 } else { parsed }
+        } else if arg == "--iters" {
+            if idx + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("missing value for --iters")
+                return 2u8
+            }
+            let raw_iters = args[idx + 1u64].clone()
+            let .Some(parsed_iters) = parse_u64_strict(raw_iters.clone()) else {
+                std.sys.Stdio.eprintln("invalid integer for --iters: ${raw_iters}")
+                return 2u8
+            }
+            if parsed_iters == 0u64 {
+                std.sys.Stdio.eprintln("invalid integer for --iters (must be >= 1): ${raw_iters}")
+                return 2u8
+            }
+            iters = parsed_iters
             idx += 2u64
         } else if arg == "--bench" {
             bench_mode = true
             idx += 1u64
         } else if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version]\n") catch { _ => {} }
+            std.sys.Stdio.write_out(help_text()) catch { _ => {} }
             return 0u8
-        } else if arg == "--version" || arg == "-V" {
+        } else if arg == "--version" || arg == "-V" || arg == "-v" {
             std.sys.Stdio.write_out("marrow_run 0.2.0\n") catch { _ => {} }
             return 0u8
         } else if std.text.starts_with(arg, "-") {
             std.sys.Stdio.eprintln("unknown option: ${arg}")
-            std.sys.Stdio.eprintln("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version]")
+            std.sys.Stdio.eprintln(usage_line())
             return 2u8
         } else {
+            if !model_path.is_empty() {
+                std.sys.Stdio.eprintln("unexpected extra positional argument: ${arg} (model path already set to '${model_path}')")
+                std.sys.Stdio.eprintln(usage_line())
+                return 2u8
+            }
             model_path = arg
             idx += 1u64
         }
     }
     if model_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench]")
+        std.sys.Stdio.eprintln(usage_line())
         return 2u8
     }
 
@@ -96,6 +196,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let t1 = std.perf.now_ns()
     recorder.record("pt2.load", "io", 0u64, (t1 - t0) / 1000u64, model_path)
 
+    if input_paths.len() != program.user_input_slots.len() {
+        std.sys.Stdio.eprintln("input count mismatch: expected ${program.user_input_slots.len()} --in input(s) vs got ${input_paths.len()}")
+        for exp_idx in 0u64..program.user_input_expects.len() {
+            if program.user_input_expects.get_view(exp_idx) is .Some(expect) {
+                std.sys.Stdio.eprintln("  expected input ${exp_idx} (${expect.arg_name}): ${format_expect_shape(expect)} (${format_expect_dtype(expect)})")
+            }
+        }
+        return 2u8
+    }
+    if output_paths.len() > program.output_slots.len() {
+        std.sys.Stdio.eprintln("output count mismatch: model produces ${program.output_slots.len()} output(s) vs got ${output_paths.len()} --out path(s)")
+        return 2u8
+    }
+
     let user_inputs = Vec.new<marrow_core.Tensor>()
     for i in 0u64..input_paths.len() {
         if input_paths.get_view(i) is .Some(in_path) {
@@ -109,6 +223,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 err => {
                     std.sys.Stdio.eprintln("failed to parse input npy: ${std.text.show(err)}")
                     return 6u8
+                }
+            }
+            let meta = ctx.resolve_meta(tensor) catch {
+                err => {
+                    std.sys.Stdio.eprintln("failed to inspect input tensor: ${std.text.show(err)}")
+                    return 6u8
+                }
+            }
+            if i < program.user_input_expects.len() {
+                if program.user_input_expects.get_view(i) is .Some(expect) {
+                    if expect.dtype is .Some(exp_dt) {
+                        if (exp_dt == marrow_core.DType.Bf16 || exp_dt == marrow_core.DType.F16) && meta.dtype == marrow_core.DType.F32 {
+                            std.sys.Stdio.eprintln("warning: input ${i} expects ${dtype_label(exp_dt)}; running with F32 CPU upcast")
+                        }
+                    }
+                    marrow_io.validate_pt2_user_input(expect, meta) catch {
+                        _err => {
+                            std.sys.Stdio.eprintln("input ${i} (${expect.arg_name}) mismatch: expected ${format_expect_shape(expect)} (${format_expect_dtype(expect)}) vs got ${format_meta_shape(meta)} (${dtype_label(meta.dtype)})")
+                            return 6u8
+                        }
+                    }
                 }
             }
             ctx.pin(tensor) catch {
@@ -157,8 +292,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let t3 = std.perf.now_ns()
     recorder.record("pt2.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${program.nodes.len()}")
 
-    let write_count = if output_paths.len() < last_outputs.len() { output_paths.len() } else { last_outputs.len() }
-    for i in 0u64..write_count {
+    if output_paths.len() > last_outputs.len() {
+        std.sys.Stdio.eprintln("output count mismatch: model produced ${last_outputs.len()} output(s) vs got ${output_paths.len()} --out path(s)")
+        return 8u8
+    }
+    for i in 0u64..output_paths.len() {
         if output_paths.get_view(i) is .Some(out_path) {
             let npy_out = marrow_io.write_npy_tensor(ctx, last_outputs[i]) catch {
                 err => {

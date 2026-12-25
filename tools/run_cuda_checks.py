@@ -14,6 +14,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUDA_WS = REPO_ROOT / "build" / "cuda_ws"
 CUBIN_PATH = REPO_ROOT / "build" / "marrow_cuda_kernels.cubin"
+TRAIN_CUBIN_PATH = REPO_ROOT / "build" / "marrow_cuda_train_ops.cubin"
 RECEIPT_PATH = REPO_ROOT / "results" / "phase4-cuda-bench.json"
 
 
@@ -31,13 +32,21 @@ def prepare_workspace() -> None:
         shutil.rmtree(CUDA_WS)
     (CUDA_WS / "pkg").mkdir(parents=True, exist_ok=True)
     shutil.copytree(REPO_ROOT / "pkg" / "marrow_core", CUDA_WS / "pkg" / "marrow_core")
+    shutil.copytree(REPO_ROOT / "pkg" / "marrow_io", CUDA_WS / "pkg" / "marrow_io")
     shutil.copytree(
         REPO_ROOT / "pkg" / "marrow_cuda",
         CUDA_WS / "pkg" / "marrow_cuda",
         ignore=shutil.ignore_patterns("kernels", "workspace.blood"),
     )
+    if (REPO_ROOT / "package.lock").exists():
+        shutil.copy2(REPO_ROOT / "package.lock", CUDA_WS / "package.lock")
     shutil.copy2(CUBIN_PATH, CUDA_WS / "pkg" / "marrow_cuda" / "marrow_cuda_kernels.cubin")
     shutil.copy2(CUBIN_PATH, CUDA_WS / "marrow_cuda_kernels.cubin")
+    if TRAIN_CUBIN_PATH.exists():
+        (CUDA_WS / "build").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(TRAIN_CUBIN_PATH, CUDA_WS / "build" / "marrow_cuda_train_ops.cubin")
+        shutil.copy2(TRAIN_CUBIN_PATH, CUDA_WS / "marrow_cuda_train_ops.cubin")
+        shutil.copy2(TRAIN_CUBIN_PATH, CUDA_WS / "pkg" / "marrow_cuda" / "marrow_cuda_train_ops.cubin")
 
     bench_dir = CUDA_WS / "cuda_bench"
     bench_dir.mkdir(parents=True, exist_ok=True)
@@ -98,6 +107,7 @@ def prepare_workspace() -> None:
         'Workspace {\n'
         '    members: [\n'
         '        "pkg/marrow_core",\n'
+        '        "pkg/marrow_io",\n'
         '        "pkg/marrow_cuda",\n'
         '        "cuda_bench",\n'
         '    ]\n'

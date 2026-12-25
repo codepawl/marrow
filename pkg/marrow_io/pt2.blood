@@ -135,6 +135,13 @@ pub enum Pt2InputSpecKind {
     UserInput { arg_name: str }
 }
 
+pub struct Pt2InputExpect {
+    pub arg_name: str
+    pub dtype: Option<marrow_core.DType>
+    pub shape: Vec<Option<u64>>
+    pub has_shape: bool
+}
+
 pub struct Pt2Program {
     pub archive_prefix: str
     pub input_specs: Vec<Pt2InputSpecKind>
@@ -146,6 +153,7 @@ pub struct Pt2Program {
     pub slot_count: u64
     pub weight_slots: Vec<(u64, marrow_core.Tensor)>
     pub user_input_slots: Vec<u64>
+    pub user_input_expects: Vec<Pt2InputExpect>
     pub output_slots: Vec<u64>
     pub compiled_nodes: Vec<CompiledPt2Node>
 }
@@ -544,6 +552,58 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
         nodes.push(Pt2Node { target: target, inputs: inputs, outputs: outs })
     }
 
+    let user_input_expects = Vec.new<Pt2InputExpect>()
+    for i in 0u64..input_specs.len() {
+        if input_specs.get_view(i) is .Some(spec) {
+            match spec {
+                Pt2InputSpecKind.UserInput { arg_name } => {
+                    let exp_dtype: Option<marrow_core.DType> = .None
+                    let exp_shape = Vec.new<Option<u64>>()
+                    let has_shape = false
+                    if graph.get("tensor_values") is .Some(tv_node) {
+                        if tv_node.get(arg_name.clone()) is .Some(meta_node) {
+                            if meta_node.get("dtype") is .Some(dt_node) {
+                                if dt_node.as_u64() is .Some(dt_code) {
+                                    exp_dtype = marrow_core.DType.from_pt2_enum(dt_code)
+                                }
+                            }
+                            if meta_node.get("sizes") is .Some(sz_arr) {
+                                if sz_arr.is_array() {
+                                    has_shape = true
+                                    let sit = sz_arr.elems()
+                                    while sit.next(sz_arr) is .Some(dim_node) {
+                                        if dim_node.get("as_int") is .Some(ai) {
+                                            if ai.as_u64() is .Some(dv) { exp_shape.push(.Some(dv)) }
+                                            else { exp_shape.push(.None) }
+                                        } else if dim_node.get("as_sym_int") is .Some(si) {
+                                            if si.get("as_int") is .Some(ai2) {
+                                                if ai2.as_u64() is .Some(dv2) { exp_shape.push(.Some(dv2)) }
+                                                else { exp_shape.push(.None) }
+                                            } else {
+                                                exp_shape.push(.None)
+                                            }
+                                        } else if dim_node.as_u64() is .Some(dv) {
+                                            exp_shape.push(.Some(dv))
+                                        } else {
+                                            exp_shape.push(.None)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    user_input_expects.push(Pt2InputExpect {
+                        arg_name: arg_name.clone(),
+                        dtype: exp_dtype,
+                        shape: exp_shape,
+                        has_shape: has_shape,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+
     let (slot_count, weight_slots, user_input_slots, output_slots, compiled_nodes) = compile_pt2_program(
         input_specs,
         output_names.view_of(),
@@ -562,6 +622,7 @@ pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned
         slot_count: slot_count,
         weight_slots: weight_slots,
         user_input_slots: user_input_slots,
+        user_input_expects: user_input_expects,
         output_slots: output_slots,
         compiled_nodes: compiled_nodes,
     }
@@ -593,6 +654,29 @@ fn req_tensor(node: Pt2Node, env: Map<str, marrow_core.Tensor>, name: str, pos: 
         }
     }
     fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor arg ${name} in ${node.target}" }
+}
+
+fn opt_tensor_pos(node: Pt2Node, env: Map<str, marrow_core.Tensor>, name: str, pos: u64) -> Option<marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let idx = match find_arg_idx(node, name) { .Some(found_idx) => found_idx, .None => pos }
+    if node.inputs.get_view(idx) is .Some(item) {
+        match item.arg {
+            Pt2Arg.TensorRef { name: tensor_name } => return .Some(get_tensor_env(env, tensor_name)?)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+fn opt_f64_pos(node: Pt2Node, name: str, pos: u64, default_val: f64) -> f64 {
+    let idx = match find_arg_idx(node, name) { .Some(found_idx) => found_idx, .None => pos }
+    if node.inputs.get_view(idx) is .Some(item) {
+        match item.arg {
+            Pt2Arg.FloatVal { value } => return value
+            Pt2Arg.IntVal { value } => return value.to_f64()
+            _ => {}
+        }
+    }
+    default_val
 }
 
 fn opt_tensor(node: Pt2Node, env: Map<str, marrow_core.Tensor>, name: str) -> Option<marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -741,44 +825,161 @@ fn dispatch_pt2_node(mut ctx: marrow_core.Context, node: Pt2Node, mut env: Map<s
     } else if op == "hardtanh" {
         set_out(mut env, node, 0u64, ctx.hardtanh(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "min_val", -1.0f64).to_f32(), opt_f64(node, "max_val", 1.0f64).to_f32())?)
     } else if op == "add.Tensor" || op == "add" {
-        let lhs = req_tensor(node, env, "self", 0u64)?
+        let lhs_opt = opt_tensor_pos(node, env, "self", 0u64)?
+        let rhs_opt = opt_tensor_pos(node, env, "other", 1u64)?
         let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
-        if opt_tensor(node, env, "other")? is .Some(rhs) {
-            let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
-            set_out(mut env, node, 0u64, ctx.add(lhs, scaled)?)
-        } else {
-            let scalar = opt_f64(node, "other", 0.0f64).to_f32() * alpha
-            set_out(mut env, node, 0u64, ctx.add_scalar(lhs, scalar)?)
+        match (lhs_opt, rhs_opt) {
+            (.Some(lhs), .Some(rhs)) => {
+                let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
+                set_out(mut env, node, 0u64, ctx.add(lhs, scaled)?)
+            }
+            (.Some(lhs), .None) => {
+                let scalar = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32() * alpha
+                set_out(mut env, node, 0u64, ctx.add_scalar(lhs, scalar)?)
+            }
+            (.None, .Some(rhs)) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+                let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
+                set_out(mut env, node, 0u64, ctx.add_scalar(scaled, scalar_lhs)?)
+            }
+            (.None, .None) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+                let scalar_rhs = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32()
+                set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs + alpha * scalar_rhs, false)?)
+            }
         }
     } else if op == "add.Scalar" {
-        set_out(mut env, node, 0u64, ctx.add_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 0.0f64).to_f32())?)
-    } else if op == "sub.Tensor" || op == "sub" {
-        let lhs = req_tensor(node, env, "self", 0u64)?
-        if opt_tensor(node, env, "other")? is .Some(rhs) {
-            set_out(mut env, node, 0u64, ctx.sub(lhs, rhs)?)
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        let scalar = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32() * alpha
+        if opt_tensor_pos(node, env, "self", 0u64)? is .Some(lhs) {
+            set_out(mut env, node, 0u64, ctx.add_scalar(lhs, scalar)?)
         } else {
-            set_out(mut env, node, 0u64, ctx.sub_scalar(lhs, opt_f64(node, "other", 0.0f64).to_f32())?)
+            let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+            set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs + scalar, false)?)
+        }
+    } else if op == "sub.Tensor" || op == "sub" {
+        let lhs_opt = opt_tensor_pos(node, env, "self", 0u64)?
+        let rhs_opt = opt_tensor_pos(node, env, "other", 1u64)?
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        match (lhs_opt, rhs_opt) {
+            (.Some(lhs), .Some(rhs)) => {
+                let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
+                set_out(mut env, node, 0u64, ctx.sub(lhs, scaled)?)
+            }
+            (.Some(lhs), .None) => {
+                let scalar = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32() * alpha
+                set_out(mut env, node, 0u64, ctx.sub_scalar(lhs, scalar)?)
+            }
+            (.None, .Some(rhs)) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+                let neg_scaled = ctx.mul_scalar(rhs, -alpha)?
+                set_out(mut env, node, 0u64, ctx.add_scalar(neg_scaled, scalar_lhs)?)
+            }
+            (.None, .None) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+                let scalar_rhs = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32()
+                set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs - alpha * scalar_rhs, false)?)
+            }
         }
     } else if op == "sub.Scalar" {
-        set_out(mut env, node, 0u64, ctx.sub_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 0.0f64).to_f32())?)
-    } else if op == "mul.Tensor" || op == "mul" {
-        let lhs = req_tensor(node, env, "self", 0u64)?
-        if opt_tensor(node, env, "other")? is .Some(rhs) {
-            set_out(mut env, node, 0u64, ctx.mul(lhs, rhs)?)
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        let scalar = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32() * alpha
+        if opt_tensor_pos(node, env, "self", 0u64)? is .Some(lhs) {
+            set_out(mut env, node, 0u64, ctx.sub_scalar(lhs, scalar)?)
         } else {
-            set_out(mut env, node, 0u64, ctx.mul_scalar(lhs, opt_f64(node, "other", 1.0f64).to_f32())?)
+            let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+            set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs - scalar, false)?)
+        }
+    } else if op == "rsub.Tensor" || op == "rsub" {
+        let lhs_opt = opt_tensor_pos(node, env, "self", 0u64)?
+        let rhs_opt = opt_tensor_pos(node, env, "other", 1u64)?
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        match (lhs_opt, rhs_opt) {
+            (.Some(lhs), .Some(rhs)) => {
+                let scaled = if alpha == 1.0f32 { lhs } else { ctx.mul_scalar(lhs, alpha)? }
+                set_out(mut env, node, 0u64, ctx.sub(rhs, scaled)?)
+            }
+            (.Some(lhs), .None) => {
+                let neg_scaled = ctx.mul_scalar(lhs, -alpha)?
+                set_out(mut env, node, 0u64, ctx.add_scalar(neg_scaled, opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32())?)
+            }
+            (.None, .Some(rhs)) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+                set_out(mut env, node, 0u64, ctx.sub_scalar(rhs, alpha * scalar_lhs)?)
+            }
+            (.None, .None) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+                let scalar_rhs = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32()
+                set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_rhs - alpha * scalar_lhs, false)?)
+            }
+        }
+    } else if op == "rsub.Scalar" {
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        let scalar_rhs = opt_f64_pos(node, "other", 1u64, 0.0f64).to_f32()
+        if opt_tensor_pos(node, env, "self", 0u64)? is .Some(lhs) {
+            let neg_scaled = ctx.mul_scalar(lhs, -alpha)?
+            set_out(mut env, node, 0u64, ctx.add_scalar(neg_scaled, scalar_rhs)?)
+        } else {
+            let scalar_lhs = opt_f64_pos(node, "self", 0u64, 0.0f64).to_f32()
+            set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_rhs - alpha * scalar_lhs, false)?)
+        }
+    } else if op == "mul.Tensor" || op == "mul" {
+        let lhs_opt = opt_tensor_pos(node, env, "self", 0u64)?
+        let rhs_opt = opt_tensor_pos(node, env, "other", 1u64)?
+        match (lhs_opt, rhs_opt) {
+            (.Some(lhs), .Some(rhs)) => {
+                set_out(mut env, node, 0u64, ctx.mul(lhs, rhs)?)
+            }
+            (.Some(lhs), .None) => {
+                set_out(mut env, node, 0u64, ctx.mul_scalar(lhs, opt_f64_pos(node, "other", 1u64, 1.0f64).to_f32())?)
+            }
+            (.None, .Some(rhs)) => {
+                set_out(mut env, node, 0u64, ctx.mul_scalar(rhs, opt_f64_pos(node, "self", 0u64, 1.0f64).to_f32())?)
+            }
+            (.None, .None) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 1.0f64).to_f32()
+                let scalar_rhs = opt_f64_pos(node, "other", 1u64, 1.0f64).to_f32()
+                set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs * scalar_rhs, false)?)
+            }
         }
     } else if op == "mul.Scalar" {
-        set_out(mut env, node, 0u64, ctx.mul_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 1.0f64).to_f32())?)
-    } else if op == "div.Tensor" || op == "div" {
-        let lhs = req_tensor(node, env, "self", 0u64)?
-        if opt_tensor(node, env, "other")? is .Some(rhs) {
-            set_out(mut env, node, 0u64, ctx.div(lhs, rhs)?)
+        let scalar_rhs = opt_f64_pos(node, "other", 1u64, 1.0f64).to_f32()
+        if opt_tensor_pos(node, env, "self", 0u64)? is .Some(lhs) {
+            set_out(mut env, node, 0u64, ctx.mul_scalar(lhs, scalar_rhs)?)
         } else {
-            set_out(mut env, node, 0u64, ctx.div_scalar(lhs, opt_f64(node, "other", 1.0f64).to_f32())?)
+            let scalar_lhs = opt_f64_pos(node, "self", 0u64, 1.0f64).to_f32()
+            set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs * scalar_rhs, false)?)
+        }
+    } else if op == "div.Tensor" || op == "div" {
+        let lhs_opt = opt_tensor_pos(node, env, "self", 0u64)?
+        let rhs_opt = opt_tensor_pos(node, env, "other", 1u64)?
+        match (lhs_opt, rhs_opt) {
+            (.Some(lhs), .Some(rhs)) => {
+                set_out(mut env, node, 0u64, ctx.div(lhs, rhs)?)
+            }
+            (.Some(lhs), .None) => {
+                set_out(mut env, node, 0u64, ctx.div_scalar(lhs, opt_f64_pos(node, "other", 1u64, 1.0f64).to_f32())?)
+            }
+            (.None, .Some(rhs)) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 1.0f64).to_f32()
+                let rhs_f32 = ensure_f32_cpu(mut ctx, rhs)?
+                let lhs_fill = ctx.full_like(rhs_f32, scalar_lhs, false)?
+                set_out(mut env, node, 0u64, ctx.div(lhs_fill, rhs_f32)?)
+            }
+            (.None, .None) => {
+                let scalar_lhs = opt_f64_pos(node, "self", 0u64, 1.0f64).to_f32()
+                let scalar_rhs = opt_f64_pos(node, "other", 1u64, 1.0f64).to_f32()
+                set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs / scalar_rhs, false)?)
+            }
         }
     } else if op == "div.Scalar" {
-        set_out(mut env, node, 0u64, ctx.div_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 1.0f64).to_f32())?)
+        let scalar_rhs = opt_f64_pos(node, "other", 1u64, 1.0f64).to_f32()
+        if opt_tensor_pos(node, env, "self", 0u64)? is .Some(lhs) {
+            set_out(mut env, node, 0u64, ctx.div_scalar(lhs, scalar_rhs)?)
+        } else {
+            let scalar_lhs = opt_f64_pos(node, "self", 0u64, 1.0f64).to_f32()
+            set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(scalar_lhs / scalar_rhs, false)?)
+        }
     } else if op == "pow.Tensor_Scalar" {
         set_out(mut env, node, 0u64, ctx.pow_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "exponent", 1.0f64).to_f32())?)
     } else if op == "pow.Tensor_Tensor" {
@@ -1010,6 +1211,28 @@ fn view_opt_i64(node: view Pt2Node, want: str, default_val: i64) -> i64 {
                     _ => return default_val
                 }
             }
+        }
+    }
+    default_val
+}
+
+fn view_opt_f64_pos(node: view Pt2Node, want: str, pos: u64, default_val: f64) -> f64 {
+    for idx in 0u64..node.inputs.len() {
+        if node.inputs.get_view(idx) is .Some(item) {
+            if item.name == want {
+                match item.arg {
+                    Pt2Arg.FloatVal { value } => return value
+                    Pt2Arg.IntVal { value } => return value.to_f64()
+                    _ => return default_val
+                }
+            }
+        }
+    }
+    if node.inputs.get_view(pos) is .Some(pos_item) {
+        match pos_item.arg {
+            Pt2Arg.FloatVal { value } => return value
+            Pt2Arg.IntVal { value } => return value.to_f64()
+            _ => {}
         }
     }
     default_val
@@ -1411,6 +1634,8 @@ fn op_name_to_id_shape_vision(op: str) -> u8 {
     if op == "tril" { return 205u8 }
     if op == "triu" { return 206u8 }
     if op == "logsumexp" { return 207u8 }
+    if op == "rsub.Tensor" || op == "rsub" { return 208u8 }
+    if op == "rsub.Scalar" { return 209u8 }
     0u8
 }
 
@@ -1500,19 +1725,44 @@ fn compile_pt2_program(
                 if op_id == 20u8 { f0 = view_opt_f64(nv, "alpha", 1.0f64).to_f32() }
                 if op_id == 21u8 { f0 = view_opt_f64(nv, "negative_slope", 0.01f64).to_f32() }
                 if op_id == 22u8 { f0 = view_opt_f64(nv, "min_val", -1.0f64).to_f32(); f1 = view_opt_f64(nv, "max_val", 1.0f64).to_f32() }
-            } else if op_id == 23u8 || op_id == 25u8 || op_id == 27u8 || op_id == 29u8 || op_id == 33u8 || op_id == 34u8 {
+            } else if op_id == 23u8 || op_id == 25u8 || op_id == 27u8 || op_id == 29u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
-                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, false)
-                if op_id == 23u8 { f1 = view_opt_f64(nv, "alpha", 1.0f64).to_f32() } else { f1 = 1.0f32 }
-                if s1 == PT2_NO_SLOT {
-                    has_sc1 = true
-                    let def_sc = if op_id == 27u8 || op_id == 29u8 { 1.0f64 } else { 0.0f64 }
-                    f0 = view_opt_f64(nv, "other", def_sc).to_f32() * f1
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, true)
+                b0 = (s0 == PT2_NO_SLOT)
+                has_sc1 = (s1 == PT2_NO_SLOT)
+                f1 = if op_id == 23u8 || op_id == 25u8 { view_opt_f64(nv, "alpha", 1.0f64).to_f32() } else { 1.0f32 }
+                let def_sc = if op_id == 27u8 || op_id == 29u8 { 1.0f64 } else { 0.0f64 }
+                if b0 && has_sc1 {
+                    let lhs_sc = view_opt_f64_pos(nv, "self", 0u64, def_sc).to_f32()
+                    let rhs_sc = view_opt_f64_pos(nv, "other", 1u64, def_sc).to_f32()
+                    f0 = if op_id == 23u8 { lhs_sc + f1 * rhs_sc }
+                         else if op_id == 25u8 { lhs_sc - f1 * rhs_sc }
+                         else if op_id == 27u8 { lhs_sc * rhs_sc }
+                         else { lhs_sc / rhs_sc }
+                } else if b0 {
+                    f0 = view_opt_f64_pos(nv, "self", 0u64, def_sc).to_f32()
+                } else if has_sc1 {
+                    f0 = view_opt_f64_pos(nv, "other", 1u64, def_sc).to_f32() * f1
                 }
+            } else if op_id == 33u8 || op_id == 34u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, true)
+                f1 = 1.0f32
             } else if op_id == 24u8 || op_id == 26u8 || op_id == 28u8 || op_id == 30u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                b0 = (s0 == PT2_NO_SLOT)
                 let def_sc = if op_id == 28u8 || op_id == 30u8 { 1.0f64 } else { 0.0f64 }
-                f0 = view_opt_f64(nv, "other", def_sc).to_f32()
+                let sc_alpha = if op_id == 24u8 || op_id == 26u8 { view_opt_f64(nv, "alpha", 1.0f64).to_f32() } else { 1.0f32 }
+                let rhs_sc = view_opt_f64_pos(nv, "other", 1u64, def_sc).to_f32() * sc_alpha
+                if b0 {
+                    let lhs_sc = view_opt_f64_pos(nv, "self", 0u64, def_sc).to_f32()
+                    f0 = if op_id == 24u8 { lhs_sc + rhs_sc }
+                         else if op_id == 26u8 { lhs_sc - rhs_sc }
+                         else if op_id == 28u8 { lhs_sc * rhs_sc }
+                         else { lhs_sc / rhs_sc }
+                } else {
+                    f0 = rhs_sc
+                }
             } else if op_id == 31u8 {
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
                 f0 = view_opt_f64(nv, "exponent", 1.0f64).to_f32()
@@ -1974,6 +2224,32 @@ fn compile_pt2_program(
                 let dims = view_opt_ints(nv, "dim")
                 i0 = if !dims.is_empty() { dims[0u64] } else { -1i64 }
                 b0 = view_opt_bool(nv, "keepdim", false)
+            } else if op_id == 208u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "other", 1u64, true)
+                b0 = (s0 == PT2_NO_SLOT)
+                has_sc1 = (s1 == PT2_NO_SLOT)
+                f1 = view_opt_f64(nv, "alpha", 1.0f64).to_f32()
+                if b0 && has_sc1 {
+                    let lhs_sc = view_opt_f64_pos(nv, "self", 0u64, 0.0f64).to_f32()
+                    let rhs_sc = view_opt_f64_pos(nv, "other", 1u64, 0.0f64).to_f32()
+                    f0 = rhs_sc - f1 * lhs_sc
+                } else if b0 {
+                    f0 = view_opt_f64_pos(nv, "self", 0u64, 0.0f64).to_f32()
+                } else if has_sc1 {
+                    f0 = view_opt_f64_pos(nv, "other", 1u64, 0.0f64).to_f32()
+                }
+            } else if op_id == 209u8 {
+                s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "self", 0u64, true)
+                b0 = (s0 == PT2_NO_SLOT)
+                f1 = view_opt_f64(nv, "alpha", 1.0f64).to_f32()
+                let rhs_sc = view_opt_f64_pos(nv, "other", 1u64, 0.0f64).to_f32()
+                if b0 {
+                    let lhs_sc = view_opt_f64_pos(nv, "self", 0u64, 0.0f64).to_f32()
+                    f0 = rhs_sc - f1 * lhs_sc
+                } else {
+                    f0 = rhs_sc
+                }
             }
             compiled.push(CompiledPt2Node {
                 op_id: op_id,
@@ -2070,46 +2346,90 @@ fn dispatch_compiled_core(mut ctx: marrow_core.Context, node: view CompiledPt2No
     } else if op == 22u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.hardtanh(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0, node.f_arg1)?)
     } else if op == 23u8 {
-        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
-        if node.has_scalar1 {
+        if node.b_arg0 && node.has_scalar1 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else if node.b_arg0 {
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            let scaled = if node.f_arg1 == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, node.f_arg1)? }
+            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(scaled, node.f_arg0)?)
+        } else if node.has_scalar1 {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(lhs, node.f_arg0)?)
         } else {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
             let scaled = if node.f_arg1 == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, node.f_arg1)? }
             set_slot_out(mut slots, node.out_slot0, ctx.add(lhs, scaled)?)
         }
     } else if op == 24u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        if node.b_arg0 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        }
     } else if op == 25u8 {
-        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
-        if node.has_scalar1 {
+        if node.b_arg0 && node.has_scalar1 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else if node.b_arg0 {
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            let neg_scaled = ctx.mul_scalar(rhs, -node.f_arg1)?
+            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(neg_scaled, node.f_arg0)?)
+        } else if node.has_scalar1 {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(lhs, node.f_arg0)?)
         } else {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
-            set_slot_out(mut slots, node.out_slot0, ctx.sub(lhs, rhs)?)
+            let scaled = if node.f_arg1 == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, node.f_arg1)? }
+            set_slot_out(mut slots, node.out_slot0, ctx.sub(lhs, scaled)?)
         }
     } else if op == 26u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        if node.b_arg0 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        }
     } else if op == 27u8 {
-        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
-        if node.has_scalar1 {
+        if node.b_arg0 && node.has_scalar1 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else if node.b_arg0 {
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(rhs, node.f_arg0)?)
+        } else if node.has_scalar1 {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(lhs, node.f_arg0)?)
         } else {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
             set_slot_out(mut slots, node.out_slot0, ctx.mul(lhs, rhs)?)
         }
     } else if op == 28u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        if node.b_arg0 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, ctx.mul_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        }
     } else if op == 29u8 {
-        let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
-        if node.has_scalar1 {
+        if node.b_arg0 && node.has_scalar1 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else if node.b_arg0 {
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            let lhs_fill = ctx.full_like(rhs, node.f_arg0, false)?
+            set_slot_out(mut slots, node.out_slot0, ctx.div(lhs_fill, rhs)?)
+        } else if node.has_scalar1 {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(lhs, node.f_arg0)?)
         } else {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
             let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
             set_slot_out(mut slots, node.out_slot0, ctx.div(lhs, rhs)?)
         }
     } else if op == 30u8 {
-        set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        if node.b_arg0 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else {
+            set_slot_out(mut slots, node.out_slot0, ctx.div_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
+        }
     } else if op == 31u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.pow_scalar(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.f_arg0)?)
     } else if op == 32u8 {
@@ -2691,6 +3011,30 @@ fn dispatch_compiled_shape_vision(mut ctx: marrow_core.Context, node: view Compi
         set_slot_out(mut slots, node.out_slot0, ctx.triu(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0)?)
     } else if op == 207u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.logsumexp(ensure_f32_cpu(mut ctx, slots[node.in_slot0])?, node.i_arg0, node.b_arg0)?)
+    } else if op == 208u8 {
+        if node.b_arg0 && node.has_scalar1 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else if node.b_arg0 {
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            set_slot_out(mut slots, node.out_slot0, ctx.sub_scalar(rhs, node.f_arg1 * node.f_arg0)?)
+        } else if node.has_scalar1 {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+            let neg_scaled = ctx.mul_scalar(lhs, -node.f_arg1)?
+            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(neg_scaled, node.f_arg0)?)
+        } else {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+            let rhs = ensure_f32_cpu(mut ctx, slots[node.in_slot1])?
+            let scaled = if node.f_arg1 == 1.0f32 { lhs } else { ctx.mul_scalar(lhs, node.f_arg1)? }
+            set_slot_out(mut slots, node.out_slot0, ctx.sub(rhs, scaled)?)
+        }
+    } else if op == 209u8 {
+        if node.b_arg0 {
+            set_slot_out(mut slots, node.out_slot0, ctx.scalar_tensor_f32(node.f_arg0, false)?)
+        } else {
+            let lhs = ensure_f32_cpu(mut ctx, slots[node.in_slot0])?
+            let neg_scaled = ctx.mul_scalar(lhs, -node.f_arg1)?
+            set_slot_out(mut slots, node.out_slot0, ctx.add_scalar(neg_scaled, node.f_arg0)?)
+        }
     } else {
         fail marrow_core.MarrowError.UnsupportedOp { name: "pt2 op_id=${op}" }
     }
@@ -2851,9 +3195,47 @@ pub fn plan_static_arena(
     (total_bytes, offsets)
 }
 
+pub fn validate_pt2_user_input(exp: view Pt2InputExpect, meta: marrow_core.TensorMeta) fails { marrow_core.MarrowError } {
+    if exp.dtype is .Some(exp_dt) {
+        if exp_dt == marrow_core.DType.Bf16 || exp_dt == marrow_core.DType.F16 {
+            if meta.dtype != exp_dt && meta.dtype != marrow_core.DType.F32 {
+                fail marrow_core.MarrowError.DTypeMismatch { expected: exp_dt, got: meta.dtype }
+            }
+        } else if exp_dt.is_float() {
+            if !meta.dtype.is_float() || (exp_dt == marrow_core.DType.F32 && meta.dtype != marrow_core.DType.F32) {
+                fail marrow_core.MarrowError.DTypeMismatch { expected: exp_dt, got: meta.dtype }
+            }
+        } else {
+            if meta.dtype != exp_dt {
+                fail marrow_core.MarrowError.DTypeMismatch { expected: exp_dt, got: meta.dtype }
+            }
+        }
+    }
+    if exp.has_shape {
+        if meta.rank.to_u64() != exp.shape.len() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 input ${exp.arg_name} rank mismatch: expected ${exp.shape.len()}, got ${meta.rank}" }
+        }
+        for dim_idx in 0u64..exp.shape.len() {
+            if exp.shape[dim_idx] is .Some(exp_dim) {
+                if meta.shape[dim_idx] != exp_dim {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 input ${exp.arg_name} shape mismatch at dim ${dim_idx}: expected ${exp_dim}, got ${meta.shape[dim_idx]}" }
+                }
+            }
+        }
+    }
+}
+
 pub fn Pt2Program.run(prog: Pt2Program, mut ctx: marrow_core.Context, user_inputs: [marrow_core.Tensor]) -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    if user_inputs.len() < prog.user_input_slots.len() {
-        fail marrow_core.MarrowError.ShapeMismatch { detail: "fewer user_inputs than pt2 signature expects" }
+    if user_inputs.len() != prog.user_input_slots.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "pt2 user_inputs count mismatch: expected ${prog.user_input_slots.len()}, got ${user_inputs.len()}" }
+    }
+    for i in 0u64..prog.user_input_slots.len() {
+        if i < prog.user_input_expects.len() {
+            if prog.user_input_expects.get_view(i) is .Some(exp) {
+                let meta = ctx.resolve_meta(user_inputs[i])?
+                validate_pt2_user_input(exp, meta)?
+            }
+        }
     }
     let slots = Vec.with_capacity<marrow_core.Tensor>(prog.slot_count)
     for _s in 0u64..prog.slot_count {

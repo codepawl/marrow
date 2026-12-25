@@ -2,6 +2,10 @@
  * Dynamic CUDA Driver API + cublasLt shim for marrow_cuda (zero hardcoded user paths).
  * Windows uses LoadLibraryA/GetProcAddress directly (no <windows.h> needed).
  * Linux uses dlopen/dlsym.
+ *
+ * Concurrency / device contract: global runtime state (`g_ctx`, `g_lt`, `g_tr_stream`,
+ * `g_tr_pool`, `g_tr_gemm_cache`, and `g_live_events`) targets single-process, single-thread,
+ * single-GPU execution on device 0. Callers sharing across host threads must serialize externally.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -83,6 +87,7 @@ static CUcontext g_ctx = NULL;
 static cublasLtHandle_t g_lt = NULL;
 
 static CUresult (*p_cuInit)(unsigned int) = NULL;
+static CUresult (*p_cuGetErrorString)(CUresult, const char**) = NULL;
 static CUresult (*p_cuDeviceGet)(CUdevice*, int) = NULL;
 static CUresult (*p_cuDeviceGetAttribute)(int*, int, CUdevice) = NULL;
 static CUresult (*p_cuDeviceTotalMem_v2)(size_t*, CUdevice) = NULL;
@@ -139,25 +144,83 @@ static cublasStatus_t (*p_cublasLtMatmul)(cublasLtHandle_t, cublasLtMatmulDesc_t
     void*, cublasLtMatrixLayout_t,
     const cublasLtMatmulAlgo_t*, void*, size_t, CUstream) = NULL;
 
+static void log_cu_err(const char* op, CUresult cr) {
+    if (cr == 0) return;
+    const char* err_str = NULL;
+    if (p_cuGetErrorString && p_cuGetErrorString(cr, &err_str) == 0 && err_str) {
+        fprintf(stderr, "marrow_cuda: %s failed (CUresult=%d: %s)\n", op, cr, err_str);
+    } else {
+        fprintf(stderr, "marrow_cuda: %s failed (CUresult=%d)\n", op, cr);
+    }
+}
+
+static uint64_t* g_live_events = NULL;
+static size_t g_live_event_count = 0;
+static size_t g_live_event_cap = 0;
+
+static void track_live_event(uint64_t ev) {
+    if (!ev) return;
+    for (size_t i = 0; i < g_live_event_count; ++i) {
+        if (g_live_events[i] == ev) return;
+    }
+    if (g_live_event_count == g_live_event_cap) {
+        size_t ncap = g_live_event_cap ? g_live_event_cap * 2u : 64u;
+        uint64_t* np = (uint64_t*)realloc(g_live_events, ncap * sizeof(uint64_t));
+        if (!np) return;
+        g_live_events = np;
+        g_live_event_cap = ncap;
+    }
+    g_live_events[g_live_event_count++] = ev;
+}
+
+static int32_t untrack_live_event(uint64_t ev) {
+    for (size_t i = 0; i < g_live_event_count; ++i) {
+        if (g_live_events[i] == ev) {
+            g_live_events[i] = g_live_events[--g_live_event_count];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t is_live_event(uint64_t ev) {
+    for (size_t i = 0; i < g_live_event_count; ++i) {
+        if (g_live_events[i] == ev) return 1;
+    }
+    return 0;
+}
+
 static void* load_cublas_lt(void) {
 #ifdef _WIN32
+    static const char* dll_names[] = { "cublasLt64_13.dll", "cublasLt64_12.dll" };
+    static const char* subdirs[] = { "\\bin\\x64\\", "\\bin\\" };
     const char* cuda_path = getenv("CUDA_PATH");
     if (cuda_path && cuda_path[0]) {
-        char path_buf[512];
-        snprintf(path_buf, sizeof(path_buf), "%s\\bin\\x64\\cublasLt64_13.dll", cuda_path);
-        void* mod = shim_dlopen(path_buf);
-        if (mod) return mod;
-        snprintf(path_buf, sizeof(path_buf), "%s\\bin\\cublasLt64_13.dll", cuda_path);
-        mod = shim_dlopen(path_buf);
+        size_t base_len = strlen(cuda_path);
+        char* path_buf = (char*)malloc(base_len + 64u);
+        if (path_buf) {
+            for (size_t di = 0; di < sizeof(dll_names) / sizeof(dll_names[0]); ++di) {
+                for (size_t si = 0; si < sizeof(subdirs) / sizeof(subdirs[0]); ++si) {
+                    snprintf(path_buf, base_len + 64u, "%s%s%s", cuda_path, subdirs[si], dll_names[di]);
+                    void* mod = shim_dlopen(path_buf);
+                    if (mod) { free(path_buf); return mod; }
+                }
+            }
+            free(path_buf);
+        }
+    }
+    for (size_t di = 0; di < sizeof(dll_names) / sizeof(dll_names[0]); ++di) {
+        void* mod = shim_dlopen(dll_names[di]);
         if (mod) return mod;
     }
-    void* mod = shim_dlopen("cublasLt64_13.dll");
-    if (mod) return mod;
     return shim_dlopen("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.5\\bin\\x64\\cublasLt64_13.dll");
 #else
-    void* mod = shim_dlopen("libcublasLt.so");
-    if (mod) return mod;
-    return shim_dlopen("libcublasLt.so.13");
+    static const char* so_names[] = { "libcublasLt.so", "libcublasLt.so.13", "libcublasLt.so.12" };
+    for (size_t i = 0; i < sizeof(so_names) / sizeof(so_names[0]); ++i) {
+        void* mod = shim_dlopen(so_names[i]);
+        if (mod) return mod;
+    }
+    return NULL;
 #endif
 }
 
@@ -173,6 +236,7 @@ MARROW_API int32_t marrow_cuda_init(void) {
     if (!lt_mod) return 11;
 
     p_cuInit = shim_dlsym(cu_mod, "cuInit");
+    p_cuGetErrorString = shim_dlsym(cu_mod, "cuGetErrorString");
     p_cuDeviceGet = shim_dlsym(cu_mod, "cuDeviceGet");
     p_cuDeviceGetAttribute = shim_dlsym(cu_mod, "cuDeviceGetAttribute");
     p_cuDeviceTotalMem_v2 = shim_dlsym(cu_mod, "cuDeviceTotalMem_v2");
@@ -300,13 +364,16 @@ MARROW_API int32_t marrow_cuda_event_create(uint64_t* out_event) {
     if (rc != 0) return rc;
     CUevent ev = NULL;
     CUresult cr = p_cuEventCreate(&ev, CU_EVENT_DEFAULT);
-    if (cr != 0) return cr;
-    *out_event = (uint64_t)(uintptr_t)ev;
+    if (cr != 0) { log_cu_err("cuEventCreate", cr); return cr; }
+    uint64_t h = (uint64_t)(uintptr_t)ev;
+    track_live_event(h);
+    *out_event = h;
     return 0;
 }
 
 MARROW_API int32_t marrow_cuda_event_destroy(uint64_t ev) {
     if (!ev) return 0;
+    if (!untrack_live_event(ev)) return 0;
     return p_cuEventDestroy_v2((CUevent)(uintptr_t)ev);
 }
 
@@ -319,6 +386,7 @@ MARROW_API int32_t marrow_cuda_stream_wait_event(uint64_t stream, uint64_t ev) {
 }
 
 MARROW_API int32_t marrow_cuda_event_query(uint64_t ev) {
+    if (!ev || !is_live_event(ev)) return 0;
     CUresult cr = p_cuEventQuery((CUevent)(uintptr_t)ev);
     return (cr == 0) ? 0 : 1;
 }
@@ -935,6 +1003,8 @@ static void mg_ensure_tmp(CUdeviceptr* ptr, size_t* cap, size_t need) {
     if (p_cuMemAlloc_v2(ptr, alloc_sz) == 0) *cap = alloc_sz;
 }
 
+MARROW_API void marrow_cg_destroy(uint64_t handle);
+
 MARROW_API int32_t marrow_cg_create(
     const uint8_t* cubin_path,
     uint64_t path_len,
@@ -945,17 +1015,19 @@ MARROW_API int32_t marrow_cg_create(
 ) {
     int32_t rc = marrow_cuda_init();
     if (rc != 0) return rc;
-    char path_buf[1024];
-    size_t copy_n = path_len < 1023u ? (size_t)path_len : 1023u;
-    memcpy(path_buf, cubin_path, copy_n);
-    path_buf[copy_n] = '\0';
+    char* path_buf = (char*)malloc((size_t)path_len + 1u);
+    if (!path_buf) return 43;
+    if (path_len > 0 && cubin_path) memcpy(path_buf, cubin_path, (size_t)path_len);
+    path_buf[path_len] = '\0';
     FILE* fp = fopen(path_buf, "rb");
+    free(path_buf);
     if (!fp) return 40;
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (sz <= 0) { fclose(fp); return 41; }
     void* buf = malloc((size_t)sz);
+    if (!buf) { fclose(fp); return 43; }
     size_t rd = fread(buf, 1, (size_t)sz, fp);
     fclose(fp);
     if ((long)rd != sz) { free(buf); return 42; }
@@ -965,16 +1037,31 @@ MARROW_API int32_t marrow_cg_create(
     g->dtype_mode = dtype_mode;
     rc = p_cuModuleLoadData(&g->mod, buf);
     free(buf);
-    if (rc != 0) { free(g); return 44; }
+    if (rc != 0) { log_cu_err("cuModuleLoadData", rc); free(g); return 44; }
     rc = p_cuStreamCreate(&g->stream, CU_STREAM_NON_BLOCKING);
-    if (rc != 0) { p_cuModuleUnload(g->mod); free(g); return 45; }
+    if (rc != 0) { log_cu_err("cuStreamCreate", rc); p_cuModuleUnload(g->mod); free(g); return 45; }
 
     g->arena_bytes = arena_bytes > 256u ? (size_t)arena_bytes : 256u;
     g->scratch_bytes = scratch_bytes > 256u ? (size_t)scratch_bytes : 256u;
     g->ws_bytes = 4u * 1024u * 1024u;
-    if (p_cuMemAlloc_v2(&g->d_arena, g->arena_bytes) != 0) return 46;
-    if (p_cuMemAlloc_v2(&g->d_scratch, g->scratch_bytes) != 0) return 47;
-    if (p_cuMemAlloc_v2(&g->d_ws, g->ws_bytes) != 0) return 48;
+    CUresult alloc_cr = p_cuMemAlloc_v2(&g->d_arena, g->arena_bytes);
+    if (alloc_cr != 0) {
+        log_cu_err("cuMemAlloc_v2(arena)", alloc_cr);
+        marrow_cg_destroy((uint64_t)(uintptr_t)g);
+        return 46;
+    }
+    alloc_cr = p_cuMemAlloc_v2(&g->d_scratch, g->scratch_bytes);
+    if (alloc_cr != 0) {
+        log_cu_err("cuMemAlloc_v2(scratch)", alloc_cr);
+        marrow_cg_destroy((uint64_t)(uintptr_t)g);
+        return 47;
+    }
+    alloc_cr = p_cuMemAlloc_v2(&g->d_ws, g->ws_bytes);
+    if (alloc_cr != 0) {
+        log_cu_err("cuMemAlloc_v2(ws)", alloc_cr);
+        marrow_cg_destroy((uint64_t)(uintptr_t)g);
+        return 48;
+    }
 
     int32_t ok = 0;
     ok |= mg_load_fn(g->mod, "k_f32_to_f16", &g->fn_f32_to_f16);
@@ -1029,7 +1116,11 @@ MARROW_API int32_t marrow_cg_create(
     ok |= mg_load_fn(g->mod, "k_where_f32", &g->fn_where);
     ok |= mg_load_fn(g->mod, "k_add_row_bias_f32", &g->fn_add_row_bias);
     ok |= mg_load_fn(g->mod, "k_sdpa_flash_f32", &g->fn_sdpa_flash);
-    if (ok != 0) return 49;
+    if (ok != 0) {
+        fprintf(stderr, "marrow_cg: failed loading one or more kernel symbols from cubin\n");
+        marrow_cg_destroy((uint64_t)(uintptr_t)g);
+        return 49;
+    }
 
     *out_handle = (uint64_t)(uintptr_t)g;
     return 0;
@@ -1200,7 +1291,7 @@ MARROW_API int32_t marrow_cg_add_gemm(
     op->p0 = (CUdeviceptr)d_a;
     op->p1 = (g->dtype_mode == 2 && d_b16) ? (CUdeviceptr)d_b16 : (CUdeviceptr)d_b;
     op->p2 = (CUdeviceptr)d_c;
-    op->p3 = (g->dtype_mode == 2 && d_bias16) ? (CUdeviceptr)d_bias16 : (CUdeviceptr)d_bias;
+    op->p3 = (g->dtype_mode == 2 && d_bias16) ? (CUdeviceptr)d_bias16 : 0u;
     op->p4 = (CUdeviceptr)d_bias;
     op->u[0] = m;
     op->u[1] = n;
@@ -1214,9 +1305,9 @@ MARROW_API int32_t marrow_cg_add_gemm(
             if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 1) == 0) return 0;
         }
         if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
-        /* Fallback: FP16 output + k_f16_to_f32 */
+        /* Fallback: FP16 output + k_f16_to_f32 (only fuse FP16 bias if d_bias16 is non-zero; else post-GEMM kernel applies F32 d_bias). */
         mg_ensure_tmp(&g->d_tmp_c16, &g->tmp_c16_bytes, (size_t)(m * n) * 2u);
-        if (d_bias != 0) {
+        if (d_bias16 != 0) {
             if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F, 1) == 0) return 0;
         }
         if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
@@ -1478,16 +1569,54 @@ MARROW_API int32_t marrow_cg_add_ext2(
     return 0;
 }
 
-static void launch_1d(CUfunction fn, CUstream st, uint64_t total, void** params) {
-    if (total == 0) return;
+static int32_t mg_launch_1d(CUfunction fn, CUstream st, uint64_t total, void** params) {
+    if (total == 0) return 0;
+    if (!fn) {
+        fprintf(stderr, "marrow_cg: null kernel function\n");
+        return -11;
+    }
     unsigned int block = 256;
     unsigned int grid = (unsigned int)((total + block - 1) / block);
-    p_cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, st, params, NULL);
+    CUresult cr = p_cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, st, params, NULL);
+    if (cr != 0) { log_cu_err("cuLaunchKernel(1d)", cr); return (int32_t)cr; }
+    return 0;
+}
+
+static int32_t mg_launch_grid(CUfunction fn, CUstream st, unsigned int grid_x, unsigned int block_x, void** params) {
+    if (grid_x == 0) return 0;
+    if (!fn) {
+        fprintf(stderr, "marrow_cg: null kernel function\n");
+        return -11;
+    }
+    CUresult cr = p_cuLaunchKernel(fn, grid_x, 1, 1, block_x, 1, 1, 0, st, params, NULL);
+    if (cr != 0) { log_cu_err("cuLaunchKernel(grid)", cr); return (int32_t)cr; }
+    return 0;
+}
+
+static int32_t mg_lt_matmul(
+    cublasLtMatmulDesc_t desc, const void* alpha,
+    const void* b, cublasLtMatrixLayout_t lb,
+    const void* a, cublasLtMatrixLayout_t la,
+    const void* beta,
+    const void* c_in, void* c_out, cublasLtMatrixLayout_t lc,
+    const cublasLtMatmulAlgo_t* algo, void* ws, size_t ws_size, CUstream st
+) {
+    if (!desc || !lb || !la || !lc) {
+        fprintf(stderr, "marrow_cg: missing cublasLt descriptor\n");
+        return -12;
+    }
+    cublasStatus_t cst = p_cublasLtMatmul(g_lt, desc, alpha, b, lb, a, la, beta, c_in, lc, c_out, lc, algo, ws, ws_size, st);
+    if (cst != 0) {
+        fprintf(stderr, "marrow_cg: cublasLtMatmul failed (status=%d)\n", cst);
+        return (int32_t)cst;
+    }
+    return 0;
 }
 
 static int32_t mg_replay_ops(MarrowCudaGraph* g) {
     CUstream st = g->stream;
     float one = 1.0f, zero = 0.0f;
+    int32_t rc = 0;
     for (size_t idx = 0; idx < g->op_count; ++idx) {
         MgOp* op = &g->ops[idx];
         switch (op->kind) {
@@ -1496,24 +1625,26 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                     uint64_t m = op->u[0], n = op->u[1], k = op->u[2];
                     uint64_t ak = m * k;
                     void* c1[3] = { &op->p0, &g->d_tmp_a16, &ak };
-                    launch_1d(g->fn_f32_to_f16, st, ak, c1);
+                    rc = mg_launch_1d(g->fn_f32_to_f16, st, ak, c1);
+                    if (rc != 0) return rc;
                     if (op->out_is_f32) {
-                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                        rc = mg_lt_matmul(op->lt_desc, &one,
                             (const void*)(uintptr_t)op->p1, op->lay_b,
                             (const void*)(uintptr_t)g->d_tmp_a16, op->lay_a,
-                            &zero, (const void*)(uintptr_t)op->p2, op->lay_c,
-                            (void*)(uintptr_t)op->p2, op->lay_c,
+                            &zero, (const void*)(uintptr_t)op->p2, (void*)(uintptr_t)op->p2, op->lay_c,
                             &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (rc != 0) return rc;
                     } else {
-                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                        rc = mg_lt_matmul(op->lt_desc, &one,
                             (const void*)(uintptr_t)op->p1, op->lay_b,
                             (const void*)(uintptr_t)g->d_tmp_a16, op->lay_a,
-                            &zero, (const void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
-                            (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
+                            &zero, (const void*)(uintptr_t)g->d_tmp_c16, (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
                             &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (rc != 0) return rc;
                         uint64_t mn = m * n;
                         void* c2[3] = { &g->d_tmp_c16, &op->p2, &mn };
-                        launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                        rc = mg_launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                        if (rc != 0) return rc;
                     }
                     if (!op->fused_bias && op->p4 != 0) {
                         void* bp[4] = { &op->p2, &op->p4, &m, &n };
@@ -1521,14 +1652,16 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                                       : (op->i[1] == 2) ? g->fn_add_bias_gelu_erf
                                       : (op->i[1] == 3) ? g->fn_add_bias_gelu_tanh
                                       : g->fn_add_bias;
-                        launch_1d(bf, st, m * n, bp);
+                        rc = mg_launch_1d(bf, st, m * n, bp);
+                        if (rc != 0) return rc;
                     } else if (op->i[1] != 0) {
                         uint64_t mn = m * n;
                         void* ap[3] = { &op->p2, &op->p2, &mn };
                         CUfunction af = (op->i[1] == 1) ? g->fn_relu
                                       : (op->i[1] == 2) ? g->fn_gelu_erf
                                       : g->fn_gelu_tanh;
-                        launch_1d(af, st, mn, ap);
+                        rc = mg_launch_1d(af, st, mn, ap);
+                        if (rc != 0) return rc;
                     }
                     break;
                 }
@@ -1536,24 +1669,26 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                     uint64_t m = op->u[0], n = op->u[1], k = op->u[2];
                     uint64_t kn = k * n;
                     void* c1[3] = { &op->p1, &g->d_tmp_a16, &kn };
-                    launch_1d(g->fn_f32_to_f16, st, kn, c1);
+                    rc = mg_launch_1d(g->fn_f32_to_f16, st, kn, c1);
+                    if (rc != 0) return rc;
                     if (op->out_is_f32) {
-                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                        rc = mg_lt_matmul(op->lt_desc, &one,
                             (const void*)(uintptr_t)g->d_tmp_a16, op->lay_b,
                             (const void*)(uintptr_t)op->p0, op->lay_a,
-                            &zero, (const void*)(uintptr_t)op->p2, op->lay_c,
-                            (void*)(uintptr_t)op->p2, op->lay_c,
+                            &zero, (const void*)(uintptr_t)op->p2, (void*)(uintptr_t)op->p2, op->lay_c,
                             &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (rc != 0) return rc;
                     } else {
-                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                        rc = mg_lt_matmul(op->lt_desc, &one,
                             (const void*)(uintptr_t)g->d_tmp_a16, op->lay_b,
                             (const void*)(uintptr_t)op->p0, op->lay_a,
-                            &zero, (const void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
-                            (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
+                            &zero, (const void*)(uintptr_t)g->d_tmp_c16, (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
                             &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (rc != 0) return rc;
                         uint64_t mn = m * n;
                         void* c2[3] = { &g->d_tmp_c16, &op->p2, &mn };
-                        launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                        rc = mg_launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                        if (rc != 0) return rc;
                     }
                     if (!op->fused_bias && op->p4 != 0) {
                         void* bp[4] = { &op->p2, &op->p4, &m, &n };
@@ -1561,23 +1696,25 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                                       : (op->i[1] == 2) ? g->fn_add_bias_gelu_erf
                                       : (op->i[1] == 3) ? g->fn_add_bias_gelu_tanh
                                       : g->fn_add_bias;
-                        launch_1d(bf, st, m * n, bp);
+                        rc = mg_launch_1d(bf, st, m * n, bp);
+                        if (rc != 0) return rc;
                     } else if (op->i[1] != 0) {
                         uint64_t mn = m * n;
                         void* ap[3] = { &op->p2, &op->p2, &mn };
                         CUfunction af = (op->i[1] == 1) ? g->fn_relu
                                       : (op->i[1] == 2) ? g->fn_gelu_erf
                                       : g->fn_gelu_tanh;
-                        launch_1d(af, st, mn, ap);
+                        rc = mg_launch_1d(af, st, mn, ap);
+                        if (rc != 0) return rc;
                     }
                     break;
                 }
-                p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                rc = mg_lt_matmul(op->lt_desc, &one,
                     (const void*)(uintptr_t)op->p1, op->lay_b,
                     (const void*)(uintptr_t)op->p0, op->lay_a,
-                    &zero, (const void*)(uintptr_t)op->p2, op->lay_c,
-                    (void*)(uintptr_t)op->p2, op->lay_c,
+                    &zero, (const void*)(uintptr_t)op->p2, (void*)(uintptr_t)op->p2, op->lay_c,
                     &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                if (rc != 0) return rc;
                 if (!op->fused_bias && op->p4 != 0) {
                     uint64_t m = op->u[0], n = op->u[1];
                     void* bp[4] = { &op->p2, &op->p4, &m, &n };
@@ -1585,26 +1722,28 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                                   : (op->i[1] == 2) ? g->fn_add_bias_gelu_erf
                                   : (op->i[1] == 3) ? g->fn_add_bias_gelu_tanh
                                   : g->fn_add_bias;
-                    launch_1d(bf, st, m * n, bp);
+                    rc = mg_launch_1d(bf, st, m * n, bp);
+                    if (rc != 0) return rc;
                 } else if (op->i[1] != 0) {
                     uint64_t mn = op->u[0] * op->u[1];
                     void* ap[3] = { &op->p2, &op->p2, &mn };
                     CUfunction af = (op->i[1] == 1) ? g->fn_relu
                                   : (op->i[1] == 2) ? g->fn_gelu_erf
                                   : g->fn_gelu_tanh;
-                    launch_1d(af, st, mn, ap);
+                    rc = mg_launch_1d(af, st, mn, ap);
+                    if (rc != 0) return rc;
                 }
                 break;
             }
             case MG_OP_EMBEDDING: {
                 void* p[5] = { &op->p0, &op->p1, &op->p2, &op->u[0], &op->u[1] };
-                launch_1d(g->fn_embedding, st, op->u[0] * op->u[1], p);
+                rc = mg_launch_1d(g->fn_embedding, st, op->u[0] * op->u[1], p);
                 break;
             }
             case MG_OP_BIN: {
                 CUfunction fn = (op->u[2] == 0) ? g->fn_add : (op->u[2] == 1) ? g->fn_sub : (op->u[2] == 2) ? g->fn_mul : g->fn_div;
                 void* p[5] = { &op->p0, &op->p1, &op->p2, &op->u[0], &op->u[1] };
-                launch_1d(fn, st, op->u[0], p);
+                rc = mg_launch_1d(fn, st, op->u[0], p);
                 break;
             }
             case MG_OP_BCAST_BIN: {
@@ -1617,43 +1756,43 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 void* p17[17];
                 for (int q = 0; q < 16; ++q) p17[q] = p[q];
                 p17[16] = &okd;
-                launch_1d(g->fn_bcast_bin, st, op->u[0], p17);
+                rc = mg_launch_1d(g->fn_bcast_bin, st, op->u[0], p17);
                 break;
             }
             case MG_OP_SCALAR: {
                 uint32_t okd = (uint32_t)op->u[1];
                 void* p[5] = { &op->p0, &op->p1, &op->u[0], &op->f[0], &okd };
-                launch_1d(g->fn_scalar, st, op->u[0], p);
+                rc = mg_launch_1d(g->fn_scalar, st, op->u[0], p);
                 break;
             }
-            case MG_OP_RELU: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_relu, st, op->u[0], p); break; }
-            case MG_OP_SILU: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_silu, st, op->u[0], p); break; }
-            case MG_OP_GELU_ERF: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_gelu_erf, st, op->u[0], p); break; }
-            case MG_OP_GELU_TANH: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_gelu_tanh, st, op->u[0], p); break; }
-            case MG_OP_NEG: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_neg, st, op->u[0], p); break; }
-            case MG_OP_SQRT: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_sqrt, st, op->u[0], p); break; }
-            case MG_OP_COPY: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_copy, st, op->u[0], p); break; }
+            case MG_OP_RELU: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_relu, st, op->u[0], p); break; }
+            case MG_OP_SILU: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_silu, st, op->u[0], p); break; }
+            case MG_OP_GELU_ERF: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_gelu_erf, st, op->u[0], p); break; }
+            case MG_OP_GELU_TANH: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_gelu_tanh, st, op->u[0], p); break; }
+            case MG_OP_NEG: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_neg, st, op->u[0], p); break; }
+            case MG_OP_SQRT: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_sqrt, st, op->u[0], p); break; }
+            case MG_OP_COPY: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_copy, st, op->u[0], p); break; }
             case MG_OP_RMSNORM: {
                 uint32_t rows = (uint32_t)op->u[0], cols = (uint32_t)op->u[1], has_w = (uint32_t)op->u[2];
                 void* p[7] = { &op->p0, &op->p1, &op->p2, &rows, &cols, &op->f[0], &has_w };
-                p_cuLaunchKernel(g->fn_rmsnorm, rows, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                rc = mg_launch_grid(g->fn_rmsnorm, st, rows, 256, p);
                 break;
             }
             case MG_OP_LAYERNORM: {
                 uint32_t rows = (uint32_t)op->u[0], cols = (uint32_t)op->u[1], hw = (uint32_t)op->u[2], hb = (uint32_t)op->u[3];
                 void* p[9] = { &op->p0, &op->p1, &op->p2, &op->p3, &rows, &cols, &op->f[0], &hw, &hb };
-                p_cuLaunchKernel(g->fn_layernorm, rows, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                rc = mg_launch_grid(g->fn_layernorm, st, rows, 256, p);
                 break;
             }
             case MG_OP_BATCHNORM: {
                 void* p[7] = { &op->p0, &op->p1, &op->p2, &op->p3, &op->u[0], &op->u[1], &op->u[2] };
-                launch_1d(g->fn_batchnorm, st, op->u[0], p);
+                rc = mg_launch_1d(g->fn_batchnorm, st, op->u[0], p);
                 break;
             }
             case MG_OP_SOFTMAX: {
                 uint32_t rows = (uint32_t)op->u[0], cols = (uint32_t)op->u[1], sq = (uint32_t)op->u[2], causal = (uint32_t)op->u[3];
                 void* p[5] = { &op->p0, &rows, &cols, &sq, &causal };
-                p_cuLaunchKernel(g->fn_softmax_causal, rows, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                rc = mg_launch_grid(g->fn_softmax_causal, st, rows, 256, p);
                 break;
             }
             case MG_OP_IM2COL: {
@@ -1661,7 +1800,7 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 uint32_t kh = (uint32_t)op->u[3], kw = (uint32_t)op->u[4];
                 uint32_t ho = (uint32_t)op->u[5], wo = (uint32_t)op->u[6];
                 void* p[15] = { &op->p0, &op->p1, &ci, &hi, &wi, &kh, &kw, &op->i[0], &op->i[1], &op->i[2], &op->i[3], &op->i[4], &op->i[5], &ho, &wo };
-                launch_1d(g->fn_im2col, st, (uint64_t)ci * kh * kw * ho * wo, p);
+                rc = mg_launch_1d(g->fn_im2col, st, (uint64_t)ci * kh * kw * ho * wo, p);
                 break;
             }
             case MG_OP_MAXPOOL2D: {
@@ -1669,47 +1808,47 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 uint32_t kh = (uint32_t)op->u[4], kw = (uint32_t)op->u[5], ho = (uint32_t)op->u[6], wo = (uint32_t)op->u[7];
                 uint32_t sh = (uint32_t)op->i[0], sw = (uint32_t)op->i[1], ph = (uint32_t)op->i[2], pw = (uint32_t)op->i[3];
                 void* p[14] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &kh, &kw, &sh, &sw, &ph, &pw, &ho, &wo };
-                launch_1d(g->fn_maxpool2d, st, (uint64_t)ba * ch * ho * wo, p);
+                rc = mg_launch_1d(g->fn_maxpool2d, st, (uint64_t)ba * ch * ho * wo, p);
                 break;
             }
             case MG_OP_MEAN_SPATIAL: {
                 uint32_t bc = (uint32_t)op->u[0], sp = (uint32_t)op->u[1];
                 void* p[4] = { &op->p0, &op->p1, &bc, &sp };
-                p_cuLaunchKernel(g->fn_mean_spatial, bc, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                rc = mg_launch_grid(g->fn_mean_spatial, st, bc, 256, p);
                 break;
             }
             case MG_OP_SUM_LAST: {
                 uint32_t r = (uint32_t)op->u[0], c = (uint32_t)op->u[1];
                 void* p[4] = { &op->p0, &op->p1, &r, &c };
-                p_cuLaunchKernel(g->fn_sum_last, r, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                rc = mg_launch_grid(g->fn_sum_last, st, r, 256, p);
                 break;
             }
             case MG_OP_PERMUTE4D: {
                 uint32_t od0 = (uint32_t)op->u[1], od1 = (uint32_t)op->u[2], od2 = (uint32_t)op->u[3], od3 = (uint32_t)op->u[4];
                 uint32_t is0 = (uint32_t)op->i[0], is1 = (uint32_t)op->i[1], is2 = (uint32_t)op->i[2], is3 = (uint32_t)op->i[3];
                 void* p[11] = { &op->p0, &op->p1, &op->u[0], &od0, &od1, &od2, &od3, &is0, &is1, &is2, &is3 };
-                launch_1d(g->fn_permute4d, st, op->u[0], p);
+                rc = mg_launch_1d(g->fn_permute4d, st, op->u[0], p);
                 break;
             }
             case MG_OP_SLICE_LAST: {
                 void* p[6] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &op->u[3] };
-                launch_1d(g->fn_slice_last, st, op->u[0] * op->u[3], p);
+                rc = mg_launch_1d(g->fn_slice_last, st, op->u[0] * op->u[3], p);
                 break;
             }
             case MG_OP_SELECT_DIM1: {
                 void* p[6] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &op->u[3] };
-                launch_1d(g->fn_select_dim1, st, op->u[0] * op->u[2], p);
+                rc = mg_launch_1d(g->fn_select_dim1, st, op->u[0] * op->u[2], p);
                 break;
             }
             case MG_OP_CAT2_LAST: {
                 void* p[6] = { &op->p0, &op->p1, &op->p2, &op->u[0], &op->u[1], &op->u[2] };
-                launch_1d(g->fn_cat2_last, st, op->u[0] * (op->u[1] + op->u[2]), p);
+                rc = mg_launch_1d(g->fn_cat2_last, st, op->u[0] * (op->u[1] + op->u[2]), p);
                 break;
             }
             case MG_OP_EXPAND_GQA: {
                 uint32_t b = (uint32_t)op->u[0], kh = (uint32_t)op->u[1], rp = (uint32_t)op->u[2], sq = (uint32_t)op->u[3], dm = (uint32_t)op->u[4];
                 void* p[7] = { &op->p0, &op->p1, &b, &kh, &rp, &sq, &dm };
-                launch_1d(g->fn_expand_gqa, st, (uint64_t)b * kh * rp * sq * dm, p);
+                rc = mg_launch_1d(g->fn_expand_gqa, st, (uint64_t)b * kh * rp * sq * dm, p);
                 break;
             }
             case MG_OP_SDPA: {
@@ -1720,21 +1859,22 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 uint32_t r32 = (uint32_t)sq, c32 = (uint32_t)sk, cs32 = (uint32_t)op->i[0];
                 uint32_t has_mask = (uint32_t)op->i[1], mask_is_bool = (uint32_t)op->i[2];
                 if (op->i[7] == 1) {
-                    p_cublasLtMatmul(g_lt, op->lt_desc, &scale,
+                    rc = mg_lt_matmul(op->lt_desc, &scale,
                         (const void*)(uintptr_t)op->p1, op->lay_b,
                         (const void*)(uintptr_t)op->p0, op->lay_a,
-                        &zero, (const void*)(uintptr_t)op->p4, op->lay_c,
-                        (void*)(uintptr_t)op->p4, op->lay_c,
+                        &zero, (const void*)(uintptr_t)op->p4, (void*)(uintptr_t)op->p4, op->lay_c,
                         &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    if (rc != 0) return rc;
                     uint32_t total_rows = (uint32_t)(batch * heads * sq);
                     void* smp[5] = { &op->p4, &total_rows, &c32, &r32, &cs32 };
-                    p_cuLaunchKernel(g->fn_softmax_causal, total_rows, 1, 1, 256, 1, 1, 0, st, smp, NULL);
-                    p_cublasLtMatmul(g_lt, op->lt_desc2, &one,
+                    rc = mg_launch_grid(g->fn_softmax_causal, st, total_rows, 256, smp);
+                    if (rc != 0) return rc;
+                    rc = mg_lt_matmul(op->lt_desc2, &one,
                         (const void*)(uintptr_t)op->p2, op->lay_b2,
                         (const void*)(uintptr_t)op->p4, op->lay_a2,
-                        &zero, (const void*)(uintptr_t)op->p3, op->lay_c2,
-                        (void*)(uintptr_t)op->p3, op->lay_c2,
+                        &zero, (const void*)(uintptr_t)op->p3, (void*)(uintptr_t)op->p3, op->lay_c2,
                         &op->algo2, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    if (rc != 0) return rc;
                     break;
                 }
                 uint32_t ms0 = (uint32_t)op->i[3], ms1 = (uint32_t)op->i[4], ms2 = (uint32_t)op->i[5], ms3 = (uint32_t)op->i[6];
@@ -1746,58 +1886,59 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                         CUdeviceptr vp = op->p2 + (b * kv_heads + kv_h) * sk * hd * 4u;
                         CUdeviceptr outp = op->p3 + (b * heads + h) * sq * hd * 4u;
                         CUdeviceptr sp = op->p4;
-                        p_cublasLtMatmul(g_lt, op->lt_desc, &scale,
+                        rc = mg_lt_matmul(op->lt_desc, &scale,
                             (const void*)(uintptr_t)kp, op->lay_b,
                             (const void*)(uintptr_t)qp, op->lay_a,
-                            &zero, (const void*)(uintptr_t)sp, op->lay_c,
-                            (void*)(uintptr_t)sp, op->lay_c,
+                            &zero, (const void*)(uintptr_t)sp, (void*)(uintptr_t)sp, op->lay_c,
                             &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (rc != 0) return rc;
                         if (has_mask) {
                             uint32_t b32 = (uint32_t)b, h32 = (uint32_t)h;
                             CUdeviceptr mf = mask_is_bool ? 0u : op->p5;
                             CUdeviceptr mb = mask_is_bool ? op->p5 : 0u;
                             void* smp[14] = { &sp, &mf, &mb, &r32, &c32, &cs32, &has_mask, &mask_is_bool, &b32, &h32, &ms0, &ms1, &ms2, &ms3 };
-                            p_cuLaunchKernel(g->fn_softmax_masked, r32, 1, 1, 256, 1, 1, 0, st, smp, NULL);
+                            rc = mg_launch_grid(g->fn_softmax_masked, st, r32, 256, smp);
                         } else {
                             void* smp[5] = { &sp, &r32, &c32, &r32, &cs32 };
-                            p_cuLaunchKernel(g->fn_softmax_causal, r32, 1, 1, 256, 1, 1, 0, st, smp, NULL);
+                            rc = mg_launch_grid(g->fn_softmax_causal, st, r32, 256, smp);
                         }
-                        p_cublasLtMatmul(g_lt, op->lt_desc2, &one,
+                        if (rc != 0) return rc;
+                        rc = mg_lt_matmul(op->lt_desc2, &one,
                             (const void*)(uintptr_t)vp, op->lay_b2,
                             (const void*)(uintptr_t)sp, op->lay_a2,
-                            &zero, (const void*)(uintptr_t)outp, op->lay_c2,
-                            (void*)(uintptr_t)outp, op->lay_c2,
+                            &zero, (const void*)(uintptr_t)outp, (void*)(uintptr_t)outp, op->lay_c2,
                             &op->algo2, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        if (rc != 0) return rc;
                     }
                 }
                 break;
             }
-            case MG_OP_SIGMOID: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_sigmoid, st, op->u[0], p); break; }
-            case MG_OP_TANH: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_tanh, st, op->u[0], p); break; }
-            case MG_OP_RSQRT: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_rsqrt, st, op->u[0], p); break; }
-            case MG_OP_EXP: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; launch_1d(g->fn_exp, st, op->u[0], p); break; }
-            case MG_OP_POW_SCALAR: { void* p[4] = { &op->p0, &op->p1, &op->u[0], &op->f[0] }; launch_1d(g->fn_pow_scalar, st, op->u[0], p); break; }
+            case MG_OP_SIGMOID: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_sigmoid, st, op->u[0], p); break; }
+            case MG_OP_TANH: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_tanh, st, op->u[0], p); break; }
+            case MG_OP_RSQRT: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_rsqrt, st, op->u[0], p); break; }
+            case MG_OP_EXP: { void* p[3] = { &op->p0, &op->p1, &op->u[0] }; rc = mg_launch_1d(g->fn_exp, st, op->u[0], p); break; }
+            case MG_OP_POW_SCALAR: { void* p[4] = { &op->p0, &op->p1, &op->u[0], &op->f[0] }; rc = mg_launch_1d(g->fn_pow_scalar, st, op->u[0], p); break; }
             case MG_OP_PERMUTE5D: {
                 uint32_t od0 = (uint32_t)op->u[1], od1 = (uint32_t)op->u[2], od2 = (uint32_t)op->u[3], od3 = (uint32_t)op->u[4], od4 = (uint32_t)op->u[5];
                 uint32_t is0 = (uint32_t)op->i[0], is1 = (uint32_t)op->i[1], is2 = (uint32_t)op->i[2], is3 = (uint32_t)op->i[3], is4 = (uint32_t)op->i[4];
                 void* p[13] = { &op->p0, &op->p1, &op->u[0], &od0, &od1, &od2, &od3, &od4, &is0, &is1, &is2, &is3, &is4 };
-                launch_1d(g->fn_permute5d, st, op->u[0], p);
+                rc = mg_launch_1d(g->fn_permute5d, st, op->u[0], p);
                 break;
             }
             case MG_OP_SLICE3D: {
                 void* p[8] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &op->u[3], &op->u[4], &op->u[5] };
-                launch_1d(g->fn_slice3d, st, op->u[0] * op->u[5] * op->u[2], p);
+                rc = mg_launch_1d(g->fn_slice3d, st, op->u[0] * op->u[5] * op->u[2], p);
                 break;
             }
             case MG_OP_COPY_STRIDED3D: {
                 void* p[7] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &op->u[3], &op->u[4] };
-                launch_1d(g->fn_copy_strided3d, st, op->u[0] * op->u[1] * op->u[4], p);
+                rc = mg_launch_1d(g->fn_copy_strided3d, st, op->u[0] * op->u[1] * op->u[4], p);
                 break;
             }
             case MG_OP_REDUCE_AXIS: {
                 uint32_t is_mean = (uint32_t)op->u[3];
                 void* p[6] = { &op->p0, &op->p1, &op->u[0], &op->u[1], &op->u[2], &is_mean };
-                launch_1d(g->fn_reduce_axis, st, op->u[0] * op->u[2], p);
+                rc = mg_launch_1d(g->fn_reduce_axis, st, op->u[0] * op->u[2], p);
                 break;
             }
             case MG_OP_AVGPOOL2D: {
@@ -1805,55 +1946,56 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 uint32_t kh = (uint32_t)op->u[4], kw = (uint32_t)op->u[5], ho = (uint32_t)op->u[6], wo = (uint32_t)op->u[7];
                 uint32_t sh = (uint32_t)op->i[0], sw = (uint32_t)op->i[1], ph = (uint32_t)op->i[2], pw = (uint32_t)op->i[3];
                 void* p[14] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &kh, &kw, &sh, &sw, &ph, &pw, &ho, &wo };
-                launch_1d(g->fn_avg_pool2d, st, (uint64_t)ba * ch * ho * wo, p);
+                rc = mg_launch_1d(g->fn_avg_pool2d, st, (uint64_t)ba * ch * ho * wo, p);
                 break;
             }
             case MG_OP_ADAPTIVE_AVGPOOL2D: {
                 uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
                 uint32_t ho = (uint32_t)op->u[4], wo = (uint32_t)op->u[5];
                 void* p[8] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &ho, &wo };
-                launch_1d(g->fn_adaptive_avg_pool2d, st, (uint64_t)ba * ch * ho * wo, p);
+                rc = mg_launch_1d(g->fn_adaptive_avg_pool2d, st, (uint64_t)ba * ch * ho * wo, p);
                 break;
             }
             case MG_OP_UPSAMPLE_NEAREST2D: {
                 uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
                 uint32_t ho = (uint32_t)op->u[4], wo = (uint32_t)op->u[5];
                 void* p[8] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &ho, &wo };
-                launch_1d(g->fn_upsample_nearest2d, st, (uint64_t)ba * ch * ho * wo, p);
+                rc = mg_launch_1d(g->fn_upsample_nearest2d, st, (uint64_t)ba * ch * ho * wo, p);
                 break;
             }
             case MG_OP_UPSAMPLE_BILINEAR2D: {
                 uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], hi = (uint32_t)op->u[2], wi = (uint32_t)op->u[3];
                 uint32_t ho = (uint32_t)op->u[4], wo = (uint32_t)op->u[5], ac = (uint32_t)op->i[0];
                 void* p[9] = { &op->p0, &op->p1, &ba, &ch, &hi, &wi, &ho, &wo, &ac };
-                launch_1d(g->fn_upsample_bilinear2d, st, (uint64_t)ba * ch * ho * wo, p);
+                rc = mg_launch_1d(g->fn_upsample_bilinear2d, st, (uint64_t)ba * ch * ho * wo, p);
                 break;
             }
             case MG_OP_GROUPNORM: {
                 uint32_t ba = (uint32_t)op->u[0], ch = (uint32_t)op->u[1], sp = (uint32_t)op->u[2], gr = (uint32_t)op->u[3];
                 uint32_t hw = (uint32_t)op->i[0], hb = (uint32_t)op->i[1];
                 void* p[11] = { &op->p0, &op->p1, &op->p2, &op->p3, &ba, &ch, &sp, &gr, &op->f[0], &hw, &hb };
-                p_cuLaunchKernel(g->fn_group_norm, ba * gr, 1, 1, 256, 1, 1, 0, st, p, NULL);
+                rc = mg_launch_grid(g->fn_group_norm, st, (unsigned int)(ba * gr), 256, p);
                 break;
             }
             case MG_OP_WHERE: {
                 void* p[8] = { &op->p0, &op->p1, &op->p2, &op->p3, &op->u[0], &op->u[1], &op->u[2], &op->u[3] };
-                launch_1d(g->fn_where, st, op->u[0], p);
+                rc = mg_launch_1d(g->fn_where, st, op->u[0], p);
                 break;
             }
             case MG_OP_ADD_ROW_BIAS: {
                 void* p[4] = { &op->p0, &op->p1, &op->u[0], &op->u[1] };
-                launch_1d(g->fn_add_row_bias, st, op->u[0] * op->u[1], p);
+                rc = mg_launch_1d(g->fn_add_row_bias, st, op->u[0] * op->u[1], p);
                 break;
             }
             case MG_OP_SILU_MUL: {
                 void* p[4] = { &op->p0, &op->p1, &op->p2, &op->u[0] };
-                launch_1d(g->fn_silu_mul, st, op->u[0], p);
+                rc = mg_launch_1d(g->fn_silu_mul, st, op->u[0], p);
                 break;
             }
             default:
                 return -10;
         }
+        if (rc != 0) return rc;
     }
     return 0;
 }
@@ -1861,6 +2003,42 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
 static int cmp_double(const void* a, const void* b) {
     double da = *(const double*)a, db = *(const double*)b;
     return (da > db) - (da < db);
+}
+
+static int32_t mg_capture_graph(MarrowCudaGraph* g) {
+    if (g->graph_exec) {
+        p_cuGraphExecDestroy(g->graph_exec);
+        g->graph_exec = NULL;
+    }
+    g->used_graph = 0;
+    g->graph_ready = 0;
+    CUgraph graph = NULL;
+    CUresult beg_cr = p_cuStreamBeginCapture_v2(g->stream, CU_STREAM_CAPTURE_MODE_GLOBAL);
+    if (beg_cr != 0) {
+        log_cu_err("cuStreamBeginCapture_v2", beg_cr);
+        return (int32_t)beg_cr;
+    }
+    int32_t replay_rc = mg_replay_ops(g);
+    CUresult end_cr = p_cuStreamEndCapture(g->stream, &graph);
+    if (replay_rc != 0) {
+        if (graph) p_cuGraphDestroy(graph);
+        fprintf(stderr, "marrow_cg: mg_replay_ops failed during capture (rc=%d)\n", replay_rc);
+        return replay_rc;
+    }
+    if (end_cr != 0) {
+        log_cu_err("cuStreamEndCapture", end_cr);
+        if (graph) p_cuGraphDestroy(graph);
+        return (int32_t)end_cr;
+    }
+    CUresult inst_cr = p_cuGraphInstantiateWithFlags(&g->graph_exec, graph, 0);
+    p_cuGraphDestroy(graph);
+    if (inst_cr != 0) {
+        log_cu_err("cuGraphInstantiateWithFlags", inst_cr);
+        return (int32_t)inst_cr;
+    }
+    g->graph_ready = 1;
+    g->used_graph = 1;
+    return 0;
 }
 
 MARROW_API int32_t marrow_cg_compile_and_run(
@@ -1879,29 +2057,19 @@ MARROW_API int32_t marrow_cg_compile_and_run(
     /* 1. Warmup pass outside graph capture (populates cublasLt heuristic caches!). */
     int32_t rc = mg_replay_ops(g);
     if (rc != 0) return rc;
-    p_cuStreamSynchronize(g->stream);
+    CUresult scr = p_cuStreamSynchronize(g->stream);
+    if (scr != 0) { log_cu_err("cuStreamSynchronize(warmup)", scr); return (int32_t)scr; }
 
-    /* 2. Attempt full-graph CUDA Graph capture + instantiation. */
-    g->used_graph = 0;
-    CUgraph graph = NULL;
-    if (p_cuStreamBeginCapture_v2(g->stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == 0) {
-        if (mg_replay_ops(g) == 0 && p_cuStreamEndCapture(g->stream, &graph) == 0) {
-            if (p_cuGraphInstantiateWithFlags(&g->graph_exec, graph, 0) == 0) {
-                g->graph_ready = 1;
-                g->used_graph = 1;
-            }
-            p_cuGraphDestroy(graph);
-        } else {
-            p_cuStreamEndCapture(g->stream, &graph);
-            if (graph) p_cuGraphDestroy(graph);
-        }
-    }
+    /* 2. Full-graph CUDA Graph capture + instantiation (never swallow capture errors). */
+    rc = mg_capture_graph(g);
+    if (rc != 0) return rc;
     if (out_used_graph) *out_used_graph = g->used_graph;
 
     for (int32_t w = 0; w < warmup; ++w) {
-        if (g->graph_ready) p_cuGraphLaunch(g->graph_exec, g->stream);
-        else mg_replay_ops(g);
-        p_cuStreamSynchronize(g->stream);
+        int32_t lrc = g->graph_ready ? (int32_t)p_cuGraphLaunch(g->graph_exec, g->stream) : mg_replay_ops(g);
+        if (lrc != 0) { log_cu_err("cuGraphLaunch", (CUresult)lrc); return lrc; }
+        scr = p_cuStreamSynchronize(g->stream);
+        if (scr != 0) { log_cu_err("cuStreamSynchronize", scr); return (int32_t)scr; }
     }
 
     int32_t n_it = iters > 0 ? iters : 1;
@@ -1911,8 +2079,14 @@ MARROW_API int32_t marrow_cg_compile_and_run(
     p_cuEventCreate(&ev1, CU_EVENT_DEFAULT);
     for (int32_t it = 0; it < n_it; ++it) {
         p_cuEventRecord(ev0, g->stream);
-        if (g->graph_ready) p_cuGraphLaunch(g->graph_exec, g->stream);
-        else mg_replay_ops(g);
+        int32_t lrc = g->graph_ready ? (int32_t)p_cuGraphLaunch(g->graph_exec, g->stream) : mg_replay_ops(g);
+        if (lrc != 0) {
+            log_cu_err("cuGraphLaunch", (CUresult)lrc);
+            p_cuEventDestroy_v2(ev0);
+            p_cuEventDestroy_v2(ev1);
+            free(ms);
+            return lrc;
+        }
         p_cuEventRecord(ev1, g->stream);
         p_cuEventSynchronize(ev1);
         float elapsed_ms = 0.0f;
@@ -1927,7 +2101,8 @@ MARROW_API int32_t marrow_cg_compile_and_run(
     free(ms);
 
     if (host_out && out_numel > 0 && d_out != 0) {
-        p_cuMemcpyDtoH_v2(host_out, (CUdeviceptr)d_out, (size_t)out_numel * 4u);
+        CUresult cp_cr = p_cuMemcpyDtoH_v2(host_out, (CUdeviceptr)d_out, (size_t)out_numel * 4u);
+        if (cp_cr != 0) { log_cu_err("cuMemcpyDtoH_v2", cp_cr); return (int32_t)cp_cr; }
     }
     return 0;
 }
@@ -1937,21 +2112,10 @@ MARROW_API int32_t marrow_cg_compile(uint64_t handle, int32_t* out_used_graph) {
     if (!g) return -1;
     int32_t rc = mg_replay_ops(g);
     if (rc != 0) return rc;
-    p_cuStreamSynchronize(g->stream);
-    g->used_graph = 0;
-    CUgraph graph = NULL;
-    if (p_cuStreamBeginCapture_v2(g->stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == 0) {
-        if (mg_replay_ops(g) == 0 && p_cuStreamEndCapture(g->stream, &graph) == 0) {
-            if (p_cuGraphInstantiateWithFlags(&g->graph_exec, graph, 0) == 0) {
-                g->graph_ready = 1;
-                g->used_graph = 1;
-            }
-            p_cuGraphDestroy(graph);
-        } else {
-            p_cuStreamEndCapture(g->stream, &graph);
-            if (graph) p_cuGraphDestroy(graph);
-        }
-    }
+    CUresult scr = p_cuStreamSynchronize(g->stream);
+    if (scr != 0) { log_cu_err("cuStreamSynchronize(compile)", scr); return (int32_t)scr; }
+    rc = mg_capture_graph(g);
+    if (rc != 0) return rc;
     if (out_used_graph) *out_used_graph = g->used_graph;
     return 0;
 }
@@ -2022,26 +2186,16 @@ MARROW_API int32_t marrow_cg_compile_and_run_dual(
     if (!g) return -1;
     int32_t rc = mg_replay_ops(g);
     if (rc != 0) return rc;
-    p_cuStreamSynchronize(g->stream);
-    g->used_graph = 0;
-    CUgraph graph = NULL;
-    if (p_cuStreamBeginCapture_v2(g->stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == 0) {
-        if (mg_replay_ops(g) == 0 && p_cuStreamEndCapture(g->stream, &graph) == 0) {
-            if (p_cuGraphInstantiateWithFlags(&g->graph_exec, graph, 0) == 0) {
-                g->graph_ready = 1;
-                g->used_graph = 1;
-            }
-            p_cuGraphDestroy(graph);
-        } else {
-            p_cuStreamEndCapture(g->stream, &graph);
-            if (graph) p_cuGraphDestroy(graph);
-        }
-    }
+    CUresult scr = p_cuStreamSynchronize(g->stream);
+    if (scr != 0) { log_cu_err("cuStreamSynchronize(warmup)", scr); return (int32_t)scr; }
+    rc = mg_capture_graph(g);
+    if (rc != 0) return rc;
     if (out_used_graph) *out_used_graph = g->used_graph;
     for (int32_t w = 0; w < warmup; ++w) {
-        if (g->graph_ready) p_cuGraphLaunch(g->graph_exec, g->stream);
-        else mg_replay_ops(g);
-        p_cuStreamSynchronize(g->stream);
+        int32_t lrc = g->graph_ready ? (int32_t)p_cuGraphLaunch(g->graph_exec, g->stream) : mg_replay_ops(g);
+        if (lrc != 0) { log_cu_err("cuGraphLaunch", (CUresult)lrc); return lrc; }
+        scr = p_cuStreamSynchronize(g->stream);
+        if (scr != 0) { log_cu_err("cuStreamSynchronize", scr); return (int32_t)scr; }
     }
     int32_t n_it = iters > 0 ? iters : 1;
     double* dev_ms = (double*)calloc((size_t)n_it, sizeof(double));
@@ -2053,8 +2207,15 @@ MARROW_API int32_t marrow_cg_compile_and_run_dual(
     for (int32_t it = 0; it < n_it; ++it) {
         double t0 = shim_host_now_ms();
         p_cuEventRecord(ev0, g->stream);
-        if (g->graph_ready) p_cuGraphLaunch(g->graph_exec, g->stream);
-        else mg_replay_ops(g);
+        int32_t lrc = g->graph_ready ? (int32_t)p_cuGraphLaunch(g->graph_exec, g->stream) : mg_replay_ops(g);
+        if (lrc != 0) {
+            log_cu_err("cuGraphLaunch", (CUresult)lrc);
+            p_cuEventDestroy_v2(ev0);
+            p_cuEventDestroy_v2(ev1);
+            free(dev_ms);
+            free(host_ms);
+            return lrc;
+        }
         p_cuEventRecord(ev1, g->stream);
         p_cuEventSynchronize(ev1);
         double t1 = shim_host_now_ms();
@@ -2107,12 +2268,13 @@ typedef struct TrGemmCacheEntry {
     int32_t valid;
     int32_t ta, tb, dt, out_dt, ct;
     uint64_t m, n, k;
+    uint64_t last_used;
     cublasLtMatmulDesc_t desc;
     cublasLtMatrixLayout_t lb, la, lc;
     cublasLtMatmulAlgo_t algo;
 } TrGemmCacheEntry;
 
-#define TR_POOL_MAX 4096
+#define TR_POOL_INIT_CAP 4096
 #define TR_GEMM_CACHE_MAX 256
 
 static int g_tr_ready = 0;
@@ -2128,10 +2290,12 @@ static CUdeviceptr g_tr_c16 = 0;
 static size_t g_tr_c16_bytes = 0;
 static CUresult (*p_cuMemcpyDtoDAsync_v2)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = NULL;
 
-static TrBlock g_tr_pool[TR_POOL_MAX];
+static TrBlock* g_tr_pool = NULL;
 static int32_t g_tr_pool_len = 0;
+static int32_t g_tr_pool_cap = 0;
 static uint64_t g_tr_live_allocs = 0;
 static TrGemmCacheEntry g_tr_gemm_cache[TR_GEMM_CACHE_MAX];
+static uint64_t g_tr_gemm_clock = 0;
 
 static CUfunction g_fn_zero = NULL;
 static CUfunction g_fn_add = NULL;
@@ -2231,17 +2395,19 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
         p_cuMemcpyDtoDAsync_v2 = shim_dlsym(cu_mod, "cuMemcpyDtoDAsync_v2");
     }
     if (!g_tr_stream) {
-        if (p_cuStreamCreate(&g_tr_stream, CU_STREAM_NON_BLOCKING) != 0) return -2;
+        CUresult scr = p_cuStreamCreate(&g_tr_stream, CU_STREAM_NON_BLOCKING);
+        if (scr != 0) { log_cu_err("cuStreamCreate(train)", scr); return -2; }
     }
     if (!g_tr_ws) {
-        if (p_cuMemAlloc_v2(&g_tr_ws, g_tr_ws_bytes) != 0) return -3;
+        CUresult wcr = p_cuMemAlloc_v2(&g_tr_ws, g_tr_ws_bytes);
+        if (wcr != 0) { log_cu_err("cuMemAlloc_v2(train_ws)", wcr); return -3; }
     }
-    char path_buf[1024];
-    size_t plen = (size_t)path_len;
-    if (plen >= sizeof(path_buf)) plen = sizeof(path_buf) - 1u;
-    memcpy(path_buf, cubin_path, plen);
-    path_buf[plen] = '\0';
+    char* path_buf = (char*)malloc((size_t)path_len + 1u);
+    if (!path_buf) return -6;
+    if (path_len > 0 && cubin_path) memcpy(path_buf, cubin_path, (size_t)path_len);
+    path_buf[path_len] = '\0';
     FILE* f = fopen(path_buf, "rb");
+    free(path_buf);
     if (!f) return -4;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
@@ -2254,7 +2420,7 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     if (got != (size_t)sz) { free(data); return -7; }
     CUresult mr = p_cuModuleLoadData(&g_tr_mod, data);
     free(data);
-    if (mr != 0) return -8;
+    if (mr != 0) { log_cu_err("cuModuleLoadData(train)", mr); g_tr_mod = NULL; return -8; }
 
     int32_t lr = 0;
     lr |= tr_load_fn(&g_fn_zero, "t_zero_f32");
@@ -2316,7 +2482,11 @@ MARROW_API int32_t marrow_cuda_train_init(const char* cubin_path, uint64_t path_
     lr |= tr_load_fn(&g_fn_bn_nhwc_bwd_apply, "t_bn_nhwc_bwd_apply");
     lr |= tr_load_fn(&g_fn_gap_nhwc_fwd, "t_gap_nhwc_fwd");
     lr |= tr_load_fn(&g_fn_gap_nhwc_bwd, "t_gap_nhwc_bwd");
-    if (lr != 0) return -9;
+    if (lr != 0) {
+        fprintf(stderr, "marrow_cuda: failed loading one or more train kernel symbols\n");
+        if (g_tr_mod) { p_cuModuleUnload(g_tr_mod); g_tr_mod = NULL; }
+        return -9;
+    }
     g_tr_ready = 1;
     return 0;
 }
@@ -2344,8 +2514,16 @@ MARROW_API int32_t marrow_cuda_train_alloc(uint64_t bytes, uint64_t* out_ptr) {
     }
     CUdeviceptr dptr = 0;
     CUresult cr = p_cuMemAlloc_v2(&dptr, (size_t)need);
-    if (cr != 0) return cr;
-    if (g_tr_pool_len < TR_POOL_MAX) {
+    if (cr != 0) { log_cu_err("cuMemAlloc_v2(train)", cr); return cr; }
+    if (g_tr_pool_len >= g_tr_pool_cap) {
+        int32_t new_cap = (g_tr_pool_cap == 0) ? TR_POOL_INIT_CAP : (g_tr_pool_cap * 2);
+        TrBlock* np = (TrBlock*)realloc(g_tr_pool, (size_t)new_cap * sizeof(TrBlock));
+        if (np) {
+            g_tr_pool = np;
+            g_tr_pool_cap = new_cap;
+        }
+    }
+    if (g_tr_pool_len < g_tr_pool_cap) {
         g_tr_pool[g_tr_pool_len].ptr = (uint64_t)dptr;
         g_tr_pool[g_tr_pool_len].bytes = need;
         g_tr_pool[g_tr_pool_len].in_use = 1;
@@ -2367,7 +2545,12 @@ MARROW_API void marrow_cuda_train_free(uint64_t ptr) {
             return;
         }
     }
-    p_cuMemFree_v2((CUdeviceptr)ptr);
+    CUresult fr = p_cuMemFree_v2((CUdeviceptr)ptr);
+    if (fr == 0 && g_tr_live_allocs > 0) {
+        g_tr_live_allocs -= 1u;
+    } else if (fr != 0) {
+        log_cu_err("cuMemFree_v2(train)", fr);
+    }
 }
 
 MARROW_API uint64_t marrow_cuda_train_live_allocs(void) {
@@ -2376,26 +2559,53 @@ MARROW_API uint64_t marrow_cuda_train_live_allocs(void) {
 
 MARROW_API int32_t marrow_cuda_train_h2d_f32(uint64_t dst, const float* src, uint64_t numel) {
     if (numel == 0 || !src) return 0;
-    if (g_tr_stream) return p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_tr_stream);
-    return p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)numel * 4u);
+    CUresult cr = g_tr_stream
+        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_tr_stream)
+        : p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)numel * 4u);
+    if (cr != 0) log_cu_err("h2d_f32", cr);
+    return cr;
 }
 
 MARROW_API int32_t marrow_cuda_train_h2d_u32(uint64_t dst, const uint32_t* src, uint64_t numel) {
     if (numel == 0 || !src) return 0;
-    if (g_tr_stream) return p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_tr_stream);
-    return p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)numel * 4u);
+    CUresult cr = g_tr_stream
+        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)numel * 4u, g_tr_stream)
+        : p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)numel * 4u);
+    if (cr != 0) log_cu_err("h2d_u32", cr);
+    return cr;
+}
+
+MARROW_API int32_t marrow_cuda_train_h2d_bytes(uint64_t dst, const uint8_t* src, uint64_t bytes) {
+    if (bytes == 0 || !src) return 0;
+    CUresult cr = g_tr_stream
+        ? p_cuMemcpyHtoDAsync_v2((CUdeviceptr)dst, src, (size_t)bytes, g_tr_stream)
+        : p_cuMemcpyHtoD_v2((CUdeviceptr)dst, src, (size_t)bytes);
+    if (cr != 0) log_cu_err("h2d_bytes", cr);
+    return cr;
 }
 
 MARROW_API int32_t marrow_cuda_train_d2h_f32(float* dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
     if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
-    return p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)numel * 4u);
+    CUresult cr = p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)numel * 4u);
+    if (cr != 0) log_cu_err("d2h_f32", cr);
+    return cr;
 }
 
 MARROW_API int32_t marrow_cuda_train_d2h_u32(uint32_t* dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
     if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
-    return p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)numel * 4u);
+    CUresult cr = p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)numel * 4u);
+    if (cr != 0) log_cu_err("d2h_u32", cr);
+    return cr;
+}
+
+MARROW_API int32_t marrow_cuda_train_d2h_bytes(uint8_t* dst, uint64_t src, uint64_t bytes) {
+    if (bytes == 0 || !dst) return 0;
+    if (g_tr_stream) p_cuStreamSynchronize(g_tr_stream);
+    CUresult cr = p_cuMemcpyDtoH_v2(dst, (CUdeviceptr)src, (size_t)bytes);
+    if (cr != 0) log_cu_err("d2h_bytes", cr);
+    return cr;
 }
 
 MARROW_API int32_t marrow_cuda_train_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
@@ -2433,17 +2643,35 @@ MARROW_API int32_t marrow_cuda_train_event_elapsed(uint64_t ev0, uint64_t ev1, d
 }
 
 static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, uint64_t n, uint64_t k, int32_t dt, int32_t out_dt, int32_t ct) {
+    g_tr_gemm_clock += 1u;
     for (int32_t i = 0; i < TR_GEMM_CACHE_MAX; ++i) {
         TrGemmCacheEntry* e = &g_tr_gemm_cache[i];
         if (e->valid && e->ta == ta && e->tb == tb && e->m == m && e->n == n && e->k == k && e->dt == dt && e->out_dt == out_dt && e->ct == ct) {
+            e->last_used = g_tr_gemm_clock;
             return e;
         }
     }
     int32_t slot = -1;
+    uint64_t oldest_tick = UINT64_MAX;
+    int32_t oldest_slot = 0;
     for (int32_t i = 0; i < TR_GEMM_CACHE_MAX; ++i) {
         if (!g_tr_gemm_cache[i].valid) { slot = i; break; }
+        if (g_tr_gemm_cache[i].last_used < oldest_tick) {
+            oldest_tick = g_tr_gemm_cache[i].last_used;
+            oldest_slot = i;
+        }
     }
-    if (slot < 0) return NULL;
+    if (slot < 0) {
+        slot = oldest_slot;
+        TrGemmCacheEntry* ev = &g_tr_gemm_cache[slot];
+        if (ev->valid) {
+            if (ev->lc) p_cublasLtMatrixLayoutDestroy(ev->lc);
+            if (ev->la) p_cublasLtMatrixLayoutDestroy(ev->la);
+            if (ev->lb) p_cublasLtMatrixLayoutDestroy(ev->lb);
+            if (ev->desc) p_cublasLtMatmulDescDestroy(ev->desc);
+            memset(ev, 0, sizeof(TrGemmCacheEntry));
+        }
+    }
     int64_t lda = ta ? (int64_t)m : (int64_t)k;
     int64_t ldb = tb ? (int64_t)k : (int64_t)n;
     int64_t ldc = (int64_t)n;
@@ -2481,6 +2709,7 @@ static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     e->valid = 1;
     e->ta = ta; e->tb = tb; e->dt = dt; e->out_dt = out_dt; e->ct = ct;
     e->m = m; e->n = n; e->k = k;
+    e->last_used = g_tr_gemm_clock;
     e->desc = desc; e->lb = lb; e->la = la; e->lc = lc;
     e->algo = hres.algo;
     return e;

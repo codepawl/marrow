@@ -1,4 +1,8 @@
 // Objective-C ARC shim for Apple Silicon Metal + MPSMatrixMultiplication + MSL compute kernels.
+// Concurrency / device contract: global runtime state (`g_device`, `g_queue`, `g_mt_cb`,
+// `g_mt_enc`, `g_mt_slots`, `g_mt_gemm_cache`, `g_mt_mat_cache`) targets single-process,
+// single-thread, single-GPU execution on the default Metal device. Callers sharing across
+// host threads must serialize externally.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -2342,6 +2346,8 @@ typedef struct {
 typedef struct {
     int32_t dtype_mode; /* 0=F32, 1=FP16 */
     void *bufs;         /* retained NSMutableArray<id<MTLBuffer>>* */
+    uint8_t *buf_is_f32;
+    size_t buf_is_f32_cap;
     uint64_t arena_handle;
     uint64_t scratch_handle;
     size_t max_a16_bytes;
@@ -2359,6 +2365,7 @@ static id<MTLBuffer> mmg_get_buf(MarrowMetalGraph *g, uint64_t ptr) {
     uint32_t idx = mmg_buf_idx(ptr);
     if (idx == 0) return nil;
     NSMutableArray<id<MTLBuffer>> *arr = (__bridge NSMutableArray<id<MTLBuffer>> *)g->bufs;
+    if ((NSUInteger)idx >= [arr count]) return nil;
     return arr[idx];
 }
 
@@ -2376,11 +2383,32 @@ static MmgOp *mmg_push_op(MarrowMetalGraph *g, int32_t kind) {
     return op;
 }
 
-static uint64_t mmg_register_buf(MarrowMetalGraph *g, id<MTLBuffer> buf) {
+static uint64_t mmg_register_buf_typed(MarrowMetalGraph *g, id<MTLBuffer> buf, uint8_t is_f32) {
     NSMutableArray<id<MTLBuffer>> *arr = (__bridge NSMutableArray<id<MTLBuffer>> *)g->bufs;
     uint32_t idx = (uint32_t)[arr count];
     [arr addObject:buf];
+    if ((size_t)idx >= g->buf_is_f32_cap) {
+        size_t ncap = g->buf_is_f32_cap ? g->buf_is_f32_cap * 2u : 64u;
+        while (ncap <= (size_t)idx) ncap *= 2u;
+        uint8_t *nf = (uint8_t *)realloc(g->buf_is_f32, ncap);
+        if (nf) {
+            if (ncap > g->buf_is_f32_cap) {
+                memset(nf + g->buf_is_f32_cap, 0, ncap - g->buf_is_f32_cap);
+            }
+            g->buf_is_f32 = nf;
+            g->buf_is_f32_cap = ncap;
+        }
+    }
+    if (g->buf_is_f32 && (size_t)idx < g->buf_is_f32_cap) {
+        g->buf_is_f32[idx] = is_f32;
+    }
     return mmg_pack(idx, 0);
+}
+
+static int32_t mmg_is_buf_f32(MarrowMetalGraph *g, uint64_t ptr) {
+    uint32_t idx = mmg_buf_idx(ptr);
+    if (!g || !g->buf_is_f32 || (size_t)idx >= g->buf_is_f32_cap) return 0;
+    return g->buf_is_f32[idx] ? 1 : 0;
 }
 
 static void mmg_keep_obj(MarrowMetalGraph *g, id obj) {
@@ -2399,18 +2427,23 @@ int32_t marrow_mg_create(int32_t dtype_mode, uint64_t arena_bytes, uint64_t scra
         NSMutableArray *bufs = [[NSMutableArray alloc] init];
         /* Index 0 is sentinel NULL buffer */
         id<MTLBuffer> sentinel = [g_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
-        [bufs addObject:sentinel];
         NSUInteger ab = arena_bytes > 256u ? (NSUInteger)arena_bytes : 256u;
         NSUInteger sb = scratch_bytes > 256u ? (NSUInteger)scratch_bytes : 256u;
         id<MTLBuffer> b_arena = [g_device newBufferWithLength:ab options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_scratch = [g_device newBufferWithLength:sb options:MTLResourceStorageModeShared];
-        if (!b_arena || !b_scratch) { free(g); return -11; }
+        if (!bufs || !sentinel || !b_arena || !b_scratch) { free(g); return -11; }
+        [bufs addObject:sentinel];
         [bufs addObject:b_arena];
         [bufs addObject:b_scratch];
         g->arena_handle = mmg_pack(1, 0);
         g->scratch_handle = mmg_pack(2, 0);
         g->bufs = (__bridge_retained void *)bufs;
         NSMutableArray *keep = [[NSMutableArray alloc] init];
+        if (!keep) {
+            id _b = (__bridge_transfer id)g->bufs; (void)_b;
+            free(g);
+            return -12;
+        }
         g->mps_objs = (__bridge_retained void *)keep;
         *out_handle = (uint64_t)(uintptr_t)g;
         return 0;
@@ -2422,6 +2455,7 @@ void marrow_mg_destroy(uint64_t handle) {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
         if (!g) return;
         free(g->ops);
+        free(g->buf_is_f32);
         if (g->buf_tmp_a16) { id _a = (__bridge_transfer id)g->buf_tmp_a16; (void)_a; }
         if (g->buf_tmp_c16) { id _c = (__bridge_transfer id)g->buf_tmp_c16; (void)_c; }
         if (g->mps_objs) { id _k = (__bridge_transfer id)g->mps_objs; (void)_k; }
@@ -2448,7 +2482,7 @@ int32_t marrow_mg_upload_f32(uint64_t handle, const float *src, uint64_t numel, 
             ? [g_device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared]
             : [g_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!buf) return -1;
-        *out_ptr = mmg_register_buf(g, buf);
+        *out_ptr = mmg_register_buf_typed(g, buf, 1);
         return 0;
     }
 }
@@ -2461,7 +2495,7 @@ int32_t marrow_mg_upload_f16_from_f32(uint64_t handle, const float *src, uint64_
         if (!buf) return -1;
         uint16_t *dst = (uint16_t *)[buf contents];
         for (NSUInteger i = 0; i < (NSUInteger)numel; ++i) dst[i] = f32_to_f16(src[i]);
-        *out_ptr = mmg_register_buf(g, buf);
+        *out_ptr = mmg_register_buf_typed(g, buf, 0);
         return 0;
     }
 }
@@ -2473,7 +2507,7 @@ int32_t marrow_mg_alloc_buf(uint64_t handle, uint64_t bytes, uint64_t *out_ptr) 
         NSUInteger alloc_sz = bytes > 256u ? (NSUInteger)bytes : 256u;
         id<MTLBuffer> buf = [g_device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
         if (!buf) return -2;
-        *out_ptr = mmg_register_buf(g, buf);
+        *out_ptr = mmg_register_buf_typed(g, buf, 0);
         return 0;
     }
 }
@@ -2486,7 +2520,7 @@ int32_t marrow_mg_upload_bytes(uint64_t handle, const uint8_t *src, uint64_t byt
             ? [g_device newBufferWithBytes:src length:alloc_sz options:MTLResourceStorageModeShared]
             : [g_device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
         if (!buf) return -1;
-        *out_ptr = mmg_register_buf(g, buf);
+        *out_ptr = mmg_register_buf_typed(g, buf, 0);
         return 0;
     }
 }
@@ -2505,6 +2539,24 @@ int32_t marrow_mg_add_gemm(
         op->trans_b = trans_b;
         int32_t native_f16 = (g->dtype_mode == 1) ? 1 : 0;
         uint64_t b_ptr = (native_f16 && d_b16 != 0) ? d_b16 : d_b;
+        /* Guard native_f16 when d_b16 == 0 and d_b was uploaded as F32 (e.g. rank > 4 weight). */
+        if (native_f16 && d_b16 == 0 && mmg_is_buf_f32(g, d_b)) {
+            id<MTLBuffer> src_b = mmg_get_buf(g, d_b);
+            if (!src_b) return -3;
+            NSUInteger off_b = mmg_buf_off(d_b);
+            NSUInteger n_elems = (NSUInteger)(k * n);
+            if ([src_b length] < off_b + n_elems * sizeof(float)) return -3;
+            id<MTLBuffer> b16_buf = [g_device newBufferWithLength:n_elems * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            if (!b16_buf) return -3;
+            const float *src_f = (const float *)((const uint8_t *)[src_b contents] + off_b);
+            uint16_t *dst_h = (uint16_t *)[b16_buf contents];
+            for (NSUInteger idx = 0; idx < n_elems; ++idx) dst_h[idx] = f32_to_f16(src_f[idx]);
+            b_ptr = mmg_register_buf_typed(g, b16_buf, 0);
+        }
+        id<MTLBuffer> buf_a = mmg_get_buf(g, d_a);
+        id<MTLBuffer> buf_b = mmg_get_buf(g, b_ptr);
+        id<MTLBuffer> buf_c = mmg_get_buf(g, d_c);
+        if (!buf_a || !buf_b || !buf_c) return -3;
         op->p0 = d_a;
         op->p1 = b_ptr;
         op->p2 = d_c;
@@ -2536,9 +2588,9 @@ int32_t marrow_mg_add_gemm(
         MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:a_rows columns:a_cols rowBytes:a_cols * esz dataType:dt];
         MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:b_rows columns:b_cols rowBytes:b_cols * esz dataType:dt];
         MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * esz dataType:dt];
-        MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_a) offset:mmg_buf_off(d_a) descriptor:da];
-        MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, b_ptr) offset:mmg_buf_off(b_ptr) descriptor:db];
-        MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_c) offset:mmg_buf_off(d_c) descriptor:dc];
+        MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:buf_a offset:mmg_buf_off(d_a) descriptor:da];
+        MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:buf_b offset:mmg_buf_off(b_ptr) descriptor:db];
+        MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:buf_c offset:mmg_buf_off(d_c) descriptor:dc];
         mmg_keep_obj(g, ma); mmg_keep_obj(g, mb); mmg_keep_obj(g, mc);
         op->mps_ma = (__bridge void *)ma;
         op->mps_mb = (__bridge void *)mb;
@@ -3533,6 +3585,8 @@ int32_t marrow_mg_compile_and_run(
     }
 }
 
+/* Primes MPSGraphExecutable and compute PSO caches via one warmup command buffer
+ * (`Metal` has no CUDA Graph capture API; subsequent runs execute directly from cached pipelines). */
 int32_t marrow_mg_compile(uint64_t handle) {
     @autoreleasepool {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
@@ -4054,7 +4108,7 @@ static NSString *const kMarrowTrainMslSource = @
 "    p[i] = pv - a.lr * (mv / a.bc1) / (sqrt(vv / a.bc2) + a.eps);\n"
 "}\n";
 
-#define MT_POOL_MAX 4096
+#define MT_POOL_INIT_CAP 4096
 typedef struct MtSlot {
     void *buf; // bridged retained id<MTLBuffer>
     uint64_t bytes;
@@ -4066,8 +4120,9 @@ static id<MTLLibrary> g_mt_lib = nil;
 static MPSCommandBuffer *g_mt_cb = nil;
 static id<MTLComputeCommandEncoder> g_mt_enc = nil;
 static double g_mt_accum_ms = 0.0;
-static MtSlot g_mt_slots[MT_POOL_MAX];
+static MtSlot *g_mt_slots = NULL;
 static int32_t g_mt_slot_len = 0;
+static int32_t g_mt_slot_cap = 0;
 static uint64_t g_mt_live_allocs = 0;
 static uint64_t g_mt_f16_hits = 0;
 static uint64_t g_mt_f32_hits = 0;
@@ -4211,7 +4266,13 @@ int32_t marrow_metal_train_alloc(uint64_t bytes, uint64_t *out_ptr) {
         *out_ptr = (uint64_t)(best + 1);
         return 0;
     }
-    if (g_mt_slot_len >= MT_POOL_MAX) return -1;
+    if (g_mt_slot_len >= g_mt_slot_cap) {
+        int32_t new_cap = (g_mt_slot_cap == 0) ? MT_POOL_INIT_CAP : (g_mt_slot_cap * 2);
+        MtSlot *np = (MtSlot *)realloc(g_mt_slots, (size_t)new_cap * sizeof(MtSlot));
+        if (!np) return -1;
+        g_mt_slots = np;
+        g_mt_slot_cap = new_cap;
+    }
     id<MTLBuffer> buf = [g_device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
     if (!buf) return -2;
     g_mt_slots[g_mt_slot_len].buf = (__bridge_retained void *)buf;
@@ -4290,6 +4351,15 @@ int32_t marrow_metal_train_h2d_u32(uint64_t dst, const uint32_t *src, uint64_t n
     return 0;
 }
 
+int32_t marrow_metal_train_h2d_bytes(uint64_t dst, const uint8_t *src, uint64_t bytes) {
+    if (bytes == 0 || !src) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> b = mt_buf(dst); if (!b) return -1;
+    if ((uint64_t)[b length] < bytes) return -2;
+    memcpy([b contents], src, (size_t)bytes);
+    return 0;
+}
+
 int32_t marrow_metal_train_d2h_f32(float *dst, uint64_t src, uint64_t numel) {
     if (numel == 0 || !dst) return 0;
     mt_flush_cb();
@@ -4306,6 +4376,15 @@ int32_t marrow_metal_train_d2h_u32(uint32_t *dst, uint64_t src, uint64_t numel) 
     return 0;
 }
 
+int32_t marrow_metal_train_d2h_bytes(uint8_t *dst, uint64_t src, uint64_t bytes) {
+    if (bytes == 0 || !dst) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> b = mt_buf(src); if (!b) return -1;
+    if ((uint64_t)[b length] < bytes) return -2;
+    memcpy(dst, [b contents], (size_t)bytes);
+    return 0;
+}
+
 int32_t marrow_metal_train_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
     if (bytes == 0 || dst == src) return 0;
     mt_flush_cb();
@@ -4319,6 +4398,7 @@ typedef struct {
     int32_t ta, tb, is_f16;
     uint64_t m, n, k;
     uint32_t alpha_bits, beta_bits;
+    uint64_t last_used;
     void *mm;
     void *da;
     void *db;
@@ -4330,6 +4410,7 @@ typedef struct {
     void *buf_ptr;
     NSUInteger rows, cols;
     int32_t is_f16;
+    uint64_t last_used;
     void *mat;
 } MtMatCacheEntry;
 
@@ -4337,6 +4418,8 @@ typedef struct {
 #define MT_MAT_CACHE_MAX 512
 static MtGemmCacheEntry g_mt_gemm_cache[MT_GEMM_CACHE_MAX];
 static MtMatCacheEntry g_mt_mat_cache[MT_MAT_CACHE_MAX];
+static uint64_t g_mt_gemm_clock = 0;
+static uint64_t g_mt_mat_clock = 0;
 
 static void mt_invalidate_mat_cache(void *buf_ptr) {
     if (!buf_ptr) return;
@@ -4345,6 +4428,7 @@ static void mt_invalidate_mat_cache(void *buf_ptr) {
             id _old = (__bridge_transfer id)g_mt_mat_cache[i].mat; (void)_old;
             g_mt_mat_cache[i].valid = 0;
             g_mt_mat_cache[i].buf_ptr = NULL;
+            g_mt_mat_cache[i].last_used = 0;
             g_mt_mat_cache[i].mat = NULL;
         }
     }
@@ -4352,24 +4436,38 @@ static void mt_invalidate_mat_cache(void *buf_ptr) {
 
 static MPSMatrix *mt_get_cached_mat(id<MTLBuffer> buf, NSUInteger rows, NSUInteger cols, int32_t is_f16, MPSMatrixDescriptor *desc) {
     void *bp = (__bridge void *)buf;
+    g_mt_mat_clock += 1u;
     for (int32_t i = 0; i < MT_MAT_CACHE_MAX; ++i) {
         MtMatCacheEntry *e = &g_mt_mat_cache[i];
         if (e->valid && e->buf_ptr == bp && e->rows == rows && e->cols == cols && e->is_f16 == is_f16) {
+            e->last_used = g_mt_mat_clock;
             return (__bridge MPSMatrix *)e->mat;
         }
     }
     MPSMatrix *mat = [[MPSMatrix alloc] initWithBuffer:buf descriptor:desc];
+    int32_t slot = -1;
+    uint64_t oldest_tick = UINT64_MAX;
+    int32_t oldest_slot = 0;
     for (int32_t i = 0; i < MT_MAT_CACHE_MAX; ++i) {
-        if (!g_mt_mat_cache[i].valid) {
-            g_mt_mat_cache[i].valid = 1;
-            g_mt_mat_cache[i].buf_ptr = bp;
-            g_mt_mat_cache[i].rows = rows;
-            g_mt_mat_cache[i].cols = cols;
-            g_mt_mat_cache[i].is_f16 = is_f16;
-            g_mt_mat_cache[i].mat = (__bridge_retained void *)mat;
-            break;
+        if (!g_mt_mat_cache[i].valid) { slot = i; break; }
+        if (g_mt_mat_cache[i].last_used < oldest_tick) {
+            oldest_tick = g_mt_mat_cache[i].last_used;
+            oldest_slot = i;
         }
     }
+    if (slot < 0) {
+        slot = oldest_slot;
+        if (g_mt_mat_cache[slot].mat) {
+            id _old = (__bridge_transfer id)g_mt_mat_cache[slot].mat; (void)_old;
+        }
+    }
+    g_mt_mat_cache[slot].valid = 1;
+    g_mt_mat_cache[slot].buf_ptr = bp;
+    g_mt_mat_cache[slot].rows = rows;
+    g_mt_mat_cache[slot].cols = cols;
+    g_mt_mat_cache[slot].is_f16 = is_f16;
+    g_mt_mat_cache[slot].last_used = g_mt_mat_clock;
+    g_mt_mat_cache[slot].mat = (__bridge_retained void *)mat;
     return mat;
 }
 
@@ -4377,18 +4475,36 @@ static MtGemmCacheEntry *mt_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     uint32_t ab = 0, bb = 0;
     memcpy(&ab, &alpha, 4);
     memcpy(&bb, &beta, 4);
+    g_mt_gemm_clock += 1u;
     for (int32_t i = 0; i < MT_GEMM_CACHE_MAX; ++i) {
         MtGemmCacheEntry *e = &g_mt_gemm_cache[i];
         if (e->valid && e->ta == ta && e->tb == tb && e->is_f16 == is_f16 &&
             e->m == m && e->n == n && e->k == k && e->alpha_bits == ab && e->beta_bits == bb) {
+            e->last_used = g_mt_gemm_clock;
             return e;
         }
     }
     int32_t slot = -1;
+    uint64_t oldest_tick = UINT64_MAX;
+    int32_t oldest_slot = 0;
     for (int32_t i = 0; i < MT_GEMM_CACHE_MAX; ++i) {
         if (!g_mt_gemm_cache[i].valid) { slot = i; break; }
+        if (g_mt_gemm_cache[i].last_used < oldest_tick) {
+            oldest_tick = g_mt_gemm_cache[i].last_used;
+            oldest_slot = i;
+        }
     }
-    if (slot < 0) return NULL;
+    if (slot < 0) {
+        slot = oldest_slot;
+        MtGemmCacheEntry *ev = &g_mt_gemm_cache[slot];
+        if (ev->valid) {
+            if (ev->mm) { id _m = (__bridge_transfer id)ev->mm; (void)_m; }
+            if (ev->da) { id _a = (__bridge_transfer id)ev->da; (void)_a; }
+            if (ev->db) { id _b = (__bridge_transfer id)ev->db; (void)_b; }
+            if (ev->dc) { id _c = (__bridge_transfer id)ev->dc; (void)_c; }
+            memset(ev, 0, sizeof(MtGemmCacheEntry));
+        }
+    }
     NSUInteger ar = ta ? (NSUInteger)k : (NSUInteger)m;
     NSUInteger ac = ta ? (NSUInteger)m : (NSUInteger)k;
     NSUInteger br = tb ? (NSUInteger)n : (NSUInteger)k;
@@ -4406,6 +4522,7 @@ static MtGemmCacheEntry *mt_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     e->ta = ta; e->tb = tb; e->is_f16 = is_f16;
     e->m = m; e->n = n; e->k = k;
     e->alpha_bits = ab; e->beta_bits = bb;
+    e->last_used = g_mt_gemm_clock;
     e->mm = (__bridge_retained void *)mm;
     e->da = (__bridge_retained void *)da;
     e->db = (__bridge_retained void *)db;

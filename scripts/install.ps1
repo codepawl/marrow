@@ -14,14 +14,18 @@ if (-not $BloodCmd) {
     exit 1
 }
 
-$ClangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
-if (-not $ClangCmd) {
-    Write-Host "Missing 'clang.exe' (LLVM 21+ recommended for linking and NVPTX)." -ForegroundColor Red
-    Write-Host "Set BLOOD_CC to your clang.exe path and add LLVM bin to PATH."
-    exit 1
-}
-
-if (-not $env:BLOOD_CC) {
+if ($env:BLOOD_CC -and (Test-Path $env:BLOOD_CC -PathType Leaf)) {
+    Write-Host "Using BLOOD_CC=$($env:BLOOD_CC)"
+} else {
+    $ClangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if (-not $ClangCmd) {
+        if ($env:BLOOD_CC) {
+            Write-Host "BLOOD_CC points to a missing file: $($env:BLOOD_CC)" -ForegroundColor Red
+        }
+        Write-Host "Missing 'clang.exe' (LLVM 21+ recommended for linking and NVPTX)." -ForegroundColor Red
+        Write-Host "Set BLOOD_CC to your clang.exe path or add LLVM bin to PATH."
+        exit 1
+    }
     $env:BLOOD_CC = $ClangCmd.Source
 }
 
