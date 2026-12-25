@@ -495,6 +495,8 @@ def build_optin_runner(backend: str, blood_exe: str) -> Path:
         '}\n',
         encoding="utf-8",
     )
+    if backend == "cblas_sys":
+        subprocess.run([blood_exe, "pkg", "lock"], cwd=str(ws), check=True)
     ext = ".exe" if platform.system() == "Windows" else ""
     out_bin = ws / f"marrow_run_{backend}{ext}"
     proc = subprocess.run(
@@ -658,6 +660,8 @@ def build_train_bin(backend: str, blood_exe: str) -> Path:
         '}\n',
         encoding="utf-8",
     )
+    if backend == "cblas_sys":
+        subprocess.run([blood_exe, "pkg", "lock"], cwd=str(ws), check=True)
     ext = ".exe" if platform.system() == "Windows" else ""
     out_bin = ws / f"train_{backend}{ext}"
     proc = subprocess.run(
