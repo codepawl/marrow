@@ -1,0 +1,34 @@
+{
+  "backend": "metal",
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "part_a_leak": "LEAK_OK base=0 after=1",
+  "part_b_llama_parity": {
+    "loss0_diff": 4.7593750007735025e-07,
+    "max_grad_diff": 1.1920928955078125e-07,
+    "worst_grad": "tok_emb",
+    "max_w3_diff": 9.685754776000977e-07,
+    "worst_w3": "l1_w_up",
+    "amp_ok": true
+  },
+  "part_c_resnet_parity": {
+    "loss0_diff": 3.600463927000419e-09,
+    "max_grad_diff": 7.450580596923828e-08,
+    "worst_grad": "fc_w",
+    "max_buf_diff": 5.960464477539063e-08,
+    "worst_buf": "stem_rv",
+    "max_w3_diff": 1.1920928955078125e-07,
+    "worst_w3": "stem_bn_w"
+  },
+  "bench_llama_4l_ms": {
+    "f32": 7.61706251,
+    "fp16": 7.489874985,
+    "torch_cpu": 13.353582995478064,
+    "torch_gpu": 6.33591650694143
+  },
+  "bench_resnet_ms": {
+    "f32": 5.938999995,
+    "fp16": 7.11210417,
+    "torch_cpu": 11.088166997069493,
+    "torch_gpu": 2.56210399675183
+  }
+}
