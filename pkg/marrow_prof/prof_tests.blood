@@ -1,0 +1,14 @@
+/// Unit tests for marrow_prof Perfetto JSON export and escaping.
+namespace marrow_prof
+
+test "TraceRecorder emits valid Perfetto JSON with escaped strings" {
+    let recorder = TraceRecorder.new()
+    recorder.record("aten.linear", "op", 10u64, 42u64, "shape=\"2x4\"")
+    recorder.record("aten.relu", "op", 52u64, 5u64, "ok")
+    assert(recorder.len() == 2u64)
+    let json = recorder.to_perfetto_json()
+    assert(std.text.starts_with(json, "{\"traceEvents\":["))
+    assert(std.text.contains(json, "\"name\":\"aten.linear\""))
+    assert(std.text.contains(json, "\\\"2x4\\\""))
+    assert(std.text.ends_with(json, "]}"))
+}

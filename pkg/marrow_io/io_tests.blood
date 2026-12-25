@@ -168,3 +168,19 @@ test "npy v1.0 f32 round-trip preserves shape and values" {
     assert(parsed.data.len() == 6u64)
     assert(parsed.data[0u64] == 1.5f32 && parsed.data[5u64] == 9.75f32)
 }
+
+test "npy tensor round-trip handles I64 and 0-D F32 scalars" {
+    let ctx = marrow_core.Context.default(7u64)
+    let ti = ctx.from_i64_slice([0i64, 5i64, 17i64, 31i64], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    let bi = write_npy_tensor(ctx, ti) catch { _ => { assert(false); return } }
+    let ri = read_npy_tensor(mut ctx, bi.view_of(), false) catch { _ => { assert(false); return } }
+    let iv = ctx.to_i64_vec(ri) catch { _ => { assert(false); return } }
+    assert(iv.len() == 4u64 && iv[0u64] == 0i64 && iv[3u64] == 31i64)
+
+    let ts = ctx.from_f32_slice([3.25f32], [], false) catch { _ => { assert(false); return } }
+    let bs = write_npy_tensor(ctx, ts) catch { _ => { assert(false); return } }
+    let rs = read_npy_tensor(mut ctx, bs.view_of(), false) catch { _ => { assert(false); return } }
+    let rm = ctx.resolve_meta(rs) catch { _ => { assert(false); return } }
+    assert(rm.rank == 0u8)
+    assert((ctx.to_f32_vec(rs) catch { _ => { assert(false); return } })[0u64] == 3.25f32)
+}

@@ -1,0 +1,991 @@
+/// Pure-Blood `.pt2` archive reader, `PyTree` protocol `1` parser, and Core ATen graph interpreter (Spec 04 §1).
+namespace marrow_io
+
+pub struct PyTreeNode {
+    pub kind: str
+    pub keys: Vec<str>
+    pub children: Vec<PyTreeNode>
+    pub is_leaf: bool
+}
+
+fn parse_pytree_node(node: std.json.DocNode) -> PyTreeNode fails { marrow_core.MarrowError } {
+    let is_leaf = true
+    let kind = "leaf"
+    if node.get("type") is .Some(t_node) {
+        if !t_node.is_null() {
+            if t_node.as_str() is .Some(t_str) {
+                kind = t_str
+                is_leaf = false
+            }
+        }
+    }
+    let keys = Vec.new<str>()
+    if !is_leaf && kind == "builtins.dict" {
+        if node.get("context") is .Some(ctx_node) {
+            if ctx_node.as_str() is .Some(ctx_json) {
+                let ctx_doc = std.json.Doc.parse(ctx_json) catch {
+                    _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid pytree dict context json" }
+                }
+                let arr = ctx_doc.root()
+                if arr.is_array() {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(k_node) {
+                        if k_node.as_str() is .Some(k_str) {
+                            keys.push(k_str)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let children = Vec.new<PyTreeNode>()
+    if node.get("children_spec") is .Some(ch_arr) {
+        let it = ch_arr.elems()
+        while it.next(ch_arr) is .Some(child) {
+            children.push(parse_pytree_node(child)?)
+        }
+    }
+    PyTreeNode { kind: kind, keys: keys, children: children, is_leaf: is_leaf }
+}
+
+/// Parses a serialized PyTorch `PyTree` protocol `1` spec (`[1, {"type": ..., "context": ..., "children_spec": [...]}]`).
+pub fn parse_pytree_spec(spec_json: str) -> PyTreeNode fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse(spec_json) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid pytree spec json" }
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pytree spec must be [version, node] array" }
+    }
+    let .Some(ver_node) = root.at(0u64) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pytree spec missing protocol version" }
+    }
+    let .Some(ver) = ver_node.as_u64() else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pytree protocol version must be u64" }
+    }
+    if ver != 1u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported pytree protocol version" }
+    }
+    let .Some(body) = root.at(1u64) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pytree spec missing root node" }
+    }
+    parse_pytree_node(body)?
+}
+
+pub fn pytree_leaf_count(node: PyTreeNode) -> u64 {
+    if node.is_leaf {
+        return 1u64
+    }
+    let total: u64 = 0u64
+    for i in 0u64..node.children.len() {
+        if node.children.get_view(i) is .Some(child) {
+            total += pytree_leaf_count(PyTreeNode {
+                kind: child.kind.clone(),
+                keys: Vec.new<str>(),
+                children: clone_pytree_children(child.children),
+                is_leaf: child.is_leaf,
+            })
+        }
+    }
+    total
+}
+
+fn clone_pytree_children(src: [PyTreeNode]) -> Vec<PyTreeNode> {
+    let out = Vec.with_capacity<PyTreeNode>(src.len())
+    for i in 0u64..src.len() {
+        let child = src[i]
+        out.push(PyTreeNode {
+            kind: child.kind.clone(),
+            keys: Vec.new<str>(),
+            children: clone_pytree_children(child.children),
+            is_leaf: child.is_leaf,
+        })
+    }
+    out
+}
+
+pub enum Pt2Arg {
+    NoneVal
+    TensorRef { name: str }
+    TensorList { names: Vec<str> }
+    OptTensorList { names: Vec<Option<str>> }
+    IntVal { value: i64 }
+    IntList { values: Vec<i64> }
+    FloatVal { value: f64 }
+    FloatList { values: Vec<f64> }
+    BoolVal { value: bool }
+    BoolList { values: Vec<bool> }
+    StrVal { value: str }
+    Other
+}
+
+pub struct Pt2NamedInput {
+    pub name: str
+    pub arg: Pt2Arg
+}
+
+pub struct Pt2Node {
+    pub target: str
+    pub inputs: Vec<Pt2NamedInput>
+    pub outputs: Vec<str>
+}
+
+pub enum Pt2InputSpecKind {
+    Weight { arg_name: str, key: str }
+    UserInput { arg_name: str }
+}
+
+pub struct Pt2Program {
+    pub archive_prefix: str
+    pub input_specs: Vec<Pt2InputSpecKind>
+    pub output_names: Vec<str>
+    pub weights: Map<str, marrow_core.Tensor>
+    pub nodes: Vec<Pt2Node>
+    pub in_spec: Option<PyTreeNode>
+    pub out_spec: Option<PyTreeNode>
+}
+
+fn decode_pt2_arg(arg_node: std.json.DocNode) -> Pt2Arg {
+    if arg_node.get("as_none") is .Some(_n) {
+        return Pt2Arg.NoneVal
+    }
+    if arg_node.get("as_tensor") is .Some(tn) {
+        if tn.get("name") is .Some(nm) {
+            if nm.as_str() is .Some(s) { return Pt2Arg.TensorRef { name: s } }
+        }
+    }
+    if arg_node.get("as_optional_tensor") is .Some(otn) {
+        if otn.get("as_tensor") is .Some(tn) {
+            if tn.get("name") is .Some(nm) {
+                if nm.as_str() is .Some(s) { return Pt2Arg.TensorRef { name: s } }
+            }
+        }
+        return Pt2Arg.NoneVal
+    }
+    if arg_node.get("as_tensors") is .Some(arr) {
+        let names = Vec.new<str>()
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.get("name") is .Some(nm) {
+                if nm.as_str() is .Some(s) { names.push(s) }
+            }
+        }
+        return Pt2Arg.TensorList { names: names }
+    }
+    if arg_node.get("as_optional_tensors") is .Some(arr) {
+        let names = Vec.new<Option<str>>()
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.get("as_tensor") is .Some(tn) {
+                if tn.get("name") is .Some(nm) {
+                    if nm.as_str() is .Some(s) { names.push(.Some(s)) }
+                    else { names.push(.None) }
+                } else { names.push(.None) }
+            } else { names.push(.None) }
+        }
+        return Pt2Arg.OptTensorList { names: names }
+    }
+    if arg_node.get("as_int") is .Some(iv) {
+        if iv.as_i64() is .Some(v) { return Pt2Arg.IntVal { value: v } }
+    }
+    if arg_node.get("as_sym_int") is .Some(sv) {
+        if sv.get("as_int") is .Some(iv) {
+            if iv.as_i64() is .Some(v) { return Pt2Arg.IntVal { value: v } }
+        }
+    }
+    if arg_node.get("as_ints") is .Some(arr) {
+        let vals = Vec.new<i64>()
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.as_i64() is .Some(v) { vals.push(v) }
+        }
+        return Pt2Arg.IntList { values: vals }
+    }
+    if arg_node.get("as_sym_ints") is .Some(arr) {
+        let vals = Vec.new<i64>()
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.get("as_int") is .Some(iv) {
+                if iv.as_i64() is .Some(v) { vals.push(v) }
+            } else if item.as_i64() is .Some(v) {
+                vals.push(v)
+            }
+        }
+        return Pt2Arg.IntList { values: vals }
+    }
+    if arg_node.get("as_float") is .Some(fv) {
+        if fv.as_f64() is .Some(v) { return Pt2Arg.FloatVal { value: v } }
+    }
+    if arg_node.get("as_floats") is .Some(arr) {
+        let vals = Vec.new<f64>()
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.as_f64() is .Some(v) { vals.push(v) }
+        }
+        return Pt2Arg.FloatList { values: vals }
+    }
+    if arg_node.get("as_bool") is .Some(bv) {
+        if bv.as_bool() is .Some(v) { return Pt2Arg.BoolVal { value: v } }
+    }
+    if arg_node.get("as_bools") is .Some(arr) {
+        let vals = Vec.new<bool>()
+        let it = arr.elems()
+        while it.next(arr) is .Some(item) {
+            if item.as_bool() is .Some(v) { vals.push(v) }
+        }
+        return Pt2Arg.BoolList { values: vals }
+    }
+    if arg_node.get("as_string") is .Some(sv) {
+        if sv.as_str() is .Some(s) { return Pt2Arg.StrVal { value: s } }
+    }
+    if arg_node.get("as_scalar_type") is .Some(st) {
+        if st.as_i64() is .Some(v) { return Pt2Arg.IntVal { value: v } }
+    }
+    Pt2Arg.Other
+}
+
+fn load_weights_config_into(
+    mut ctx: marrow_core.Context,
+    archive: zip.Archive,
+    opts: zip.Options,
+    config_path: str,
+    blob_dir: str,
+    pinned: bool,
+    mut out_map: Map<str, marrow_core.Tensor>,
+) fails { marrow_core.MarrowError } {
+    let raw_cfg = archive.bytes(config_path, opts) catch {
+        err => fail marrow_core.MarrowError.InvalidArchive { detail: "missing weights config json: ${std.text.show(err)}" }
+    }
+    let doc = std.json.Doc.parse_bytes(raw_cfg.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid weights config json" }
+    }
+    let .Some(cfg_obj) = doc.root().get("config") else {
+        return ()
+    }
+    let fields_it = cfg_obj.fields()
+    while fields_it.next(cfg_obj) is .Some(field) {
+        let val = field.value
+        if val.get("use_pickle") is .Some(up) {
+            if up.as_bool() is .Some(is_pickle) {
+                if is_pickle {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "pickle weights rejected in pt2 archive" }
+                }
+            }
+        }
+        let .Some(pn_node) = val.get("path_name") else { continue }
+        let .Some(path_name) = pn_node.as_str() else { continue }
+        let .Some(tm) = val.get("tensor_meta") else { continue }
+        let .Some(dt_node) = tm.get("dtype") else { continue }
+        let .Some(dt_code) = dt_node.as_u64() else { continue }
+        let .Some(dtype) = marrow_core.DType.from_pt2_enum(dt_code) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported pt2 tensor dtype enum" }
+        }
+        let dims = Vec.new<u64>()
+        if tm.get("sizes") is .Some(sz_arr) {
+            let sit = sz_arr.elems()
+            while sit.next(sz_arr) is .Some(dim_node) {
+                if dim_node.get("as_int") is .Some(ai) {
+                    if ai.as_u64() is .Some(dv) { dims.push(dv) }
+                } else if dim_node.as_u64() is .Some(dv) {
+                    dims.push(dv)
+                }
+            }
+        }
+        let blob = archive.bytes("${blob_dir}/${path_name}", opts) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing pt2 weight blob: ${path_name}" }
+        }
+        let tensor = ctx.from_raw_bytes(blob.view_of(), dims.view_of(), dtype, pinned)?
+        out_map.insert(field.key_str(), tensor)
+    }
+}
+
+pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned: bool) -> Pt2Program fails { marrow_core.MarrowError } {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(archive_bytes, opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to open pt2 zip archive" }
+    }
+    let model_json_path = ""
+    let weights_cfg_path = ""
+    let constants_cfg_path = ""
+    let prefix = ""
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let entry_path = entries[i].path
+        if std.text.contains(entry_path, "/models/") && std.text.ends_with(entry_path, ".json") {
+            model_json_path = entry_path.clone()
+            let parts = std.text.split(entry_path, "/")
+            if !parts.is_empty() {
+                if parts.get_view(0u64) is .Some(first) { prefix = first.to_owned() }
+            }
+        }
+        if std.text.ends_with(entry_path, "_weights_config.json") {
+            weights_cfg_path = entry_path.clone()
+        }
+        if std.text.ends_with(entry_path, "_constants_config.json") {
+            constants_cfg_path = entry_path.clone()
+        }
+    }
+    if model_json_path.is_empty() || prefix.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing models/*.json" }
+    }
+    let fmt_bytes = archive.bytes("${prefix}/archive_format", opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing archive_format" }
+    }
+    let fmt_text = std.text.trim(std.text.from_utf8_slice(fmt_bytes.view_of()) catch {
+        std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad archive_format utf-8" }
+    })
+    if fmt_text != "pt2" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected archive_format (expected pt2)" }
+    }
+    let ver_bytes = archive.bytes("${prefix}/archive_version", opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing archive_version" }
+    }
+    let ver_text = std.text.trim(std.text.from_utf8_slice(ver_bytes.view_of()) catch {
+        std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad archive_version utf-8" }
+    })
+    if ver_text != "0" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported pt2 archive_version" }
+    }
+    let bo_bytes = archive.bytes("${prefix}/byteorder", opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "pt2 archive missing byteorder" }
+    }
+    let bo_text = std.text.trim(std.text.from_utf8_slice(bo_bytes.view_of()) catch {
+        std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "bad byteorder utf-8" }
+    })
+    if bo_text != "little" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "only little-endian pt2 archives are supported" }
+    }
+
+    let weights = Map.new<str, marrow_core.Tensor>()
+    if !weights_cfg_path.is_empty() {
+        load_weights_config_into(mut ctx, archive, opts, weights_cfg_path, "${prefix}/data/weights", pinned, mut weights)?
+    }
+    if !constants_cfg_path.is_empty() {
+        load_weights_config_into(mut ctx, archive, opts, constants_cfg_path, "${prefix}/data/constants", pinned, mut weights)?
+    }
+
+    let model_bytes = archive.bytes(model_json_path, opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing model json bytes" }
+    }
+    let doc = std.json.Doc.parse_bytes(model_bytes.view_of()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid model.json" }
+    }
+    let .Some(gm) = doc.root().get("graph_module") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "model.json missing graph_module" }
+    }
+    let .Some(sig) = gm.get("signature") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "model.json missing signature" }
+    }
+
+    let input_specs = Vec.new<Pt2InputSpecKind>()
+    if sig.get("input_specs") is .Some(in_arr) {
+        let it = in_arr.elems()
+        while it.next(in_arr) is .Some(item) {
+            if item.get("parameter") is .Some(p) {
+                let aname = match p.get("arg") { .Some(a) => match a.get("name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }, .None => "" }
+                let pname = match p.get("parameter_name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+                input_specs.push(Pt2InputSpecKind.Weight { arg_name: aname, key: pname })
+            } else if item.get("buffer") is .Some(b) {
+                let aname = match b.get("arg") { .Some(a) => match a.get("name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }, .None => "" }
+                let bname = match b.get("buffer_name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+                input_specs.push(Pt2InputSpecKind.Weight { arg_name: aname, key: bname })
+            } else if item.get("tensor_constant") is .Some(tc) {
+                let aname = match tc.get("arg") { .Some(a) => match a.get("name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }, .None => "" }
+                let tname = match tc.get("tensor_constant_name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+                input_specs.push(Pt2InputSpecKind.Weight { arg_name: aname, key: tname })
+            } else if item.get("user_input") is .Some(ui) {
+                let aname = match ui.get("arg") {
+                    .Some(a) => match a.get("as_tensor") {
+                        .Some(tn) => match tn.get("name") { .Some(n) => match n.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+                        .None => ""
+                    }
+                    .None => ""
+                }
+                input_specs.push(Pt2InputSpecKind.UserInput { arg_name: aname })
+            }
+        }
+    }
+
+    let output_names = Vec.new<str>()
+    if sig.get("output_specs") is .Some(out_arr) {
+        let it = out_arr.elems()
+        while it.next(out_arr) is .Some(item) {
+            if item.get("user_output") is .Some(uo) {
+                if uo.get("arg") is .Some(a) {
+                    if a.get("as_tensor") is .Some(tn) {
+                        if tn.get("name") is .Some(n) {
+                            if n.as_str() is .Some(s) { output_names.push(s) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let in_spec_opt: Option<PyTreeNode> = .None
+    let out_spec_opt: Option<PyTreeNode> = .None
+    if gm.get("module_call_graph") is .Some(mcg) {
+        if mcg.at(0u64) is .Some(entry0) {
+            if entry0.get("signature") is .Some(csig) {
+                if csig.get("in_spec") is .Some(in_s) {
+                    if in_s.as_str() is .Some(s) {
+                        in_spec_opt = .Some(parse_pytree_spec(s)?)
+                    }
+                }
+                if csig.get("out_spec") is .Some(out_s) {
+                    if out_s.as_str() is .Some(s) {
+                        out_spec_opt = .Some(parse_pytree_spec(s)?)
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(graph) = gm.get("graph") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "graph_module missing graph" }
+    }
+    let .Some(nodes_arr) = graph.get("nodes") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "graph missing nodes" }
+    }
+    let nodes = Vec.new<Pt2Node>()
+    let nit = nodes_arr.elems()
+    while nit.next(nodes_arr) is .Some(n_json) {
+        let target = match n_json.get("target") {
+            .Some(tn) => match tn.as_str() { .Some(s) => s, .None => "" }
+            .None => ""
+        }
+        let inputs = Vec.new<Pt2NamedInput>()
+        if n_json.get("inputs") is .Some(in_list) {
+            let iit = in_list.elems()
+            while iit.next(in_list) is .Some(inp) {
+                let in_name = match inp.get("name") {
+                    .Some(nn) => match nn.as_str() { .Some(s) => s, .None => "" }
+                    .None => ""
+                }
+                let arg_val = match inp.get("arg") {
+                    .Some(an) => decode_pt2_arg(an)
+                    .None => Pt2Arg.NoneVal
+                }
+                inputs.push(Pt2NamedInput { name: in_name, arg: arg_val })
+            }
+        }
+        let outs = Vec.new<str>()
+        if n_json.get("outputs") is .Some(out_list) {
+            let oit = out_list.elems()
+            while oit.next(out_list) is .Some(out_item) {
+                if out_item.get("as_tensor") is .Some(tn) {
+                    if tn.get("name") is .Some(nm) {
+                        if nm.as_str() is .Some(s) { outs.push(s) }
+                    }
+                } else if out_item.get("as_tensors") is .Some(ts) {
+                    let tit = ts.elems()
+                    while tit.next(ts) is .Some(ti) {
+                        if ti.get("name") is .Some(nm) {
+                            if nm.as_str() is .Some(s) { outs.push(s) }
+                        }
+                    }
+                } else if out_item.get("as_optional_tensor") is .Some(otn) {
+                    if otn.get("as_tensor") is .Some(tn) {
+                        if tn.get("name") is .Some(nm) {
+                            if nm.as_str() is .Some(s) { outs.push(s) }
+                        }
+                    } else {
+                        outs.push("")
+                    }
+                } else {
+                    outs.push("")
+                }
+            }
+        }
+        nodes.push(Pt2Node { target: target, inputs: inputs, outputs: outs })
+    }
+
+    Pt2Program {
+        archive_prefix: prefix,
+        input_specs: input_specs,
+        output_names: output_names,
+        weights: weights,
+        nodes: nodes,
+        in_spec: in_spec_opt,
+        out_spec: out_spec_opt,
+    }
+}
+
+fn find_arg_idx(node: Pt2Node, want: str) -> Option<u64> {
+    for i in 0u64..node.inputs.len() {
+        if node.inputs.get_view(i) is .Some(item) {
+            if item.name == want {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn get_tensor_env(env: Map<str, marrow_core.Tensor>, name: str) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    env.get(name.clone()) catch {
+        NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor in pt2 env: ${name}" }
+    }
+}
+
+fn req_tensor(node: Pt2Node, env: Map<str, marrow_core.Tensor>, name: str, pos: u64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let idx = match find_arg_idx(node, name) { .Some(i) => i, .None => pos }
+    if node.inputs.get_view(idx) is .Some(item) {
+        match item.arg {
+            Pt2Arg.TensorRef { name: tname } => return get_tensor_env(env, tname)?
+            _ => {}
+        }
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor arg ${name} in ${node.target}" }
+}
+
+fn opt_tensor(node: Pt2Node, env: Map<str, marrow_core.Tensor>, name: str) -> Option<marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    if find_arg_idx(node, name) is .Some(idx) {
+        if node.inputs.get_view(idx) is .Some(item) {
+            match item.arg {
+                Pt2Arg.TensorRef { name: tname } => return .Some(get_tensor_env(env, tname)?)
+                _ => return .None
+            }
+        }
+    }
+    .None
+}
+
+fn opt_i64(node: Pt2Node, name: str, default_val: i64) -> i64 {
+    if find_arg_idx(node, name) is .Some(idx) {
+        if node.inputs.get_view(idx) is .Some(item) {
+            match item.arg {
+                Pt2Arg.IntVal { value } => return value
+                Pt2Arg.FloatVal { value } => return value.to_i64()
+                _ => {}
+            }
+        }
+    }
+    default_val
+}
+
+fn opt_f64(node: Pt2Node, name: str, default_val: f64) -> f64 {
+    if find_arg_idx(node, name) is .Some(idx) {
+        if node.inputs.get_view(idx) is .Some(item) {
+            match item.arg {
+                Pt2Arg.FloatVal { value } => return value
+                Pt2Arg.IntVal { value } => return value.to_f64()
+                _ => {}
+            }
+        }
+    }
+    default_val
+}
+
+fn opt_bool(node: Pt2Node, name: str, default_val: bool) -> bool {
+    if find_arg_idx(node, name) is .Some(idx) {
+        if node.inputs.get_view(idx) is .Some(item) {
+            match item.arg {
+                Pt2Arg.BoolVal { value } => return value
+                _ => {}
+            }
+        }
+    }
+    default_val
+}
+
+fn opt_str(node: Pt2Node, name: str, default_val: str) -> str {
+    if find_arg_idx(node, name) is .Some(idx) {
+        if node.inputs.get_view(idx) is .Some(item) {
+            match item.arg {
+                Pt2Arg.StrVal { value } => return value.clone()
+                _ => {}
+            }
+        }
+    }
+    default_val.clone()
+}
+
+fn opt_ints(node: Pt2Node, name: str) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    if find_arg_idx(node, name) is .Some(idx) {
+        if node.inputs.get_view(idx) is .Some(item) {
+            match item.arg {
+                Pt2Arg.IntList { values } => {
+                    for i in 0u64..values.len() { out.push(values[i]) }
+                }
+                Pt2Arg.IntVal { value } => out.push(value)
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn opt_u64s(node: Pt2Node, name: str) -> Vec<u64> {
+    let ints = opt_ints(node, name)
+    let out = Vec.with_capacity<u64>(ints.len())
+    for i in 0u64..ints.len() { out.push(ints[i].to_u64()) }
+    out
+}
+
+fn set_out(mut env: Map<str, marrow_core.Tensor>, node: Pt2Node, slot: u64, tensor: marrow_core.Tensor) {
+    if node.outputs.get_view(slot) is .Some(out_name) {
+        if !out_name.is_empty() {
+            env.insert(out_name.to_owned(), tensor)
+        }
+    }
+}
+
+fn dispatch_pt2_node(mut ctx: marrow_core.Context, node: Pt2Node, mut env: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let op = marrow_core.normalize_aten_op_name(node.target)
+    if op == "linear" {
+        let input = req_tensor(node, env, "input", 0u64)?
+        let weight = req_tensor(node, env, "weight", 1u64)?
+        let bias = opt_tensor(node, env, "bias")?
+        set_out(mut env, node, 0u64, ctx.linear(input, weight, bias)?)
+    } else if op == "mm" {
+        set_out(mut env, node, 0u64, ctx.mm(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "mat2", 1u64)?)?)
+    } else if op == "bmm" {
+        set_out(mut env, node, 0u64, ctx.bmm(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "mat2", 1u64)?)?)
+    } else if op == "addmm" {
+        let beta = opt_f64(node, "beta", 1.0f64).to_f32()
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        set_out(mut env, node, 0u64, ctx.addmm(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "mat1", 1u64)?, req_tensor(node, env, "mat2", 2u64)?, beta, alpha)?)
+    } else if op == "relu" {
+        set_out(mut env, node, 0u64, ctx.relu(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "silu" {
+        set_out(mut env, node, 0u64, ctx.silu(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "gelu" {
+        let approx = opt_str(node, "approximate", "none") == "tanh"
+        set_out(mut env, node, 0u64, ctx.gelu(req_tensor(node, env, "self", 0u64)?, approx)?)
+    } else if op == "sigmoid" {
+        set_out(mut env, node, 0u64, ctx.sigmoid(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "tanh" {
+        set_out(mut env, node, 0u64, ctx.tanh(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "neg" {
+        set_out(mut env, node, 0u64, ctx.neg(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "abs" {
+        set_out(mut env, node, 0u64, ctx.abs(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "exp" {
+        set_out(mut env, node, 0u64, ctx.exp(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "log" {
+        set_out(mut env, node, 0u64, ctx.log(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "sqrt" {
+        set_out(mut env, node, 0u64, ctx.sqrt(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "rsqrt" {
+        set_out(mut env, node, 0u64, ctx.rsqrt(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "sin" {
+        set_out(mut env, node, 0u64, ctx.sin(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "cos" {
+        set_out(mut env, node, 0u64, ctx.cos(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "erf" {
+        set_out(mut env, node, 0u64, ctx.erf(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "reciprocal" {
+        set_out(mut env, node, 0u64, ctx.reciprocal(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "elu" {
+        set_out(mut env, node, 0u64, ctx.elu(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "alpha", 1.0f64).to_f32())?)
+    } else if op == "leaky_relu" {
+        set_out(mut env, node, 0u64, ctx.leaky_relu(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "negative_slope", 0.01f64).to_f32())?)
+    } else if op == "hardtanh" {
+        set_out(mut env, node, 0u64, ctx.hardtanh(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "min_val", -1.0f64).to_f32(), opt_f64(node, "max_val", 1.0f64).to_f32())?)
+    } else if op == "add.Tensor" || op == "add" {
+        let lhs = req_tensor(node, env, "self", 0u64)?
+        let rhs = req_tensor(node, env, "other", 1u64)?
+        let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
+        let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
+        set_out(mut env, node, 0u64, ctx.add(lhs, scaled)?)
+    } else if op == "add.Scalar" {
+        set_out(mut env, node, 0u64, ctx.add_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 0.0f64).to_f32())?)
+    } else if op == "sub.Tensor" || op == "sub" {
+        let lhs = req_tensor(node, env, "self", 0u64)?
+        let rhs = req_tensor(node, env, "other", 1u64)?
+        set_out(mut env, node, 0u64, ctx.sub(lhs, rhs)?)
+    } else if op == "sub.Scalar" {
+        set_out(mut env, node, 0u64, ctx.sub_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 0.0f64).to_f32())?)
+    } else if op == "mul.Tensor" || op == "mul" {
+        set_out(mut env, node, 0u64, ctx.mul(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "other", 1u64)?)?)
+    } else if op == "mul.Scalar" {
+        set_out(mut env, node, 0u64, ctx.mul_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 1.0f64).to_f32())?)
+    } else if op == "div.Tensor" || op == "div" {
+        set_out(mut env, node, 0u64, ctx.div(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "other", 1u64)?)?)
+    } else if op == "div.Scalar" {
+        set_out(mut env, node, 0u64, ctx.div_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 1.0f64).to_f32())?)
+    } else if op == "pow.Tensor_Scalar" {
+        set_out(mut env, node, 0u64, ctx.pow_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "exponent", 1.0f64).to_f32())?)
+    } else if op == "pow.Tensor_Tensor" {
+        set_out(mut env, node, 0u64, ctx.pow_tensor(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "exponent", 1u64)?)?)
+    } else if op == "maximum" {
+        set_out(mut env, node, 0u64, ctx.maximum(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "other", 1u64)?)?)
+    } else if op == "minimum" {
+        set_out(mut env, node, 0u64, ctx.minimum(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "other", 1u64)?)?)
+    } else if op == "where.self" || op == "where" {
+        set_out(mut env, node, 0u64, ctx.where_self(req_tensor(node, env, "condition", 0u64)?, req_tensor(node, env, "self", 1u64)?, req_tensor(node, env, "other", 2u64)?)?)
+    } else if op == "embedding" {
+        set_out(mut env, node, 0u64, ctx.embedding(req_tensor(node, env, "weight", 0u64)?, req_tensor(node, env, "indices", 1u64)?)?)
+    } else if op == "rms_norm" {
+        let input = req_tensor(node, env, "input", 0u64)?
+        let weight = opt_tensor(node, env, "weight")?
+        let eps = opt_f64(node, "eps", 1.1920928955078125e-7f64).to_f32()
+        set_out(mut env, node, 0u64, ctx.rms_norm(input, weight, eps)?)
+    } else if op == "native_layer_norm" {
+        let input = req_tensor(node, env, "input", 0u64)?
+        let weight = opt_tensor(node, env, "weight")?
+        let bias = opt_tensor(node, env, "bias")?
+        let eps = opt_f64(node, "eps", 1e-5f64).to_f32()
+        let (y, mean, rstd) = ctx.native_layer_norm(input, weight, bias, eps)?
+        set_out(mut env, node, 0u64, y)
+        set_out(mut env, node, 1u64, mean)
+        set_out(mut env, node, 2u64, rstd)
+    } else if op == "native_group_norm" {
+        let input = req_tensor(node, env, "input", 0u64)?
+        let weight = opt_tensor(node, env, "weight")?
+        let bias = opt_tensor(node, env, "bias")?
+        let batch = opt_i64(node, "N", 1i64).to_u64()
+        let channels = opt_i64(node, "C", 1i64).to_u64()
+        let spatial = opt_i64(node, "HxW", 1i64).to_u64()
+        let groups = opt_i64(node, "group", 1i64).to_u64()
+        let eps = opt_f64(node, "eps", 1e-5f64).to_f32()
+        let (y, mean, rstd) = ctx.native_group_norm(input, weight, bias, batch, channels, spatial, groups, eps)?
+        set_out(mut env, node, 0u64, y)
+        set_out(mut env, node, 1u64, mean)
+        set_out(mut env, node, 2u64, rstd)
+    } else if op == "_native_batch_norm_legit_no_training" || op == "_native_batch_norm_legit" {
+        let input = req_tensor(node, env, "input", 0u64)?
+        let weight = opt_tensor(node, env, "weight")?
+        let bias = opt_tensor(node, env, "bias")?
+        let rmean = opt_tensor(node, env, "running_mean")?
+        let rvar = opt_tensor(node, env, "running_var")?
+        let training = if op == "_native_batch_norm_legit" { opt_bool(node, "training", false) } else { false }
+        let eps = opt_f64(node, "eps", 1e-5f64).to_f32()
+        let (y, sm, sr) = ctx.native_batch_norm(input, weight, bias, rmean, rvar, training, eps)?
+        set_out(mut env, node, 0u64, y)
+        set_out(mut env, node, 1u64, sm)
+        set_out(mut env, node, 2u64, sr)
+    } else if op == "_softmax" {
+        set_out(mut env, node, 0u64, ctx.softmax(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim", -1i64))?)
+    } else if op == "_log_softmax" {
+        set_out(mut env, node, 0u64, ctx.log_softmax(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim", -1i64))?)
+    } else if op == "scaled_dot_product_attention" {
+        let q = req_tensor(node, env, "query", 0u64)?
+        let k = req_tensor(node, env, "key", 1u64)?
+        let v = req_tensor(node, env, "value", 2u64)?
+        let is_causal = opt_bool(node, "is_causal", false)
+        let qm = ctx.resolve_meta(q)?
+        let head_dim = qm.shape[qm.rank.to_u64() - 1u64]
+        let default_scale = 1.0f64 / std.f64.sqrt(head_dim.to_f64())
+        let scale = opt_f64(node, "scale", default_scale).to_f32()
+        set_out(mut env, node, 0u64, ctx.sdpa(q, k, v, is_causal, scale)?)
+    } else if op == "convolution" {
+        let input = req_tensor(node, env, "input", 0u64)?
+        let weight = req_tensor(node, env, "weight", 1u64)?
+        let bias = opt_tensor(node, env, "bias")?
+        let stride = opt_ints(node, "stride")
+        let padding = opt_ints(node, "padding")
+        let dilation = opt_ints(node, "dilation")
+        let transposed = opt_bool(node, "transposed", false)
+        let out_pad = opt_ints(node, "output_padding")
+        let groups = opt_i64(node, "groups", 1i64)
+        set_out(mut env, node, 0u64, ctx.convolution(input, weight, bias, stride.view_of(), padding.view_of(), dilation.view_of(), transposed, out_pad.view_of(), groups)?)
+    } else if op == "max_pool2d_with_indices" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let ks = opt_u64s(node, "kernel_size")
+        let st = opt_u64s(node, "stride")
+        let pd = opt_u64s(node, "padding")
+        let kh = if !ks.is_empty() { ks[0u64] } else { 2u64 }
+        let kw = if ks.len() > 1u64 { ks[1u64] } else { kh }
+        let sh = if !st.is_empty() { st[0u64] } else { kh }
+        let sw = if st.len() > 1u64 { st[1u64] } else { sh }
+        let ph = if !pd.is_empty() { pd[0u64] } else { 0u64 }
+        let pw = if pd.len() > 1u64 { pd[1u64] } else { ph }
+        let (vals, idxs) = ctx.max_pool2d_with_indices(input, kh, kw, sh, sw, ph, pw)?
+        set_out(mut env, node, 0u64, vals)
+        set_out(mut env, node, 1u64, idxs)
+    } else if op == "avg_pool2d" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let ks = opt_u64s(node, "kernel_size")
+        let st = opt_u64s(node, "stride")
+        let pd = opt_u64s(node, "padding")
+        let kh = if !ks.is_empty() { ks[0u64] } else { 2u64 }
+        let kw = if ks.len() > 1u64 { ks[1u64] } else { kh }
+        let sh = if !st.is_empty() { st[0u64] } else { kh }
+        let sw = if st.len() > 1u64 { st[1u64] } else { sh }
+        let ph = if !pd.is_empty() { pd[0u64] } else { 0u64 }
+        let pw = if pd.len() > 1u64 { pd[1u64] } else { ph }
+        set_out(mut env, node, 0u64, ctx.avg_pool2d(input, kh, kw, sh, sw, ph, pw)?)
+    } else if op == "adaptive_avg_pool1d" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let sz = opt_u64s(node, "output_size")
+        let ol = if !sz.is_empty() { sz[0u64] } else { 1u64 }
+        set_out(mut env, node, 0u64, ctx.adaptive_avg_pool1d(input, ol)?)
+    } else if op == "_adaptive_avg_pool2d" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let sz = opt_u64s(node, "output_size")
+        let oh = if !sz.is_empty() { sz[0u64] } else { 1u64 }
+        let ow = if sz.len() > 1u64 { sz[1u64] } else { oh }
+        set_out(mut env, node, 0u64, ctx.adaptive_avg_pool2d(input, oh, ow)?)
+    } else if op == "view" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let sz = opt_ints(node, "size")
+        let contig = ctx.contiguous(input)?
+        set_out(mut env, node, 0u64, ctx.view_i64(contig, sz.view_of())?)
+    } else if op == "permute" {
+        set_out(mut env, node, 0u64, ctx.permute(req_tensor(node, env, "self", 0u64)?, opt_ints(node, "dims").view_of())?)
+    } else if op == "transpose.int" || op == "transpose" {
+        set_out(mut env, node, 0u64, ctx.transpose(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim0", 0i64), opt_i64(node, "dim1", 1i64))?)
+    } else if op == "expand" {
+        set_out(mut env, node, 0u64, ctx.expand(req_tensor(node, env, "self", 0u64)?, opt_u64s(node, "size").view_of())?)
+    } else if op == "repeat" {
+        set_out(mut env, node, 0u64, ctx.repeat_tensor(req_tensor(node, env, "self", 0u64)?, opt_u64s(node, "repeats").view_of())?)
+    } else if op == "squeeze.dim" || op == "squeeze" {
+        set_out(mut env, node, 0u64, ctx.squeeze(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim", 0i64))?)
+    } else if op == "squeeze.dims" {
+        set_out(mut env, node, 0u64, ctx.squeeze_dims(req_tensor(node, env, "self", 0u64)?, opt_ints(node, "dim").view_of())?)
+    } else if op == "unsqueeze" {
+        set_out(mut env, node, 0u64, ctx.unsqueeze(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim", 0i64))?)
+    } else if op == "select.int" || op == "select" {
+        set_out(mut env, node, 0u64, ctx.select_int(req_tensor(node, env, "self", 0u64)?, opt_i64(node, "dim", 0i64), opt_i64(node, "index", 0i64))?)
+    } else if op == "slice.Tensor" || op == "slice" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let meta = ctx.resolve_meta(input)?
+        let dim = opt_i64(node, "dim", 0i64)
+        let d_u = marrow_core.normalize_dim(dim, meta.rank)?
+        let d_len = meta.shape[d_u].to_i64()
+        let start = opt_i64(node, "start", 0i64)
+        let end_raw = opt_i64(node, "end", d_len)
+        let end_pos = if end_raw > d_len { d_len } else { end_raw }
+        let step = opt_i64(node, "step", 1i64)
+        set_out(mut env, node, 0u64, ctx.slice_dim(input, dim, start, end_pos, step)?)
+    } else if op == "cat" {
+        let tensors = Vec.new<marrow_core.Tensor>()
+        if find_arg_idx(node, "tensors") is .Some(idx) {
+            if node.inputs.get_view(idx) is .Some(item) {
+                match item.arg {
+                    Pt2Arg.TensorList { names } => {
+                        for k in 0u64..names.len() {
+                            if names.get_view(k) is .Some(tn) {
+                                tensors.push(get_tensor_env(env, tn.to_owned())?)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        set_out(mut env, node, 0u64, ctx.cat(tensors.view_of(), opt_i64(node, "dim", 0i64))?)
+    } else if op == "alias" {
+        set_out(mut env, node, 0u64, ctx.alias_tensor(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "clone" {
+        set_out(mut env, node, 0u64, ctx.clone_tensor(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "_to_copy" {
+        let input = req_tensor(node, env, "self", 0u64)?
+        let dt_code = opt_i64(node, "dtype", -1i64)
+        if dt_code >= 0i64 {
+            if marrow_core.DType.from_pt2_enum(dt_code.to_u64()) is .Some(target_dt) {
+                set_out(mut env, node, 0u64, ctx.to_dtype(input, target_dt)?)
+            } else {
+                set_out(mut env, node, 0u64, ctx.clone_tensor(input)?)
+            }
+        } else {
+            set_out(mut env, node, 0u64, ctx.clone_tensor(input)?)
+        }
+    } else if op == "mean" {
+        set_out(mut env, node, 0u64, ctx.mean_all(req_tensor(node, env, "self", 0u64)?)?)
+    } else if op == "mean.dim" {
+        set_out(mut env, node, 0u64, ctx.mean_dims(req_tensor(node, env, "self", 0u64)?, opt_ints(node, "dim").view_of(), opt_bool(node, "keepdim", false))?)
+    } else if op == "sum.dim_IntList" || op == "sum" {
+        set_out(mut env, node, 0u64, ctx.sum_dims(req_tensor(node, env, "self", 0u64)?, opt_ints(node, "dim").view_of(), opt_bool(node, "keepdim", false))?)
+    } else if op == "scalar_tensor" {
+        set_out(mut env, node, 0u64, ctx.scalar_tensor_f32(opt_f64(node, "s", 0.0f64).to_f32(), false)?)
+    } else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: node.target.clone() }
+    }
+}
+
+pub fn Pt2Program.run(prog: Pt2Program, mut ctx: marrow_core.Context, user_inputs: [marrow_core.Tensor]) -> Vec<marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let env = Map.new<str, marrow_core.Tensor>()
+    let user_pos: u64 = 0u64
+    for i in 0u64..prog.input_specs.len() {
+        if prog.input_specs.get_view(i) is .Some(spec) {
+            match spec {
+                Pt2InputSpecKind.Weight { arg_name, key } => {
+                    let wt = prog.weights.get(key.clone()) catch {
+                        NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing loaded weight: ${key}" }
+                    }
+                    env.insert(arg_name.clone(), wt)
+                }
+                Pt2InputSpecKind.UserInput { arg_name } => {
+                    if user_pos >= user_inputs.len() {
+                        fail marrow_core.MarrowError.ShapeMismatch { detail: "fewer user_inputs than pt2 signature expects" }
+                    }
+                    env.insert(arg_name.clone(), user_inputs[user_pos])
+                    user_pos += 1u64
+                }
+            }
+        }
+    }
+    for i in 0u64..prog.nodes.len() {
+        if prog.nodes.get_view(i) is .Some(node_view) {
+            let owned_node = clone_pt2_node(node_view)
+            dispatch_pt2_node(mut ctx, owned_node, mut env)?
+        }
+    }
+    let outputs = Vec.with_capacity<marrow_core.Tensor>(prog.output_names.len())
+    for i in 0u64..prog.output_names.len() {
+        if prog.output_names.get_view(i) is .Some(oname) {
+            outputs.push(get_tensor_env(env, oname.to_owned())?)
+        }
+    }
+    outputs
+}
+
+fn clone_pt2_arg(arg: view Pt2Arg) -> Pt2Arg {
+    match arg {
+        Pt2Arg.NoneVal => Pt2Arg.NoneVal
+        Pt2Arg.TensorRef { name } => Pt2Arg.TensorRef { name: name.clone() }
+        Pt2Arg.TensorList { names } => {
+            let out = Vec.with_capacity<str>(names.len())
+            for i in 0u64..names.len() {
+                if names.get_view(i) is .Some(n) { out.push(n.to_owned()) }
+            }
+            Pt2Arg.TensorList { names: out }
+        }
+        Pt2Arg.OptTensorList { names } => {
+            let out = Vec.with_capacity<Option<str>>(names.len())
+            for i in 0u64..names.len() {
+                if names.get_view(i) is .Some(.Some(n)) { out.push(.Some(n.clone())) }
+                else { out.push(.None) }
+            }
+            Pt2Arg.OptTensorList { names: out }
+        }
+        Pt2Arg.IntVal { value } => Pt2Arg.IntVal { value: value }
+        Pt2Arg.IntList { values } => {
+            let out = Vec.with_capacity<i64>(values.len())
+            for i in 0u64..values.len() { out.push(values[i]) }
+            Pt2Arg.IntList { values: out }
+        }
+        Pt2Arg.FloatVal { value } => Pt2Arg.FloatVal { value: value }
+        Pt2Arg.FloatList { values } => {
+            let out = Vec.with_capacity<f64>(values.len())
+            for i in 0u64..values.len() { out.push(values[i]) }
+            Pt2Arg.FloatList { values: out }
+        }
+        Pt2Arg.BoolVal { value } => Pt2Arg.BoolVal { value: value }
+        Pt2Arg.BoolList { values } => {
+            let out = Vec.with_capacity<bool>(values.len())
+            for i in 0u64..values.len() { out.push(values[i]) }
+            Pt2Arg.BoolList { values: out }
+        }
+        Pt2Arg.StrVal { value } => Pt2Arg.StrVal { value: value.clone() }
+        Pt2Arg.Other => Pt2Arg.Other
+    }
+}
+
+fn clone_pt2_node(node: view Pt2Node) -> Pt2Node {
+    let inputs = Vec.with_capacity<Pt2NamedInput>(node.inputs.len())
+    for i in 0u64..node.inputs.len() {
+        if node.inputs.get_view(i) is .Some(inp) {
+            inputs.push(Pt2NamedInput { name: inp.name.clone(), arg: clone_pt2_arg(inp.arg) })
+        }
+    }
+    let outs = Vec.with_capacity<str>(node.outputs.len())
+    for i in 0u64..node.outputs.len() {
+        if node.outputs.get_view(i) is .Some(o) { outs.push(o.to_owned()) }
+    }
+    Pt2Node { target: node.target.clone(), inputs: inputs, outputs: outs }
+}

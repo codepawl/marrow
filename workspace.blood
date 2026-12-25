@@ -7,9 +7,11 @@ Workspace {
         "pkg/marrow_io",
         "pkg/marrow_tokenizer",
         "pkg/marrow_data",
+        "pkg/marrow_prof",
         "pkg/marrow_test",
         "pkg/marrow_cblas",
         "pkg/marrow_py",
         "tools/marrow_bench",
+        "tools/marrow_run",
     ]
 }

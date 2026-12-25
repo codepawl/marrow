@@ -1,0 +1,109 @@
+/// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json]`.
+namespace marrow_run
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let model_path = ""
+    let input_paths = Vec.new<str>()
+    let output_paths = Vec.new<str>()
+    let trace_path = ""
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--in" && idx + 1u64 < args.len() {
+            input_paths.push(args[idx + 1u64].clone())
+            idx += 2u64
+        } else if arg == "--out" && idx + 1u64 < args.len() {
+            output_paths.push(args[idx + 1u64].clone())
+            idx += 2u64
+        } else if arg == "--trace" && idx + 1u64 < args.len() {
+            trace_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else {
+            model_path = arg
+            idx += 1u64
+        }
+    }
+    if model_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json]")
+        return 2u8
+    }
+
+    let recorder = marrow_prof.TraceRecorder.new()
+    let t0 = std.perf.now_ns()
+    let archive_bytes = std.sys.Fs.read(model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to read pt2: ${std.text.show(err)}")
+            return 3u8
+        }
+    }
+    let ctx = marrow_core.Context.default(0u64)
+    let program = marrow_io.Pt2Program.load(mut ctx, archive_bytes.view_of(), true) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to load pt2: ${std.text.show(err)}")
+            return 4u8
+        }
+    }
+    let t1 = std.perf.now_ns()
+    recorder.record("pt2.load", "io", 0u64, (t1 - t0) / 1000u64, model_path)
+
+    let user_inputs = Vec.new<marrow_core.Tensor>()
+    for i in 0u64..input_paths.len() {
+        if input_paths.get_view(i) is .Some(in_path) {
+            let npy_bytes = std.sys.Fs.read(in_path.to_owned()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("failed to read input npy: ${std.text.show(err)}")
+                    return 5u8
+                }
+            }
+            let tensor = marrow_io.read_npy_tensor(mut ctx, npy_bytes.view_of(), false) catch {
+                err => {
+                    std.sys.Stdio.eprintln("failed to parse input npy: ${std.text.show(err)}")
+                    return 6u8
+                }
+            }
+            user_inputs.push(tensor)
+        }
+    }
+
+    let t2 = std.perf.now_ns()
+    let outputs = provide { marrow_core.Backend.CpuSimd } {
+        program.run(mut ctx, user_inputs.view_of()) catch {
+            err => {
+                std.sys.Stdio.eprintln("pt2 execution failed: ${std.text.show(err)}")
+                return 7u8
+            }
+        }
+    }
+    let t3 = std.perf.now_ns()
+    recorder.record("pt2.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${program.nodes.len()}")
+
+    let write_count = if output_paths.len() < outputs.len() { output_paths.len() } else { outputs.len() }
+    for i in 0u64..write_count {
+        if output_paths.get_view(i) is .Some(out_path) {
+            let npy_out = marrow_io.write_npy_tensor(ctx, outputs[i]) catch {
+                err => {
+                    std.sys.Stdio.eprintln("failed to encode output npy: ${std.text.show(err)}")
+                    return 8u8
+                }
+            }
+            std.sys.Fs.write_atomic(out_path.to_owned(), npy_out.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("failed to write output npy: ${std.text.show(err)}")
+                    return 9u8
+                }
+            }
+        }
+    }
+
+    if !trace_path.is_empty() {
+        let trace_json = recorder.to_perfetto_json()
+        std.sys.write_text(trace_path, trace_json) catch {
+            err => {
+                std.sys.Stdio.eprintln("failed to write trace json: ${std.text.show(err)}")
+                return 10u8
+            }
+        }
+    }
+    0u8
+}

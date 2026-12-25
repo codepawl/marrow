@@ -1,0 +1,75 @@
+/// Chrome Trace / Perfetto JSON event recorder (`caps: []`, zero `unsafe`).
+namespace marrow_prof
+
+pub struct TraceEvent {
+    pub name: str
+    pub category: str
+    pub ts_us: u64
+    pub dur_us: u64
+    pub pid: u32
+    pub tid: u32
+    pub detail: str
+}
+
+pub struct TraceRecorder {
+    pub events: Vec<TraceEvent>
+}
+
+pub fn TraceRecorder.new() -> TraceRecorder {
+    TraceRecorder { events: Vec.new<TraceEvent>() }
+}
+
+pub fn TraceRecorder.record(mut recorder: TraceRecorder, move name: str, move category: str, ts_us: u64, dur_us: u64, move detail: str) {
+    recorder.events.push(TraceEvent {
+        name: move name,
+        category: move category,
+        ts_us: ts_us,
+        dur_us: dur_us,
+        pid: 1u32,
+        tid: 1u32,
+        detail: move detail,
+    })
+}
+
+pub fn TraceRecorder.len(recorder: TraceRecorder) -> u64 {
+    recorder.events.len()
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, text: str) {
+    for i in 0u64..text.len() {
+        let b = std.text.byte(text, i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+}
+
+pub fn TraceRecorder.to_perfetto_json(recorder: TraceRecorder) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"traceEvents\":[")
+    for i in 0u64..recorder.events.len() {
+        if recorder.events.get_view(i) is .Some(event) {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str("{\"name\":\"")
+            push_json_escaped(mut out, event.name)
+            out.push_str("\",\"cat\":\"")
+            push_json_escaped(mut out, event.category)
+            out.push_str("\",\"ph\":\"X\",\"ts\":")
+            out.push_u64(event.ts_us)
+            out.push_str(",\"dur\":")
+            out.push_u64(event.dur_us)
+            out.push_str(",\"pid\":")
+            out.push_u64(event.pid.to_u64())
+            out.push_str(",\"tid\":")
+            out.push_u64(event.tid.to_u64())
+            out.push_str(",\"args\":{\"detail\":\"")
+            push_json_escaped(mut out, event.detail)
+            out.push_str("\"}}")
+        }
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}

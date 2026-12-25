@@ -114,3 +114,103 @@ pub fn read_npy_f32(bytes: [u8]) -> NpyArrayF32 fails { marrow_core.MarrowError 
     }
     NpyArrayF32 { data: data, shape: shape }
 }
+
+/// Reads a NumPy `.npy` v1.0 `<f4` (F32) or `<i8` (I64) C-order array directly into a `marrow_core.Tensor`.
+pub fn read_npy_tensor(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    if bytes.len() < 10u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "npy buffer too short" }
+    }
+    if bytes[0u64] != 0x93u8 || bytes[1u64] != 78u8 || bytes[2u64] != 85u8 || bytes[3u64] != 77u8 || bytes[4u64] != 80u8 || bytes[5u64] != 89u8 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid npy magic bytes" }
+    }
+    if bytes[6u64] != 1u8 || bytes[7u64] != 0u8 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "only npy v1.0 is supported" }
+    }
+    let hdr_len = bytes[8u64].to_u64() | (bytes[9u64].to_u64() << 8u64)
+    let data_start = 10u64 + hdr_len
+    if data_start > bytes.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "npy truncated header" }
+    }
+    let hdr_text = std.text.from_utf8_slice(bytes[10u64..data_start]) catch {
+        std.Malformed => fail marrow_core.MarrowError.InvalidArchive { detail: "npy header is not valid utf-8" }
+    }
+    let is_f32 = std.text.contains(hdr_text, "'<f4'") || std.text.contains(hdr_text, "\"<f4\"")
+    let is_i64 = std.text.contains(hdr_text, "'<i8'") || std.text.contains(hdr_text, "\"<i8\"")
+    if !is_f32 && !is_i64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "only <f4 and <i8 npy dtypes are supported" }
+    }
+    if std.text.contains(hdr_text, "True") {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "fortran-order npy is not supported" }
+    }
+    let shape_key = std.text.find(hdr_text, "shape") catch {
+        NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "npy header missing shape" }
+    }
+    let lparen = std.text.find_from(hdr_text, "(", shape_key) catch {
+        NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "npy shape missing (" }
+    }
+    let rparen = std.text.find_from(hdr_text, ")", lparen) catch {
+        NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "npy shape missing )" }
+    }
+    let shape = Vec.new<u64>()
+    let inside_buf = std.bytes.Bytes.new()
+    inside_buf.push_str_range(hdr_text, lparen + 1u64, rparen - (lparen + 1u64))
+    let inside = std.bytes.Bytes.into_str_lossy(move inside_buf)
+    let parts = std.text.split(inside, ",")
+    let numel: u64 = 1u64
+    for i in 0u64..parts.len() {
+        if parts.get_view(i) is .Some(part) {
+            let trimmed = std.text.trim(part.to_owned())
+            if !trimmed.is_empty() {
+                let dim = std.text.parse_u64(trimmed) catch {
+                    std.Malformed | std.Overflow => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid npy shape dim" }
+                }
+                shape.push(dim)
+                numel = numel * dim
+            }
+        }
+    }
+    let dtype = if is_f32 { marrow_core.DType.F32 } else { marrow_core.DType.I64 }
+    let need_bytes = numel * dtype.byte_size()
+    if bytes.len() - data_start < need_bytes {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "npy payload shorter than shape*dtype" }
+    }
+    let raw = bytes[data_start..(data_start + need_bytes)]
+    ctx.from_raw_bytes(raw, shape.view_of(), dtype, pinned)?
+}
+
+/// Writes a `marrow_core.Tensor` (`F32` as `<f4`, `I64` as `<i8`, including 0-D scalars) to `.npy` v1.0 bytes.
+pub fn write_npy_tensor(ctx: marrow_core.Context, t: marrow_core.Tensor) -> Vec<u8> fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let descr = if meta.dtype == marrow_core.DType.F32 {
+        "<f4"
+    } else if meta.dtype == marrow_core.DType.I64 {
+        "<i8"
+    } else {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: marrow_core.DType.F32, got: meta.dtype }
+    }
+    let raw = ctx.to_raw_bytes(t)?
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("{'descr': '")
+    hdr.push_str(descr)
+    hdr.push_str("', 'fortran_order': False, 'shape': (")
+    for i in 0u64..meta.rank.to_u64() {
+        if i > 0u64 { hdr.push_str(", ") }
+        hdr.push_u64(meta.shape[i])
+    }
+    if meta.rank == 1u8 { hdr.push_str(",") }
+    hdr.push_str("), }")
+    let total_prefix = 10u64 + hdr.len() + 1u64
+    let pad = (64u64 - (total_prefix % 64u64)) % 64u64
+    for _p in 0u64..pad { hdr.push_byte(32u8) }
+    hdr.push_byte(10u8)
+    let hdr_len = hdr.len()
+    let out = std.bytes.Bytes.with_capacity(10u64 + hdr_len + raw.len())
+    out.push_byte(0x93u8)
+    out.push_str("NUMPY")
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_u16_le(hdr_len.to_u16())
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(raw.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

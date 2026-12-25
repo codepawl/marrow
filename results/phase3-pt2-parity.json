@@ -1,0 +1,122 @@
+{
+  "torch_version": "2.16.0+cpu",
+  "runner": "build/marrow_run.exe",
+  "models_passed": 6,
+  "models_total": 6,
+  "models": [
+    {
+      "model": "tiny_mlp",
+      "pass": true,
+      "op_count": 2,
+      "ops": [
+        "linear.default",
+        "relu.default"
+      ],
+      "output_count": 1,
+      "max_abs_diff": 5.960464477539063e-08,
+      "trace_events": 2
+    },
+    {
+      "model": "mini_transformer",
+      "pass": true,
+      "op_count": 13,
+      "ops": [
+        "add.Tensor",
+        "cat.default",
+        "embedding.default",
+        "linear.default",
+        "mul.Tensor",
+        "neg.default",
+        "permute.default",
+        "rms_norm.default",
+        "scaled_dot_product_attention.default",
+        "select.int",
+        "silu.default",
+        "slice.Tensor",
+        "view.default"
+      ],
+      "output_count": 1,
+      "max_abs_diff": 2.384185791015625e-07,
+      "trace_events": 2
+    },
+    {
+      "model": "mini_resnet",
+      "pass": true,
+      "op_count": 7,
+      "ops": [
+        "_native_batch_norm_legit_no_training.default",
+        "convolution.default",
+        "linear.default",
+        "max_pool2d_with_indices.default",
+        "mean.dim",
+        "relu.default",
+        "view.default"
+      ],
+      "output_count": 1,
+      "max_abs_diff": 8.940696716308594e-08,
+      "trace_events": 2
+    },
+    {
+      "model": "nested_pytree",
+      "pass": true,
+      "op_count": 5,
+      "ops": [
+        "add.Tensor",
+        "linear.default",
+        "mean.default",
+        "mul.Tensor",
+        "pow.Tensor_Scalar"
+      ],
+      "output_count": 2,
+      "max_abs_diff": 2.9802322387695312e-08,
+      "trace_events": 2
+    },
+    {
+      "model": "layernorm_gelu_mlp",
+      "pass": true,
+      "op_count": 4,
+      "ops": [
+        "_softmax.default",
+        "gelu.default",
+        "linear.default",
+        "native_layer_norm.default"
+      ],
+      "output_count": 1,
+      "max_abs_diff": 2.9802322387695312e-08,
+      "trace_events": 2
+    },
+    {
+      "model": "conv1d_audio_net",
+      "pass": true,
+      "op_count": 7,
+      "ops": [
+        "convolution.default",
+        "linear.default",
+        "mean.dim",
+        "native_group_norm.default",
+        "silu.default",
+        "squeeze.dims",
+        "unsqueeze.default"
+      ],
+      "output_count": 1,
+      "max_abs_diff": 2.9802322387695312e-08,
+      "trace_events": 2
+    }
+  ],
+  "marrow_convert": {
+    "pass": true,
+    "safetensors_tensors": 4,
+    "mckpt_tensors": 4,
+    "mckpt_entries": [
+      "meta.json",
+      "optim.safetensors",
+      "weights.safetensors"
+    ]
+  },
+  "marrow_aot": {
+    "pass": true,
+    "max_abs_diff": 5.960464477539063e-08,
+    "generated_bytes": 1316
+  },
+  "all_pass": true
+}

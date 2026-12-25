@@ -9,7 +9,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 | **Phase 0 (COMPLETE)** | [VERIFICATION.md](VERIFICATION.md), [specs/01..04](specs/README.md) | `4/4` spikes green on Blood `v0.0.22` + `torch 2.16.0+cpu` |
 | Phase 1 (COMPLETE) | [Spec 01](specs/01-core-memory-and-tensor.md), [Spec 02](specs/02-core-aten-197-op-matrix.md) (Tier-0), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`safetensors`/`GGUF`/`marrow_py`) | Win + macOS `13/13` tests (`0` steady heap allocs), `26/26` PyTorch parity, `0` lint findings, macOS A/A `7/7` PASS (`0.38%` to `1.27%` CV), Apple Accelerate `1/1` PASS |
 | Phase 2 (COMPLETE) | [Spec 03](specs/03-autograd-nn-optim-data.md), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.mckpt`) | Win + macOS `37/37` tests (`0` warnings, `0` unsafe), `12/12` training/AdamW/Muon parity, `9/9` HF `tokenizers` parity, `.mckpt` resume determinism |
-| Phase 3 | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | `5+` real `.pt2` models running zero-CPython at parity |
+| Phase 3 (COMPLETE) | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | Win + macOS `47/47` tests (`0` warnings, `0` unsafe), `6/6` real `.pt2` models zero-CPython (`2.98e-08` to `2.38e-07`), `marrow_convert` + `marrow_aot` PASS |
 | Phase 4 | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Competitive GPU train and infer throughput vs PyTorch CUDA/MPS |
 | Phase 5 | Publishing rules in [blood-ecosystem-audit.md](literature/blood-ecosystem-audit.md) | `blood pkg add` install verified on macOS and Linux, `v0.1.0` tagged |
 
@@ -46,14 +46,14 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 7. Implemented `.mckpt` resume bundles (`weights.safetensors`, `optim.safetensors`, `meta.json` over `pkg/zip`) and `.npy` v1.0 `<f4` IO in `marrow_io` (`caps: []`, `0` unsafe). Verified end-to-end 6-step uninterrupted vs 3+3 resume determinism (`< 1e-6` loss and weight match with `AdamW` + `Philox` dropout).
 8. Cleared `blood check`, `blood lint` (`0` warnings), `blood test` (`37/37` PASS), `26/26` oracle parity, `12/12` training parity, `9/9` HF tokenizer parity, and `0` `unsafe` uses.
 
-### Phase 3: Full `197`-Op `.pt2` Runtime, `marrow-aot`, and Profiling
+### Phase 3: Full `197`-Op `.pt2` Runtime, `marrow-aot`, and Profiling (COMPLETE)
 
-1. Implement remaining operators in [Spec 02](specs/02-core-aten-197-op-matrix.md) so all `197` ops pass `assert_close` and `gradcheck`.
-2. Implement `.pt2` reader using dynamic `<stem>/` prefix, `std.json.Doc`, and `PyTree` protocol `1` per [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md).
-3. Ship Python `marrow-export` (`marrow_decomp_table`) and `marrow-convert` (`weights_only=True` `.pt`/`.pth` to `safetensors`/`.mckpt`).
-4. Handle dynamic control flow via per-step graphs (`prefill.pt2`, `decode_step.pt2`) or `torch.cond`/`torch.while_loop`.
-5. Ship `marrow-aot` static `.blood` codegen (`--opt 3 --lto full`) and `marrow_prof` Perfetto JSON traces.
-6. Verify `5+` real exported PyTorch models execute zero-CPython at parity.
+1. Implemented the remaining operators in [Spec 02](specs/02-core-aten-197-op-matrix.md) across `ops_unary.blood`, `ops_binary.blood`, `ops_reduce.blood`, `ops_shape.blood`, `ops_vision.blood`, and `ops_vision_ext.blood`, plus canonical `op_registry.blood` (`197` names verified).
+2. Implemented `.pt2` archive reader, `PyTree` protocol `1` parser (`children_spec`), `use_pickle == true` rejection, and ATen graph interpreter in `pkg/marrow_io/pt2.blood` (`caps: []`, `0` unsafe). Extended `npy.blood` for `<f4`, `<i8`, and 0-D scalar tensors.
+3. Shipped Python tooling under `tools/`: `marrow_export.py` (selective `marrow_decomp_table`), `marrow_convert.py` (`weights_only=True` `.pt`/`.pth` to `.safetensors`/`.mckpt`), and `marrow_aot.py` (static `.blood` codegen).
+4. Built pure-Blood `pkg/marrow_prof` (Perfetto Chrome Trace JSON) and native zero-CPython CLI `tools/marrow_run`.
+5. Verified `6/6` real exported PyTorch models (`tiny_mlp`, `mini_transformer`, `mini_resnet`, `nested_pytree`, `layernorm_gelu_mlp`, `conv1d_audio_net`) executing zero-CPython in `build/marrow_run.exe` (`max_abs_diff` `2.98e-08` to `2.38e-07`), plus `marrow_convert` and `marrow_aot` (`--release --opt 3 --lto full`, `max_abs_diff` `5.96e-08`) in [results/phase3-pt2-parity.json](results/phase3-pt2-parity.json).
+6. Cleared `blood check`, `blood lint` (`0` warnings), `blood test` (`47/47` PASS), and `0` `unsafe` uses.
 
 ### Phase 4: CUDA, Metal, Mixed Precision, and FlashAttention
 

@@ -1,0 +1,44 @@
+/// Unit tests for `.pt2` `PyTree` protocol `1` parsing and pickle rejection.
+namespace marrow_io
+
+test "PyTree protocol 1 parses NestedPyTree in_spec and out_spec" {
+    let in_spec = "[1, {\"type\": \"builtins.tuple\", \"context\": \"null\", \"children_spec\": [{\"type\": \"builtins.tuple\", \"context\": \"null\", \"children_spec\": [{\"type\": \"builtins.dict\", \"context\": \"[\\\"x\\\", \\\"mask\\\"]\", \"children_spec\": [{\"type\": null, \"context\": null, \"children_spec\": []}, {\"type\": null, \"context\": null, \"children_spec\": []}]}, {\"type\": \"builtins.tuple\", \"context\": \"null\", \"children_spec\": [{\"type\": null, \"context\": null, \"children_spec\": []}]}]}, {\"type\": \"builtins.dict\", \"context\": \"[]\", \"children_spec\": []}]}]"
+    let out_spec = "[1, {\"type\": \"builtins.dict\", \"context\": \"[\\\"logits\\\", \\\"loss\\\"]\", \"children_spec\": [{\"type\": null, \"context\": null, \"children_spec\": []}, {\"type\": null, \"context\": null, \"children_spec\": []}]}]"
+
+    let in_tree = parse_pytree_spec(in_spec) catch { _ => { assert(false); return } }
+    assert(!in_tree.is_leaf && in_tree.kind == "builtins.tuple")
+    assert(pytree_leaf_count(in_tree) == 3u64)
+
+    let out_tree = parse_pytree_spec(out_spec) catch { _ => { assert(false); return } }
+    assert(!out_tree.is_leaf && out_tree.kind == "builtins.dict")
+    assert(out_tree.keys.len() == 2u64)
+    assert(pytree_leaf_count(out_tree) == 2u64)
+}
+
+test "pt2 loader rejects use_pickle true archives" {
+    let archive = zip.Archive.new()
+    let fmt = std.bytes.of_str("pt2")
+    let ver = std.bytes.of_str("0")
+    let bo = std.bytes.of_str("little")
+    let cfg = std.bytes.of_str("{\"config\":{\"w\":{\"path_name\":\"w0\",\"use_pickle\":true,\"tensor_meta\":{\"dtype\":7,\"sizes\":[{\"as_int\":1}]}}}}")
+    let model = std.bytes.of_str("{\"graph_module\":{\"signature\":{\"input_specs\":[],\"output_specs\":[]},\"graph\":{\"nodes\":[]}}}")
+    archive.put("bad/archive_format", fmt.view_of(), zip.Method.Stored) catch { _ => { assert(false); return } }
+    archive.put("bad/archive_version", ver.view_of(), zip.Method.Stored) catch { _ => { assert(false); return } }
+    archive.put("bad/byteorder", bo.view_of(), zip.Method.Stored) catch { _ => { assert(false); return } }
+    archive.put("bad/data/weights/model_weights_config.json", cfg.view_of(), zip.Method.Stored) catch { _ => { assert(false); return } }
+    archive.put("bad/models/model.json", model.view_of(), zip.Method.Stored) catch { _ => { assert(false); return } }
+    let packed = archive.to_bytes()
+
+    let ctx = marrow_core.Context.default(1u64)
+    let rejected = try {
+        let _prog = Pt2Program.load(mut ctx, packed.view_of(), true)?
+        false
+    } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        other => {
+            std.r#test.fail_msg("expected InvalidArchive for pickle weight, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(rejected)
+}

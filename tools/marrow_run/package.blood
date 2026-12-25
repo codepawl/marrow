@@ -1,0 +1,12 @@
+/// Zero-CPython native `.pt2` model runner CLI with optional Perfetto JSON trace output.
+Package {
+    name: "marrow_run"
+    version: "0.1.0"
+    entry: "marrow_run.main"
+    caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_io" }
+        Dep { name: "marrow_prof" }
+    ]
+}
