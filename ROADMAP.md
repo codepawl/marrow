@@ -1,6 +1,6 @@
 # marrow Roadmap
 
-All planned milestones from Phase 0 through Phase 11 are implemented and verified across Windows RTX 3060 and macOS Apple M5.
+All planned milestones from Phase 0 through Phase 13 are implemented and verified across Windows RTX 3060 and macOS Apple M5.
 
 ## Phase Overview
 
@@ -18,6 +18,8 @@ All planned milestones from Phase 0 through Phase 11 are implemented and verifie
 | Phase 9 | `197/197` `.pt2` ops, `marrow-aot` v2 fixes, `marrow_export.py`, persistent GPU sessions | COMPLETE | [phase9-pt2-aot-gpu-pc.json](results/phase9-pt2-aot-gpu-pc.json), [phase9-pt2-aot-gpu-macos.json](results/phase9-pt2-aot-gpu-macos.json) |
 | Phase 10 | Device-resident `Storage`, `DeviceTransfer`, native CUDA and Metal training | COMPLETE | [phase10-gpu-train-pc.json](results/phase10-gpu-train-pc.json), [phase10-gpu-train-macos.json](results/phase10-gpu-train-macos.json) |
 | Phase 11 | Human-first docs, `5` runnable examples, CI/release workflows, `v0.2.0` prep | COMPLETE | [phase11-examples-pc.json](results/phase11-examples-pc.json) |
+| Phase 12 | Fair 3-track benchmark suite vs PyTorch, ORT, MLX, Candle (`c4614b4`) | COMPLETE | [competitor-bottleneck-backlog.md](results/competitor-bottleneck-backlog.md) |
+| Phase 13 | CUDA barrier fix, batched GQA SDPA, descriptor caches, Conv+BN fold, roofline gate (`453fcfe`) | COMPLETE | [competitor-benchmarks-pc.json](results/competitor-benchmarks-pc.json), [competitor-benchmarks-macos.json](results/competitor-benchmarks-macos.json) |
 
 ## Milestones for `v0.2.0`
 
@@ -26,6 +28,8 @@ All planned milestones from Phase 0 through Phase 11 are implemented and verifie
 - **Phase 9**: wired all `197/197` `.pt2` ops, fixed grouped Conv+BN folding, and added persistent GPU graph sessions (`15/15` PASS cross-OS).
 - **Phase 10**: wired `DeviceTransfer` and `StorageBuf.External` reclamation. Built native CUDA and Metal training engines with AMP FP16 (`67/67` tests PASS cross-OS).
 - **Phase 11**: bumped manifests to `0.2.0`, added four runnable examples, rewrote docs, and added CI and release workflows.
+- **Phase 12**: locked fair methodology in `docs/benchmark-methodology.md` and recorded baselines vs PyTorch, ONNX Runtime, MLX, and Candle (`c4614b4`).
+- **Phase 13**: fixed the CUDA shared-memory race and accelerated CUDA and Metal graphs and training (`453fcfe`).
 
 ## Long-term upgrade triggers
 

@@ -65,28 +65,31 @@ See [examples/](examples/quickstart/README.md) for five runnable programs coveri
 
 ## Benchmarks
 
-All results come from committed JSON receipts under [results/](results/). Full tables and reproduction commands live in [docs/benchmarks.md](docs/benchmarks.md).
+All numbers come from committed JSON receipts under [results/](results/) using the shared rules in [docs/benchmark-methodology.md](docs/benchmark-methodology.md) (`warmup=10`, `iters=30`, `cold-runs=5`). Full tables and remaining gaps live in [docs/benchmarks.md](docs/benchmarks.md).
 
-### Inference and cold start (zero-CPython `.pt2`)
+### Inference (warm latency, `host_med_ms`)
 
-| Hardware | Model | `marrow` Latency | PyTorch Reference | Key Comparison |
-| --- | --- | ---: | ---: | --- |
-| RTX 3060 12 GB (`CUDAGraph` FP16) | `bge_small_en_v1_5` (`33.2M`) | `4.98 ms` | `354.10 ms` (`marrow CpuSimd`) | `71.1x` vs SIMD |
-| RTX 3060 12 GB (`CUDAGraph` FP16) | `llama_85m_prefill` (`124.7M`) | `10.15 ms` | `1,651.19 ms` (`marrow CpuSimd`) | `162.7x` vs SIMD |
-| RTX 3060 12 GB (`CUDAGraph` TF32) | `resnet18_224` (`11.7M`) | `2.49 ms` | `288.39 ms` (`marrow CpuSimd`) | `115.8x` vs SIMD |
-| Apple M5 (Metal 1-CB F32) | `bge_small_en_v1_5` (`33.2M`) | `6.41 ms` | `6.73 ms` (PyTorch MPS F32) | `1.05x` faster |
-| Apple M5 (Metal 1-CB FP16) | `llama_85m_prefill` (`124.7M`) | `7.28 ms` | `10.65 ms` (PyTorch MPS F32) | `1.46x` faster |
-| Windows x64 (`0.98 MB` binary) | `bge_small_en_v1_5` cold start | `542.81 ms` | `4,061.31 ms` (PyTorch) | `7.48x` faster |
-| macOS ARM64 (`0.90 MB` binary) | `resnet18_224` cold start | `242.41 ms` | `944.48 ms` (PyTorch) | `3.90x` faster |
+| Hardware | Model | `marrow` FP16 | PyTorch | ORT | MLX / Candle |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX 3060 12 GB | `bge_small_en_v1_5` (`33.2M`) | `1.29 ms` | `3.74 ms` eager (`0.77 ms` graph) | `1.11 ms` graph | n/a |
+| RTX 3060 12 GB | `llama_85m_prefill` (`124.7M`) | `3.57 ms` | `7.49 ms` eager (`2.43 ms` graph) | `2.93 ms` graph | n/a |
+| RTX 3060 12 GB | `resnet18_224` (`11.7M`) | `1.23 ms` (TF32) | `2.57 ms` eager (`1.03 ms` graph) | `0.97 ms` graph | n/a |
+| Apple M5 | `bge_small_en_v1_5` (`33.2M`) | `6.17 ms` | `3.58 ms` MPS | `1.60 ms` CoreML | `7.00 ms` MLX / `8.53 ms` Candle |
+| Apple M5 | `llama_85m_prefill` (`124.7M`) | `9.33 ms` | `4.76 ms` MPS | `11.01 ms` CoreML | `10.39 ms` MLX / `23.18 ms` Candle |
+| Apple M5 | `resnet18_224` (`11.7M`) | `6.49 ms` | `2.31 ms` MPS | `0.62 ms` CoreML | `8.13 ms` MLX / `12.32 ms` Candle |
 
-### Native device-resident GPU training (forward, backward, AdamW)
+### Device-resident GPU training (`ms/step`, forward + backward + AdamW)
 
-| Hardware | Model | `marrow` GPU (ms/step) | PyTorch CPU (ms/step) | Max Grad Diff |
-| --- | --- | ---: | ---: | ---: |
-| RTX 3060 12 GB (`CUDA` TF32) | `llama_4l` (`B=4, S=64, D=256`) | `6.15` | `70.15` | `1.04e-07` |
-| RTX 3060 12 GB (`CUDA` TF32) | `MiniResNet` (`N=16, C=32, 32x32`) | `4.27` | `23.50` | `8.20e-08` |
-| Apple M5 (`Metal` FP16) | `llama_4l` (`B=4, S=64, D=256`) | `7.49` | `13.35` | `1.19e-07` |
-| Apple M5 (`Metal` F32) | `MiniResNet` (`N=16, C=32, 32x32`) | `5.94` | `11.09` | `7.45e-08` |
+| Hardware | Model | `marrow` GPU | PyTorch Eager | MLX Compiled | Max Grad Diff (F32) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX 3060 12 GB | `llama_4l` (`B=4, S=64, D=256`) | `5.77 ms` (TF32) | `11.06 ms` (TF32) | n/a | `1.04e-07` |
+| RTX 3060 12 GB | `MiniResNet` (`N=16, C=32, 32x32`) | `4.16 ms` (FP16) | `1.94 ms` (F32) | n/a | `8.20e-08` |
+| Apple M5 | `llama_4l` (`B=4, S=64, D=256`) | `8.55 ms` (FP16) | `5.16 ms` (AMP) | `2.33 ms` (FP16) | `1.19e-07` |
+| Apple M5 | `MiniResNet` (`N=16, C=32, 32x32`) | `6.50 ms` (FP16) | `2.35 ms` (F32) | n/a | `7.45e-08` |
+
+On RTX 3060, `marrow_run` is `1.34 MB` on disk (`1.20 MB` on macOS). On `bge_small_en_v1_5` cold start, `marrow_run` finishes in `521 ms` on Windows (`3.2x` faster than PyTorch CPU) and `439 ms` on macOS (`1.3x` faster than PyTorch CPU).
+
+PyTorch CUDA Graph, ONNX Runtime, and compiled MLX remain faster on several workloads. See [docs/benchmarks.md](docs/benchmarks.md) for every gap and reproduction command.
 
 ## Coverage
 
@@ -141,6 +144,7 @@ Company sponsorships start at $100/month across all active CodePawl repos and 30
 - [Architectures](docs/architectures.md): CNN, RNN, Transformer, ViT, U-Net, ConvNeXt, and MoE recipes.
 - [GPU and Backends](docs/gpu-and-backends.md): `DeviceTransfer`, graph sessions, native GPU training, and AMP FP16.
 - [Benchmarks](docs/benchmarks.md): full verified tables, reproduction commands, and known caveats.
+- [Benchmark Methodology](docs/benchmark-methodology.md): fairness rules, accuracy gates, and dual timers.
 - [Changelog](CHANGELOG.md): release notes for `v0.2.0` and `v0.1.0`.
 - [Roadmap](ROADMAP.md): milestone history and long-term upgrade triggers.
 - [License](LICENSE): MIT.
