@@ -1,4 +1,4 @@
-/// Parallel DataLoader built on `std.tasks` (`par_map` over `Shareable` read-only dataset) (Spec 03 §4).
+/// Parallel DataLoader built on `std.tasks` with N-D shape preservation and multi-dataset dispatch (`caps: []` except `Tasks`).
 namespace marrow_data
 
 @derive(Copy)
@@ -23,6 +23,34 @@ pub struct Batch {
 pub struct DataLoader {
     pub config: DataLoaderConfig
     pub dataset_len: u64
+}
+
+pub enum DatasetKind {
+    Tensor { ds: TensorDataset }
+    Subset { ds: Subset }
+    Concat { ds: ConcatDataset }
+    Token { ds: TokenDataset }
+    Jsonl { ds: JsonlDataset }
+}
+
+pub fn DatasetKind.len(dk: DatasetKind) -> u64 {
+    match dk {
+        DatasetKind.Tensor { ds } => ds.len()
+        DatasetKind.Subset { ds } => ds.len()
+        DatasetKind.Concat { ds } => ds.len()
+        DatasetKind.Token { ds } => ds.len()
+        DatasetKind.Jsonl { ds } => ds.len()
+    }
+}
+
+pub fn DatasetKind.get(dk: DatasetKind, idx: u64) -> Sample fails { marrow_core.MarrowError } {
+    match dk {
+        DatasetKind.Tensor { ds } => ds.get(idx)?
+        DatasetKind.Subset { ds } => ds.get(idx)?
+        DatasetKind.Concat { ds } => ds.get(idx)?
+        DatasetKind.Token { ds } => ds.get(idx)?
+        DatasetKind.Jsonl { ds } => ds.get(idx)?
+    }
 }
 
 pub fn DataLoader.new(config: DataLoaderConfig, dataset_len: u64) -> DataLoader {
@@ -55,6 +83,14 @@ pub fn DataLoader.plan_epoch(loader: DataLoader, epoch: u64) -> Vec<Vec<u64>> {
     batches
 }
 
+priv fn shapes_equal(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 pub fn collate_samples(mut ctx: marrow_core.Context, samples: [Sample], pinned: bool) -> Batch fails { marrow_core.MarrowError } {
     let batch_size = samples.len()
     if batch_size == 0u64 {
@@ -62,17 +98,42 @@ pub fn collate_samples(mut ctx: marrow_core.Context, samples: [Sample], pinned: 
     }
     let feat_dim = samples[0u64].features.len()
     let tgt_dim = samples[0u64].target.len()
+    let fshape0 = samples[0u64].feature_shape.view_of()
+    let tshape0 = samples[0u64].target_shape.view_of()
+
+    let in_dims = Vec.new<u64>()
+    in_dims.push(batch_size)
+    if !fshape0.is_empty() {
+        for d in 0u64..fshape0.len() { in_dims.push(fshape0[d]) }
+    } else {
+        in_dims.push(feat_dim)
+    }
+
+    let tgt_dims = Vec.new<u64>()
+    tgt_dims.push(batch_size)
+    if !tshape0.is_empty() {
+        for d in 0u64..tshape0.len() { tgt_dims.push(tshape0[d]) }
+    } else {
+        tgt_dims.push(tgt_dim)
+    }
+
     let inputs_flat = Vec.with_capacity<f32>(batch_size * feat_dim)
     let targets_flat = Vec.with_capacity<f32>(batch_size * tgt_dim)
     let ids_flat = Vec.with_capacity<i64>(batch_size)
     for i in 0u64..batch_size {
         let sample = samples[i]
+        if sample.features.len() != feat_dim || (!fshape0.is_empty() && !shapes_equal(fshape0, sample.feature_shape.view_of())) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "collate_samples feature shape mismatch" }
+        }
+        if sample.target.len() != tgt_dim || (!tshape0.is_empty() && !shapes_equal(tshape0, sample.target_shape.view_of())) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "collate_samples target shape mismatch" }
+        }
         for j in 0u64..sample.features.len() { inputs_flat.push(sample.features[j]) }
         for j in 0u64..sample.target.len() { targets_flat.push(sample.target[j]) }
         ids_flat.push(sample.target_id)
     }
-    let inputs_t = ctx.from_f32_slice(inputs_flat.view_of(), [batch_size, feat_dim], pinned)?
-    let targets_t = ctx.from_f32_slice(targets_flat.view_of(), [batch_size, tgt_dim], pinned)?
+    let inputs_t = ctx.from_f32_slice(inputs_flat.view_of(), in_dims.view_of(), pinned)?
+    let targets_t = ctx.from_f32_slice(targets_flat.view_of(), tgt_dims.view_of(), pinned)?
     let ids_t = ctx.from_i64_slice(ids_flat.view_of(), [batch_size], pinned)?
     Batch {
         inputs: inputs_t,
@@ -80,6 +141,46 @@ pub fn collate_samples(mut ctx: marrow_core.Context, samples: [Sample], pinned: 
         target_ids: ids_t,
         batch_size: batch_size,
     }
+}
+
+priv fn empty_error_sample() -> Sample {
+    Sample {
+        features: Vec.new<f32>(),
+        feature_shape: Vec.new<u64>(),
+        target: Vec.new<f32>(),
+        target_shape: Vec.new<u64>(),
+        target_id: -1i64,
+    }
+}
+
+pub fn load_batch_parallel_dataset(
+    mut ctx: marrow_core.Context,
+    dataset: DatasetKind,
+    batch_indices: [u64],
+    pinned: bool,
+) -> Batch needs { std.tasks.Tasks } fails { marrow_core.MarrowError } {
+    let loaded = std.tasks.par_map(batch_indices, |idx: u64| {
+        dataset.get(idx) catch {
+            marrow_core.MarrowError.ShapeMismatch { .. }
+            | marrow_core.MarrowError.DTypeMismatch { .. }
+            | marrow_core.MarrowError.DeviceMismatch { .. }
+            | marrow_core.MarrowError.OutOfBounds { .. }
+            | marrow_core.MarrowError.InvalidStride { .. }
+            | marrow_core.MarrowError.StaleHandle { .. }
+            | marrow_core.MarrowError.InplaceVersionConflict { .. }
+            | marrow_core.MarrowError.UnsupportedOp { .. }
+            | marrow_core.MarrowError.InvalidArchive { .. }
+            | marrow_core.MarrowError.Io { .. } => empty_error_sample()
+        }
+    })
+    for i in 0u64..loaded.len() {
+        if loaded.get_view(i) is .Some(sample) {
+            if sample.target_id == -1i64 && sample.features.is_empty() {
+                fail marrow_core.MarrowError.OutOfBounds { index: batch_indices[i].to_i64(), size: dataset.len() }
+            }
+        }
+    }
+    collate_samples(mut ctx, loaded.view_of(), pinned)?
 }
 
 pub fn load_batch_parallel(
@@ -99,13 +200,7 @@ pub fn load_batch_parallel(
             | marrow_core.MarrowError.InplaceVersionConflict { .. }
             | marrow_core.MarrowError.UnsupportedOp { .. }
             | marrow_core.MarrowError.InvalidArchive { .. }
-            | marrow_core.MarrowError.Io { .. } => Sample {
-                features: Vec.new<f32>(),
-                feature_shape: Vec.new<u64>(),
-                target: Vec.new<f32>(),
-                target_shape: Vec.new<u64>(),
-                target_id: -1i64,
-            }
+            | marrow_core.MarrowError.Io { .. } => empty_error_sample()
         }
     })
     for i in 0u64..loaded.len() {

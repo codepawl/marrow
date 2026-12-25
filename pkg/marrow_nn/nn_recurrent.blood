@@ -1,0 +1,390 @@
+/// Recurrent cells and multi-layer/bidirectional RNN, LSTM, and GRU matching PyTorch gate ordering (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy, Eq)
+pub enum RnnNonlinearity {
+    Tanh
+    Relu
+}
+
+@derive(Copy)
+pub struct RNNCell {
+    pub mod_id: u32
+    pub weight_ih: marrow_core.Tensor
+    pub weight_hh: marrow_core.Tensor
+    pub bias_ih: Option<marrow_core.Tensor>
+    pub bias_hh: Option<marrow_core.Tensor>
+    pub input_size: u64
+    pub hidden_size: u64
+    pub nonlinearity: RnnNonlinearity
+}
+
+pub fn RNNCell.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_size: u64, hidden_size: u64, use_bias: bool, nonlinearity: RnnNonlinearity) -> RNNCell fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let bound = 1.0f32 / std.f32.sqrt(hidden_size.to_f32())
+    let w_ih = ctx.zeros([hidden_size, input_size], marrow_core.DType.F32, true)?
+    let w_hh = ctx.zeros([hidden_size, hidden_size], marrow_core.DType.F32, true)?
+    uniform_(mut ctx, w_ih, -bound, bound)?
+    uniform_(mut ctx, w_hh, -bound, bound)?
+    reg.register_param(mut ctx, mod_id, "weight_ih", w_ih)?
+    reg.register_param(mut ctx, mod_id, "weight_hh", w_hh)?
+    let b_ih: Option<marrow_core.Tensor> = if use_bias {
+        let b = ctx.zeros([hidden_size], marrow_core.DType.F32, true)?
+        uniform_(mut ctx, b, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias_ih", b)?
+        .Some(b)
+    } else { .None }
+    let b_hh: Option<marrow_core.Tensor> = if use_bias {
+        let b = ctx.zeros([hidden_size], marrow_core.DType.F32, true)?
+        uniform_(mut ctx, b, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias_hh", b)?
+        .Some(b)
+    } else { .None }
+    RNNCell { mod_id: mod_id, weight_ih: w_ih, weight_hh: w_hh, bias_ih: b_ih, bias_hh: b_hh, input_size: input_size, hidden_size: hidden_size, nonlinearity: nonlinearity }
+}
+
+pub fn RNNCell.forward(cell: RNNCell, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, h: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ih = marrow_autograd.ag_linear(mut ctx, mut tape, x, cell.weight_ih, cell.bias_ih)?
+    let hh = marrow_autograd.ag_linear(mut ctx, mut tape, h, cell.weight_hh, cell.bias_hh)?
+    let pre = marrow_autograd.ag_add(mut ctx, mut tape, ih, hh)?
+    match cell.nonlinearity {
+        RnnNonlinearity.Tanh => marrow_autograd.ag_tanh(mut ctx, mut tape, pre)?
+        RnnNonlinearity.Relu => marrow_autograd.ag_relu(mut ctx, mut tape, pre)?
+    }
+}
+
+/// LSTMCell matching PyTorch gate ordering `[i, f, g, o]`.
+@derive(Copy)
+pub struct LSTMCell {
+    pub mod_id: u32
+    pub weight_ih: marrow_core.Tensor
+    pub weight_hh: marrow_core.Tensor
+    pub bias_ih: Option<marrow_core.Tensor>
+    pub bias_hh: Option<marrow_core.Tensor>
+    pub input_size: u64
+    pub hidden_size: u64
+}
+
+pub fn LSTMCell.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_size: u64, hidden_size: u64, use_bias: bool) -> LSTMCell fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let bound = 1.0f32 / std.f32.sqrt(hidden_size.to_f32())
+    let gate_dim = 4u64 * hidden_size
+    let w_ih = ctx.zeros([gate_dim, input_size], marrow_core.DType.F32, true)?
+    let w_hh = ctx.zeros([gate_dim, hidden_size], marrow_core.DType.F32, true)?
+    uniform_(mut ctx, w_ih, -bound, bound)?
+    uniform_(mut ctx, w_hh, -bound, bound)?
+    reg.register_param(mut ctx, mod_id, "weight_ih", w_ih)?
+    reg.register_param(mut ctx, mod_id, "weight_hh", w_hh)?
+    let b_ih: Option<marrow_core.Tensor> = if use_bias {
+        let b = ctx.zeros([gate_dim], marrow_core.DType.F32, true)?
+        uniform_(mut ctx, b, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias_ih", b)?
+        .Some(b)
+    } else { .None }
+    let b_hh: Option<marrow_core.Tensor> = if use_bias {
+        let b = ctx.zeros([gate_dim], marrow_core.DType.F32, true)?
+        uniform_(mut ctx, b, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias_hh", b)?
+        .Some(b)
+    } else { .None }
+    LSTMCell { mod_id: mod_id, weight_ih: w_ih, weight_hh: w_hh, bias_ih: b_ih, bias_hh: b_hh, input_size: input_size, hidden_size: hidden_size }
+}
+
+pub fn LSTMCell.forward(cell: LSTMCell, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, h: marrow_core.Tensor, c: marrow_core.Tensor) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let hs = cell.hidden_size.to_i64()
+    let ih = marrow_autograd.ag_linear(mut ctx, mut tape, x, cell.weight_ih, cell.bias_ih)?
+    let hh = marrow_autograd.ag_linear(mut ctx, mut tape, h, cell.weight_hh, cell.bias_hh)?
+    let gates = marrow_autograd.ag_add(mut ctx, mut tape, ih, hh)?
+    let g0 = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gates, 1i64, 0i64, hs)?
+    let g1 = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gates, 1i64, hs, 2i64 * hs)?
+    let g2 = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gates, 1i64, 2i64 * hs, 3i64 * hs)?
+    let g3 = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gates, 1i64, 3i64 * hs, 4i64 * hs)?
+    let i_g = marrow_autograd.ag_sigmoid(mut ctx, mut tape, g0)?
+    let f_g = marrow_autograd.ag_sigmoid(mut ctx, mut tape, g1)?
+    let g_g = marrow_autograd.ag_tanh(mut ctx, mut tape, g2)?
+    let o_g = marrow_autograd.ag_sigmoid(mut ctx, mut tape, g3)?
+    let fc = marrow_autograd.ag_mul(mut ctx, mut tape, f_g, c)?
+    let ig = marrow_autograd.ag_mul(mut ctx, mut tape, i_g, g_g)?
+    let c_next = marrow_autograd.ag_add(mut ctx, mut tape, fc, ig)?
+    let tc = marrow_autograd.ag_tanh(mut ctx, mut tape, c_next)?
+    let h_next = marrow_autograd.ag_mul(mut ctx, mut tape, o_g, tc)?
+    (h_next, c_next)
+}
+
+/// GRUCell matching PyTorch gate ordering `[r, z, n]` with reset applied to hidden linear term.
+@derive(Copy)
+pub struct GRUCell {
+    pub mod_id: u32
+    pub weight_ih: marrow_core.Tensor
+    pub weight_hh: marrow_core.Tensor
+    pub bias_ih: Option<marrow_core.Tensor>
+    pub bias_hh: Option<marrow_core.Tensor>
+    pub input_size: u64
+    pub hidden_size: u64
+}
+
+pub fn GRUCell.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_size: u64, hidden_size: u64, use_bias: bool) -> GRUCell fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let bound = 1.0f32 / std.f32.sqrt(hidden_size.to_f32())
+    let gate_dim = 3u64 * hidden_size
+    let w_ih = ctx.zeros([gate_dim, input_size], marrow_core.DType.F32, true)?
+    let w_hh = ctx.zeros([gate_dim, hidden_size], marrow_core.DType.F32, true)?
+    uniform_(mut ctx, w_ih, -bound, bound)?
+    uniform_(mut ctx, w_hh, -bound, bound)?
+    reg.register_param(mut ctx, mod_id, "weight_ih", w_ih)?
+    reg.register_param(mut ctx, mod_id, "weight_hh", w_hh)?
+    let b_ih: Option<marrow_core.Tensor> = if use_bias {
+        let b = ctx.zeros([gate_dim], marrow_core.DType.F32, true)?
+        uniform_(mut ctx, b, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias_ih", b)?
+        .Some(b)
+    } else { .None }
+    let b_hh: Option<marrow_core.Tensor> = if use_bias {
+        let b = ctx.zeros([gate_dim], marrow_core.DType.F32, true)?
+        uniform_(mut ctx, b, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias_hh", b)?
+        .Some(b)
+    } else { .None }
+    GRUCell { mod_id: mod_id, weight_ih: w_ih, weight_hh: w_hh, bias_ih: b_ih, bias_hh: b_hh, input_size: input_size, hidden_size: hidden_size }
+}
+
+pub fn GRUCell.forward(cell: GRUCell, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, h: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let hs = cell.hidden_size.to_i64()
+    let gi = marrow_autograd.ag_linear(mut ctx, mut tape, x, cell.weight_ih, cell.bias_ih)?
+    let gh = marrow_autograd.ag_linear(mut ctx, mut tape, h, cell.weight_hh, cell.bias_hh)?
+    let i_r = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gi, 1i64, 0i64, hs)?
+    let i_z = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gi, 1i64, hs, 2i64 * hs)?
+    let i_n = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gi, 1i64, 2i64 * hs, 3i64 * hs)?
+    let h_r = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gh, 1i64, 0i64, hs)?
+    let h_z = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gh, 1i64, hs, 2i64 * hs)?
+    let h_n = marrow_autograd.ag_slice_dim(mut ctx, mut tape, gh, 1i64, 2i64 * hs, 3i64 * hs)?
+    let r_sum = marrow_autograd.ag_add(mut ctx, mut tape, i_r, h_r)?
+    let r = marrow_autograd.ag_sigmoid(mut ctx, mut tape, r_sum)?
+    let z_sum = marrow_autograd.ag_add(mut ctx, mut tape, i_z, h_z)?
+    let z = marrow_autograd.ag_sigmoid(mut ctx, mut tape, z_sum)?
+    let r_hn = marrow_autograd.ag_mul(mut ctx, mut tape, r, h_n)?
+    let n_sum = marrow_autograd.ag_add(mut ctx, mut tape, i_n, r_hn)?
+    let n = marrow_autograd.ag_tanh(mut ctx, mut tape, n_sum)?
+    let neg_z = marrow_autograd.ag_neg(mut ctx, mut tape, z)?
+    let one_m_z = marrow_autograd.ag_add_scalar(mut ctx, mut tape, neg_z, 1.0f32)?
+    let lhs = marrow_autograd.ag_mul(mut ctx, mut tape, one_m_z, n)?
+    let rhs = marrow_autograd.ag_mul(mut ctx, mut tape, z, h)?
+    marrow_autograd.ag_add(mut ctx, mut tape, lhs, rhs)?
+}
+
+pub struct RNN {
+    pub mod_id: u32
+    pub cells_fwd: Vec<RNNCell>
+    pub cells_rev: Vec<RNNCell>
+    pub input_size: u64
+    pub hidden_size: u64
+    pub num_layers: u64
+    pub bidirectional: bool
+    pub batch_first: bool
+}
+
+pub fn RNN.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_size: u64, hidden_size: u64, num_layers: u64, bidirectional: bool, batch_first: bool, nonlinearity: RnnNonlinearity, use_bias: bool) -> RNN fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let dirs = if bidirectional { 2u64 } else { 1u64 }
+    let cells_fwd = Vec.new<RNNCell>()
+    let cells_rev = Vec.new<RNNCell>()
+    for layer in 0u64..num_layers {
+        let in_sz = if layer == 0u64 { input_size } else { hidden_size * dirs }
+        let cf = RNNCell.new(mut ctx, mut reg, "l${layer}_fwd", in_sz, hidden_size, use_bias, nonlinearity)?
+        reg.register_child(mod_id, "l${layer}_fwd", cf.mod_id)
+        cells_fwd.push(cf)
+        if bidirectional {
+            let cr = RNNCell.new(mut ctx, mut reg, "l${layer}_rev", in_sz, hidden_size, use_bias, nonlinearity)?
+            reg.register_child(mod_id, "l${layer}_rev", cr.mod_id)
+            cells_rev.push(cr)
+        }
+    }
+    RNN { mod_id: mod_id, cells_fwd: cells_fwd, cells_rev: cells_rev, input_size: input_size, hidden_size: hidden_size, num_layers: num_layers, bidirectional: bidirectional, batch_first: batch_first }
+}
+
+pub fn RNN.forward(rnn: RNN, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, h0: Option<marrow_core.Tensor>) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cur = if rnn.batch_first { marrow_autograd.ag_permute(mut ctx, mut tape, x, [1i64, 0i64, 2i64])? } else { x }
+    let cm = ctx.resolve_meta(cur)?
+    let seq_len = cm.shape[0u64]
+    let batch = cm.shape[1u64]
+    let dirs = if rnn.bidirectional { 2u64 } else { 1u64 }
+    let h_finals = Vec.new<marrow_core.Tensor>()
+    for layer in 0u64..rnn.num_layers {
+        let h_f = if h0 is .Some(ht) { marrow_autograd.ag_select(mut ctx, mut tape, ht, 0i64, (layer * dirs).to_i64())? } else { ctx.zeros([batch, rnn.hidden_size], marrow_core.DType.F32, false)? }
+        let fwd_steps = Vec.with_capacity<marrow_core.Tensor>(seq_len)
+        for t in 0u64..seq_len {
+            let xt = marrow_autograd.ag_select(mut ctx, mut tape, cur, 0i64, t.to_i64())?
+            h_f = rnn.cells_fwd[layer].forward(mut ctx, mut tape, xt, h_f)?
+            fwd_steps.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_f, 0i64)?)
+        }
+        let fwd_seq = marrow_autograd.ag_cat(mut ctx, mut tape, fwd_steps.view_of(), 0i64)?
+        h_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_f, 0i64)?)
+        if rnn.bidirectional {
+            let h_r = if h0 is .Some(ht) { marrow_autograd.ag_select(mut ctx, mut tape, ht, 0i64, (layer * dirs + 1u64).to_i64())? } else { ctx.zeros([batch, rnn.hidden_size], marrow_core.DType.F32, false)? }
+            let rev_list = Vec.with_capacity<marrow_core.Tensor>(seq_len)
+            for _k in 0u64..seq_len { rev_list.push(h_r) }
+            for k in 0u64..seq_len {
+                let t = seq_len - 1u64 - k
+                let xt = marrow_autograd.ag_select(mut ctx, mut tape, cur, 0i64, t.to_i64())?
+                h_r = rnn.cells_rev[layer].forward(mut ctx, mut tape, xt, h_r)?
+                rev_list[t] = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_r, 0i64)?
+            }
+            let rev_seq = marrow_autograd.ag_cat(mut ctx, mut tape, rev_list.view_of(), 0i64)?
+            cur = marrow_autograd.ag_cat(mut ctx, mut tape, [fwd_seq, rev_seq], 2i64)?
+            h_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_r, 0i64)?)
+        } else {
+            cur = fwd_seq
+        }
+    }
+    let out = if rnn.batch_first { marrow_autograd.ag_permute(mut ctx, mut tape, cur, [1i64, 0i64, 2i64])? } else { cur }
+    let h_n = marrow_autograd.ag_cat(mut ctx, mut tape, h_finals.view_of(), 0i64)?
+    (out, h_n)
+}
+
+pub struct LSTM {
+    pub mod_id: u32
+    pub cells_fwd: Vec<LSTMCell>
+    pub cells_rev: Vec<LSTMCell>
+    pub input_size: u64
+    pub hidden_size: u64
+    pub num_layers: u64
+    pub bidirectional: bool
+    pub batch_first: bool
+}
+
+pub fn LSTM.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_size: u64, hidden_size: u64, num_layers: u64, bidirectional: bool, batch_first: bool, use_bias: bool) -> LSTM fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let dirs = if bidirectional { 2u64 } else { 1u64 }
+    let cells_fwd = Vec.new<LSTMCell>()
+    let cells_rev = Vec.new<LSTMCell>()
+    for layer in 0u64..num_layers {
+        let in_sz = if layer == 0u64 { input_size } else { hidden_size * dirs }
+        let cf = LSTMCell.new(mut ctx, mut reg, "l${layer}_fwd", in_sz, hidden_size, use_bias)?
+        reg.register_child(mod_id, "l${layer}_fwd", cf.mod_id)
+        cells_fwd.push(cf)
+        if bidirectional {
+            let cr = LSTMCell.new(mut ctx, mut reg, "l${layer}_rev", in_sz, hidden_size, use_bias)?
+            reg.register_child(mod_id, "l${layer}_rev", cr.mod_id)
+            cells_rev.push(cr)
+        }
+    }
+    LSTM { mod_id: mod_id, cells_fwd: cells_fwd, cells_rev: cells_rev, input_size: input_size, hidden_size: hidden_size, num_layers: num_layers, bidirectional: bidirectional, batch_first: batch_first }
+}
+
+pub fn LSTM.forward(lstm: LSTM, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, h0: Option<marrow_core.Tensor>, c0: Option<marrow_core.Tensor>) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cur = if lstm.batch_first { marrow_autograd.ag_permute(mut ctx, mut tape, x, [1i64, 0i64, 2i64])? } else { x }
+    let cm = ctx.resolve_meta(cur)?
+    let seq_len = cm.shape[0u64]
+    let batch = cm.shape[1u64]
+    let dirs = if lstm.bidirectional { 2u64 } else { 1u64 }
+    let h_finals = Vec.new<marrow_core.Tensor>()
+    let c_finals = Vec.new<marrow_core.Tensor>()
+    for layer in 0u64..lstm.num_layers {
+        let h_f = if h0 is .Some(ht) { marrow_autograd.ag_select(mut ctx, mut tape, ht, 0i64, (layer * dirs).to_i64())? } else { ctx.zeros([batch, lstm.hidden_size], marrow_core.DType.F32, false)? }
+        let c_f = if c0 is .Some(ct) { marrow_autograd.ag_select(mut ctx, mut tape, ct, 0i64, (layer * dirs).to_i64())? } else { ctx.zeros([batch, lstm.hidden_size], marrow_core.DType.F32, false)? }
+        let fwd_steps = Vec.with_capacity<marrow_core.Tensor>(seq_len)
+        for t in 0u64..seq_len {
+            let xt = marrow_autograd.ag_select(mut ctx, mut tape, cur, 0i64, t.to_i64())?
+            let (hn, cn) = lstm.cells_fwd[layer].forward(mut ctx, mut tape, xt, h_f, c_f)?
+            h_f = hn
+            c_f = cn
+            fwd_steps.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_f, 0i64)?)
+        }
+        let fwd_seq = marrow_autograd.ag_cat(mut ctx, mut tape, fwd_steps.view_of(), 0i64)?
+        h_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_f, 0i64)?)
+        c_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, c_f, 0i64)?)
+        if lstm.bidirectional {
+            let h_r = if h0 is .Some(ht) { marrow_autograd.ag_select(mut ctx, mut tape, ht, 0i64, (layer * dirs + 1u64).to_i64())? } else { ctx.zeros([batch, lstm.hidden_size], marrow_core.DType.F32, false)? }
+            let c_r = if c0 is .Some(ct) { marrow_autograd.ag_select(mut ctx, mut tape, ct, 0i64, (layer * dirs + 1u64).to_i64())? } else { ctx.zeros([batch, lstm.hidden_size], marrow_core.DType.F32, false)? }
+            let rev_list = Vec.with_capacity<marrow_core.Tensor>(seq_len)
+            for _k in 0u64..seq_len { rev_list.push(h_r) }
+            for k in 0u64..seq_len {
+                let t = seq_len - 1u64 - k
+                let xt = marrow_autograd.ag_select(mut ctx, mut tape, cur, 0i64, t.to_i64())?
+                let (hn, cn) = lstm.cells_rev[layer].forward(mut ctx, mut tape, xt, h_r, c_r)?
+                h_r = hn
+                c_r = cn
+                rev_list[t] = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_r, 0i64)?
+            }
+            let rev_seq = marrow_autograd.ag_cat(mut ctx, mut tape, rev_list.view_of(), 0i64)?
+            cur = marrow_autograd.ag_cat(mut ctx, mut tape, [fwd_seq, rev_seq], 2i64)?
+            h_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_r, 0i64)?)
+            c_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, c_r, 0i64)?)
+        } else {
+            cur = fwd_seq
+        }
+    }
+    let out = if lstm.batch_first { marrow_autograd.ag_permute(mut ctx, mut tape, cur, [1i64, 0i64, 2i64])? } else { cur }
+    let h_n = marrow_autograd.ag_cat(mut ctx, mut tape, h_finals.view_of(), 0i64)?
+    let c_n = marrow_autograd.ag_cat(mut ctx, mut tape, c_finals.view_of(), 0i64)?
+    (out, h_n, c_n)
+}
+
+pub struct GRU {
+    pub mod_id: u32
+    pub cells_fwd: Vec<GRUCell>
+    pub cells_rev: Vec<GRUCell>
+    pub input_size: u64
+    pub hidden_size: u64
+    pub num_layers: u64
+    pub bidirectional: bool
+    pub batch_first: bool
+}
+
+pub fn GRU.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, input_size: u64, hidden_size: u64, num_layers: u64, bidirectional: bool, batch_first: bool, use_bias: bool) -> GRU fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let dirs = if bidirectional { 2u64 } else { 1u64 }
+    let cells_fwd = Vec.new<GRUCell>()
+    let cells_rev = Vec.new<GRUCell>()
+    for layer in 0u64..num_layers {
+        let in_sz = if layer == 0u64 { input_size } else { hidden_size * dirs }
+        let cf = GRUCell.new(mut ctx, mut reg, "l${layer}_fwd", in_sz, hidden_size, use_bias)?
+        reg.register_child(mod_id, "l${layer}_fwd", cf.mod_id)
+        cells_fwd.push(cf)
+        if bidirectional {
+            let cr = GRUCell.new(mut ctx, mut reg, "l${layer}_rev", in_sz, hidden_size, use_bias)?
+            reg.register_child(mod_id, "l${layer}_rev", cr.mod_id)
+            cells_rev.push(cr)
+        }
+    }
+    GRU { mod_id: mod_id, cells_fwd: cells_fwd, cells_rev: cells_rev, input_size: input_size, hidden_size: hidden_size, num_layers: num_layers, bidirectional: bidirectional, batch_first: batch_first }
+}
+
+pub fn GRU.forward(gru: GRU, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, h0: Option<marrow_core.Tensor>) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cur = if gru.batch_first { marrow_autograd.ag_permute(mut ctx, mut tape, x, [1i64, 0i64, 2i64])? } else { x }
+    let cm = ctx.resolve_meta(cur)?
+    let seq_len = cm.shape[0u64]
+    let batch = cm.shape[1u64]
+    let dirs = if gru.bidirectional { 2u64 } else { 1u64 }
+    let h_finals = Vec.new<marrow_core.Tensor>()
+    for layer in 0u64..gru.num_layers {
+        let h_f = if h0 is .Some(ht) { marrow_autograd.ag_select(mut ctx, mut tape, ht, 0i64, (layer * dirs).to_i64())? } else { ctx.zeros([batch, gru.hidden_size], marrow_core.DType.F32, false)? }
+        let fwd_steps = Vec.with_capacity<marrow_core.Tensor>(seq_len)
+        for t in 0u64..seq_len {
+            let xt = marrow_autograd.ag_select(mut ctx, mut tape, cur, 0i64, t.to_i64())?
+            h_f = gru.cells_fwd[layer].forward(mut ctx, mut tape, xt, h_f)?
+            fwd_steps.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_f, 0i64)?)
+        }
+        let fwd_seq = marrow_autograd.ag_cat(mut ctx, mut tape, fwd_steps.view_of(), 0i64)?
+        h_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_f, 0i64)?)
+        if gru.bidirectional {
+            let h_r = if h0 is .Some(ht) { marrow_autograd.ag_select(mut ctx, mut tape, ht, 0i64, (layer * dirs + 1u64).to_i64())? } else { ctx.zeros([batch, gru.hidden_size], marrow_core.DType.F32, false)? }
+            let rev_list = Vec.with_capacity<marrow_core.Tensor>(seq_len)
+            for _k in 0u64..seq_len { rev_list.push(h_r) }
+            for k in 0u64..seq_len {
+                let t = seq_len - 1u64 - k
+                let xt = marrow_autograd.ag_select(mut ctx, mut tape, cur, 0i64, t.to_i64())?
+                h_r = gru.cells_rev[layer].forward(mut ctx, mut tape, xt, h_r)?
+                rev_list[t] = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_r, 0i64)?
+            }
+            let rev_seq = marrow_autograd.ag_cat(mut ctx, mut tape, rev_list.view_of(), 0i64)?
+            cur = marrow_autograd.ag_cat(mut ctx, mut tape, [fwd_seq, rev_seq], 2i64)?
+            h_finals.push(marrow_autograd.ag_unsqueeze(mut ctx, mut tape, h_r, 0i64)?)
+        } else {
+            cur = fwd_seq
+        }
+    }
+    let out = if gru.batch_first { marrow_autograd.ag_permute(mut ctx, mut tape, cur, [1i64, 0i64, 2i64])? } else { cur }
+    let h_n = marrow_autograd.ag_cat(mut ctx, mut tape, h_finals.view_of(), 0i64)?
+    (out, h_n)
+}

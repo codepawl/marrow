@@ -200,3 +200,69 @@ pub fn write_safetensors(ctx: marrow_core.Context, tensors: Map<str, marrow_core
     out.push_bytes(payload.view_of())
     std.bytes.Bytes.into_vec(move out)
 }
+
+pub struct SafeTensorsIndex {
+    pub total_size: u64
+    pub weight_map: Map<str, str>
+}
+
+pub fn parse_safetensors_index(bytes: [u8]) -> SafeTensorsIndex fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors index json" }
+    }
+    let root = doc.root()
+    let total_size: u64 = 0u64
+    if root.get("metadata") is .Some(meta) {
+        if meta.get("total_size") is .Some(ts) {
+            if ts.as_u64() is .Some(v) { total_size = v }
+        }
+    }
+    let .Some(wm_node) = root.get("weight_map") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors index missing weight_map" }
+    }
+    let weight_map = Map.new<str, str>()
+    let it = wm_node.fields()
+    while it.next(wm_node) is .Some(field) {
+        if field.value.as_str() is .Some(shard_name) {
+            weight_map.insert(field.key_str(), shard_name)
+        }
+    }
+    SafeTensorsIndex { total_size: total_size, weight_map: weight_map }
+}
+
+pub fn read_sharded_safetensors(
+    mut ctx: marrow_core.Context,
+    index: SafeTensorsIndex,
+    shards: Map<str, Vec<u8>>,
+    pinned: bool,
+) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let all_tensors = Map.new<str, marrow_core.Tensor>()
+    let shard_keys = shards.keys_view()
+    for i in 0u64..shard_keys.len() {
+        let sk = shard_keys[i].clone()
+        let raw_vec = shards.get(sk.clone()) catch {
+            NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing shard buffer: ${sk}" }
+        }
+        let parsed = read_safetensors(mut ctx, raw_vec.view_of(), pinned)?
+        let p_keys = parsed.keys_view()
+        for j in 0u64..p_keys.len() {
+            let pk = p_keys[j].clone()
+            if parsed.lookup(pk.clone()) is .Some(t) {
+                all_tensors.insert(pk, t)
+            }
+        }
+    }
+    let out = Map.new<str, marrow_core.Tensor>()
+    let w_keys = index.weight_map.keys_view()
+    for i in 0u64..w_keys.len() {
+        let wname = w_keys[i].clone()
+        if all_tensors.lookup(wname.clone()) is .Some(t) {
+            out.insert(wname, t)
+        } else {
+            let shard_file = index.weight_map.lookup(wname.clone())
+            let sf_name = match shard_file { .Some(s) => s, .None => "unknown" }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "tensor ${wname} missing from shard ${sf_name}" }
+        }
+    }
+    out
+}

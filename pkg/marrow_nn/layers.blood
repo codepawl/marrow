@@ -1,4 +1,4 @@
-/// Core neural network layers: Linear, LoRALinear, Embedding, RMSNorm, LayerNorm, GroupNorm, Dropout, MHA, TransformerBlock.
+/// Core neural network layers: Linear, LoRALinear, Embedding, RMSNorm, LayerNorm, GroupNorm, BatchNorm2d, Conv2d, Dropout, TransformerBlock.
 namespace marrow_nn
 
 @derive(Copy)
@@ -10,7 +10,7 @@ pub struct Linear {
 
 pub fn Linear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_features: u64, out_features: u64, use_bias: bool) -> Linear fails { marrow_core.MarrowError } {
     let mod_id = reg.add_module(move name)
-    let w = ctx.zeros([out_features, marrow_core.zero_shape()[0u64] + in_features], marrow_core.DType.F32, true)?
+    let w = ctx.zeros([out_features, in_features], marrow_core.DType.F32, true)?
     kaiming_uniform_(mut ctx, w, Nonlinearity.LeakyRelu { negative_slope: std.f32.sqrt(5.0f32) }, false)?
     reg.register_param(mut ctx, mod_id, "weight", w)?
     let b: Option<marrow_core.Tensor> = if use_bias {
@@ -38,6 +38,7 @@ pub struct LoRALinear {
     pub lora_a: marrow_core.Tensor
     pub lora_b: marrow_core.Tensor
     pub scaling: f32
+    pub merged: bool
 }
 
 pub fn LoRALinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, base_weight: marrow_core.Tensor, base_bias: Option<marrow_core.Tensor>, rank: u64, alpha: f32) -> LoRALinear fails { marrow_core.MarrowError } {
@@ -63,15 +64,46 @@ pub fn LoRALinear.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, mov
         lora_a: la,
         lora_b: lb,
         scaling: alpha / rank.to_f32(),
+        merged: false,
     }
 }
 
+pub fn LoRALinear.merge_weights(mut layer: LoRALinear, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if layer.merged {
+        return ()
+    }
+    let delta = ctx.mm(layer.lora_b, layer.lora_a)?
+    let bw = ctx.to_f32_vec(layer.base_weight)?
+    let dv = ctx.to_f32_vec(delta)?
+    for i in 0u64..bw.len() {
+        bw[i] = bw[i] + layer.scaling * dv[i]
+    }
+    ctx.write_f32_inplace(layer.base_weight, bw)?
+    layer.merged = true
+}
+
+pub fn LoRALinear.unmerge_weights(mut layer: LoRALinear, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !layer.merged {
+        return ()
+    }
+    let delta = ctx.mm(layer.lora_b, layer.lora_a)?
+    let bw = ctx.to_f32_vec(layer.base_weight)?
+    let dv = ctx.to_f32_vec(delta)?
+    for i in 0u64..bw.len() {
+        bw[i] = bw[i] - layer.scaling * dv[i]
+    }
+    ctx.write_f32_inplace(layer.base_weight, bw)?
+    layer.merged = false
+}
+
 pub fn LoRALinear.forward(layer: LoRALinear, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if layer.merged {
+        return marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.base_weight, layer.base_bias)?
+    }
     let base_out = marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.base_weight, layer.base_bias)?
     let h = marrow_autograd.ag_linear(mut ctx, mut tape, x, layer.lora_a, .None)?
     let delta = marrow_autograd.ag_linear(mut ctx, mut tape, h, layer.lora_b, .None)?
-    let scale_t = ctx.full_f32([1u64], layer.scaling, false)?
-    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, delta, scale_t)?
+    let scaled = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, delta, layer.scaling)?
     marrow_autograd.ag_add(mut ctx, mut tape, base_out, scaled)?
 }
 
@@ -132,6 +164,203 @@ pub fn LayerNorm.forward(layer: LayerNorm, mut ctx: marrow_core.Context, mut tap
     marrow_autograd.ag_layer_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), layer.eps)?
 }
 
+@derive(Copy)
+pub struct GroupNorm {
+    pub mod_id: u32
+    pub num_groups: u64
+    pub num_channels: u64
+    pub weight: marrow_core.Tensor
+    pub bias: marrow_core.Tensor
+    pub eps: f32
+}
+
+pub fn GroupNorm.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_groups: u64, num_channels: u64, eps: f32) -> GroupNorm fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.ones_f32([num_channels], true)?
+    let b = ctx.zeros([num_channels], marrow_core.DType.F32, true)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    reg.register_param(mut ctx, mod_id, "bias", b)?
+    GroupNorm { mod_id: mod_id, num_groups: num_groups, num_channels: num_channels, weight: w, bias: b, eps: eps }
+}
+
+pub fn GroupNorm.forward(layer: GroupNorm, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(x)?
+    if meta.rank < 2u8 || meta.shape[1u64] != layer.num_channels || layer.num_channels % layer.num_groups != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "GroupNorm shape mismatch" }
+    }
+    marrow_autograd.ag_group_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), layer.num_groups, layer.eps)?
+}
+
+@derive(Copy)
+pub struct BatchNorm2d {
+    pub mod_id: u32
+    pub num_features: u64
+    pub weight: marrow_core.Tensor
+    pub bias: marrow_core.Tensor
+    pub running_mean: marrow_core.Tensor
+    pub running_var: marrow_core.Tensor
+    pub eps: f32
+    pub momentum: f32
+}
+
+pub fn BatchNorm2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_features: u64, eps: f32, momentum: f32) -> BatchNorm2d fails { marrow_core.MarrowError } {
+    let mod_id = reg.add_module(move name)
+    let w = ctx.ones_f32([num_features], true)?
+    let b = ctx.zeros([num_features], marrow_core.DType.F32, true)?
+    let rm = ctx.zeros([num_features], marrow_core.DType.F32, false)?
+    let rv = ctx.ones_f32([num_features], false)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    reg.register_param(mut ctx, mod_id, "bias", b)?
+    reg.register_buffer(mut ctx, mod_id, "running_mean", rm)?
+    reg.register_buffer(mut ctx, mod_id, "running_var", rv)?
+    BatchNorm2d {
+        mod_id: mod_id,
+        num_features: num_features,
+        weight: w,
+        bias: b,
+        running_mean: rm,
+        running_var: rv,
+        eps: eps,
+        momentum: momentum,
+    }
+}
+
+priv fn update_running_stats(mut ctx: marrow_core.Context, x: marrow_core.Tensor, running_mean: marrow_core.Tensor, running_var: marrow_core.Tensor, channels: u64, momentum: f32) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(x)?
+    let batch = meta.shape[0u64]
+    let total = marrow_core.compute_numel(meta.shape, meta.rank)
+    let spatial = total / (batch * channels)
+    let count = batch * spatial
+    let xv = ctx.to_f32_vec(x)?
+    let rm = ctx.to_f32_vec(running_mean)?
+    let rv = ctx.to_f32_vec(running_var)?
+    let mom = momentum.to_f64()
+    for c in 0u64..channels {
+        let s: f64 = 0.0f64
+        for n in 0u64..batch {
+            let base = (n * channels + c) * spatial
+            for sp in 0u64..spatial { s += xv[base + sp].to_f64() }
+        }
+        let mean = s / count.to_f64()
+        let vs: f64 = 0.0f64
+        for n in 0u64..batch {
+            let base = (n * channels + c) * spatial
+            for sp in 0u64..spatial {
+                let d = xv[base + sp].to_f64() - mean
+                vs += d * d
+            }
+        }
+        let unbiased = if count > 1u64 { vs / (count - 1u64).to_f64() } else { vs / count.to_f64() }
+        rm[c] = ((1.0f64 - mom) * rm[c].to_f64() + mom * mean).to_f32()
+        rv[c] = ((1.0f64 - mom) * rv[c].to_f64() + mom * unbiased).to_f32()
+    }
+    ctx.write_f32_inplace(running_mean, rm)?
+    ctx.write_f32_inplace(running_var, rv)?
+}
+
+pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(x)?
+    if meta.rank != 4u8 || meta.shape[1u64] != layer.num_features {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "BatchNorm2d expects [N, C, H, W]" }
+    }
+    let training = reg.is_training(layer.mod_id)
+    if training {
+        update_running_stats(mut ctx, x, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)?
+    }
+    marrow_autograd.ag_batch_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.eps)?
+}
+
+@derive(Copy)
+pub struct Conv2d {
+    pub mod_id: u32
+    pub weight: marrow_core.Tensor
+    pub bias: Option<marrow_core.Tensor>
+    pub stride_h: i64
+    pub stride_w: i64
+    pub pad_h: i64
+    pub pad_w: i64
+    pub dil_h: i64
+    pub dil_w: i64
+    pub groups: i64
+}
+
+pub fn Conv2d.new_ext(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    move name: str,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: i64,
+    stride_w: i64,
+    pad_h: i64,
+    pad_w: i64,
+    dil_h: i64,
+    dil_w: i64,
+    groups: i64,
+    use_bias: bool,
+) -> Conv2d fails { marrow_core.MarrowError } {
+    let g = if groups < 1i64 { 1i64 } else { groups }
+    let mod_id = reg.add_module(move name)
+    let in_per_g = in_channels / g.to_u64()
+    let w = ctx.zeros([out_channels, in_per_g, kernel_h, kernel_w], marrow_core.DType.F32, true)?
+    kaiming_uniform_(mut ctx, w, Nonlinearity.LeakyRelu { negative_slope: std.f32.sqrt(5.0f32) }, false)?
+    reg.register_param(mut ctx, mod_id, "weight", w)?
+    let b: Option<marrow_core.Tensor> = if use_bias {
+        let bt = ctx.zeros([out_channels], marrow_core.DType.F32, true)?
+        let fan_in = (in_per_g * kernel_h * kernel_w).to_f32()
+        let bound = 1.0f32 / std.f32.sqrt(fan_in)
+        uniform_(mut ctx, bt, -bound, bound)?
+        reg.register_param(mut ctx, mod_id, "bias", bt)?
+        .Some(bt)
+    } else {
+        .None
+    }
+    Conv2d {
+        mod_id: mod_id,
+        weight: w,
+        bias: b,
+        stride_h: stride_h,
+        stride_w: stride_w,
+        pad_h: pad_h,
+        pad_w: pad_w,
+        dil_h: dil_h,
+        dil_w: dil_w,
+        groups: g,
+    }
+}
+
+pub fn Conv2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_channels: u64, out_channels: u64, kernel_h: u64, kernel_w: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, use_bias: bool) -> Conv2d fails { marrow_core.MarrowError } {
+    Conv2d.new_ext(mut ctx, mut reg, move name, in_channels, out_channels, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, 1i64, 1i64, 1i64, use_bias)?
+}
+
+pub fn Conv2d.forward(layer: Conv2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_conv2d(
+        mut ctx, mut tape, x, layer.weight, layer.bias,
+        layer.stride_h.to_u64(), layer.stride_w.to_u64(),
+        layer.pad_h.to_u64(), layer.pad_w.to_u64(),
+        layer.dil_h.to_u64(), layer.dil_w.to_u64(),
+        layer.groups.to_u64(),
+    )?
+}
+
+@derive(Copy)
+pub struct Dropout {
+    pub mod_id: u32
+    pub p: f32
+}
+
+pub fn Dropout.new(mut reg: ModuleRegistry, move name: str, p: f32) -> Dropout {
+    let mod_id = reg.add_module(move name)
+    Dropout { mod_id: mod_id, p: p }
+}
+
+pub fn Dropout.forward(layer: Dropout, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_dropout(mut ctx, mut tape, x, layer.p, reg.is_training(layer.mod_id))?
+}
+
+@derive(Copy)
 pub struct TransformerBlock {
     pub mod_id: u32
     pub norm1: RMSNorm
@@ -186,24 +415,62 @@ pub fn TransformerBlock.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistr
     }
 }
 
-/// Forward pass for `[seq, dim]` input through Pre-RMSNorm Attention + SwiGLU MLP + residuals.
-pub fn TransformerBlock.forward(block: TransformerBlock, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+priv fn repeat_kv_heads(mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, t: marrow_core.Tensor, batch: u64, kv_heads: u64, n_rep: u64, seq_len: u64, head_dim: u64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    if n_rep == 1u64 {
+        return t
+    }
+    let u = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, t, 2i64)?
+    let e = marrow_autograd.ag_expand(mut ctx, mut tape, u, [batch, kv_heads, n_rep, seq_len, head_dim])?
+    marrow_autograd.ag_reshape(mut ctx, mut tape, e, [batch, kv_heads * n_rep, seq_len, head_dim])?
+}
+
+/// Forward pass supporting `[seq, dim]` (2D) or `[batch, seq, dim]` (3D) with real MHA/GQA, optional RoPE, and `ag_sdpa`.
+pub fn TransformerBlock.forward_with_options(
+    block: TransformerBlock,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+    attn_mask: Option<marrow_core.Tensor>,
+    is_causal: bool,
+    use_rope: bool,
+    rope_theta: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let xm = ctx.resolve_meta(x)?
-    let seq = xm.shape[0u64]
-    let dim = xm.shape[1u64]
-    let h = block.norm1.forward(mut ctx, mut tape, x)?
-    let q = block.q_proj.forward(mut ctx, mut tape, h)?
-    let k = block.k_proj.forward(mut ctx, mut tape, h)?
-    let v = block.v_proj.forward(mut ctx, mut tape, h)?
-    // Attention score on 2D [seq, dim] via scaled causal matmul when heads == 1 or per-seq projection.
-    let kt = marrow_autograd.ag_transpose(mut ctx, mut tape, k, 0i64, 1i64)?
-    let scale_t = ctx.full_f32([1u64], 1.0f32 / std.f32.sqrt(block.head_dim.to_f32()), false)?
-    let qk = marrow_autograd.ag_mm(mut ctx, mut tape, q, kt)?
-    let scores = marrow_autograd.ag_mul(mut ctx, mut tape, qk, scale_t)?
-    let probs = marrow_autograd.ag_softmax(mut ctx, mut tape, scores, -1i64)?
-    let attn_out = marrow_autograd.ag_mm(mut ctx, mut tape, probs, v)?
-    let proj_out = block.o_proj.forward(mut ctx, mut tape, attn_out)?
-    let x1 = marrow_autograd.ag_add(mut ctx, mut tape, x, proj_out)?
+    let was_2d = xm.rank == 2u8
+    let x3 = if was_2d { marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 0i64)? } else { x }
+    let x3m = ctx.resolve_meta(x3)?
+    if x3m.rank != 3u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "TransformerBlock expects 2D [S, D] or 3D [B, S, D]" }
+    }
+    let batch = x3m.shape[0u64]
+    let seq = x3m.shape[1u64]
+    let dim = x3m.shape[2u64]
+
+    let h = block.norm1.forward(mut ctx, mut tape, x3)?
+    let q_flat = block.q_proj.forward(mut ctx, mut tape, h)?
+    let k_flat = block.k_proj.forward(mut ctx, mut tape, h)?
+    let v_flat = block.v_proj.forward(mut ctx, mut tape, h)?
+
+    let q_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, q_flat, [batch, seq, block.heads, block.head_dim])?
+    let k_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, k_flat, [batch, seq, block.kv_heads, block.head_dim])?
+    let v_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, v_flat, [batch, seq, block.kv_heads, block.head_dim])?
+    let q = marrow_autograd.ag_permute(mut ctx, mut tape, q_4d, [0i64, 2i64, 1i64, 3i64])?
+    let k = marrow_autograd.ag_permute(mut ctx, mut tape, k_4d, [0i64, 2i64, 1i64, 3i64])?
+    let v = marrow_autograd.ag_permute(mut ctx, mut tape, v_4d, [0i64, 2i64, 1i64, 3i64])?
+    if use_rope {
+        q = marrow_autograd.ag_rope(mut ctx, mut tape, q, rope_theta)?
+        k = marrow_autograd.ag_rope(mut ctx, mut tape, k, rope_theta)?
+    }
+    let n_rep = block.heads / block.kv_heads
+    let k_rep = repeat_kv_heads(mut ctx, mut tape, k, batch, block.kv_heads, n_rep, seq, block.head_dim)?
+    let v_rep = repeat_kv_heads(mut ctx, mut tape, v, batch, block.kv_heads, n_rep, seq, block.head_dim)?
+
+    let scale = 1.0f32 / std.f32.sqrt(block.head_dim.to_f32())
+    let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, attn_mask, is_causal, scale)?
+    let attn_t = marrow_autograd.ag_permute(mut ctx, mut tape, attn, [0i64, 2i64, 1i64, 3i64])?
+    let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq, dim])?
+    let proj_out = block.o_proj.forward(mut ctx, mut tape, attn_cat)?
+    let x1 = marrow_autograd.ag_add(mut ctx, mut tape, x3, proj_out)?
 
     let h2 = block.norm2.forward(mut ctx, mut tape, x1)?
     let gate_lin = block.gate_proj.forward(mut ctx, mut tape, h2)?
@@ -211,228 +478,13 @@ pub fn TransformerBlock.forward(block: TransformerBlock, mut ctx: marrow_core.Co
     let up = block.up_proj.forward(mut ctx, mut tape, h2)?
     let gated = marrow_autograd.ag_mul(mut ctx, mut tape, gate, up)?
     let ffn = block.down_proj.forward(mut ctx, mut tape, gated)?
-    let _dims_used = seq + dim
-    marrow_autograd.ag_add(mut ctx, mut tape, x1, ffn)?
-}
-
-@derive(Copy)
-pub struct GroupNorm {
-    pub mod_id: u32
-    pub num_groups: u64
-    pub num_channels: u64
-    pub weight: marrow_core.Tensor
-    pub bias: marrow_core.Tensor
-    pub eps: f32
-}
-
-pub fn GroupNorm.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_groups: u64, num_channels: u64, eps: f32) -> GroupNorm fails { marrow_core.MarrowError } {
-    let mod_id = reg.add_module(move name)
-    let w = ctx.ones_f32([num_channels], true)?
-    let b = ctx.zeros([num_channels], marrow_core.DType.F32, true)?
-    reg.register_param(mut ctx, mod_id, "weight", w)?
-    reg.register_param(mut ctx, mod_id, "bias", b)?
-    GroupNorm { mod_id: mod_id, num_groups: num_groups, num_channels: num_channels, weight: w, bias: b, eps: eps }
-}
-
-/// Forward pass over `[N, C, H, W]` or `[N, C, L]` input.
-pub fn GroupNorm.forward(layer: GroupNorm, mut ctx: marrow_core.Context, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    let meta = ctx.resolve_meta(x)?
-    if meta.rank < 2u8 || meta.shape[1u64] != layer.num_channels || layer.num_channels % layer.num_groups != 0u64 {
-        fail marrow_core.MarrowError.ShapeMismatch { detail: "GroupNorm shape mismatch" }
+    let out3 = marrow_autograd.ag_add(mut ctx, mut tape, x1, ffn)?
+    if was_2d {
+        return marrow_autograd.ag_squeeze(mut ctx, mut tape, out3, 0i64)?
     }
-    let batch = meta.shape[0u64]
-    let channels = layer.num_channels
-    let c_per_g = channels / layer.num_groups
-    let numel = marrow_core.compute_numel(meta.shape, meta.rank)
-    let spatial = numel / (batch * channels)
-    let xv = ctx.to_f32_vec(x)?
-    let wv = ctx.to_f32_vec(layer.weight)?
-    let bv = ctx.to_f32_vec(layer.bias)?
-    let out = Vec.with_capacity<f32>(numel)
-    for _i in 0u64..numel { out.push(0.0f32) }
-    let g_elems = c_per_g * spatial
-    for n in 0u64..batch {
-        for g in 0u64..layer.num_groups {
-            let sum: f64 = 0.0f64
-            let c_start = g * c_per_g
-            for c_off in 0u64..c_per_g {
-                let c = c_start + c_off
-                let base = (n * channels + c) * spatial
-                for s in 0u64..spatial { sum += xv[base + s].to_f64() }
-            }
-            let mean = sum / g_elems.to_f64()
-            let var_sum: f64 = 0.0f64
-            for c_off in 0u64..c_per_g {
-                let c = c_start + c_off
-                let base = (n * channels + c) * spatial
-                for s in 0u64..spatial {
-                    let diff = xv[base + s].to_f64() - mean
-                    var_sum += diff * diff
-                }
-            }
-            let rstd = 1.0f64 / std.f64.sqrt(var_sum / g_elems.to_f64() + layer.eps.to_f64())
-            for c_off in 0u64..c_per_g {
-                let c = c_start + c_off
-                let base = (n * channels + c) * spatial
-                let wc = wv[c].to_f64()
-                let bc = bv[c].to_f64()
-                for s in 0u64..spatial {
-                    let norm = (xv[base + s].to_f64() - mean) * rstd
-                    out[base + s] = (norm * wc + bc).to_f32()
-                }
-            }
-        }
-    }
-    let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
-    for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
-    ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?
+    out3
 }
 
-@derive(Copy)
-pub struct BatchNorm2d {
-    pub mod_id: u32
-    pub num_features: u64
-    pub weight: marrow_core.Tensor
-    pub bias: marrow_core.Tensor
-    pub running_mean: marrow_core.Tensor
-    pub running_var: marrow_core.Tensor
-    pub eps: f32
-    pub momentum: f32
-}
-
-pub fn BatchNorm2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, num_features: u64, eps: f32, momentum: f32) -> BatchNorm2d fails { marrow_core.MarrowError } {
-    let mod_id = reg.add_module(move name)
-    let w = ctx.ones_f32([num_features], true)?
-    let b = ctx.zeros([num_features], marrow_core.DType.F32, true)?
-    let rm = ctx.zeros([num_features], marrow_core.DType.F32, true)?
-    let rv = ctx.ones_f32([num_features], true)?
-    reg.register_param(mut ctx, mod_id, "weight", w)?
-    reg.register_param(mut ctx, mod_id, "bias", b)?
-    reg.register_buffer(mut ctx, mod_id, "running_mean", rm)?
-    reg.register_buffer(mut ctx, mod_id, "running_var", rv)?
-    BatchNorm2d {
-        mod_id: mod_id,
-        num_features: num_features,
-        weight: w,
-        bias: b,
-        running_mean: rm,
-        running_var: rv,
-        eps: eps,
-        momentum: momentum,
-    }
-}
-
-pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut ctx: marrow_core.Context, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    let meta = ctx.resolve_meta(x)?
-    if meta.rank != 4u8 || meta.shape[1u64] != layer.num_features {
-        fail marrow_core.MarrowError.ShapeMismatch { detail: "BatchNorm2d expects [N, C, H, W]" }
-    }
-    let training = match reg.modules.get_view(layer.mod_id.to_u64()) {
-        .Some(m) => m.training
-        .None => true
-    }
-    let batch = meta.shape[0u64]
-    let channels = layer.num_features
-    let spatial = meta.shape[2u64] * meta.shape[3u64]
-    let count = batch * spatial
-    let xv = ctx.to_f32_vec(x)?
-    let wv = ctx.to_f32_vec(layer.weight)?
-    let bv = ctx.to_f32_vec(layer.bias)?
-    let rm = ctx.to_f32_vec(layer.running_mean)?
-    let rv = ctx.to_f32_vec(layer.running_var)?
-    let out = Vec.with_capacity<f32>(batch * channels * spatial)
-    for _i in 0u64..(batch * channels * spatial) { out.push(0.0f32) }
-    for c in 0u64..channels {
-        let mean: f64 = rm[c].to_f64()
-        let var: f64 = rv[c].to_f64()
-        if training {
-            let s: f64 = 0.0f64
-            for n in 0u64..batch {
-                let base = (n * channels + c) * spatial
-                for sp in 0u64..spatial { s += xv[base + sp].to_f64() }
-            }
-            mean = s / count.to_f64()
-            let vs: f64 = 0.0f64
-            for n in 0u64..batch {
-                let base = (n * channels + c) * spatial
-                for sp in 0u64..spatial {
-                    let d = xv[base + sp].to_f64() - mean
-                    vs += d * d
-                }
-            }
-            var = vs / count.to_f64()
-            let unbiased_var = if count > 1u64 { vs / (count - 1u64).to_f64() } else { var }
-            let mom = layer.momentum.to_f64()
-            rm[c] = ((1.0f64 - mom) * rm[c].to_f64() + mom * mean).to_f32()
-            rv[c] = ((1.0f64 - mom) * rv[c].to_f64() + mom * unbiased_var).to_f32()
-        }
-        let rstd = 1.0f64 / std.f64.sqrt(var + layer.eps.to_f64())
-        let wc = wv[c].to_f64()
-        let bc = bv[c].to_f64()
-        for n in 0u64..batch {
-            let base = (n * channels + c) * spatial
-            for sp in 0u64..spatial {
-                out[base + sp] = (((xv[base + sp].to_f64() - mean) * rstd) * wc + bc).to_f32()
-            }
-        }
-    }
-    if training {
-        ctx.write_f32_inplace(layer.running_mean, rm)?
-        ctx.write_f32_inplace(layer.running_var, rv)?
-    }
-    ctx.from_f32_slice(out.view_of(), [batch, channels, meta.shape[2u64], meta.shape[3u64]], false)?
-}
-
-pub struct Conv2d {
-    pub mod_id: u32
-    pub weight: marrow_core.Tensor
-    pub bias: Option<marrow_core.Tensor>
-    pub stride_h: i64
-    pub stride_w: i64
-    pub pad_h: i64
-    pub pad_w: i64
-    pub dil_h: i64
-    pub dil_w: i64
-    pub groups: i64
-}
-
-pub fn Conv2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, in_channels: u64, out_channels: u64, kernel_h: u64, kernel_w: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, use_bias: bool) -> Conv2d fails { marrow_core.MarrowError } {
-    let mod_id = reg.add_module(move name)
-    let w = ctx.zeros([out_channels, in_channels, kernel_h, kernel_w], marrow_core.DType.F32, true)?
-    kaiming_uniform_(mut ctx, w, Nonlinearity.LeakyRelu { negative_slope: std.f32.sqrt(5.0f32) }, false)?
-    reg.register_param(mut ctx, mod_id, "weight", w)?
-    let b: Option<marrow_core.Tensor> = if use_bias {
-        let bt = ctx.zeros([out_channels], marrow_core.DType.F32, true)?
-        let fan_in = (in_channels * kernel_h * kernel_w).to_f32()
-        let bound = 1.0f32 / std.f32.sqrt(fan_in)
-        uniform_(mut ctx, bt, -bound, bound)?
-        reg.register_param(mut ctx, mod_id, "bias", bt)?
-        .Some(bt)
-    } else {
-        .None
-    }
-    Conv2d { mod_id: mod_id, weight: w, bias: b, stride_h: stride_h, stride_w: stride_w, pad_h: pad_h, pad_w: pad_w, dil_h: 1i64, dil_w: 1i64, groups: 1i64 }
-}
-
-pub fn Conv2d.forward(layer: Conv2d, mut ctx: marrow_core.Context, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    ctx.conv2d(x, layer.weight, layer.bias, layer.stride_h, layer.stride_w, layer.pad_h, layer.pad_w, layer.dil_h, layer.dil_w, layer.groups)?
-}
-
-@derive(Copy)
-pub struct Dropout {
-    pub mod_id: u32
-    pub p: f32
-}
-
-pub fn Dropout.new(mut reg: ModuleRegistry, move name: str, p: f32) -> Dropout {
-    let mod_id = reg.add_module(move name)
-    Dropout { mod_id: mod_id, p: p }
-}
-
-pub fn Dropout.forward(layer: Dropout, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    let training = match reg.modules.get_view(layer.mod_id.to_u64()) {
-        .Some(m) => m.training
-        .None => true
-    }
-    marrow_autograd.ag_dropout(mut ctx, mut tape, x, layer.p, training)?
+pub fn TransformerBlock.forward(block: TransformerBlock, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    block.forward_with_options(mut ctx, mut tape, x, .None, true, false, 10000.0f32)?
 }

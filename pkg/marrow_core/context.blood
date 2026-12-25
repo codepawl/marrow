@@ -573,6 +573,120 @@ pub fn Context.replace_f32_data(mut ctx: Context, t: Tensor, move new_data: Vec<
     metas_mut[m_idx].version_snapshot = new_ver
 }
 
+/// Copies `src` data into `dst` in-place after validating exact rank and shape equality.
+/// Preserves exact bytes when dtypes match; converts float-to-float via F32 when dtypes differ.
+pub fn Context.copy_tensor_data_inplace(mut ctx: Context, dst: Tensor, src: Tensor) fails { MarrowError } {
+    let dst_m = ctx.resolve_meta(dst)?
+    let src_m = ctx.resolve_meta(src)?
+    if dst_m.rank != src_m.rank {
+        fail MarrowError.ShapeMismatch { detail: "copy_tensor_data_inplace rank mismatch: ${dst_m.rank} vs ${src_m.rank}" }
+    }
+    for d in 0u64..dst_m.rank.to_u64() {
+        if dst_m.shape[d] != src_m.shape[d] {
+            fail MarrowError.ShapeMismatch { detail: "copy_tensor_data_inplace shape mismatch at dim ${d}: ${dst_m.shape[d]} vs ${src_m.shape[d]}" }
+        }
+    }
+    if has_zero_stride(dst_m.shape, dst_m.strides, dst_m.rank) {
+        fail MarrowError.InvalidStride { detail: "in-place copy disallowed on zero-stride broadcast view" }
+    }
+    let numel = compute_numel(dst_m.shape, dst_m.rank)
+    if dst_m.dtype == src_m.dtype {
+        if dst_m.dtype == DType.F32 {
+            let vals = ctx.to_f32_vec(src)?
+            ctx.write_f32_inplace(dst, vals)?
+            return ()
+        }
+        let raw = ctx.to_raw_bytes(src)?
+        let elem_sz = dst_m.dtype.byte_size()
+        let total_elems = ctx.storage_total_elems(dst_m.storage_key_raw, dst_m.dtype)?
+        let total_bytes = total_elems * elem_sz
+        let (new_bytes, _bucket) = ctx.pop_byte_buf(total_bytes)
+        let s_idx = ctx.storage_index(dst_m.storage_key_raw)?
+        let sv = ctx.storages.values_view()
+        match sv[s_idx].buf {
+            StorageBuf.CpuBytes { data: old_bytes } => {
+                for i in 0u64..total_bytes { new_bytes[i] = old_bytes[i] }
+            }
+            _ => fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
+        }
+        for linear in 0u64..numel {
+            let off = flat_index(dst_m.storage_offset, dst_m.shape, dst_m.strides, dst_m.rank, linear) * elem_sz
+            let s_off = linear * elem_sz
+            for b in 0u64..elem_sz { new_bytes[off + b] = raw[s_off + b] }
+        }
+        let new_ver: u32 = 0u32
+        let storages_mut = ctx.storages.values_mut()
+        storages_mut[s_idx].buf = StorageBuf.CpuBytes { data: move new_bytes }
+        storages_mut[s_idx].version += 1u32
+        new_ver = storages_mut[s_idx].version
+        let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(dst.key_raw) else {
+            fail MarrowError.StaleHandle { key_raw: dst.key_raw }
+        }
+        let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+            fail MarrowError.StaleHandle { key_raw: dst.key_raw }
+        }
+        let metas_mut = ctx.metas.values_mut()
+        metas_mut[m_idx].version_snapshot = new_ver
+        return ()
+    }
+    let dst_is_float = dst_m.dtype == DType.F32 || dst_m.dtype == DType.F64 || dst_m.dtype == DType.F16 || dst_m.dtype == DType.Bf16
+    let src_is_float = src_m.dtype == DType.F32 || src_m.dtype == DType.F64 || src_m.dtype == DType.F16 || src_m.dtype == DType.Bf16
+    if !dst_is_float || !src_is_float {
+        fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
+    }
+    let src_vals = ctx.to_f32_vec(src)?
+    if dst_m.dtype == DType.F32 {
+        ctx.write_f32_inplace(dst, src_vals)?
+        return ()
+    }
+    let elem_sz = dst_m.dtype.byte_size()
+    let total_elems = ctx.storage_total_elems(dst_m.storage_key_raw, dst_m.dtype)?
+    let total_bytes = total_elems * elem_sz
+    let (new_bytes, _bucket) = ctx.pop_byte_buf(total_bytes)
+    let s_idx = ctx.storage_index(dst_m.storage_key_raw)?
+    let sv = ctx.storages.values_view()
+    match sv[s_idx].buf {
+        StorageBuf.CpuBytes { data: old_bytes } => {
+            for i in 0u64..total_bytes { new_bytes[i] = old_bytes[i] }
+        }
+        _ => fail MarrowError.DTypeMismatch { expected: dst_m.dtype, got: src_m.dtype }
+    }
+    for linear in 0u64..numel {
+        let off = flat_index(dst_m.storage_offset, dst_m.shape, dst_m.strides, dst_m.rank, linear) * elem_sz
+        let v = src_vals[linear]
+        match dst_m.dtype {
+            DType.F64 => {
+                let bits = std.f64.to_bits(v.to_f64())
+                for b in 0u64..8u64 { new_bytes[off + b] = ((bits >> (b * 8u64)) & 0xFFu64).to_u8() }
+            }
+            DType.F16 => {
+                let bits = std.f16.to_bits(v.to_f16())
+                new_bytes[off] = (bits & 0xFFu16).to_u8()
+                new_bytes[off + 1u64] = ((bits >> 8u16) & 0xFFu16).to_u8()
+            }
+            DType.Bf16 => {
+                let bits = Bf16.from_f32_rne(v).bits
+                new_bytes[off] = (bits & 0xFFu16).to_u8()
+                new_bytes[off + 1u64] = ((bits >> 8u16) & 0xFFu16).to_u8()
+            }
+            _ => {}
+        }
+    }
+    let new_ver: u32 = 0u32
+    let storages_mut = ctx.storages.values_mut()
+    storages_mut[s_idx].buf = StorageBuf.CpuBytes { data: move new_bytes }
+    storages_mut[s_idx].version += 1u32
+    new_ver = storages_mut[s_idx].version
+    let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(dst.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: dst.key_raw }
+    }
+    let .Some(m_idx) = ctx.metas.index_of(m_key) else {
+        fail MarrowError.StaleHandle { key_raw: dst.key_raw }
+    }
+    let metas_mut = ctx.metas.values_mut()
+    metas_mut[m_idx].version_snapshot = new_ver
+}
+
 fn key_in_keep(key_raw: u64, keep: [Tensor]) -> bool {
     for idx in 0u64..keep.len() {
         if keep[idx].key_raw == key_raw {

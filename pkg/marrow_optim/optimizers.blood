@@ -1,8 +1,37 @@
-/// Optimizers: SGD, Adam, AdamW, Adafactor, and Muon (5-step Newton-Schulz polar) (`caps: []`, zero `unsafe`).
+/// Optimizers: SGD, Adam, AdamW, RMSprop, Adagrad, Adafactor, and Muon with ParamGroup support (`caps: []`, zero `unsafe`).
 namespace marrow_optim
+
+pub struct ParamGroup {
+    pub params: Vec<marrow_core.Tensor>
+    pub lr: f32
+    pub weight_decay: f32
+}
+
+pub fn ParamGroup.new(params: [marrow_core.Tensor], lr: f32, weight_decay: f32) -> ParamGroup {
+    let pv = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    for i in 0u64..params.len() { pv.push(params[i]) }
+    ParamGroup { params: pv, lr: lr, weight_decay: weight_decay }
+}
+
+priv fn flatten_groups(groups: [ParamGroup]) -> (Vec<marrow_core.Tensor>, Vec<f32>, Vec<f32>) {
+    let params = Vec.new<marrow_core.Tensor>()
+    let lrs = Vec.new<f32>()
+    let wds = Vec.new<f32>()
+    for gi in 0u64..groups.len() {
+        let g = groups[gi]
+        for pi in 0u64..g.params.len() {
+            params.push(g.params[pi])
+            lrs.push(g.lr)
+            wds.push(g.weight_decay)
+        }
+    }
+    (params, lrs, wds)
+}
 
 pub struct SGD {
     pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
     pub velocities: Vec<Option<Vec<f32>>>
     pub lr: f32
     pub momentum: f32
@@ -13,24 +42,44 @@ pub struct SGD {
 
 pub fn SGD.new(params: [marrow_core.Tensor], lr: f32, momentum: f32, dampening: f32, weight_decay: f32, nesterov: bool) -> SGD {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
     let v_vec = Vec.with_capacity<Option<Vec<f32>>>(params.len())
     for i in 0u64..params.len() {
         p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(weight_decay)
         v_vec.push(.None)
     }
-    SGD { params: p_vec, velocities: v_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
+    SGD { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, velocities: v_vec, lr: lr, momentum: momentum, dampening: dampening, weight_decay: weight_decay, nesterov: nesterov }
+}
+
+pub fn SGD.from_param_groups(groups: [ParamGroup], momentum: f32, dampening: f32, nesterov: bool) -> SGD {
+    let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
+    let v_vec = Vec.with_capacity<Option<Vec<f32>>>(p_vec.len())
+    for _i in 0u64..p_vec.len() { v_vec.push(.None) }
+    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
+    let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
+    SGD { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, velocities: v_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
+}
+
+pub fn SGD.set_lr(mut opt: SGD, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
 }
 
 pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
+        let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
+        let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         if ctx.get_grad(p)? is .Some(g_t) {
             let pv = ctx.to_f32_vec(p)?
             let gv = ctx.to_f32_vec(g_t)?
             let numel = pv.len()
             let d_p = Vec.with_capacity<f32>(numel)
             for j in 0u64..numel {
-                d_p.push(gv[j] + opt.weight_decay * pv[j])
+                d_p.push(gv[j] + p_wd * pv[j])
             }
             if opt.momentum != 0.0f32 {
                 let buf = match opt.velocities.get_view(i) {
@@ -55,7 +104,7 @@ pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) fails { marrow_core.
                 opt.velocities[i] = .Some(move buf)
             }
             for j in 0u64..numel {
-                pv[j] = pv[j] - opt.lr * d_p[j]
+                pv[j] = pv[j] - p_lr * d_p[j]
             }
             ctx.replace_f32_data(p, move pv)?
         }
@@ -92,6 +141,8 @@ pub fn SGD.load_state_dict(mut opt: SGD, ctx: marrow_core.Context, param_names: 
 
 pub struct AdamW {
     pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
     pub m_states: Vec<Vec<f32>>
     pub v_states: Vec<Vec<f32>>
     pub step_count: u64
@@ -105,6 +156,8 @@ pub struct AdamW {
 
 pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32, decoupled: bool) -> AdamW fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
     let m_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let v_vec = Vec.with_capacity<Vec<f32>>(params.len())
     for i in 0u64..params.len() {
@@ -114,11 +167,15 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
         let v = Vec.with_capacity<f32>(numel)
         for _j in 0u64..numel { m.push(0.0f32); v.push(0.0f32) }
         p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(weight_decay)
         m_vec.push(move m)
         v_vec.push(move v)
     }
     AdamW {
         params: p_vec,
+        param_lrs: lr_vec,
+        param_wds: wd_vec,
         m_states: m_vec,
         v_states: v_vec,
         step_count: 0u64,
@@ -131,6 +188,47 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
     }
 }
 
+pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], beta1: f32, beta2: f32, eps: f32, decoupled: bool) -> AdamW fails { marrow_core.MarrowError } {
+    let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
+    let m_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    let v_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    for i in 0u64..p_vec.len() {
+        let meta = ctx.resolve_meta(p_vec[i])?
+        let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+        let m = Vec.with_capacity<f32>(numel)
+        let v = Vec.with_capacity<f32>(numel)
+        for _j in 0u64..numel { m.push(0.0f32); v.push(0.0f32) }
+        m_vec.push(move m)
+        v_vec.push(move v)
+    }
+    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
+    let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
+    AdamW {
+        params: p_vec,
+        param_lrs: lr_vec,
+        param_wds: wd_vec,
+        m_states: m_vec,
+        v_states: v_vec,
+        step_count: 0u64,
+        lr: base_lr,
+        beta1: beta1,
+        beta2: beta2,
+        eps: eps,
+        weight_decay: base_wd,
+        decoupled: decoupled,
+    }
+}
+
+pub fn AdamW.set_lr(mut opt: AdamW, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Convenience wrapper returning coupled L2 `Adam` (`decoupled = false`).
+pub fn Adam.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32) -> AdamW fails { marrow_core.MarrowError } {
+    AdamW.new(ctx, params, lr, beta1, beta2, eps, weight_decay, false)?
+}
+
 pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     opt.step_count += 1u64
     let t = opt.step_count.to_f64()
@@ -138,11 +236,13 @@ pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_c
     let bc2 = (1.0f64 - std.f64.pow(opt.beta2.to_f64(), t)).to_f32()
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
+        let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
+        let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         if ctx.get_grad(p)? is .Some(g_t) {
             ctx.adamw_update_f32(
                 p, g_t,
                 mut opt.m_states[i], mut opt.v_states[i],
-                opt.lr, opt.beta1, opt.beta2, opt.eps, opt.weight_decay,
+                p_lr, opt.beta1, opt.beta2, opt.eps, p_wd,
                 bc1, bc2, opt.decoupled,
             )?
         }
@@ -192,6 +292,214 @@ pub fn AdamW.load_state_dict(mut opt: AdamW, ctx: marrow_core.Context, param_nam
     }
 }
 
+pub struct RMSprop {
+    pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
+    pub square_avg: Vec<Vec<f32>>
+    pub grad_avg: Vec<Vec<f32>>
+    pub momentum_buf: Vec<Vec<f32>>
+    pub lr: f32
+    pub alpha: f32
+    pub eps: f32
+    pub weight_decay: f32
+    pub momentum: f32
+    pub centered: bool
+}
+
+pub fn RMSprop.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, alpha: f32, eps: f32, weight_decay: f32, momentum: f32, centered: bool) -> RMSprop fails { marrow_core.MarrowError } {
+    let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
+    let sq_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let ga_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    let mb_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    for i in 0u64..params.len() {
+        let meta = ctx.resolve_meta(params[i])?
+        let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+        let sq = Vec.with_capacity<f32>(numel)
+        let ga = Vec.with_capacity<f32>(numel)
+        let mb = Vec.with_capacity<f32>(numel)
+        for _j in 0u64..numel { sq.push(0.0f32); ga.push(0.0f32); mb.push(0.0f32) }
+        p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(weight_decay)
+        sq_vec.push(move sq)
+        ga_vec.push(move ga)
+        mb_vec.push(move mb)
+    }
+    RMSprop {
+        params: p_vec,
+        param_lrs: lr_vec,
+        param_wds: wd_vec,
+        square_avg: sq_vec,
+        grad_avg: ga_vec,
+        momentum_buf: mb_vec,
+        lr: lr,
+        alpha: alpha,
+        eps: eps,
+        weight_decay: weight_decay,
+        momentum: momentum,
+        centered: centered,
+    }
+}
+
+pub fn RMSprop.set_lr(mut opt: RMSprop, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let p = opt.params[i]
+        let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
+        let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
+        if ctx.get_grad(p)? is .Some(g_t) {
+            let pv = ctx.to_f32_vec(p)?
+            let gv = ctx.to_f32_vec(g_t)?
+            let n = pv.len()
+            let a = opt.alpha.to_f64()
+            let one_m_a = 1.0f64 - a
+            for j in 0u64..n {
+                let g = gv[j].to_f64() + p_wd.to_f64() * pv[j].to_f64()
+                let sq = a * opt.square_avg[i][j].to_f64() + one_m_a * g * g
+                opt.square_avg[i][j] = sq.to_f32()
+                let avg = if opt.centered {
+                    let ga = a * opt.grad_avg[i][j].to_f64() + one_m_a * g
+                    opt.grad_avg[i][j] = ga.to_f32()
+                    std.f64.sqrt(sq - ga * ga) + opt.eps.to_f64()
+                } else {
+                    std.f64.sqrt(sq) + opt.eps.to_f64()
+                }
+                if opt.momentum > 0.0f32 {
+                    let buf = opt.momentum.to_f64() * opt.momentum_buf[i][j].to_f64() + g / avg
+                    opt.momentum_buf[i][j] = buf.to_f32()
+                    pv[j] = (pv[j].to_f64() - p_lr.to_f64() * buf).to_f32()
+                } else {
+                    pv[j] = (pv[j].to_f64() - p_lr.to_f64() * g / avg).to_f32()
+                }
+            }
+            ctx.replace_f32_data(p, move pv)?
+        }
+    }
+}
+
+pub fn RMSprop.zero_grad(opt: RMSprop, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn RMSprop.export_state_dict(opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+        for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+        out.insert("${name}.sq", ctx.from_f32_slice(opt.square_avg[i].view_of(), dims.view_of(), false)?)
+        if opt.centered {
+            out.insert("${name}.ga", ctx.from_f32_slice(opt.grad_avg[i].view_of(), dims.view_of(), false)?)
+        }
+        if opt.momentum > 0.0f32 {
+            out.insert("${name}.mb", ctx.from_f32_slice(opt.momentum_buf[i].view_of(), dims.view_of(), false)?)
+        }
+    }
+    out
+}
+
+pub fn RMSprop.load_state_dict(mut opt: RMSprop, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.sq") is .Some(t) { opt.square_avg[i] = ctx.to_f32_vec(t)? }
+        if state.lookup("${name}.ga") is .Some(t) { opt.grad_avg[i] = ctx.to_f32_vec(t)? }
+        if state.lookup("${name}.mb") is .Some(t) { opt.momentum_buf[i] = ctx.to_f32_vec(t)? }
+    }
+}
+
+pub struct Adagrad {
+    pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
+    pub sums: Vec<Vec<f32>>
+    pub step_count: u64
+    pub lr: f32
+    pub lr_decay: f32
+    pub weight_decay: f32
+    pub eps: f32
+}
+
+pub fn Adagrad.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, lr_decay: f32, weight_decay: f32, eps: f32) -> Adagrad fails { marrow_core.MarrowError } {
+    let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
+    let s_vec = Vec.with_capacity<Vec<f32>>(params.len())
+    for i in 0u64..params.len() {
+        let meta = ctx.resolve_meta(params[i])?
+        let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+        let s = Vec.with_capacity<f32>(numel)
+        for _j in 0u64..numel { s.push(0.0f32) }
+        p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(weight_decay)
+        s_vec.push(move s)
+    }
+    Adagrad { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, sums: s_vec, step_count: 0u64, lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
+}
+
+pub fn Adagrad.set_lr(mut opt: Adagrad, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    let step_prev = opt.step_count.to_f64()
+    opt.step_count += 1u64
+    for i in 0u64..opt.params.len() {
+        let p = opt.params[i]
+        let base_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
+        let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
+        let clr = base_lr.to_f64() / (1.0f64 + step_prev * opt.lr_decay.to_f64())
+        if ctx.get_grad(p)? is .Some(g_t) {
+            let pv = ctx.to_f32_vec(p)?
+            let gv = ctx.to_f32_vec(g_t)?
+            for j in 0u64..pv.len() {
+                let g = gv[j].to_f64() + p_wd.to_f64() * pv[j].to_f64()
+                let s = opt.sums[i][j].to_f64() + g * g
+                opt.sums[i][j] = s.to_f32()
+                pv[j] = (pv[j].to_f64() - clr * g / (std.f64.sqrt(s) + opt.eps.to_f64())).to_f32()
+            }
+            ctx.replace_f32_data(p, move pv)?
+        }
+    }
+}
+
+pub fn Adagrad.zero_grad(opt: Adagrad, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn Adagrad.export_state_dict(opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    out.insert("__step__", ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?)
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+        for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+        out.insert("${name}.sum", ctx.from_f32_slice(opt.sums[i].view_of(), dims.view_of(), false)?)
+    }
+    out
+}
+
+pub fn Adagrad.load_state_dict(mut opt: Adagrad, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    if state.lookup("__step__") is .Some(st) {
+        let sv = ctx.to_f32_vec(st)?
+        if !sv.is_empty() { opt.step_count = sv[0u64].to_u64() }
+    }
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.sum") is .Some(t) { opt.sums[i] = ctx.to_f32_vec(t)? }
+    }
+}
+
 /// 5-step Newton-Schulz orthogonalization (`polar(G)`) matching Spec 03 §3.1 verbatim.
 pub fn newton_schulz_polar_f32(g: [f32], rows: u64, cols: u64, steps: u64) -> Vec<f32> needs { marrow_core.Backend } {
     let a_coef = 3.4445f32
@@ -225,15 +533,11 @@ pub fn newton_schulz_polar_f32(g: [f32], rows: u64, cols: u64, steps: u64) -> Ve
     for _i in 0u64..(r * c) { x_next.push(0.0f32) }
 
     for _s in 0u64..steps {
-        // A = X @ X^T
         marrow_core.Backend.gemm_f32(false, true, r, r, c, 1.0f32, x, c, x, c, 0.0f32, mut mat_a, r)
-        // A2 = A @ A
         marrow_core.Backend.gemm_f32(false, false, r, r, r, 1.0f32, mat_a, r, mat_a, r, 0.0f32, mut mat_a2, r)
-        // B = b*A + c*A2
         for i in 0u64..(r * r) {
             mat_b[i] = b_coef * mat_a[i] + c_coef * mat_a2[i]
         }
-        // X_next = a*X + B@X
         for i in 0u64..(r * c) { x_next[i] = x[i] }
         marrow_core.Backend.gemm_f32(false, false, r, c, r, 1.0f32, mat_b, r, x, c, a_coef, mut x_next, c)
         for i in 0u64..(r * c) { x[i] = x_next[i] }
@@ -254,6 +558,8 @@ pub fn newton_schulz_polar_f32(g: [f32], rows: u64, cols: u64, steps: u64) -> Ve
 
 pub struct Muon {
     pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
     pub momentum_bufs: Vec<Vec<f32>>
     pub lr: f32
     pub momentum: f32
@@ -262,6 +568,8 @@ pub struct Muon {
 
 pub fn Muon.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32, momentum: f32) -> Muon fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
     let m_vec = Vec.with_capacity<Vec<f32>>(params.len())
     for i in 0u64..params.len() {
         let meta = ctx.resolve_meta(params[i])?
@@ -269,40 +577,66 @@ pub fn Muon.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
         let buf = Vec.with_capacity<f32>(numel)
         for _j in 0u64..numel { buf.push(0.0f32) }
         p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(0.0f32)
         m_vec.push(move buf)
     }
-    Muon { params: p_vec, momentum_bufs: m_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
+    Muon { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, momentum_bufs: m_vec, lr: lr, momentum: momentum, ns_steps: 5u64 }
+}
+
+pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], momentum: f32) -> Muon fails { marrow_core.MarrowError } {
+    let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
+    let m_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    for i in 0u64..p_vec.len() {
+        let meta = ctx.resolve_meta(p_vec[i])?
+        let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+        let buf = Vec.with_capacity<f32>(numel)
+        for _j in 0u64..numel { buf.push(0.0f32) }
+        m_vec.push(move buf)
+    }
+    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
+    Muon { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, momentum_bufs: m_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
+}
+
+pub fn Muon.set_lr(mut opt: Muon, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
 }
 
 pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
+        let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
+        let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { 0.0f32 }
         if ctx.get_grad(p)? is .Some(g_t) {
             let meta = ctx.resolve_meta(p)?
             let pv = ctx.to_f32_vec(p)?
             let gv = ctx.to_f32_vec(g_t)?
             let numel = pv.len()
-            let m_ref = opt.momentum_bufs[i]
             let m_next = Vec.with_capacity<f32>(numel)
             let u = Vec.with_capacity<f32>(numel)
             for j in 0u64..numel {
-                let mj = opt.momentum * m_ref[j] + gv[j]
+                let mj = opt.momentum * opt.momentum_bufs[i][j] + gv[j]
                 m_next.push(mj)
                 u.push(gv[j] + opt.momentum * mj)
             }
             opt.momentum_bufs[i] = move m_next
+            if p_wd > 0.0f32 {
+                let decay = 1.0f32 - p_lr * p_wd
+                for j in 0u64..numel { pv[j] = pv[j] * decay }
+            }
             if meta.rank == 2u8 {
                 let rows = meta.shape[0u64]
                 let cols = meta.shape[1u64]
                 let orth = newton_schulz_polar_f32(u, rows, cols, opt.ns_steps)
                 let ratio = rows.to_f32() / cols.to_f32()
-                let scale = opt.lr * std.f32.sqrt(if ratio > 1.0f32 { ratio } else { 1.0f32 })
+                let scale = p_lr * std.f32.sqrt(if ratio > 1.0f32 { ratio } else { 1.0f32 })
                 for j in 0u64..numel {
                     pv[j] = pv[j] - scale * orth[j]
                 }
             } else {
                 for j in 0u64..numel {
-                    pv[j] = pv[j] - opt.lr * u[j]
+                    pv[j] = pv[j] - p_lr * u[j]
                 }
             }
             ctx.replace_f32_data(p, move pv)?
@@ -341,6 +675,8 @@ pub fn Muon.load_state_dict(mut opt: Muon, ctx: marrow_core.Context, param_names
 /// Memory-efficient Adafactor optimizer (row/col factored second moments for 2D params).
 pub struct Adafactor {
     pub params: Vec<marrow_core.Tensor>
+    pub param_lrs: Vec<f32>
+    pub param_wds: Vec<f32>
     pub row_factors: Vec<Vec<f32>>
     pub col_factors: Vec<Vec<f32>>
     pub lr: f32
@@ -350,6 +686,8 @@ pub struct Adafactor {
 
 pub fn Adafactor.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32) -> Adafactor fails { marrow_core.MarrowError } {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let lr_vec = Vec.with_capacity<f32>(params.len())
+    let wd_vec = Vec.with_capacity<f32>(params.len())
     let r_vec = Vec.with_capacity<Vec<f32>>(params.len())
     let c_vec = Vec.with_capacity<Vec<f32>>(params.len())
     for i in 0u64..params.len() {
@@ -362,24 +700,55 @@ pub fn Adafactor.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr:
         for _j in 0u64..r_len { rf.push(0.0f32) }
         for _j in 0u64..c_len { cf.push(0.0f32) }
         p_vec.push(params[i])
+        lr_vec.push(lr)
+        wd_vec.push(0.0f32)
         r_vec.push(move rf)
         c_vec.push(move cf)
     }
-    Adafactor { params: p_vec, row_factors: r_vec, col_factors: c_vec, lr: lr, beta2: 0.999f32, eps: 1e-8f32 }
+    Adafactor { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, lr: lr, beta2: 0.999f32, eps: 1e-8f32 }
+}
+
+pub fn Adafactor.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup]) -> Adafactor fails { marrow_core.MarrowError } {
+    let (p_vec, lr_vec, wd_vec) = flatten_groups(groups)
+    let r_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    let c_vec = Vec.with_capacity<Vec<f32>>(p_vec.len())
+    for i in 0u64..p_vec.len() {
+        let meta = ctx.resolve_meta(p_vec[i])?
+        let numel = marrow_core.compute_numel(meta.shape, meta.rank)
+        let r_len = if meta.rank == 2u8 { meta.shape[0u64] } else { numel }
+        let c_len = if meta.rank == 2u8 { meta.shape[1u64] } else { 1u64 }
+        let rf = Vec.with_capacity<f32>(r_len)
+        let cf = Vec.with_capacity<f32>(c_len)
+        for _j in 0u64..r_len { rf.push(0.0f32) }
+        for _j in 0u64..c_len { cf.push(0.0f32) }
+        r_vec.push(move rf)
+        c_vec.push(move cf)
+    }
+    let base_lr = if lr_vec.is_empty() { 0.0f32 } else { lr_vec[0u64] }
+    Adafactor { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, lr: base_lr, beta2: 0.999f32, eps: 1e-8f32 }
+}
+
+pub fn Adafactor.set_lr(mut opt: Adafactor, lr: f32) {
+    opt.lr = lr
+    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
 }
 
 pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
+        let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
+        let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { 0.0f32 }
         if ctx.get_grad(p)? is .Some(g_t) {
             let meta = ctx.resolve_meta(p)?
             let pv = ctx.to_f32_vec(p)?
             let gv = ctx.to_f32_vec(g_t)?
+            if p_wd > 0.0f32 {
+                let decay = 1.0f32 - p_lr * p_wd
+                for j in 0u64..pv.len() { pv[j] = pv[j] * decay }
+            }
             if meta.rank == 2u8 {
                 let rows = meta.shape[0u64]
                 let cols = meta.shape[1u64]
-                let rf_prev = opt.row_factors[i]
-                let cf_prev = opt.col_factors[i]
                 let rf = Vec.with_capacity<f32>(rows)
                 let cf = Vec.with_capacity<f32>(cols)
                 let r_mean: f64 = 0.0f64
@@ -389,7 +758,7 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { 
                         let g = gv[r * cols + c].to_f64()
                         s += g * g
                     }
-                    let val = (opt.beta2.to_f64() * rf_prev[r].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (s / cols.to_f64() + opt.eps.to_f64())).to_f32()
+                    let val = (opt.beta2.to_f64() * opt.row_factors[i][r].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (s / cols.to_f64() + opt.eps.to_f64())).to_f32()
                     rf.push(val)
                     r_mean += val.to_f64()
                 }
@@ -400,30 +769,53 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { 
                         let g = gv[r * cols + c].to_f64()
                         s += g * g
                     }
-                    let val = (opt.beta2.to_f64() * cf_prev[c].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (s / rows.to_f64() + opt.eps.to_f64())).to_f32()
+                    let val = (opt.beta2.to_f64() * opt.col_factors[i][c].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (s / rows.to_f64() + opt.eps.to_f64())).to_f32()
                     cf.push(val)
                 }
                 for r in 0u64..rows {
                     for c in 0u64..cols {
                         let denom = std.f64.sqrt((rf[r].to_f64() * cf[c].to_f64()) / (r_mean + 1e-12f64)) + opt.eps.to_f64()
                         let idx = r * cols + c
-                        pv[idx] = (pv[idx].to_f64() - opt.lr.to_f64() * gv[idx].to_f64() / denom).to_f32()
+                        pv[idx] = (pv[idx].to_f64() - p_lr.to_f64() * gv[idx].to_f64() / denom).to_f32()
                     }
                 }
                 opt.row_factors[i] = move rf
                 opt.col_factors[i] = move cf
             } else {
-                let rf_prev = opt.row_factors[i]
                 let rf = Vec.with_capacity<f32>(pv.len())
                 for j in 0u64..pv.len() {
                     let g = gv[j].to_f64()
-                    let val = (opt.beta2.to_f64() * rf_prev[j].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (g * g + opt.eps.to_f64())).to_f32()
+                    let val = (opt.beta2.to_f64() * opt.row_factors[i][j].to_f64() + (1.0f64 - opt.beta2.to_f64()) * (g * g + opt.eps.to_f64())).to_f32()
                     rf.push(val)
-                    pv[j] = (pv[j].to_f64() - opt.lr.to_f64() * g / (std.f64.sqrt(val.to_f64()) + opt.eps.to_f64())).to_f32()
+                    pv[j] = (pv[j].to_f64() - p_lr.to_f64() * g / (std.f64.sqrt(val.to_f64()) + opt.eps.to_f64())).to_f32()
                 }
                 opt.row_factors[i] = move rf
             }
             ctx.replace_f32_data(p, move pv)?
         }
+    }
+}
+
+pub fn Adafactor.zero_grad(opt: Adafactor, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn Adafactor.export_state_dict(opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let r_len = opt.row_factors[i].len()
+        let c_len = opt.col_factors[i].len()
+        out.insert("${name}.rf", ctx.from_f32_slice(opt.row_factors[i].view_of(), [r_len], false)?)
+        out.insert("${name}.cf", ctx.from_f32_slice(opt.col_factors[i].view_of(), [c_len], false)?)
+    }
+    out
+}
+
+pub fn Adafactor.load_state_dict(mut opt: Adafactor, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.rf") is .Some(t) { opt.row_factors[i] = ctx.to_f32_vec(t)? }
+        if state.lookup("${name}.cf") is .Some(t) { opt.col_factors[i] = ctx.to_f32_vec(t)? }
     }
 }

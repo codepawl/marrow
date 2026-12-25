@@ -342,6 +342,22 @@ pub fn ag_permute(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.T
     mark_output_grad(mut ctx, mut tape, out, GradNode.Permute { input: save_tensor(ctx, x)?, order: ord_arr, rank: order.len().to_u8() })?
 }
 
+pub fn ag_contiguous(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    if marrow_core.is_contiguous(xm.shape, xm.strides, xm.rank) {
+        return x
+    }
+    let out = ctx.contiguous(x)?
+    if !tape.grad_enabled || !xm.requires_grad { return out }
+    let _lx = tape.ensure_leaf_node(mut ctx, x)?
+    mark_output_grad(mut ctx, mut tape, out, GradNode.View { input: save_tensor(ctx, x)? })?
+}
+
+pub fn ag_reshape(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.Tensor, dims: [u64]) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xc = ag_contiguous(mut ctx, mut tape, x)?
+    ag_view(mut ctx, mut tape, xc, dims)?
+}
+
 pub fn ag_squeeze(mut ctx: marrow_core.Context, mut tape: Tape, x: marrow_core.Tensor, dim: i64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     let out = ctx.squeeze(x, dim)?
     if !tape.grad_enabled || !ctx.resolve_meta(x)?.requires_grad { return out }

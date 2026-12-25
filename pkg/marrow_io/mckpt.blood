@@ -129,7 +129,13 @@ pub fn read_mckpt_bytes(
     bytes: [u8],
     pinned: bool,
 ) -> MckptBundle fails { marrow_core.MarrowError } {
-    let opts = zip.Options.default()
+    let opts = zip.Options {
+        max_entries: 65_536u64,
+        max_archive_bytes: 4_294_967_295u64,
+        max_entry_bytes: 1_073_741_824u64,
+        max_inflated_bytes: 4_294_967_295u64,
+        max_inflate_bytes: 1_073_741_824u64,
+    }
     let archive = zip.Archive.from_bytes_with(bytes, opts) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid mckpt zip archive" }
     }

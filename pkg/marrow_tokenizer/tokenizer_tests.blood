@@ -53,3 +53,44 @@ test "chat_template formats Llama3 Qwen ChatML and Gemma roles" {
     assert(std.text.starts_with(gemma, "<bos><start_of_turn>user\nBe concise.\n\nHello<end_of_turn>\n"))
     assert(std.text.ends_with(gemma, "<start_of_turn>model\n"))
 }
+
+test "NFC/NFD normalization handles Latin and Vietnamese combining marks" {
+    let decomposed = "e\u{0301} a\u{0302}\u{0301}"
+    let nfc = normalize_nfc(decomposed)
+    assert(nfc == "é ấ")
+    let nfd = normalize_nfd("é")
+    assert(nfd == "e\u{0301}")
+    assert(normalize_nfc(nfd) == "é")
+
+    let json = "{\"normalizer\":{\"type\":\"NFC\"},\"pre_tokenizer\":{\"type\":\"Whitespace\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false},\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"café\":1}}}"
+    let tok = Tokenizer.from_json_bytes(std.bytes.of_str(json).view_of()) catch { _ => { assert(false); return } }
+    let ids = tok.encode("cafe\u{0301}", false)
+    assert(ids.len() == 1u64 && ids[0u64] == 1u32)
+}
+
+test "SplitRegex handles Llama3/Qwen2 contractions digits and general split behaviors" {
+    let parts = apply_split_regex(
+        "Don't panic 202612!",
+        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}",
+        "Isolated",
+        true,
+    )
+    assert(parts.len() == 7u64)
+    assert(parts[0u64] == "Don")
+    assert(parts[1u64] == "'t")
+    assert(parts[2u64] == " panic")
+    assert(parts[3u64] == " ")
+    assert(parts[4u64] == "202")
+    assert(parts[5u64] == "612")
+    assert(parts[6u64] == "!")
+
+    // General regex split behaviors
+    let rem = apply_split_regex("a  b\tc", "\\s+", "Removed", false)
+    assert(rem.len() == 3u64 && rem[0u64] == "a" && rem[1u64] == "b" && rem[2u64] == "c")
+
+    let iso = apply_split_regex("foo,bar", ",", "Isolated", false)
+    assert(iso.len() == 3u64 && iso[1u64] == ",")
+
+    let mp = apply_split_regex("foo,bar", ",", "MergedWithPrevious", false)
+    assert(mp.len() == 2u64 && mp[0u64] == "foo," && mp[1u64] == "bar")
+}

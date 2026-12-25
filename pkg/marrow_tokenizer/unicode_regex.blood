@@ -1,0 +1,481 @@
+/// Pure-Blood Unicode NFC/NFD normalization and HuggingFace regex `Split` pre-tokenization helpers (`caps: []`, zero `unsafe`).
+namespace marrow_tokenizer
+
+priv fn push_scalar_bytes(mut out: std.bytes.Bytes, cp: u32) {
+    let _w = out.push_scalar(cp)
+}
+
+/// Decomposes common Latin-1 / Latin Extended / Vietnamese precomposed characters into base + combining mark(s).
+priv fn decompose_scalar_nfd(cp: u32, mut out: Vec<u32>) {
+    match cp {
+        // Latin-1 uppercase & lowercase grave/acute/circumflex/tilde/diaeresis/ring
+        0x00C0u32 => { out.push(0x41u32); out.push(0x0300u32) }
+        0x00C1u32 => { out.push(0x41u32); out.push(0x0301u32) }
+        0x00C2u32 => { out.push(0x41u32); out.push(0x0302u32) }
+        0x00C3u32 => { out.push(0x41u32); out.push(0x0303u32) }
+        0x00C4u32 => { out.push(0x41u32); out.push(0x0308u32) }
+        0x00C5u32 => { out.push(0x41u32); out.push(0x030Au32) }
+        0x00C7u32 => { out.push(0x43u32); out.push(0x0327u32) }
+        0x00C8u32 => { out.push(0x45u32); out.push(0x0300u32) }
+        0x00C9u32 => { out.push(0x45u32); out.push(0x0301u32) }
+        0x00CAu32 => { out.push(0x45u32); out.push(0x0302u32) }
+        0x00CBu32 => { out.push(0x45u32); out.push(0x0308u32) }
+        0x00CCu32 => { out.push(0x49u32); out.push(0x0300u32) }
+        0x00CDu32 => { out.push(0x49u32); out.push(0x0301u32) }
+        0x00CEu32 => { out.push(0x49u32); out.push(0x0302u32) }
+        0x00CFu32 => { out.push(0x49u32); out.push(0x0308u32) }
+        0x00D1u32 => { out.push(0x4Eu32); out.push(0x0303u32) }
+        0x00D2u32 => { out.push(0x4Fu32); out.push(0x0300u32) }
+        0x00D3u32 => { out.push(0x4Fu32); out.push(0x0301u32) }
+        0x00D4u32 => { out.push(0x4Fu32); out.push(0x0302u32) }
+        0x00D5u32 => { out.push(0x4Fu32); out.push(0x0303u32) }
+        0x00D6u32 => { out.push(0x4Fu32); out.push(0x0308u32) }
+        0x00D9u32 => { out.push(0x55u32); out.push(0x0300u32) }
+        0x00DAu32 => { out.push(0x55u32); out.push(0x0301u32) }
+        0x00DBu32 => { out.push(0x55u32); out.push(0x0302u32) }
+        0x00DCu32 => { out.push(0x55u32); out.push(0x0308u32) }
+        0x00DDu32 => { out.push(0x59u32); out.push(0x0301u32) }
+        0x00E0u32 => { out.push(0x61u32); out.push(0x0300u32) }
+        0x00E1u32 => { out.push(0x61u32); out.push(0x0301u32) }
+        0x00E2u32 => { out.push(0x61u32); out.push(0x0302u32) }
+        0x00E3u32 => { out.push(0x61u32); out.push(0x0303u32) }
+        0x00E4u32 => { out.push(0x61u32); out.push(0x0308u32) }
+        0x00E5u32 => { out.push(0x61u32); out.push(0x030Au32) }
+        0x00E7u32 => { out.push(0x63u32); out.push(0x0327u32) }
+        0x00E8u32 => { out.push(0x65u32); out.push(0x0300u32) }
+        0x00E9u32 => { out.push(0x65u32); out.push(0x0301u32) }
+        0x00EAu32 => { out.push(0x65u32); out.push(0x0302u32) }
+        0x00EBu32 => { out.push(0x65u32); out.push(0x0308u32) }
+        0x00ECu32 => { out.push(0x69u32); out.push(0x0300u32) }
+        0x00EDu32 => { out.push(0x69u32); out.push(0x0301u32) }
+        0x00EEu32 => { out.push(0x69u32); out.push(0x0302u32) }
+        0x00EFu32 => { out.push(0x69u32); out.push(0x0308u32) }
+        0x00F1u32 => { out.push(0x6Eu32); out.push(0x0303u32) }
+        0x00F2u32 => { out.push(0x6Fu32); out.push(0x0300u32) }
+        0x00F3u32 => { out.push(0x6Fu32); out.push(0x0301u32) }
+        0x00F4u32 => { out.push(0x6Fu32); out.push(0x0302u32) }
+        0x00F5u32 => { out.push(0x6Fu32); out.push(0x0303u32) }
+        0x00F6u32 => { out.push(0x6Fu32); out.push(0x0308u32) }
+        0x00F9u32 => { out.push(0x75u32); out.push(0x0300u32) }
+        0x00FAu32 => { out.push(0x75u32); out.push(0x0301u32) }
+        0x00FBu32 => { out.push(0x75u32); out.push(0x0302u32) }
+        0x00FCu32 => { out.push(0x75u32); out.push(0x0308u32) }
+        0x00FDu32 => { out.push(0x79u32); out.push(0x0301u32) }
+        0x00FFu32 => { out.push(0x79u32); out.push(0x0308u32) }
+        // Vietnamese base vowels with breve/horn/dot/hook/tilde
+        0x0102u32 => { out.push(0x41u32); out.push(0x0306u32) }
+        0x0103u32 => { out.push(0x61u32); out.push(0x0306u32) }
+        0x01A0u32 => { out.push(0x4Fu32); out.push(0x031Bu32) }
+        0x01A1u32 => { out.push(0x6Fu32); out.push(0x031Bu32) }
+        0x01AFu32 => { out.push(0x55u32); out.push(0x031Bu32) }
+        0x01B0u32 => { out.push(0x75u32); out.push(0x031Bu32) }
+        // Compatibility ligatures / non-breaking space
+        0x00A0u32 => out.push(0x20u32)
+        0xFB01u32 => { out.push(0x66u32); out.push(0x69u32) }
+        0xFB02u32 => { out.push(0x66u32); out.push(0x6Cu32) }
+        // Vietnamese precomposed block samples (U+1EA0..U+1EC7)
+        0x1EA1u32 => { out.push(0x61u32); out.push(0x0323u32) }
+        0x1EA3u32 => { out.push(0x61u32); out.push(0x0309u32) }
+        0x1EA5u32 => { out.push(0x61u32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1EA7u32 => { out.push(0x61u32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1EBFu32 => { out.push(0x65u32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1EC1u32 => { out.push(0x65u32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1EC7u32 => { out.push(0x65u32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1ED1u32 => { out.push(0x6Fu32); out.push(0x0302u32); out.push(0x0301u32) }
+        0x1ED3u32 => { out.push(0x6Fu32); out.push(0x0302u32); out.push(0x0300u32) }
+        0x1ED9u32 => { out.push(0x6Fu32); out.push(0x0323u32); out.push(0x0302u32) }
+        0x1EE7u32 => { out.push(0x75u32); out.push(0x0309u32) }
+        _ => out.push(cp)
+    }
+}
+
+priv fn combining_class(cp: u32) -> u8 {
+    match cp {
+        0x031Bu32 => 216u8
+        0x0323u32 => 220u8
+        0x0327u32 => 202u8
+        0x0300u32 => 230u8
+        0x0301u32 => 230u8
+        0x0302u32 => 230u8
+        0x0303u32 => 230u8
+        0x0306u32 => 230u8
+        0x0308u32 => 230u8
+        0x0309u32 => 230u8
+        0x030Au32 => 230u8
+        _ => 0u8
+    }
+}
+
+priv fn compose_pair_nfc(base: u32, mark: u32) -> Option<u32> {
+    if mark == 0x0300u32 {
+        return match base {
+            0x41u32 => .Some(0x00C0u32), 0x45u32 => .Some(0x00C8u32), 0x49u32 => .Some(0x00CCu32),
+            0x4Fu32 => .Some(0x00D2u32), 0x55u32 => .Some(0x00D9u32),
+            0x61u32 => .Some(0x00E0u32), 0x65u32 => .Some(0x00E8u32), 0x69u32 => .Some(0x00ECu32),
+            0x6Fu32 => .Some(0x00F2u32), 0x75u32 => .Some(0x00F9u32),
+            0x00E2u32 => .Some(0x1EA7u32), 0x00EAu32 => .Some(0x1EC1u32), 0x00F4u32 => .Some(0x1ED3u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0301u32 {
+        return match base {
+            0x41u32 => .Some(0x00C1u32), 0x45u32 => .Some(0x00C9u32), 0x49u32 => .Some(0x00CDu32),
+            0x4Fu32 => .Some(0x00D3u32), 0x55u32 => .Some(0x00DAu32), 0x59u32 => .Some(0x00DDu32),
+            0x61u32 => .Some(0x00E1u32), 0x65u32 => .Some(0x00E9u32), 0x69u32 => .Some(0x00EDu32),
+            0x6Fu32 => .Some(0x00F3u32), 0x75u32 => .Some(0x00FAu32), 0x79u32 => .Some(0x00FDu32),
+            0x00E2u32 => .Some(0x1EA5u32), 0x00EAu32 => .Some(0x1EBFu32), 0x00F4u32 => .Some(0x1ED1u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0302u32 {
+        return match base {
+            0x41u32 => .Some(0x00C2u32), 0x45u32 => .Some(0x00CAu32), 0x49u32 => .Some(0x00CEu32),
+            0x4Fu32 => .Some(0x00D4u32), 0x55u32 => .Some(0x00DBu32),
+            0x61u32 => .Some(0x00E2u32), 0x65u32 => .Some(0x00EAu32), 0x69u32 => .Some(0x00EEu32),
+            0x6Fu32 => .Some(0x00F4u32), 0x75u32 => .Some(0x00FBu32),
+            0x1EA1u32 => .Some(0x1EADu32), 0x1EC7u32 => .Some(0x1EC7u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0303u32 {
+        return match base {
+            0x41u32 => .Some(0x00C3u32), 0x4Eu32 => .Some(0x00D1u32), 0x4Fu32 => .Some(0x00D5u32),
+            0x61u32 => .Some(0x00E3u32), 0x6Eu32 => .Some(0x00F1u32), 0x6Fu32 => .Some(0x00F5u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0308u32 {
+        return match base {
+            0x41u32 => .Some(0x00C4u32), 0x45u32 => .Some(0x00CBu32), 0x49u32 => .Some(0x00CFu32),
+            0x4Fu32 => .Some(0x00D6u32), 0x55u32 => .Some(0x00DCu32),
+            0x61u32 => .Some(0x00E4u32), 0x65u32 => .Some(0x00EBu32), 0x69u32 => .Some(0x00EFu32),
+            0x6Fu32 => .Some(0x00F6u32), 0x75u32 => .Some(0x00FCu32), 0x79u32 => .Some(0x00FFu32),
+            _ => .None
+        }
+    }
+    if mark == 0x0306u32 {
+        return match base { 0x41u32 => .Some(0x0102u32), 0x61u32 => .Some(0x0103u32), _ => .None }
+    }
+    if mark == 0x0309u32 {
+        return match base { 0x61u32 => .Some(0x1EA3u32), 0x75u32 => .Some(0x1EE7u32), _ => .None }
+    }
+    if mark == 0x030Au32 {
+        return match base { 0x41u32 => .Some(0x00C5u32), 0x61u32 => .Some(0x00E5u32), _ => .None }
+    }
+    if mark == 0x031Bu32 {
+        return match base {
+            0x4Fu32 => .Some(0x01A0u32), 0x6Fu32 => .Some(0x01A1u32),
+            0x55u32 => .Some(0x01AFu32), 0x75u32 => .Some(0x01B0u32),
+            _ => .None
+        }
+    }
+    if mark == 0x0323u32 {
+        return match base { 0x61u32 => .Some(0x1EA1u32), _ => .None }
+    }
+    if mark == 0x0327u32 {
+        return match base { 0x43u32 => .Some(0x00C7u32), 0x63u32 => .Some(0x00E7u32), _ => .None }
+    }
+    .None
+}
+
+pub fn normalize_nfd(input: str) -> str {
+    let cps = Vec.new<u32>()
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let (cp, width) = decode_utf8_scalar_at(input, pos)
+        decompose_scalar_nfd(cp, mut cps)
+        pos += width
+    }
+    // Canonical ordering of contiguous combining marks by CCC.
+    let i: u64 = 1u64
+    while i < cps.len() {
+        let c_cur = combining_class(cps[i])
+        if c_cur > 0u8 {
+            let j = i
+            while j > 0u64 {
+                let c_prev = combining_class(cps[j - 1u64])
+                if c_prev > c_cur {
+                    let tmp = cps[j - 1u64]
+                    cps[j - 1u64] = cps[j]
+                    cps[j] = tmp
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len() + 8u64)
+    for k in 0u64..cps.len() { push_scalar_bytes(mut out, cps[k]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn normalize_nfc(input: str) -> str {
+    let nfd = normalize_nfd(input)
+    let cps = Vec.new<u32>()
+    let pos: u64 = 0u64
+    while pos < nfd.len() {
+        let (cp, width) = decode_utf8_scalar_at(nfd, pos)
+        cps.push(cp)
+        pos += width
+    }
+    let out_cps = Vec.with_capacity<u32>(cps.len())
+    let starter_idx: i64 = -1i64
+    let last_ccc: u8 = 0u8
+    for i in 0u64..cps.len() {
+        let cp = cps[i]
+        let ccc = combining_class(cp)
+        if starter_idx >= 0i64 && (last_ccc < ccc || last_ccc == 0u8) {
+            if compose_pair_nfc(out_cps[starter_idx.to_u64()], cp) is .Some(composed) {
+                out_cps[starter_idx.to_u64()] = composed
+                continue
+            }
+        }
+        if ccc == 0u8 {
+            starter_idx = out_cps.len().to_i64()
+            last_ccc = 0u8
+        } else {
+            last_ccc = ccc
+        }
+        out_cps.push(cp)
+    }
+    let out = std.bytes.Bytes.with_capacity(nfd.len())
+    for k in 0u64..out_cps.len() { push_scalar_bytes(mut out, out_cps[k]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_unicode_letter_cp(cp: u32) -> bool {
+    if cp < 128u32 {
+        return (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    }
+    // Common Latin/Cyrillic/Greek/CJK letter ranges excluding combining marks.
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return false }
+    if cp >= 0x00C0u32 && cp <= 0x02AFu32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    cp >= 128u32
+}
+
+priv fn is_unicode_digit_cp(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+priv fn is_unicode_ws_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32 || cp == 0x00A0u32
+}
+
+/// Splits text using GPT-4 (`cl100k_base`) / Llama 3 / Qwen2 regex semantics:
+/// contractions, optional-space letters, 1..3 digit chunks, punctuation runs + optional newlines, whitespace runs.
+pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {
+    let pieces = Vec.new<str>()
+    let len = text.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let start = pos
+        let (cp0, w0) = decode_utf8_scalar_at(text, pos)
+        // Contractions (case-insensitive): 's, 't, 're, 've, 'm, 'll, 'd
+        if cp0 == 39u32 && pos + 1u64 < len {
+            let b1 = std.text.byte(text, pos + 1u64)
+            let l1 = if b1 >= 65u8 && b1 <= 90u8 { b1 + 32u8 } else { b1 }
+            if l1 == 115u8 || l1 == 116u8 || l1 == 109u8 || l1 == 100u8 {
+                pieces.push(str_sub(text, start, pos + 2u64))
+                pos += 2u64
+                continue
+            }
+            if pos + 2u64 < len {
+                let b2 = std.text.byte(text, pos + 2u64)
+                let l2 = if b2 >= 65u8 && b2 <= 90u8 { b2 + 32u8 } else { b2 }
+                if (l1 == 114u8 && l2 == 101u8) || (l1 == 118u8 && l2 == 101u8) || (l1 == 108u8 && l2 == 108u8) {
+                    pieces.push(str_sub(text, start, pos + 3u64))
+                    pos += 3u64
+                    continue
+                }
+            }
+        }
+        // Optional non-newline prefix char (space) followed by letters
+        if cp0 == 32u32 && pos + w0 < len {
+            let (cp1, w1) = decode_utf8_scalar_at(text, pos + w0)
+            if is_unicode_letter_cp(cp1) {
+                pos += w0 + w1
+                while pos < len {
+                    let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                    if is_unicode_letter_cp(cx) { pos += wx } else { break }
+                }
+                pieces.push(str_sub(text, start, pos))
+                continue
+            }
+            if !is_unicode_ws_cp(cp1) && !is_unicode_digit_cp(cp1) {
+                pos += w0 + w1
+                while pos < len {
+                    let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                    if !is_unicode_ws_cp(cx) && !is_unicode_letter_cp(cx) && !is_unicode_digit_cp(cx) { pos += wx } else { break }
+                }
+                while pos < len {
+                    let bx = std.text.byte(text, pos)
+                    if bx == 10u8 || bx == 13u8 { pos += 1u64 } else { break }
+                }
+                pieces.push(str_sub(text, start, pos))
+                continue
+            }
+        }
+        if is_unicode_letter_cp(cp0) {
+            pos += w0
+            while pos < len {
+                let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                if is_unicode_letter_cp(cx) { pos += wx } else { break }
+            }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        if is_unicode_digit_cp(cp0) {
+            let count: u64 = 1u64
+            pos += w0
+            while pos < len && (max_digits == 0u64 || count < max_digits) {
+                let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                if is_unicode_digit_cp(cx) { pos += wx; count += 1u64 } else { break }
+            }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        if is_unicode_ws_cp(cp0) {
+            pos += w0
+            while pos < len {
+                let (cx, wx) = decode_utf8_scalar_at(text, pos)
+                if is_unicode_ws_cp(cx) { pos += wx } else { break }
+            }
+            if pos < len && (pos - start) > 1u64 && std.text.byte(text, pos - 1u64) == 32u8 {
+                let (cn, _wn) = decode_utf8_scalar_at(text, pos)
+                if is_unicode_letter_cp(cn) || !is_unicode_digit_cp(cn) {
+                    pos -= 1u64
+                }
+            }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        // Punctuation run + trailing newlines
+        pos += w0
+        while pos < len {
+            let (cx, wx) = decode_utf8_scalar_at(text, pos)
+            if !is_unicode_ws_cp(cx) && !is_unicode_letter_cp(cx) && !is_unicode_digit_cp(cx) { pos += wx } else { break }
+        }
+        while pos < len {
+            let bx = std.text.byte(text, pos)
+            if bx == 10u8 || bx == 13u8 { pos += 1u64 } else { break }
+        }
+        pieces.push(str_sub(text, start, pos))
+    }
+    pieces
+}
+
+priv fn match_simple_atom(text: str, pos: u64, pat: str) -> u64 {
+    let len = text.len()
+    if pos >= len { return 0u64 }
+    if pat == "\\s+" {
+        let p = pos
+        while p < len && std.text.is_ascii_space(std.text.byte(text, p)) { p += 1u64 }
+        return p - pos
+    }
+    if pat == "\\s" {
+        return if std.text.is_ascii_space(std.text.byte(text, pos)) { 1u64 } else { 0u64 }
+    }
+    if pat == "\\w+" {
+        let p = pos
+        while p < len && is_ascii_word_byte(std.text.byte(text, p)) { p += 1u64 }
+        return p - pos
+    }
+    if pat == "\\d+" {
+        let p = pos
+        while p < len && std.text.is_ascii_digit(std.text.byte(text, p)) { p += 1u64 }
+        return p - pos
+    }
+    if pat == "\\p{L}+" {
+        let p = pos
+        while p < len {
+            let (c, w) = decode_utf8_scalar_at(text, p)
+            if is_unicode_letter_cp(c) { p += w } else { break }
+        }
+        return p - pos
+    }
+    if pat.len() >= 2u64 && std.text.byte(pat, 0u64) == 91u8 && std.text.byte(pat, pat.len() - 1u64) == 93u8 {
+        let ch = std.text.byte(text, pos)
+        for i in 1u64..(pat.len() - 1u64) {
+            if std.text.byte(pat, i) == ch { return 1u64 }
+        }
+        return 0u64
+    }
+    if !pat.is_empty() && std.text.matches_at(text, pos, pat) {
+        return pat.len()
+    }
+    0u64
+}
+
+/// Applies HuggingFace `Split` regex pre-tokenization (`Isolated`, `Removed`, `MergedWithPrevious`, `MergedWithNext`, `invert`).
+pub fn apply_split_regex(text: str, pattern: str, behavior: str, invert: bool) -> Vec<str> {
+    let is_llm_pat = std.text.contains(pattern, "\\p{L}") || std.text.contains(pattern, "'s|") || std.text.contains(pattern, "(?i:'s")
+    if is_llm_pat && invert {
+        let max_d = if std.text.contains(pattern, "{1,3}") { 3u64 } else { 0u64 }
+        return split_cl100k_llama3(text, max_d)
+    }
+    // Check simple alternation `a|b|...`.
+    let alts = Vec.new<str>()
+    let start: u64 = 0u64
+    for i in 0u64..pattern.len() {
+        if std.text.byte(pattern, i) == 124u8 {
+            alts.push(str_sub(pattern, start, i))
+            start = i + 1u64
+        }
+    }
+    alts.push(str_sub(pattern, start, pattern.len()))
+
+    let raw_segs = Vec.new<str>()
+    let raw_is_match = Vec.new<bool>()
+    let len = text.len()
+    let pos: u64 = 0u64
+    let gap_start: u64 = 0u64
+    while pos < len {
+        let best_len: u64 = 0u64
+        for ai in 0u64..alts.len() {
+            let m = match_simple_atom(text, pos, alts[ai].clone())
+            if m > best_len { best_len = m }
+        }
+        if best_len > 0u64 {
+            if pos > gap_start {
+                raw_segs.push(str_sub(text, gap_start, pos))
+                raw_is_match.push(false)
+            }
+            raw_segs.push(str_sub(text, pos, pos + best_len))
+            raw_is_match.push(true)
+            pos += best_len
+            gap_start = pos
+        } else {
+            let (_cp, w) = decode_utf8_scalar_at(text, pos)
+            pos += w
+        }
+    }
+    if gap_start < len {
+        raw_segs.push(str_sub(text, gap_start, len))
+        raw_is_match.push(false)
+    }
+
+    let out = Vec.new<str>()
+    for i in 0u64..raw_segs.len() {
+        let seg = raw_segs[i].clone()
+        let matched = if invert { !raw_is_match[i] } else { raw_is_match[i] }
+        if !matched {
+            out.push(seg)
+        } else if behavior == "Removed" {
+            continue
+        } else if behavior == "MergedWithPrevious" && !out.is_empty() {
+            let last_idx = out.len() - 1u64
+            out[last_idx] = "${out[last_idx]}${seg}"
+        } else if behavior == "MergedWithNext" && i + 1u64 < raw_segs.len() {
+            raw_segs[i + 1u64] = "${seg}${raw_segs[i + 1u64]}"
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}

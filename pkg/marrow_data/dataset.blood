@@ -1,4 +1,4 @@
-/// Pure-data Dataset, CsvDataset (`pkg/csv`), IterableSampleStream, and atomic `.mckpt` file IO (Spec 03 §4).
+/// Pure-data Datasets (`TensorDataset`, `Subset`, `ConcatDataset`, `TokenDataset`, `JsonlDataset`, `CsvDataset`), `random_split`, and atomic `.mckpt` file IO.
 namespace marrow_data
 
 pub struct Sample {
@@ -13,6 +13,24 @@ pub struct TensorDataset {
     pub samples: Vec<Sample>
 }
 
+priv fn clone_sample(sample: Sample) -> Sample {
+    let feat = Vec.with_capacity<f32>(sample.features.len())
+    for i in 0u64..sample.features.len() { feat.push(sample.features[i]) }
+    let fshape = Vec.with_capacity<u64>(sample.feature_shape.len())
+    for i in 0u64..sample.feature_shape.len() { fshape.push(sample.feature_shape[i]) }
+    let tgt = Vec.with_capacity<f32>(sample.target.len())
+    for i in 0u64..sample.target.len() { tgt.push(sample.target[i]) }
+    let tshape = Vec.with_capacity<u64>(sample.target_shape.len())
+    for i in 0u64..sample.target_shape.len() { tshape.push(sample.target_shape[i]) }
+    Sample {
+        features: feat,
+        feature_shape: fshape,
+        target: tgt,
+        target_shape: tshape,
+        target_id: sample.target_id,
+    }
+}
+
 pub fn TensorDataset.new(move samples: Vec<Sample>) -> TensorDataset {
     TensorDataset { samples: move samples }
 }
@@ -23,23 +41,189 @@ pub fn TensorDataset.len(dataset: TensorDataset) -> u64 {
 
 pub fn TensorDataset.get(dataset: TensorDataset, index: u64) -> Sample fails { marrow_core.MarrowError } {
     if dataset.samples.get_view(index) is .Some(sample) {
-        let feat = Vec.with_capacity<f32>(sample.features.len())
-        for i in 0u64..sample.features.len() { feat.push(sample.features[i]) }
-        let fshape = Vec.with_capacity<u64>(sample.feature_shape.len())
-        for i in 0u64..sample.feature_shape.len() { fshape.push(sample.feature_shape[i]) }
-        let tgt = Vec.with_capacity<f32>(sample.target.len())
-        for i in 0u64..sample.target.len() { tgt.push(sample.target[i]) }
-        let tshape = Vec.with_capacity<u64>(sample.target_shape.len())
-        for i in 0u64..sample.target_shape.len() { tshape.push(sample.target_shape[i]) }
-        return Sample {
-            features: feat,
-            feature_shape: fshape,
-            target: tgt,
-            target_shape: tshape,
-            target_id: sample.target_id,
-        }
+        return clone_sample(sample)
     }
     fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: dataset.samples.len() }
+}
+
+pub struct Subset {
+    pub base: TensorDataset
+    pub indices: Vec<u64>
+}
+
+pub fn Subset.new(move base: TensorDataset, move indices: Vec<u64>) -> Subset {
+    Subset { base: move base, indices: move indices }
+}
+
+pub fn Subset.len(s: Subset) -> u64 {
+    s.indices.len()
+}
+
+pub fn Subset.get(s: Subset, index: u64) -> Sample fails { marrow_core.MarrowError } {
+    if index >= s.indices.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: s.indices.len() }
+    }
+    s.base.get(s.indices[index])?
+}
+
+pub struct ConcatDataset {
+    pub datasets: Vec<TensorDataset>
+}
+
+pub fn ConcatDataset.new(move datasets: Vec<TensorDataset>) -> ConcatDataset {
+    ConcatDataset { datasets: move datasets }
+}
+
+pub fn ConcatDataset.len(c: ConcatDataset) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..c.datasets.len() {
+        total += c.datasets[i].len()
+    }
+    total
+}
+
+pub fn ConcatDataset.get(c: ConcatDataset, index: u64) -> Sample fails { marrow_core.MarrowError } {
+    let rem = index
+    for i in 0u64..c.datasets.len() {
+        let d_len = c.datasets[i].len()
+        if rem < d_len {
+            return c.datasets[i].get(rem)?
+        }
+        rem -= d_len
+    }
+    fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: c.len() }
+}
+
+pub struct TokenDataset {
+    pub tokens: Vec<i64>
+    pub seq_len: u64
+    pub stride: u64
+}
+
+pub fn TokenDataset.new(move tokens: Vec<i64>, seq_len: u64, stride: u64) -> TokenDataset {
+    let st = if stride == 0u64 { seq_len } else { stride }
+    TokenDataset { tokens: move tokens, seq_len: seq_len, stride: st }
+}
+
+pub fn TokenDataset.len(ds: TokenDataset) -> u64 {
+    if ds.tokens.len() <= ds.seq_len || ds.seq_len == 0u64 {
+        return 0u64
+    }
+    (ds.tokens.len() - ds.seq_len - 1u64) / ds.stride + 1u64
+}
+
+pub fn TokenDataset.get(ds: TokenDataset, index: u64) -> Sample fails { marrow_core.MarrowError } {
+    let n = ds.len()
+    if index >= n {
+        fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: n }
+    }
+    let start = index * ds.stride
+    let feat = Vec.with_capacity<f32>(ds.seq_len)
+    let tgt = Vec.with_capacity<f32>(ds.seq_len)
+    for i in 0u64..ds.seq_len {
+        feat.push(ds.tokens[start + i].to_f32())
+        tgt.push(ds.tokens[start + i + 1u64].to_f32())
+    }
+    let tid = ds.tokens[start + ds.seq_len]
+    Sample {
+        features: feat,
+        feature_shape: [ds.seq_len],
+        target: tgt,
+        target_shape: [ds.seq_len],
+        target_id: tid,
+    }
+}
+
+pub struct JsonlDataset {
+    pub samples: Vec<Sample>
+}
+
+pub fn JsonlDataset.from_bytes(data: [u8]) -> JsonlDataset fails { marrow_core.MarrowError } {
+    let samples = Vec.new<Sample>()
+    let len = data.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let start = pos
+        while pos < len && data[pos] != 10u8 && data[pos] != 13u8 { pos += 1u64 }
+        if pos > start {
+            let line = data[start..pos]
+            let doc = std.json.Doc.parse_bytes(line) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid jsonl line" }
+            }
+            let root = doc.root()
+            let feat = Vec.new<f32>()
+            let tgt = Vec.new<f32>()
+            let tid: i64 = 0i64
+            if root.get("features") is .Some(arr) {
+                let it = arr.elems()
+                while it.next(arr) is .Some(el) {
+                    if el.as_f64() is .Some(v) { feat.push(v.to_f32()) }
+                }
+            } else if root.get("tokens") is .Some(arr) {
+                let it = arr.elems()
+                while it.next(arr) is .Some(el) {
+                    if el.as_f64() is .Some(v) { feat.push(v.to_f32()) }
+                }
+            }
+            if root.get("target") is .Some(tn) {
+                if tn.is_array() {
+                    let it = tn.elems()
+                    while it.next(tn) is .Some(el) {
+                        if el.as_f64() is .Some(v) { tgt.push(v.to_f32()) }
+                    }
+                    if !tgt.is_empty() { tid = tgt[0u64].to_i64() }
+                } else if tn.as_f64() is .Some(v) {
+                    tgt.push(v.to_f32())
+                    tid = v.to_i64()
+                }
+            }
+            if tgt.is_empty() { tgt.push(0.0f32) }
+            let fl = feat.len()
+            let tl = tgt.len()
+            samples.push(Sample {
+                features: feat,
+                feature_shape: [fl],
+                target: tgt,
+                target_shape: [tl],
+                target_id: tid,
+            })
+        }
+        while pos < len && (data[pos] == 10u8 || data[pos] == 13u8) { pos += 1u64 }
+    }
+    JsonlDataset { samples: samples }
+}
+
+pub fn JsonlDataset.len(ds: JsonlDataset) -> u64 {
+    ds.samples.len()
+}
+
+pub fn JsonlDataset.get(ds: JsonlDataset, index: u64) -> Sample fails { marrow_core.MarrowError } {
+    if ds.samples.get_view(index) is .Some(sample) {
+        return clone_sample(sample)
+    }
+    fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: ds.samples.len() }
+}
+
+pub fn random_split(base: TensorDataset, lengths: [u64], seed: u64) -> Vec<Subset> fails { marrow_core.MarrowError } {
+    let total = base.len()
+    let sum_len: u64 = 0u64
+    for i in 0u64..lengths.len() { sum_len += lengths[i] }
+    if sum_len != total {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "random_split lengths do not sum to dataset len" }
+    }
+    let perm = sample_indices(SamplerKind.Random { seed: seed, epoch: 0u64 }, total)
+    let out = Vec.with_capacity<Subset>(lengths.len())
+    let cursor: u64 = 0u64
+    for i in 0u64..lengths.len() {
+        let take = lengths[i]
+        let idx_vec = Vec.with_capacity<u64>(take)
+        for j in 0u64..take { idx_vec.push(perm[cursor + j]) }
+        cursor += take
+        let cloned = Vec.with_capacity<Sample>(total)
+        for k in 0u64..total { cloned.push(clone_sample(base.samples[k])) }
+        out.push(Subset.new(TensorDataset.new(move cloned), move idx_vec))
+    }
+    out
 }
 
 pub fn csv_dataset_from_bytes(data: [u8], has_header: bool, label_col: u64) -> TensorDataset fails { marrow_core.MarrowError } {

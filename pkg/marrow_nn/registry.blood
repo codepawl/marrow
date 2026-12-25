@@ -1,9 +1,19 @@
 /// Explicit LibTorch-style ModuleRegistry and dotted StateDict (`caps: []`, zero `unsafe`).
 namespace marrow_nn
 
+@derive(Copy)
+pub struct NamedParamRef {
+    pub tensor: marrow_core.Tensor
+}
+
 pub struct NamedParam {
     pub name: str
     pub tensor: marrow_core.Tensor
+}
+
+@derive(Copy)
+pub struct ModuleForwardHookFn {
+    pub func: fn(mut marrow_core.Context, u32, marrow_core.Tensor, marrow_core.Tensor) -> Result<Option<marrow_core.Tensor>, marrow_core.MarrowError>
 }
 
 pub struct ModuleMeta {
@@ -18,10 +28,16 @@ pub struct ModuleMeta {
 
 pub struct ModuleRegistry {
     pub modules: Vec<ModuleMeta>
+    pub fwd_hooks: Vec<ModuleForwardHookFn>
+    pub bwd_hooks: Vec<marrow_autograd.TensorHookFn>
 }
 
 pub fn ModuleRegistry.new() -> ModuleRegistry {
-    ModuleRegistry { modules: Vec.new<ModuleMeta>() }
+    ModuleRegistry {
+        modules: Vec.new<ModuleMeta>(),
+        fwd_hooks: Vec.new<ModuleForwardHookFn>(),
+        bwd_hooks: Vec.new<marrow_autograd.TensorHookFn>(),
+    }
 }
 
 pub fn ModuleRegistry.add_module(mut reg: ModuleRegistry, move name: str) -> u32 {
@@ -47,6 +63,7 @@ pub fn ModuleRegistry.register_param(mut reg: ModuleRegistry, mut ctx: marrow_co
 }
 
 pub fn ModuleRegistry.register_buffer(mut reg: ModuleRegistry, mut ctx: marrow_core.Context, mod_id: u32, move name: str, tensor: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    ctx.set_requires_grad(tensor, false)?
     ctx.pin(tensor)?
     let idx = mod_id.to_u64()
     let m_arr = reg.modules.view_of_mut()
@@ -57,6 +74,79 @@ pub fn ModuleRegistry.register_child(mut reg: ModuleRegistry, parent_id: u32, mo
     let idx = parent_id.to_u64()
     let m_arr = reg.modules.view_of_mut()
     m_arr[idx].children.push((move key, child_id))
+}
+
+pub fn ModuleRegistry.register_module(mut reg: ModuleRegistry, parent_id: u32, move key: str, child_id: u32) {
+    reg.register_child(parent_id, move key, child_id)
+}
+
+pub fn ModuleRegistry.register_forward_hook(
+    mut reg: ModuleRegistry,
+    mod_id: u32,
+    func: fn(mut marrow_core.Context, u32, marrow_core.Tensor, marrow_core.Tensor) -> Result<Option<marrow_core.Tensor>, marrow_core.MarrowError>,
+) -> u32 {
+    reg.fwd_hooks.push(ModuleForwardHookFn { func: func })
+    let hook_id = reg.fwd_hooks.len().to_u32()
+    let m_arr = reg.modules.view_of_mut()
+    m_arr[mod_id.to_u64()].fwd_hook_id = hook_id
+    hook_id
+}
+
+pub fn ModuleRegistry.register_backward_hook(
+    mut reg: ModuleRegistry,
+    mod_id: u32,
+    func: fn(mut marrow_core.Context, marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError>,
+) -> u32 {
+    reg.bwd_hooks.push(marrow_autograd.TensorHookFn { func: func })
+    let hook_id = reg.bwd_hooks.len().to_u32()
+    let m_arr = reg.modules.view_of_mut()
+    m_arr[mod_id.to_u64()].bwd_hook_id = hook_id
+    hook_id
+}
+
+pub fn ModuleRegistry.apply_hooks(
+    reg: ModuleRegistry,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    mod_id: u32,
+    input: marrow_core.Tensor,
+    output: marrow_core.Tensor,
+) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let cur = output
+    let fwd_id: u32 = 0u32
+    let bwd_id: u32 = 0u32
+    if reg.modules.get_view(mod_id.to_u64()) is .Some(m) {
+        fwd_id = m.fwd_hook_id
+        bwd_id = m.bwd_hook_id
+    }
+    if fwd_id > 0u32 {
+        let hook_fn = reg.fwd_hooks[(fwd_id - 1u32).to_u64()].func
+        let res = match hook_fn(mut ctx, mod_id, input, cur) {
+            .Ok(val) => val
+            .Err(err) => fail marrow_autograd.clone_marrow_error(err)
+        }
+        if res is .Some(replacement) {
+            cur = replacement
+        }
+    }
+    if bwd_id > 0u32 {
+        let bh_fn = reg.bwd_hooks[(bwd_id - 1u32).to_u64()].func
+        let meta = ctx.resolve_meta(cur)?
+        tape.tensor_hooks.push(marrow_autograd.TensorHookFn { func: bh_fn })
+        let hook_id = tape.tensor_hooks.len().to_u32()
+        ctx.set_hook_id(cur, hook_id)?
+        if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation {
+            tape.node_hooks.push(marrow_autograd.NodeHookEntry { node_idx: meta.grad_node_idx, hook_id: hook_id })
+        }
+    }
+    cur
+}
+
+pub fn ModuleRegistry.is_training(reg: ModuleRegistry, mod_id: u32) -> bool {
+    match reg.modules.get_view(mod_id.to_u64()) {
+        .Some(m) => m.training
+        .None => true
+    }
 }
 
 fn collect_named(reg: ModuleRegistry, mod_id: u32, prefix: str, include_buffers: bool, mut out: Vec<NamedParam>) {
@@ -102,6 +192,32 @@ pub fn ModuleRegistry.parameters(reg: ModuleRegistry, root_id: u32) -> Vec<marro
     out
 }
 
+pub fn ModuleRegistry.freeze(reg: ModuleRegistry, mut ctx: marrow_core.Context, root_id: u32) fails { marrow_core.MarrowError } {
+    let params = reg.parameters(root_id)
+    for i in 0u64..params.len() {
+        ctx.set_requires_grad(params[i], false)?
+    }
+}
+
+pub fn ModuleRegistry.unfreeze(reg: ModuleRegistry, mut ctx: marrow_core.Context, root_id: u32) fails { marrow_core.MarrowError } {
+    let params = reg.parameters(root_id)
+    for i in 0u64..params.len() {
+        ctx.set_requires_grad(params[i], true)?
+    }
+}
+
+pub fn ModuleRegistry.num_parameters(reg: ModuleRegistry, ctx: marrow_core.Context, root_id: u32, trainable_only: bool) -> u64 fails { marrow_core.MarrowError } {
+    let params = reg.parameters(root_id)
+    let total: u64 = 0u64
+    for i in 0u64..params.len() {
+        let meta = ctx.resolve_meta(params[i])?
+        if !trainable_only || meta.requires_grad {
+            total += marrow_core.compute_numel(meta.shape, meta.rank)
+        }
+    }
+    total
+}
+
 pub fn ModuleRegistry.state_dict(reg: ModuleRegistry, root_id: u32) -> Map<str, marrow_core.Tensor> {
     let named = Vec.new<NamedParam>()
     collect_named(reg, root_id, "", true, mut named)
@@ -123,8 +239,7 @@ pub fn ModuleRegistry.load_state_dict(reg: ModuleRegistry, mut ctx: marrow_core.
             let dst_t = current.get(key.clone()) catch {
                 NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing current key: ${key}" }
             }
-            let src_vals = ctx.to_f32_vec(src_t)?
-            ctx.write_f32_inplace(dst_t, src_vals)?
+            ctx.copy_tensor_data_inplace(dst_t, src_t)?
         } else if strict {
             fail marrow_core.MarrowError.InvalidArchive { detail: "missing key in state_dict: ${key}" }
         }
@@ -153,4 +268,12 @@ pub fn ModuleRegistry.set_training(mut reg: ModuleRegistry, root_id: u32, traini
     for i in 0u64..child_ids.len() {
         reg.set_training(child_ids[i], training)
     }
+}
+
+pub fn ModuleRegistry.train(mut reg: ModuleRegistry, root_id: u32) {
+    reg.set_training(root_id, true)
+}
+
+pub fn ModuleRegistry.eval(mut reg: ModuleRegistry, root_id: u32) {
+    reg.set_training(root_id, false)
 }

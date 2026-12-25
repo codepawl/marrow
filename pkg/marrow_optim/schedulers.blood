@@ -1,5 +1,17 @@
-/// Learning rate schedulers and AMP GradScaler (Spec 03 §3.2, `caps: []`, zero `unsafe`).
+/// Learning rate schedulers (`ConstantLR`, `LinearLR`, `SequentialLR`, `CosineAnnealingLR`, etc.) and AMP `GradScaler` (`caps: []`, zero `unsafe`).
 namespace marrow_optim
+
+pub fn constant_lr(base_lr: f32, factor: f32, step: u64, total_iters: u64) -> f32 {
+    if step < total_iters { base_lr * factor } else { base_lr }
+}
+
+pub fn linear_lr(base_lr: f32, start_factor: f32, end_factor: f32, step: u64, total_iters: u64) -> f32 {
+    if total_iters == 0u64 || step >= total_iters {
+        return base_lr * end_factor
+    }
+    let frac = step.to_f32() / total_iters.to_f32()
+    base_lr * (start_factor + (end_factor - start_factor) * frac)
+}
 
 pub fn cosine_annealing_lr(base_lr: f32, min_lr: f32, step: u64, total_steps: u64) -> f32 {
     if total_steps == 0u64 || step >= total_steps {
@@ -19,11 +31,7 @@ pub fn step_lr(base_lr: f32, gamma: f32, step: u64, step_size: u64) -> f32 {
 }
 
 pub fn linear_warmup_lr(base_lr: f32, start_factor: f32, step: u64, warmup_steps: u64) -> f32 {
-    if warmup_steps == 0u64 || step >= warmup_steps {
-        return base_lr
-    }
-    let frac = step.to_f32() / warmup_steps.to_f32()
-    base_lr * (start_factor + (1.0f32 - start_factor) * frac)
+    linear_lr(base_lr, start_factor, 1.0f32, step, warmup_steps)
 }
 
 pub fn exponential_lr(base_lr: f32, gamma: f32, step: u64) -> f32 {
@@ -73,6 +81,85 @@ pub fn one_cycle_lr(max_lr: f32, step: u64, total_steps: u64, pct_start: f32, di
     }
     let down_steps = total_steps - up_steps
     cosine_annealing_lr(max_lr, min_lr, step - up_steps, down_steps)
+}
+
+@derive(Copy)
+pub struct ConstantLR {
+    pub base_lr: f32
+    pub factor: f32
+    pub total_iters: u64
+}
+
+pub fn ConstantLR.new(base_lr: f32, factor: f32, total_iters: u64) -> ConstantLR {
+    ConstantLR { base_lr: base_lr, factor: factor, total_iters: total_iters }
+}
+
+pub fn ConstantLR.get_lr(s: ConstantLR, step: u64) -> f32 {
+    constant_lr(s.base_lr, s.factor, step, s.total_iters)
+}
+
+@derive(Copy)
+pub struct LinearLR {
+    pub base_lr: f32
+    pub start_factor: f32
+    pub end_factor: f32
+    pub total_iters: u64
+}
+
+pub fn LinearLR.new(base_lr: f32, start_factor: f32, end_factor: f32, total_iters: u64) -> LinearLR {
+    LinearLR { base_lr: base_lr, start_factor: start_factor, end_factor: end_factor, total_iters: total_iters }
+}
+
+pub fn LinearLR.get_lr(s: LinearLR, step: u64) -> f32 {
+    linear_lr(s.base_lr, s.start_factor, s.end_factor, step, s.total_iters)
+}
+
+@derive(Copy)
+pub enum SchedulerKind {
+    Constant { base_lr: f32, factor: f32, total_iters: u64 }
+    Linear { base_lr: f32, start_factor: f32, end_factor: f32, total_iters: u64 }
+    Cosine { base_lr: f32, min_lr: f32, total_steps: u64 }
+    Step { base_lr: f32, gamma: f32, step_size: u64 }
+    Exponential { base_lr: f32, gamma: f32 }
+}
+
+pub fn SchedulerKind.eval(kind: SchedulerKind, step: u64) -> f32 {
+    match kind {
+        SchedulerKind.Constant { base_lr, factor, total_iters } => constant_lr(base_lr, factor, step, total_iters)
+        SchedulerKind.Linear { base_lr, start_factor, end_factor, total_iters } => linear_lr(base_lr, start_factor, end_factor, step, total_iters)
+        SchedulerKind.Cosine { base_lr, min_lr, total_steps } => cosine_annealing_lr(base_lr, min_lr, step, total_steps)
+        SchedulerKind.Step { base_lr, gamma, step_size } => step_lr(base_lr, gamma, step, step_size)
+        SchedulerKind.Exponential { base_lr, gamma } => exponential_lr(base_lr, gamma, step)
+    }
+}
+
+pub struct SequentialLR {
+    pub schedulers: Vec<SchedulerKind>
+    pub milestones: Vec<u64>
+}
+
+pub fn SequentialLR.new(move schedulers: Vec<SchedulerKind>, move milestones: Vec<u64>) -> SequentialLR {
+    SequentialLR { schedulers: move schedulers, milestones: move milestones }
+}
+
+pub fn SequentialLR.get_lr(seq: SequentialLR, step: u64) -> f32 {
+    if seq.schedulers.is_empty() {
+        return 0.0f32
+    }
+    let idx: u64 = 0u64
+    let offset: u64 = 0u64
+    for i in 0u64..seq.milestones.len() {
+        if step >= seq.milestones[i] {
+            idx = i + 1u64
+            offset = seq.milestones[i]
+        } else {
+            break
+        }
+    }
+    if idx >= seq.schedulers.len() {
+        idx = seq.schedulers.len() - 1u64
+    }
+    seq.schedulers[idx].eval(step - offset)
 }
 
 @derive(Copy)
@@ -143,6 +230,19 @@ pub fn GradScaler.new(enabled: bool) -> GradScaler {
 
 pub fn GradScaler.scale_loss(scaler: GradScaler, loss: f32) -> f32 {
     if scaler.enabled { loss * scaler.scale } else { loss }
+}
+
+/// Scales a differentiable scalar/tensor loss on the autograd tape.
+pub fn GradScaler.scale_loss_tensor(
+    scaler: GradScaler,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    loss: marrow_core.Tensor,
+) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    if !scaler.enabled {
+        return loss
+    }
+    marrow_autograd.ag_mul_scalar(mut ctx, mut tape, loss, scaler.scale)?
 }
 
 /// Checks parameter grads for inf/nan; unscales finite grads in place and returns `true` iff step may run.

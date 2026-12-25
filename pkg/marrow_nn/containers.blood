@@ -1,0 +1,259 @@
+/// Containers (`Sequential`, `ModuleList`, `ModuleDict`) and shape modules (`Identity`, `Flatten`, `Unflatten`) (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+@derive(Copy)
+pub struct Identity {
+    pub mod_id: u32
+}
+
+pub fn Identity.new(mut reg: ModuleRegistry, move name: str) -> Identity {
+    Identity { mod_id: reg.add_module(move name) }
+}
+
+pub fn Identity.forward(_layer: Identity, x: marrow_core.Tensor) -> marrow_core.Tensor {
+    x
+}
+
+@derive(Copy)
+pub struct Flatten {
+    pub start_dim: i64
+    pub end_dim: i64
+}
+
+pub fn Flatten.new(start_dim: i64, end_dim: i64) -> Flatten {
+    Flatten { start_dim: start_dim, end_dim: end_dim }
+}
+
+pub fn Flatten.forward(layer: Flatten, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let rank = xm.rank.to_i64()
+    let s = if layer.start_dim < 0i64 { layer.start_dim + rank } else { layer.start_dim }
+    let e = if layer.end_dim < 0i64 { layer.end_dim + rank } else { layer.end_dim }
+    if s < 0i64 || e >= rank || s > e {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Flatten invalid start_dim/end_dim" }
+    }
+    let out_dims = Vec.new<u64>()
+    for i in 0i64..s { out_dims.push(xm.shape[i.to_u64()]) }
+    let flat_sz: u64 = 1u64
+    for i in s..(e + 1i64) { flat_sz = flat_sz * xm.shape[i.to_u64()] }
+    out_dims.push(flat_sz)
+    for i in (e + 1i64)..rank { out_dims.push(xm.shape[i.to_u64()]) }
+    marrow_autograd.ag_reshape(mut ctx, mut tape, x, out_dims.view_of())?
+}
+
+pub struct Unflatten {
+    pub dim: i64
+    pub sizes: Vec<u64>
+}
+
+pub fn Unflatten.new(dim: i64, move sizes: Vec<u64>) -> Unflatten {
+    Unflatten { dim: dim, sizes: move sizes }
+}
+
+pub fn Unflatten.forward(layer: Unflatten, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let rank = xm.rank.to_i64()
+    let d = if layer.dim < 0i64 { layer.dim + rank } else { layer.dim }
+    if d < 0i64 || d >= rank {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Unflatten invalid dim" }
+    }
+    let out_dims = Vec.new<u64>()
+    for i in 0i64..d { out_dims.push(xm.shape[i.to_u64()]) }
+    for i in 0u64..layer.sizes.len() { out_dims.push(layer.sizes[i]) }
+    for i in (d + 1i64)..rank { out_dims.push(xm.shape[i.to_u64()]) }
+    marrow_autograd.ag_reshape(mut ctx, mut tape, x, out_dims.view_of())?
+}
+
+@derive(Copy)
+pub struct CustomLayerFn {
+    pub func: fn(mut marrow_core.Context, mut marrow_autograd.Tape, marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
+}
+
+pub enum Layer {
+    Linear { inner: Linear }
+    LoRALinear { inner: LoRALinear }
+    Conv1d { inner: Conv1d }
+    Conv2d { inner: Conv2d }
+    ConvTranspose2d { inner: ConvTranspose2d }
+    BatchNorm1d { inner: BatchNorm1d }
+    BatchNorm2d { inner: BatchNorm2d }
+    GroupNorm { inner: GroupNorm }
+    InstanceNorm2d { inner: InstanceNorm2d }
+    LayerNorm { inner: LayerNorm }
+    RMSNorm { inner: RMSNorm }
+    Dropout { inner: Dropout }
+    Dropout2d { inner: Dropout2d }
+    MaxPool1d { inner: MaxPool1d }
+    MaxPool2d { inner: MaxPool2d }
+    AvgPool1d { inner: AvgPool1d }
+    AvgPool2d { inner: AvgPool2d }
+    AdaptiveAvgPool1d { inner: AdaptiveAvgPool1d }
+    AdaptiveAvgPool2d { inner: AdaptiveAvgPool2d }
+    Upsample { inner: Upsample }
+    PixelShuffle { inner: PixelShuffle }
+    Flatten { inner: Flatten }
+    Unflatten { inner: Unflatten }
+    Identity
+    Relu
+    Relu6
+    Gelu
+    Silu
+    Sigmoid
+    Tanh
+    LeakyRelu { slope: f32 }
+    Elu { alpha: f32 }
+    Hardswish
+    Hardsigmoid
+    Mish
+    Softplus { beta: f32, threshold: f32 }
+    Custom { func: CustomLayerFn }
+}
+
+pub fn Layer.module_id(layer: Layer) -> Option<u32> {
+    match layer {
+        Layer.Linear { inner } => .Some(inner.mod_id)
+        Layer.LoRALinear { inner } => .Some(inner.mod_id)
+        Layer.Conv1d { inner } => .Some(inner.mod_id)
+        Layer.Conv2d { inner } => .Some(inner.mod_id)
+        Layer.ConvTranspose2d { inner } => .Some(inner.mod_id)
+        Layer.BatchNorm1d { inner } => .Some(inner.mod_id)
+        Layer.BatchNorm2d { inner } => .Some(inner.mod_id)
+        Layer.GroupNorm { inner } => .Some(inner.mod_id)
+        Layer.InstanceNorm2d { inner } => .Some(inner.mod_id)
+        Layer.LayerNorm { inner } => .Some(inner.mod_id)
+        Layer.RMSNorm { inner } => .Some(inner.mod_id)
+        Layer.Dropout { inner } => .Some(inner.mod_id)
+        Layer.Dropout2d { inner } => .Some(inner.mod_id)
+        _ => .None
+    }
+}
+
+pub fn Layer.forward(layer: Layer, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let out = match layer {
+        Layer.Linear { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.LoRALinear { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Conv1d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Conv2d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.ConvTranspose2d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.BatchNorm1d { inner } => inner.forward(mut ctx, mut tape, reg, x)?
+        Layer.BatchNorm2d { inner } => inner.forward(mut ctx, mut tape, reg, x)?
+        Layer.GroupNorm { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.InstanceNorm2d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.LayerNorm { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.RMSNorm { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Dropout { inner } => inner.forward(mut ctx, mut tape, reg, x)?
+        Layer.Dropout2d { inner } => inner.forward(mut ctx, mut tape, reg, x)?
+        Layer.MaxPool1d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.MaxPool2d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.AvgPool1d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.AvgPool2d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.AdaptiveAvgPool1d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.AdaptiveAvgPool2d { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Upsample { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.PixelShuffle { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Flatten { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Unflatten { inner } => inner.forward(mut ctx, mut tape, x)?
+        Layer.Identity => x
+        Layer.Relu => marrow_autograd.ag_relu(mut ctx, mut tape, x)?
+        Layer.Relu6 => marrow_autograd.ag_relu6(mut ctx, mut tape, x)?
+        Layer.Gelu => marrow_autograd.ag_gelu(mut ctx, mut tape, x, false)?
+        Layer.Silu => marrow_autograd.ag_silu(mut ctx, mut tape, x)?
+        Layer.Sigmoid => marrow_autograd.ag_sigmoid(mut ctx, mut tape, x)?
+        Layer.Tanh => marrow_autograd.ag_tanh(mut ctx, mut tape, x)?
+        Layer.LeakyRelu { slope } => marrow_autograd.ag_leaky_relu(mut ctx, mut tape, x, slope)?
+        Layer.Elu { alpha } => marrow_autograd.ag_elu(mut ctx, mut tape, x, alpha)?
+        Layer.Hardswish => marrow_autograd.ag_hardswish(mut ctx, mut tape, x)?
+        Layer.Hardsigmoid => marrow_autograd.ag_hardsigmoid(mut ctx, mut tape, x)?
+        Layer.Mish => marrow_autograd.ag_mish(mut ctx, mut tape, x)?
+        Layer.Softplus { beta, threshold } => marrow_autograd.ag_softplus(mut ctx, mut tape, x, beta, threshold)?
+        Layer.Custom { func } => {
+            let f = func.func
+            f(mut ctx, mut tape, x) catch { err => fail marrow_autograd.clone_marrow_error(err) }
+        }
+    }
+    if layer.module_id() is .Some(mid) {
+        return reg.apply_hooks(mut ctx, mut tape, mid, x, out)?
+    }
+    out
+}
+
+pub struct Sequential {
+    pub mod_id: u32
+    pub layers: Vec<Layer>
+}
+
+pub fn Sequential.new(mut reg: ModuleRegistry, move name: str) -> Sequential {
+    Sequential { mod_id: reg.add_module(move name), layers: Vec.new<Layer>() }
+}
+
+pub fn Sequential.push(mut seq: Sequential, mut reg: ModuleRegistry, move layer: Layer) {
+    let idx = seq.layers.len()
+    if layer.module_id() is .Some(child_id) {
+        reg.register_child(seq.mod_id, "${idx}", child_id)
+    }
+    seq.layers.push(move layer)
+}
+
+pub fn Sequential.len(seq: Sequential) -> u64 {
+    seq.layers.len()
+}
+
+pub fn Sequential.forward(seq: Sequential, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let cur = x
+    for i in 0u64..seq.layers.len() {
+        if seq.layers.get_view(i) is .Some(layer) {
+            cur = layer.forward(mut ctx, mut tape, reg, cur)?
+        }
+    }
+    reg.apply_hooks(mut ctx, mut tape, seq.mod_id, x, cur)?
+}
+
+pub struct ModuleList {
+    pub mod_id: u32
+    pub layers: Vec<Layer>
+}
+
+pub fn ModuleList.new(mut reg: ModuleRegistry, move name: str) -> ModuleList {
+    ModuleList { mod_id: reg.add_module(move name), layers: Vec.new<Layer>() }
+}
+
+pub fn ModuleList.push(mut list: ModuleList, mut reg: ModuleRegistry, move layer: Layer) {
+    let idx = list.layers.len()
+    if layer.module_id() is .Some(child_id) {
+        reg.register_child(list.mod_id, "${idx}", child_id)
+    }
+    list.layers.push(move layer)
+}
+
+pub fn ModuleList.len(list: ModuleList) -> u64 {
+    list.layers.len()
+}
+
+pub struct ModuleDict {
+    pub mod_id: u32
+    pub keys: Vec<str>
+    pub layers: Vec<Layer>
+}
+
+pub fn ModuleDict.new(mut reg: ModuleRegistry, move name: str) -> ModuleDict {
+    ModuleDict { mod_id: reg.add_module(move name), keys: Vec.new<str>(), layers: Vec.new<Layer>() }
+}
+
+pub fn ModuleDict.insert(mut dict: ModuleDict, mut reg: ModuleRegistry, move key: str, move layer: Layer) {
+    if layer.module_id() is .Some(child_id) {
+        reg.register_child(dict.mod_id, key.clone(), child_id)
+    }
+    dict.keys.push(move key)
+    dict.layers.push(move layer)
+}
+
+pub fn ModuleDict.forward_key(dict: ModuleDict, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, key: str, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for i in 0u64..dict.keys.len() {
+        if dict.keys[i] == key {
+            if dict.layers.get_view(i) is .Some(layer) {
+                return layer.forward(mut ctx, mut tape, reg, x)?
+            }
+        }
+    }
+    fail marrow_core.MarrowError.InvalidArchive { detail: "ModuleDict key not found: ${key}" }
+}

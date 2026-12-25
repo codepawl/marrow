@@ -1,0 +1,266 @@
+/// Exponential Moving Average (EMA) and differentiable `einops_rearrange` / `einops_reduce` (`caps: []`, zero `unsafe`).
+namespace marrow_nn
+
+pub struct EMA {
+    pub decay: f32
+    pub shadow: Vec<Vec<f32>>
+    pub backup: Vec<Vec<f32>>
+}
+
+pub fn EMA.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], decay: f32) -> EMA fails { marrow_core.MarrowError } {
+    let shadow = Vec.with_capacity<Vec<f32>>(params.len())
+    let backup = Vec.with_capacity<Vec<f32>>(params.len())
+    for i in 0u64..params.len() {
+        shadow.push(ctx.to_f32_vec(params[i])?)
+        backup.push(Vec.new<f32>())
+    }
+    EMA { decay: decay, shadow: shadow, backup: backup }
+}
+
+pub fn EMA.update(mut ema: EMA, ctx: marrow_core.Context, params: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
+    let d = ema.decay.to_f64()
+    let one_m_d = 1.0f64 - d
+    for i in 0u64..params.len() {
+        let pv = ctx.to_f32_vec(params[i])?
+        let n = pv.len()
+        let next_s = Vec.with_capacity<f32>(n)
+        for j in 0u64..n {
+            next_s.push((d * ema.shadow[i][j].to_f64() + one_m_d * pv[j].to_f64()).to_f32())
+        }
+        ema.shadow[i] = move next_s
+    }
+}
+
+pub fn EMA.apply_shadow(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
+    for i in 0u64..params.len() {
+        ema.backup[i] = ctx.to_f32_vec(params[i])?
+        ctx.write_f32_inplace(params[i], ema.shadow[i].view_of())?
+    }
+}
+
+pub fn EMA.restore(mut ema: EMA, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) fails { marrow_core.MarrowError } {
+    for i in 0u64..params.len() {
+        if !ema.backup[i].is_empty() {
+            ctx.write_f32_inplace(params[i], ema.backup[i].view_of())?
+        }
+    }
+}
+
+priv fn parse_einops_side(side: str) -> Vec<Vec<str>> {
+    let groups = Vec.new<Vec<str>>()
+    let len = side.len()
+    let pos: u64 = 0u64
+    while pos < len {
+        let b = std.text.byte(side, pos)
+        if std.text.is_ascii_space(b) {
+            pos += 1u64
+            continue
+        }
+        if b == 40u8 {
+            pos += 1u64
+            let group = Vec.new<str>()
+            while pos < len && std.text.byte(side, pos) != 41u8 {
+                while pos < len && std.text.is_ascii_space(std.text.byte(side, pos)) { pos += 1u64 }
+                if pos >= len || std.text.byte(side, pos) == 41u8 { break }
+                let st = pos
+                while pos < len {
+                    let bx = std.text.byte(side, pos)
+                    if std.text.is_ascii_space(bx) || bx == 41u8 { break }
+                    pos += 1u64
+                }
+                let tok = std.bytes.Bytes.with_capacity(pos - st)
+                tok.push_str_range(side, st, pos - st)
+                group.push(std.bytes.Bytes.into_str_lossy(move tok))
+            }
+            if pos < len && std.text.byte(side, pos) == 41u8 { pos += 1u64 }
+            groups.push(move group)
+            continue
+        }
+        let st = pos
+        while pos < len {
+            let bx = std.text.byte(side, pos)
+            if std.text.is_ascii_space(bx) || bx == 40u8 || bx == 41u8 { break }
+            pos += 1u64
+        }
+        let tok = std.bytes.Bytes.with_capacity(pos - st)
+        tok.push_str_range(side, st, pos - st)
+        let single = Vec.new<str>()
+        single.push(std.bytes.Bytes.into_str_lossy(move tok))
+        groups.push(move single)
+    }
+    groups
+}
+
+/// Differentiable einops `rearrange`, e.g. `"b (h d) s -> b h s d"`.
+pub fn einops_rearrange(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+    pattern: str,
+    axes: Map<str, u64>,
+) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let split = std.text.split_once(pattern, "->") catch {
+        NotFound => fail marrow_core.MarrowError.ShapeMismatch { detail: "einops pattern missing '->'" }
+    }
+    let lhs_groups = parse_einops_side(split.before)
+    let rhs_groups = parse_einops_side(split.after)
+    let xm = ctx.resolve_meta(x)?
+    if lhs_groups.len() != xm.rank.to_u64() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "einops lhs rank mismatch" }
+    }
+    let flat_names = Vec.new<str>()
+    let flat_sizes = Vec.new<u64>()
+    for gi in 0u64..lhs_groups.len() {
+        let g = lhs_groups[gi]
+        let dim_sz = xm.shape[gi]
+        let known_prod: u64 = 1u64
+        let unknown_idx: i64 = -1i64
+        for ai in 0u64..g.len() {
+            let nm = g[ai].clone()
+            if axes.lookup(nm) is .Some(sz) {
+                known_prod = known_prod * sz
+            } else if unknown_idx < 0i64 {
+                unknown_idx = ai.to_i64()
+            } else {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "einops ambiguous axis in group" }
+            }
+        }
+        for ai in 0u64..g.len() {
+            let nm = g[ai].clone()
+            let sz = if axes.lookup(nm.clone()) is .Some(v) {
+                v
+            } else if ai.to_i64() == unknown_idx {
+                dim_sz / known_prod
+            } else {
+                1u64
+            }
+            flat_names.push(nm)
+            flat_sizes.push(sz)
+        }
+    }
+    let cur = marrow_autograd.ag_reshape(mut ctx, mut tape, x, flat_sizes.view_of())?
+
+    let rhs_flat = Vec.new<str>()
+    let out_shape = Vec.new<u64>()
+    let perm_order = Vec.new<i64>()
+    for gi in 0u64..rhs_groups.len() {
+        let g = rhs_groups[gi]
+        let g_prod: u64 = 1u64
+        for ai in 0u64..g.len() {
+            let nm = g[ai].clone()
+            let found_idx: i64 = -1i64
+            for fi in 0u64..flat_names.len() {
+                if flat_names[fi] == nm {
+                    found_idx = fi.to_i64()
+                    g_prod = g_prod * flat_sizes[fi]
+                    break
+                }
+            }
+            if found_idx < 0i64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "einops unknown rhs axis: ${nm}" }
+            }
+            rhs_flat.push(nm)
+            perm_order.push(found_idx)
+        }
+        out_shape.push(g_prod)
+    }
+    let permuted = marrow_autograd.ag_permute(mut ctx, mut tape, cur, perm_order.view_of())?
+    marrow_autograd.ag_reshape(mut ctx, mut tape, permuted, out_shape.view_of())?
+}
+
+/// Differentiable einops `reduce`, supporting `"mean"`, `"sum"`, and `"max"`.
+pub fn einops_reduce(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+    pattern: str,
+    reduction: str,
+    axes: Map<str, u64>,
+) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let split = std.text.split_once(pattern, "->") catch {
+        NotFound => fail marrow_core.MarrowError.ShapeMismatch { detail: "einops pattern missing '->'" }
+    }
+    let lhs_groups = parse_einops_side(split.before)
+    let rhs_groups = parse_einops_side(split.after)
+    let xm = ctx.resolve_meta(x)?
+    if lhs_groups.len() != xm.rank.to_u64() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "einops reduce lhs rank mismatch" }
+    }
+    let flat_names = Vec.new<str>()
+    let flat_sizes = Vec.new<u64>()
+    for gi in 0u64..lhs_groups.len() {
+        let g = lhs_groups[gi]
+        let dim_sz = xm.shape[gi]
+        let known_prod: u64 = 1u64
+        let unknown_idx: i64 = -1i64
+        for ai in 0u64..g.len() {
+            if axes.lookup(g[ai].clone()) is .Some(sz) { known_prod = known_prod * sz }
+            else if unknown_idx < 0i64 { unknown_idx = ai.to_i64() }
+        }
+        for ai in 0u64..g.len() {
+            let nm = g[ai].clone()
+            let sz = if axes.lookup(nm.clone()) is .Some(v) { v } else { dim_sz / known_prod }
+            flat_names.push(nm)
+            flat_sizes.push(sz)
+        }
+    }
+    let cur = marrow_autograd.ag_reshape(mut ctx, mut tape, x, flat_sizes.view_of())?
+    let keep_names = Vec.new<str>()
+    for gi in 0u64..rhs_groups.len() {
+        let g = rhs_groups[gi]
+        for ai in 0u64..g.len() { keep_names.push(g[ai].clone()) }
+    }
+    // Reduce absent axes from highest index down to lowest.
+    let i_rev = flat_names.len()
+    let kept_names = Vec.new<str>()
+    for fi in 0u64..flat_names.len() { kept_names.push(flat_names[fi].clone()) }
+    while i_rev > 0u64 {
+        i_rev -= 1u64
+        let nm = flat_names[i_rev].clone()
+        let keep = for ki in 0u64..keep_names.len() {
+            if keep_names[ki] == nm { break true }
+        } else {
+            false
+        }
+        if !keep {
+            if reduction == "mean" {
+                cur = marrow_autograd.ag_mean_dim(mut ctx, mut tape, cur, i_rev.to_i64(), false)?
+            } else if reduction == "sum" {
+                cur = marrow_autograd.ag_sum_dim(mut ctx, mut tape, cur, i_rev.to_i64(), false)?
+            } else if reduction == "max" {
+                let (mv, _mi) = marrow_autograd.ag_max_dim(mut ctx, mut tape, cur, i_rev.to_i64(), false)?
+                cur = mv
+            } else {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "einops reduction: ${reduction}" }
+            }
+            let next_kept = Vec.new<str>()
+            for ki in 0u64..kept_names.len() {
+                if ki != i_rev { next_kept.push(kept_names[ki].clone()) }
+            }
+            kept_names = move next_kept
+        }
+    }
+    if kept_names.is_empty() {
+        return cur
+    }
+    let perm_order = Vec.new<i64>()
+    let out_shape = Vec.new<u64>()
+    let cm = ctx.resolve_meta(cur)?
+    for gi in 0u64..rhs_groups.len() {
+        let g = rhs_groups[gi]
+        let g_prod: u64 = 1u64
+        for ai in 0u64..g.len() {
+            let nm = g[ai].clone()
+            for ki in 0u64..kept_names.len() {
+                if kept_names[ki] == nm {
+                    perm_order.push(ki.to_i64())
+                    g_prod = g_prod * cm.shape[ki]
+                    break
+                }
+            }
+        }
+        out_shape.push(g_prod)
+    }
+    let p = marrow_autograd.ag_permute(mut ctx, mut tape, cur, perm_order.view_of())?
+    marrow_autograd.ag_reshape(mut ctx, mut tape, p, out_shape.view_of())?
+}

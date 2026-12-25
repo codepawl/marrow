@@ -1,0 +1,116 @@
+{
+  "torch_version": "2.16.0+cpu",
+  "checks": {
+    "a1_out": {
+      "max_abs_diff": 3.078056335370505e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a1_dw1": {
+      "max_abs_diff": 7.791652678612593e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a1_w1_post": {
+      "max_abs_diff": 6.264190674509784e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a2_out": {
+      "max_abs_diff": 2.023433685327536e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a2_dc1": {
+      "max_abs_diff": 3.37305450459624e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a3_out": {
+      "max_abs_diff": 7.270736696041169e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a3_dl_wih": {
+      "max_abs_diff": 8.787117006248124e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a3_dg_wih": {
+      "max_abs_diff": 2.4061584458223706e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a4_out": {
+      "max_abs_diff": 1.872814941350498e-06,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a4_dq": {
+      "max_abs_diff": 5.717187500309251e-06,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a4_dk": {
+      "max_abs_diff": 8.5562744143175e-06,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a5_out": {
+      "max_abs_diff": 6.378407478579984e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a5_aux": {
+      "max_abs_diff": 1.2815856931247538e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a5_dlb": {
+      "max_abs_diff": 4.7054705023912013e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a5_dr": {
+      "max_abs_diff": 4.576952457487071e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a6_out": {
+      "max_abs_diff": 1.5413665765962037e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a6_dw": {
+      "max_abs_diff": 1.2075653077481263e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a6_stft": {
+      "max_abs_diff": 2.5097045908140103e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "a2_fuse_diff": {
+      "max_abs_diff": 2e-07,
+      "tol": 1e-05,
+      "pass": true
+    },
+    "a4_kv_diff": {
+      "max_abs_diff": 0.0,
+      "tol": 1e-05,
+      "pass": true
+    },
+    "a5_merge_diff": {
+      "max_abs_diff": 1e-07,
+      "tol": 1e-05,
+      "pass": true
+    },
+    "a5_ckpt_diff": {
+      "max_abs_diff": 0.0,
+      "tol": 1e-05,
+      "pass": true
+    }
+  },
+  "all_pass": true
+}

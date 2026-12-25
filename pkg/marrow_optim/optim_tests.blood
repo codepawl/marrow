@@ -177,3 +177,98 @@ test "zero_grad reclaims pinned gradient storages across 50 steps" {
         assert(ctx.storages.len() <= base_storages + 1u64)
     }
 }
+
+test "ParamGroup, Adam, RMSprop, Adagrad, Adafactor state dict, SequentialLR, and scale_loss_tensor" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(77u64)
+        let p1 = ctx.from_f32_slice([2.0f32, -2.0], [2u64], true) catch { _ => { assert(false); return } }
+        let p2 = ctx.from_f32_slice([2.0f32, -2.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(p1, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(p2, true) catch { _ => { assert(false); return } }
+        let g1 = ctx.from_f32_slice([1.0f32, -1.0], [2u64], true) catch { _ => { assert(false); return } }
+        let g2 = ctx.from_f32_slice([1.0f32, -1.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_grad(p1, g1) catch { _ => { assert(false); return } }
+        ctx.set_grad(p2, g2) catch { _ => { assert(false); return } }
+
+        let pg = [ParamGroup.new([p1], 0.1f32, 0.0f32), ParamGroup.new([p2], 0.01f32, 0.0f32)]
+        let sgd_pg = SGD.from_param_groups(pg, 0.0f32, 0.0f32, false)
+        sgd_pg.step(mut ctx) catch { _ => { assert(false); return } }
+        let v1 = ctx.to_f32_vec(p1) catch { _ => { assert(false); return } }
+        let v2 = ctx.to_f32_vec(p2) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(v1[0u64] - 1.9f32) < 1e-5f32)
+        assert(std.f32.abs(v2[0u64] - 1.99f32) < 1e-5f32)
+
+        // Adam, RMSprop (centered + momentum), Adagrad, Adafactor round-trips.
+        let p_a = ctx.from_f32_slice([1.0f32, -1.0, 0.5, -0.5], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let p_r = ctx.from_f32_slice([1.0f32, -1.0, 0.5, -0.5], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let p_ag = ctx.from_f32_slice([1.0f32, -1.0, 0.5, -0.5], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let p_af = ctx.from_f32_slice([1.0f32, -1.0, 0.5, -0.5], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        let ga = ctx.from_f32_slice([0.2f32, -0.3, 0.4, -0.1], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_grad(p_a, ga) catch { _ => { assert(false); return } }
+        ctx.set_grad(p_r, ga) catch { _ => { assert(false); return } }
+        ctx.set_grad(p_ag, ga) catch { _ => { assert(false); return } }
+        ctx.set_grad(p_af, ga) catch { _ => { assert(false); return } }
+
+        let adam = Adam.new(ctx, [p_a], 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32) catch { _ => { assert(false); return } }
+        assert(!adam.decoupled)
+        adam.step(mut ctx) catch { _ => { assert(false); return } }
+
+        let rms = RMSprop.new(ctx, [p_r], 0.05f32, 0.99f32, 1e-8f32, 0.0f32, 0.9f32, true) catch { _ => { assert(false); return } }
+        rms.step(mut ctx) catch { _ => { assert(false); return } }
+        let rms_sd = rms.export_state_dict(mut ctx, ["w"]) catch { _ => { assert(false); return } }
+        let rms2 = RMSprop.new(ctx, [p_r], 0.05f32, 0.99f32, 1e-8f32, 0.0f32, 0.9f32, true) catch { _ => { assert(false); return } }
+        rms2.load_state_dict(ctx, ["w"], rms_sd) catch { _ => { assert(false); return } }
+        assert(rms2.square_avg[0u64][0u64] == rms.square_avg[0u64][0u64])
+
+        let ag = Adagrad.new(ctx, [p_ag], 0.05f32, 0.0f32, 0.0f32, 1e-10f32) catch { _ => { assert(false); return } }
+        ag.step(mut ctx) catch { _ => { assert(false); return } }
+        let ag_sd = ag.export_state_dict(mut ctx, ["w"]) catch { _ => { assert(false); return } }
+        let ag2 = Adagrad.new(ctx, [p_ag], 0.05f32, 0.0f32, 0.0f32, 1e-10f32) catch { _ => { assert(false); return } }
+        ag2.load_state_dict(ctx, ["w"], ag_sd) catch { _ => { assert(false); return } }
+        assert(ag2.step_count == 1u64)
+
+        let af = Adafactor.new(ctx, [p_af], 0.05f32) catch { _ => { assert(false); return } }
+        af.step(mut ctx) catch { _ => { assert(false); return } }
+        let af_sd = af.export_state_dict(mut ctx, ["w"]) catch { _ => { assert(false); return } }
+        let af2 = Adafactor.new(ctx, [p_af], 0.05f32) catch { _ => { assert(false); return } }
+        af2.load_state_dict(ctx, ["w"], af_sd) catch { _ => { assert(false); return } }
+        assert(af2.row_factors[0u64][0u64] == af.row_factors[0u64][0u64])
+        af.zero_grad(mut ctx) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(p_af) catch { _ => { assert(false); return } }).is_none())
+
+        // ConstantLR, LinearLR, SequentialLR.
+        let c_lr = ConstantLR.new(0.1f32, 0.5f32, 5u64)
+        assert(std.f32.abs(c_lr.get_lr(2u64) - 0.05f32) < 1e-6f32)
+        assert(std.f32.abs(c_lr.get_lr(5u64) - 0.1f32) < 1e-6f32)
+        let l_lr = LinearLR.new(0.1f32, 0.1f32, 1.0f32, 10u64)
+        assert(std.f32.abs(l_lr.get_lr(0u64) - 0.01f32) < 1e-6f32)
+        assert(std.f32.abs(l_lr.get_lr(10u64) - 0.1f32) < 1e-6f32)
+        let seq_s = SequentialLR.new(
+            [
+                SchedulerKind.Linear { base_lr: 1.0f32, start_factor: 0.2f32, end_factor: 1.0f32, total_iters: 4u64 },
+                SchedulerKind.Cosine { base_lr: 1.0f32, min_lr: 0.0f32, total_steps: 4u64 },
+            ],
+            [4u64],
+        )
+        assert(std.f32.abs(seq_s.get_lr(0u64) - 0.2f32) < 1e-5f32)
+        assert(std.f32.abs(seq_s.get_lr(4u64) - 1.0f32) < 1e-5f32)
+        assert(std.f32.abs(seq_s.get_lr(8u64) - 0.0f32) < 1e-5f32)
+
+        // GradScaler.scale_loss_tensor.
+        let tape = marrow_autograd.Tape.new()
+        let x = ctx.from_f32_slice([3.0f32, -4.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let raw_loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+        let scaler = GradScaler.new(true)
+        scaler.scale = 128.0f32
+        let sc_loss = scaler.scale_loss_tensor(mut ctx, mut tape, raw_loss) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, sc_loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(g_sc_t) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let g_scaled = ctx.to_f32_vec(g_sc_t) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(g_scaled[0u64] - 128.0f32) < 1e-4f32)
+        assert(scaler.unscale_and_check(mut ctx, [x]) catch { _ => { assert(false); return } })
+        let .Some(g_un_t) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let g_un = ctx.to_f32_vec(g_un_t) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(g_un[0u64] - 1.0f32) < 1e-5f32)
+    }
+}

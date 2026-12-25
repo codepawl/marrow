@@ -184,3 +184,81 @@ test "npy tensor round-trip handles I64 and 0-D F32 scalars" {
     assert(rm.rank == 0u8)
     assert((ctx.to_f32_vec(rs) catch { _ => { assert(false); return } })[0u64] == 3.25f32)
 }
+
+test "sharded safetensors index and loader assemble tensors across shards" {
+    let ctx = marrow_core.Context.default(2u64)
+    let t1 = ctx.from_f32_slice([1.0f32, 2.0f32], [2u64], false) catch { _ => { assert(false); return } }
+    let t2 = ctx.from_f32_slice([3.0f32, 4.0f32], [2u64], false) catch { _ => { assert(false); return } }
+    let m1 = Map.new<str, marrow_core.Tensor>()
+    m1.insert("layer0.weight", t1)
+    let m2 = Map.new<str, marrow_core.Tensor>()
+    m2.insert("layer1.weight", t2)
+    let s1 = write_safetensors(ctx, m1) catch { _ => { assert(false); return } }
+    let s2 = write_safetensors(ctx, m2) catch { _ => { assert(false); return } }
+
+    let idx_json = "{\"metadata\":{\"total_size\":16},\"weight_map\":{\"layer0.weight\":\"s1.safetensors\",\"layer1.weight\":\"s2.safetensors\"}}"
+    let idx = parse_safetensors_index(std.bytes.of_str(idx_json).view_of()) catch { _ => { assert(false); return } }
+    assert(idx.total_size == 16u64)
+
+    let shards = Map.new<str, Vec<u8>>()
+    shards.insert("s1.safetensors", s1)
+    shards.insert("s2.safetensors", s2)
+    let merged = read_sharded_safetensors(mut ctx, idx, shards, false) catch { _ => { assert(false); return } }
+    assert(merged.len() == 2u64)
+    let l1 = merged.get("layer1.weight") catch { _ => { assert(false); return } }
+    let v1 = ctx.to_f32_vec(l1) catch { _ => { assert(false); return } }
+    assert(v1[0u64] == 3.0f32 && v1[1u64] == 4.0f32)
+}
+
+test "gguf dequantizers handle BF16 Q4_0 Q4_K Q6_K and read_gguf_all_tensors_f32" {
+    // Q4_0: scale=0.5 (f16 0x3800), byte 0xA2 -> lo=2 (2-8=-6 -> -3.0), hi=10 (10-8=2 -> 1.0)
+    let q4_0 = std.bytes.Bytes.new()
+    q4_0.push_u16_le(0x3800u16)
+    for _j in 0u64..16u64 { q4_0.push_byte(0xA2u8) }
+    let out_q40 = Vec.with_capacity<f32>(32u64)
+    for _i in 0u64..32u64 { out_q40.push(0.0f32) }
+    dequant_q4_0_block(q4_0.view_of(), 0u64, mut out_q40, 0u64)
+    assert(std.f32.abs(out_q40[0u64] - (-3.0f32)) < 1e-5f32)
+    assert(std.f32.abs(out_q40[16u64] - 1.0f32) < 1e-5f32)
+
+    // Q4_K: d=1.0 (0x3C00), dmin=0.5 (0x3800), scales=[2,3,0,0, 1,1,0,0, ...], qs byte=0x45 -> lo=5, hi=4
+    // group 0: lo=2*1.0*5 - 1*0.5 = 9.5, hi=3*1.0*4 - 1*0.5 = 11.5
+    let q4_k = std.bytes.Bytes.new()
+    q4_k.push_u16_le(0x3C00u16)
+    q4_k.push_u16_le(0x3800u16)
+    let sc_k = [2u8, 3u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..12u64 { q4_k.push_byte(sc_k[i]) }
+    for _i in 0u64..128u64 { q4_k.push_byte(0x45u8) }
+    let out_q4k = Vec.with_capacity<f32>(256u64)
+    for _i in 0u64..256u64 { out_q4k.push(0.0f32) }
+    dequant_q4_k_block(q4_k.view_of(), 0u64, mut out_q4k, 0u64)
+    assert(std.f32.abs(out_q4k[0u64] - 9.5f32) < 1e-5f32)
+    assert(std.f32.abs(out_q4k[32u64] - 11.5f32) < 1e-5f32)
+
+    // Q6_K: ql=0x23 -> lo=3, hi=2; qh=0x00 -> q1=3-32=-29, q3=2-32=-30; scales[0]=1, scales[4]=2; d=0.5 (0x3800)
+    let q6_k = std.bytes.Bytes.new()
+    for _i in 0u64..128u64 { q6_k.push_byte(0x23u8) }
+    for _i in 0u64..64u64 { q6_k.push_byte(0u8) }
+    for i in 0u64..16u64 {
+        let s: u8 = if i == 0u64 { 1u8 } else if i == 4u64 { 2u8 } else { 0u8 }
+        q6_k.push_byte(s)
+    }
+    q6_k.push_u16_le(0x3800u16)
+    let out_q6k = Vec.with_capacity<f32>(256u64)
+    for _i in 0u64..256u64 { out_q6k.push(0.0f32) }
+    dequant_q6_k_block(q6_k.view_of(), 0u64, mut out_q6k, 0u64)
+    assert(std.f32.abs(out_q6k[0u64] - (-14.5f32)) < 1e-5f32)
+    assert(std.f32.abs(out_q6k[64u64] - (-30.0f32)) < 1e-5f32)
+
+    // read_gguf_all_tensors_f32 with Q8_0 synthetic file
+    let block = std.bytes.Bytes.new()
+    block.push_u16_le(0x3C00u16)
+    for i in 0u64..32u64 { block.push_byte((i + 1u64).to_u8()) }
+    let g_bytes = build_synthetic_gguf_v3(block.view_of())
+    let ctx = marrow_core.Context.default(1u64)
+    let all = read_gguf_all_tensors_f32(mut ctx, g_bytes, false) catch { _ => { assert(false); return } }
+    assert(all.len() == 1u64)
+    let w = all.get("w") catch { _ => { assert(false); return } }
+    let wv = ctx.to_f32_vec(w) catch { _ => { assert(false); return } }
+    assert(wv[0u64] == 1.0f32 && wv[31u64] == 32.0f32)
+}

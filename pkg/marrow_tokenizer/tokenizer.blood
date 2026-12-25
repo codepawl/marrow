@@ -20,6 +20,8 @@ pub struct AddedToken {
 
 pub enum NormalizerStep {
     Lowercase
+    Nfc
+    Nfd
     ReplaceStr { pattern: str, content: str }
     Strip { strip_left: bool, strip_right: bool }
     Prepend { text: str }
@@ -33,6 +35,7 @@ pub enum PreTokenizerStep {
     WhitespaceSplit
     Digits { individual_digits: bool }
     SplitLiteral { pattern: str, isolate: bool }
+    SplitRegex { pattern: str, behavior: str, invert: bool }
 }
 
 pub enum DecoderStep {
@@ -215,6 +218,10 @@ fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
         }
     } else if kind == "Lowercase" {
         out.push(NormalizerStep.Lowercase)
+    } else if kind == "NFC" || kind == "NFKC" {
+        out.push(NormalizerStep.Nfc)
+    } else if kind == "NFD" || kind == "NFKD" {
+        out.push(NormalizerStep.Nfd)
     } else if kind == "Replace" {
         let pat_str = ""
         if node.get("pattern") is .Some(pat_node) {
@@ -312,19 +319,30 @@ fn push_pre_tokenizer_node(node: std.json.DocNode, mut out: Vec<PreTokenizerStep
         out.push(PreTokenizerStep.Digits { individual_digits: individual })
     } else if kind == "Split" {
         let pat_str = ""
+        let is_regex = false
         if node.get("pattern") is .Some(pat_node) {
             if pat_node.get("String") is .Some(s_node) {
                 if s_node.as_str() is .Some(v) { pat_str = v }
+            } else if pat_node.get("Regex") is .Some(r_node) {
+                if r_node.as_str() is .Some(v) { pat_str = v; is_regex = true }
             }
         }
-        let isolate = false
+        let behavior = "Isolated"
         if node.get("behavior") is .Some(b_node) {
             if b_node.as_str() is .Some(bv) {
-                isolate = bv == "Isolated"
+                behavior = bv
             }
         }
+        let invert = false
+        if node.get("invert") is .Some(inv_node) {
+            if inv_node.as_bool() is .Some(iv) { invert = iv }
+        }
         if !pat_str.is_empty() {
-            out.push(PreTokenizerStep.SplitLiteral { pattern: pat_str, isolate: isolate })
+            if is_regex {
+                out.push(PreTokenizerStep.SplitRegex { pattern: pat_str, behavior: behavior, invert: invert })
+            } else {
+                out.push(PreTokenizerStep.SplitLiteral { pattern: pat_str, isolate: behavior == "Isolated" })
+            }
         }
     }
 }
@@ -717,6 +735,12 @@ fn apply_normalizers(steps: [NormalizerStep], input: str) -> str {
             NormalizerStep.Lowercase => {
                 text = std.text.lower(text)
             }
+            NormalizerStep.Nfc => {
+                text = normalize_nfc(text)
+            }
+            NormalizerStep.Nfd => {
+                text = normalize_nfd(text)
+            }
             NormalizerStep.ReplaceStr { pattern, content } => {
                 text = std.text.replace(text, pattern, content)
             }
@@ -941,6 +965,12 @@ fn apply_pre_tokenizers(steps: [PreTokenizerStep], input: str) -> Vec<str> {
                                     next_pieces.push(pattern.clone())
                                 }
                                 pos = found + plen
+                            }
+                        }
+                        PreTokenizerStep.SplitRegex { pattern, behavior, invert } => {
+                            let parts = apply_split_regex(piece.to_owned(), pattern, behavior, invert)
+                            for k in 0u64..parts.len() {
+                                if parts.get_view(k) is .Some(part) { next_pieces.push(part.to_owned()) }
                             }
                         }
                     }

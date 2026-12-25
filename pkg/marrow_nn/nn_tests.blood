@@ -1,20 +1,45 @@
-/// Unit tests for marrow_nn: ModuleRegistry, 15 inits, LoRALinear, TransformerBlock, and clip_grad_norm_.
+/// Unit tests for marrow_nn: ModuleRegistry, 15 inits, LoRALinear, TransformerBlock, containers, vision, recurrent, MoE, EMA, einops.
 namespace marrow_nn
 
-test "ModuleRegistry dotted names and strict load_state_dict" {
+test "ModuleRegistry dotted names, lifecycle, freeze, and strict load_state_dict" {
     let ctx = marrow_core.Context.default(1u64)
     let reg = ModuleRegistry.new()
     let root = reg.add_module("model")
     let fc1 = Linear.new(mut ctx, mut reg, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
     let fc2 = Linear.new(mut ctx, mut reg, "fc2", 6u64, 3u64, true) catch { _ => { assert(false); return } }
-    reg.register_child(root, "fc1", fc1.mod_id)
-    reg.register_child(root, "fc2", fc2.mod_id)
+    reg.register_module(root, "fc1", fc1.mod_id)
+    reg.register_module(root, "fc2", fc2.mod_id)
 
     let sd = reg.state_dict(root)
     assert(sd.contains("fc1.weight"))
     assert(sd.contains("fc1.bias"))
     assert(sd.contains("fc2.weight"))
     assert(sd.contains("fc2.bias"))
+
+    let n_all = reg.num_parameters(ctx, root, false) catch { _ => { assert(false); return } }
+    assert(n_all == 24u64 + 6u64 + 18u64 + 3u64)
+    reg.freeze(mut ctx, root) catch { _ => { assert(false); return } }
+    let n_frozen = reg.num_parameters(ctx, root, true) catch { _ => { assert(false); return } }
+    assert(n_frozen == 0u64)
+    reg.unfreeze(mut ctx, root) catch { _ => { assert(false); return } }
+    assert((reg.num_parameters(ctx, root, true) catch { _ => { assert(false); return } }) == n_all)
+
+    reg.eval(root)
+    assert(!reg.is_training(fc1.mod_id))
+    reg.train(root)
+    assert(reg.is_training(fc1.mod_id))
+
+    // Shape mismatch rejected by load_state_dict.
+    let bad_shape = Map.new<str, marrow_core.Tensor>()
+    bad_shape.insert("fc1.weight", ctx.zeros([2u64, 2u64], marrow_core.DType.F32, false) catch { _ => { assert(false); return } })
+    let shape_err = try { reg.load_state_dict(mut ctx, root, bad_shape, false)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        other => {
+            std.r#test.fail_msg("expected ShapeMismatch, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(shape_err)
 
     // Missing key rejected under strict = true
     let partial = Map.new<str, marrow_core.Tensor>()
@@ -46,7 +71,7 @@ test "orthogonal_ produces near-orthonormal rows and eye_ sets diagonal" {
     }
 }
 
-test "LoRALinear preserves base output at init and routes grad only to lora adapters" {
+test "LoRALinear preserves base output at init, merges/unmerges cleanly, and routes grad only to lora adapters" {
     provide { marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(7u64)
         let reg = ModuleRegistry.new()
@@ -68,59 +93,94 @@ test "LoRALinear preserves base output at init and routes grad only to lora adap
         let lb_g = ctx.get_grad(lora.lora_b) catch { _ => { assert(false); return } }
         assert(base_g.is_none())
         assert(lb_g.is_some())
+
+        // Non-zero lora_b merge/unmerge equivalence.
+        ctx.write_f32_inplace(lora.lora_b, [0.1f32, -0.2f32, 0.3f32, 0.4f32, -0.1f32, 0.2f32]) catch { _ => { assert(false); return } }
+        tape.clear()
+        let y_unmerged = ctx.to_f32_vec(lora.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        lora.merge_weights(mut ctx) catch { _ => { assert(false); return } }
+        let y_merged = ctx.to_f32_vec(lora.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        for i in 0u64..y_unmerged.len() {
+            assert(std.f32.abs(y_unmerged[i] - y_merged[i]) < 1e-5f32)
+        }
+        lora.unmerge_weights(mut ctx) catch { _ => { assert(false); return } }
+        let y_restored = ctx.to_f32_vec(lora.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        for i in 0u64..y_unmerged.len() {
+            assert(std.f32.abs(y_unmerged[i] - y_restored[i]) < 1e-5f32)
+        }
     }
 }
 
-test "TransformerBlock forward and backward produce gradients on all params" {
+test "TransformerBlock forward and backward work for 2D and batched 3D GQA with RoPE" {
     provide { marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(99u64)
         let reg = ModuleRegistry.new()
         let tape = marrow_autograd.Tape.new()
-        let blk = TransformerBlock.new(mut ctx, mut reg, "blk0", 8u64, 16u64, 2u64, 2u64, 1e-5f32) catch { _ => { assert(false); return } }
-        let x = ctx.randn_f32([3u64, 8u64], false) catch { _ => { assert(false); return } }
-        let out = blk.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
-        let loss = marrow_autograd.ag_mean_all(mut ctx, mut tape, out) catch { _ => { assert(false); return } }
-        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
-        let norm = clip_grad_norm_(mut ctx, reg.parameters(blk.mod_id), 0.5f32) catch { _ => { assert(false); return } }
-        assert(norm > 0.0f32)
+        let blk = TransformerBlock.new(mut ctx, mut reg, "blk0", 8u64, 16u64, 4u64, 2u64, 1e-5f32) catch { _ => { assert(false); return } }
+        let x2 = ctx.randn_f32([3u64, 8u64], false) catch { _ => { assert(false); return } }
+        let out2 = blk.forward(mut ctx, mut tape, x2) catch { _ => { assert(false); return } }
+        let loss2 = marrow_autograd.ag_mean_all(mut ctx, mut tape, out2) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss2, .None, false) catch { _ => { assert(false); return } }
+        let norm2 = clip_grad_norm_(mut ctx, reg.parameters(blk.mod_id), 0.5f32) catch { _ => { assert(false); return } }
+        assert(norm2 > 0.0f32)
+
+        tape.clear()
+        let x3 = ctx.randn_f32([2u64, 4u64, 8u64], false) catch { _ => { assert(false); return } }
+        let out3 = blk.forward_with_options(mut ctx, mut tape, x3, .None, true, true, 10000.0f32) catch { _ => { assert(false); return } }
+        let om3 = ctx.resolve_meta(out3) catch { _ => { assert(false); return } }
+        assert(om3.rank == 3u8 && om3.shape[0u64] == 2u64 && om3.shape[1u64] == 4u64 && om3.shape[2u64] == 8u64)
+        let loss3 = marrow_autograd.ag_mean_all(mut ctx, mut tape, out3) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss3, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(blk.k_proj.weight) catch { _ => { assert(false); return } }).is_some())
     }
 }
 
-test "GroupNorm BatchNorm2d Conv2d Dropout and extra losses run cleanly" {
+test "GroupNorm BatchNorm2d Conv2d Dropout and differentiable losses run cleanly" {
     provide { marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(77u64)
         let reg = ModuleRegistry.new()
         let tape = marrow_autograd.Tape.new()
-        let x = ctx.randn_f32([2u64, 4u64, 3u64, 3u64], false) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([2u64, 4u64, 3u64, 3u64], true) catch { _ => { assert(false); return } }
 
         let gn = GroupNorm.new(mut ctx, mut reg, "gn", 2u64, 4u64, 1e-5f32) catch { _ => { assert(false); return } }
-        let gn_out = gn.forward(mut ctx, x) catch { _ => { assert(false); return } }
+        let gn_out = gn.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
         assert((ctx.to_f32_vec(gn_out) catch { _ => { assert(false); return } }).len() == 72u64)
 
         let bn = BatchNorm2d.new(mut ctx, mut reg, "bn", 4u64, 1e-5f32, 0.1f32) catch { _ => { assert(false); return } }
-        let bn_out = bn.forward(mut ctx, reg, x) catch { _ => { assert(false); return } }
-        assert((ctx.to_f32_vec(bn_out) catch { _ => { assert(false); return } }).len() == 72u64)
+        let bn_out = bn.forward(mut ctx, mut tape, reg, x) catch { _ => { assert(false); return } }
+        let bn_loss = marrow_autograd.ag_mean_all(mut ctx, mut tape, bn_out) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, bn_loss, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(bn.weight) catch { _ => { assert(false); return } }).is_some())
+        tape.clear()
 
         let conv = Conv2d.new(mut ctx, mut reg, "conv", 4u64, 2u64, 3u64, 3u64, 1i64, 1i64, 0i64, 0i64, true) catch { _ => { assert(false); return } }
-        let c_out = conv.forward(mut ctx, x) catch { _ => { assert(false); return } }
+        let c_out = conv.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
         assert((ctx.to_f32_vec(c_out) catch { _ => { assert(false); return } }).len() == 4u64)
+        let c_loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, c_out) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, c_loss, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(conv.weight) catch { _ => { assert(false); return } }).is_some())
+        tape.clear()
 
         let drop = Dropout.new(mut reg, "drop", 0.5f32)
         reg.set_training(drop.mod_id, false)
         let d_out = drop.forward(mut ctx, mut tape, reg, x) catch { _ => { assert(false); return } }
         assert((ctx.to_f32_vec(d_out) catch { _ => { assert(false); return } }).len() == 72u64)
 
-        let lp = ctx.from_f32_slice([-0.2f32, -1.6f32, -1.5f32, -0.3f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let lp = ctx.from_f32_slice([-0.2f32, -1.6f32, -1.5f32, -0.3f32], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(lp, true) catch { _ => { assert(false); return } }
         let tgt = ctx.from_i64_slice([0i64, 1i64], [2u64], false) catch { _ => { assert(false); return } }
-        let nll = nll_loss(mut ctx, lp, tgt, -100i64) catch { _ => { assert(false); return } }
+        let nll = nll_loss(mut ctx, mut tape, lp, tgt, -100i64) catch { _ => { assert(false); return } }
         assert(std.f32.abs((ctx.to_f32_vec(nll) catch { _ => { assert(false); return } })[0u64] - 0.25f32) < 1e-5f32)
+        tape.backward(mut ctx, nll, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(lp) catch { _ => { assert(false); return } }).is_some())
+        tape.clear()
 
         let p = ctx.from_f32_slice([0.8f32, 0.2f32], [2u64], false) catch { _ => { assert(false); return } }
         let y = ctx.from_f32_slice([1.0f32, 0.0f32], [2u64], false) catch { _ => { assert(false); return } }
-        let bce = bce_loss(mut ctx, p, y) catch { _ => { assert(false); return } }
+        let bce = bce_loss(mut ctx, mut tape, p, y) catch { _ => { assert(false); return } }
         assert((ctx.to_f32_vec(bce) catch { _ => { assert(false); return } })[0u64] > 0.2f32)
 
-        let kl = kl_div_loss(mut ctx, lp, ctx.from_f32_slice([0.8f32, 0.2f32, 0.2f32, 0.8f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let kl = kl_div_loss(mut ctx, mut tape, lp, ctx.from_f32_slice([0.8f32, 0.2f32, 0.2f32, 0.8f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
         assert((ctx.to_f32_vec(kl) catch { _ => { assert(false); return } }).len() == 1u64)
 
         let s1 = ctx.ones_f32([2u64, 3u64], false) catch { _ => { assert(false); return } }
@@ -128,5 +188,81 @@ test "GroupNorm BatchNorm2d Conv2d Dropout and extra losses run cleanly" {
         let padded = pad_sequence(mut ctx, [s1, s2], -1.0f32) catch { _ => { assert(false); return } }
         let pm = ctx.resolve_meta(padded) catch { _ => { assert(false); return } }
         assert(pm.shape[0u64] == 2u64 && pm.shape[1u64] == 4u64 && pm.shape[2u64] == 3u64)
+    }
+}
+
+test "Sequential, fusion, LSTM, GRU, MoELayer, EMA, and einops run end-to-end" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(123u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+
+        let seq = Sequential.new(mut reg, "mlp")
+        let l1 = Linear.new(mut ctx, mut reg, "fc1", 4u64, 8u64, true) catch { _ => { assert(false); return } }
+        let ln = LayerNorm.new(mut ctx, mut reg, "ln", 8u64, 1e-5f32) catch { _ => { assert(false); return } }
+        let l2 = Linear.new(mut ctx, mut reg, "fc2", 8u64, 2u64, true) catch { _ => { assert(false); return } }
+        seq.push(mut reg, Layer.Linear { inner: l1 })
+        seq.push(mut reg, Layer.LayerNorm { inner: ln })
+        seq.push(mut reg, Layer.Gelu)
+        seq.push(mut reg, Layer.Linear { inner: l2 })
+        let x = ctx.randn_f32([3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let y = seq.forward(mut ctx, mut tape, reg, x) catch { _ => { assert(false); return } }
+        let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(l1.weight) catch { _ => { assert(false); return } }).is_some())
+        tape.clear()
+
+        // fuse_conv_bn_eval equivalence.
+        let cv = Conv2d.new(mut ctx, mut reg, "cv", 2u64, 3u64, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, true) catch { _ => { assert(false); return } }
+        let bn = BatchNorm2d.new(mut ctx, mut reg, "bnf", 3u64, 1e-5f32, 0.1f32) catch { _ => { assert(false); return } }
+        reg.eval(bn.mod_id)
+        let img = ctx.randn_f32([1u64, 2u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        let cv_out = cv.forward(mut ctx, mut tape, img) catch { _ => { assert(false); return } }
+        let bn_sep = bn.forward(mut ctx, mut tape, reg, cv_out) catch { _ => { assert(false); return } }
+        let y_sep = ctx.to_f32_vec(bn_sep) catch { _ => { assert(false); return } }
+        let fused = fuse_conv_bn_eval(mut ctx, mut reg, "fused", cv, bn) catch { _ => { assert(false); return } }
+        let y_fused = ctx.to_f32_vec(fused.forward(mut ctx, mut tape, img) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        for i in 0u64..y_sep.len() {
+            assert(std.f32.abs(y_sep[i] - y_fused[i]) < 1e-5f32)
+        }
+        tape.clear()
+
+        // Bidirectional LSTM and GRU.
+        let lstm = LSTM.new(mut ctx, mut reg, "lstm", 4u64, 3u64, 1u64, true, true, true) catch { _ => { assert(false); return } }
+        let seq_x = ctx.randn_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let (lo, _lh, _lc) = lstm.forward(mut ctx, mut tape, seq_x, .None, .None) catch { _ => { assert(false); return } }
+        let lom = ctx.resolve_meta(lo) catch { _ => { assert(false); return } }
+        assert(lom.shape[0u64] == 2u64 && lom.shape[1u64] == 3u64 && lom.shape[2u64] == 6u64)
+
+        let gru = GRU.new(mut ctx, mut reg, "gru", 4u64, 3u64, 1u64, true, true, true) catch { _ => { assert(false); return } }
+        let (go, _gh) = gru.forward(mut ctx, mut tape, seq_x, .None) catch { _ => { assert(false); return } }
+        let gom = ctx.resolve_meta(go) catch { _ => { assert(false); return } }
+        assert(gom.shape[0u64] == 2u64 && gom.shape[1u64] == 3u64 && gom.shape[2u64] == 6u64)
+
+        // MoELayer.
+        let moe = MoELayer.new(mut ctx, mut reg, "moe", 4u64, 8u64, 3u64, 2u64) catch { _ => { assert(false); return } }
+        let (mo, aux) = moe.forward(mut ctx, mut tape, x) catch { _ => { assert(false); return } }
+        let moe_mean = marrow_autograd.ag_mean_all(mut ctx, mut tape, mo) catch { _ => { assert(false); return } }
+        let moe_loss = marrow_autograd.ag_add(mut ctx, mut tape, moe_mean, aux) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, moe_loss, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(moe.router.weight) catch { _ => { assert(false); return } }).is_some())
+        tape.clear()
+
+        // EMA.
+        let ema = EMA.new(ctx, [l1.weight], 0.9f32) catch { _ => { assert(false); return } }
+        ema.update(ctx, [l1.weight]) catch { _ => { assert(false); return } }
+        ema.apply_shadow(mut ctx, [l1.weight]) catch { _ => { assert(false); return } }
+        ema.restore(mut ctx, [l1.weight]) catch { _ => { assert(false); return } }
+
+        // einops rearrange and reduce.
+        let t_ein = ctx.randn_f32([2u64, 6u64, 4u64], false) catch { _ => { assert(false); return } }
+        let axes = Map.new<str, u64>()
+        axes.insert("h", 2u64)
+        let r1 = einops_rearrange(mut ctx, mut tape, t_ein, "b (h d) s -> b h s d", axes) catch { _ => { assert(false); return } }
+        let r1m = ctx.resolve_meta(r1) catch { _ => { assert(false); return } }
+        assert(r1m.rank == 4u8 && r1m.shape[0u64] == 2u64 && r1m.shape[1u64] == 2u64 && r1m.shape[2u64] == 4u64 && r1m.shape[3u64] == 3u64)
+        let r2 = einops_reduce(mut ctx, mut tape, t_ein, "b c s -> b s", "mean", Map.new<str, u64>()) catch { _ => { assert(false); return } }
+        let r2m = ctx.resolve_meta(r2) catch { _ => { assert(false); return } }
+        assert(r2m.rank == 2u8 && r2m.shape[0u64] == 2u64 && r2m.shape[1u64] == 4u64)
     }
 }

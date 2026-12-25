@@ -173,3 +173,53 @@ test "end-to-end mckpt resume matches uninterrupted 6-step AdamW plus Philox dro
         }
     }
 }
+
+test "N-D collate_samples, Subset, ConcatDataset, TokenDataset, JsonlDataset, random_split, and load_batch_parallel_dataset" {
+    let ctx = marrow_core.Context.default(55u64)
+    let samples = Vec.new<Sample>()
+    for i in 0u64..6u64 {
+        let base = i.to_f32()
+        samples.push(Sample {
+            features: [base, base + 1.0f32, base + 2.0f32, base + 3.0f32],
+            feature_shape: [1u64, 2u64, 2u64],
+            target: [base],
+            target_shape: [1u64],
+            target_id: i.to_i64(),
+        })
+    }
+    let td = TensorDataset.new(move samples)
+    let splits = random_split(td, [4u64, 2u64], 123u64) catch { _ => { assert(false); return } }
+    assert(splits[0u64].len() == 4u64 && splits[1u64].len() == 2u64)
+
+    let s_list = Vec.new<Sample>()
+    s_list.push(splits[0u64].get(0u64) catch { _ => { assert(false); return } })
+    s_list.push(splits[0u64].get(1u64) catch { _ => { assert(false); return } })
+    let batch = collate_samples(mut ctx, s_list.view_of(), false) catch { _ => { assert(false); return } }
+    let bm = ctx.resolve_meta(batch.inputs) catch { _ => { assert(false); return } }
+    assert(bm.rank == 4u8 && bm.shape[0u64] == 2u64 && bm.shape[1u64] == 1u64 && bm.shape[2u64] == 2u64 && bm.shape[3u64] == 2u64)
+
+    let c1 = TensorDataset.new([
+        Sample { features: [1.0f32, 2.0f32], feature_shape: [2u64], target: [0.0f32], target_shape: [1u64], target_id: 0i64 },
+    ])
+    let c2 = TensorDataset.new([
+        Sample { features: [3.0f32, 4.0f32], feature_shape: [2u64], target: [1.0f32], target_shape: [1u64], target_id: 1i64 },
+    ])
+    let concat = ConcatDataset.new([c1, c2])
+    assert(concat.len() == 2u64)
+    let par_b = provide { std.tasks.Tasks.Deterministic } {
+        load_batch_parallel_dataset(mut ctx, DatasetKind.Concat { ds: concat }, [0u64, 1u64], false) catch { _ => { assert(false); return } }
+    }
+    let pv = ctx.to_f32_vec(par_b.inputs) catch { _ => { assert(false); return } }
+    assert(pv.len() == 4u64 && pv[2u64] == 3.0f32)
+
+    let tok_ds = TokenDataset.new([10i64, 11i64, 12i64, 13i64, 14i64, 15i64], 3u64, 1u64)
+    assert(tok_ds.len() == 3u64)
+    let ts0 = tok_ds.get(0u64) catch { _ => { assert(false); return } }
+    assert(ts0.features[0u64] == 10.0f32 && ts0.target[0u64] == 11.0f32 && ts0.target_id == 13i64)
+
+    let jsonl = std.bytes.of_str("{\"features\":[1.0,2.0],\"target\":1}\n{\"tokens\":[4,5],\"target\":[5,6]}\n")
+    let jds = JsonlDataset.from_bytes(jsonl.view_of()) catch { _ => { assert(false); return } }
+    assert(jds.len() == 2u64)
+    let j1 = jds.get(1u64) catch { _ => { assert(false); return } }
+    assert(j1.features[0u64] == 4.0f32 && j1.target[1u64] == 6.0f32)
+}
