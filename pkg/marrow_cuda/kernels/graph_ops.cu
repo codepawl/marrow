@@ -210,6 +210,7 @@ extern "C" __global__ void k_layernorm_f32(
     }
     __syncthreads();
     float mean = shared[0];
+    __syncthreads();
     float vs = 0.0f;
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
         float d = x[c] - mean;
@@ -270,6 +271,7 @@ extern "C" __global__ void k_softmax_causal_f32(
     }
     __syncthreads();
     float gmax = shared[0];
+    __syncthreads();
     float denom = 0.0f;
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
         float e = (c < limit) ? expf(r[c] - gmax) : 0.0f;
@@ -595,6 +597,7 @@ extern "C" __global__ void k_softmax_masked_f32(
     }
     __syncthreads();
     float gmax = shared[0];
+    __syncthreads();
     float denom = 0.0f;
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
         float cur = row_ptr[c];
@@ -768,6 +771,7 @@ extern "C" __global__ void k_group_norm_f32(
     }
     __syncthreads();
     float mean = shared[0];
+    __syncthreads();
     float vs = 0.0f;
     for (uint32_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
         float diff = x[i] - mean;
@@ -801,4 +805,59 @@ extern "C" __global__ void k_where_f32(
         uint8_t flag = cond[c_len == n ? i : (i % c_len)];
         out[i] = flag ? a[a_len == n ? i : (i % a_len)] : b[b_len == n ? i : (i % b_len)];
     }
+}
+
+extern "C" __global__ void k_sdpa_flash_f32(
+    const float* q, const float* k, const float* v, float* out,
+    uint64_t batch, uint64_t heads, uint64_t kv_heads,
+    uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
+    uint32_t is_causal, float scale
+) {
+    // 1 block of 64 threads (2 warps) per (b, h, sq) row with online softmax + warp shuffle.
+    uint64_t gid = (uint64_t)blockIdx.x;
+    uint64_t total = batch * heads * seq_q;
+    if (gid >= total || kv_heads == 0 || head_dim == 0 || head_dim > 128) return;
+    __shared__ float warp_sums[2];
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t wid = tid >> 5;
+    uint64_t sq = gid % seq_q;
+    uint64_t bh = gid / seq_q;
+    uint64_t h = bh % heads;
+    uint64_t b = bh / heads;
+    uint64_t group = heads / kv_heads;
+    uint64_t kv_h = h / group;
+    uint64_t q_base = gid * head_dim;
+    uint64_t kv_base = (b * kv_heads + kv_h) * seq_k * head_dim;
+    uint64_t max_sk = (is_causal != 0u && (sq + 1) < seq_k) ? (sq + 1) : seq_k;
+
+    float q0 = (tid < head_dim) ? q[q_base + tid] : 0.0f;
+    float q1 = (tid + 64u < head_dim) ? q[q_base + tid + 64u] : 0.0f;
+    float o0 = 0.0f;
+    float o1 = 0.0f;
+    float row_max = -3.402823466e+38f;
+    float denom = 0.0f;
+
+    for (uint64_t sk = 0; sk < max_sk; ++sk) {
+        uint64_t k_row = kv_base + sk * head_dim;
+        float dot = 0.0f;
+        if (tid < head_dim) dot += q0 * k[k_row + tid];
+        if (tid + 64u < head_dim) dot += q1 * k[k_row + tid + 64u];
+        dot = warp_reduce_sum(dot);
+        if (lane == 0u) warp_sums[wid] = dot;
+        __syncthreads();
+        float total_dot = warp_sums[0] + warp_sums[1];
+        __syncthreads();
+        float score = total_dot * scale;
+        float new_max = (score > row_max) ? score : row_max;
+        float corr = expf(row_max - new_max);
+        float p = expf(score - new_max);
+        denom = denom * corr + p;
+        if (tid < head_dim) o0 = o0 * corr + p * v[k_row + tid];
+        if (tid + 64u < head_dim) o1 = o1 * corr + p * v[k_row + tid + 64u];
+        row_max = new_max;
+    }
+    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    if (tid < head_dim) out[q_base + tid] = o0 * inv;
+    if (tid + 64u < head_dim) out[q_base + tid + 64u] = o1 * inv;
 }

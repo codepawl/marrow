@@ -13,6 +13,13 @@ fn parse_u64_arg(text: str, fallback: u64) -> u64 {
     acc
 }
 
+fn load_pt2_file(mut ctx: marrow_core.Context, model_path: str) -> marrow_io.Pt2Program needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let archive_bytes = std.sys.Fs.read(model_path) catch {
+        err => fail marrow_core.MarrowError.Io { detail: "failed to read pt2: ${std.text.show(err)}" }
+    }
+    marrow_io.Pt2Program.load(mut ctx, archive_bytes.view_of(), true)?
+}
+
 fn sort_f64(mut vals: Vec<f64>) {
     let n = vals.len()
     for i in 1u64..n {
@@ -69,14 +76,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
     let recorder = marrow_prof.TraceRecorder.new()
     let t0 = std.perf.now_ns()
-    let archive_bytes = std.sys.Fs.read(model_path) catch {
-        err => {
-            std.sys.Stdio.eprintln("failed to read pt2: ${std.text.show(err)}")
-            return 3u8
-        }
-    }
     let ctx = marrow_core.Context.default(0u64)
-    let program = marrow_io.Pt2Program.load(mut ctx, archive_bytes.view_of(), true) catch {
+    let program = load_pt2_file(mut ctx, model_path.clone()) catch {
         err => {
             std.sys.Stdio.eprintln("failed to load pt2: ${std.text.show(err)}")
             return 4u8

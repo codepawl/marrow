@@ -72,7 +72,7 @@
       "passed": true
     },
     "vit": {
-      "max_abs_diff": 5.960464477539063e-08,
+      "max_abs_diff": 6.705522537231445e-08,
       "bn_folded": 0,
       "arena_savings_pct": 71.81,
       "passed": true
@@ -87,11 +87,11 @@
   "part_c_gpu_session": {
     "convnext": {
       "backend": "cuda",
-      "max_abs_diff_a": 4.842877388000488e-08,
-      "max_abs_diff_b": 2.9802322387695312e-08,
+      "max_abs_diff_a": 5.21540641784668e-08,
+      "max_abs_diff_b": 4.470348358154297e-08,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.2509,
+      "ms_a": 0.213,
       "ms_b": 0.1546,
       "passed": true
     },
@@ -101,8 +101,8 @@
       "max_abs_diff_b": 7.748603820800781e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.1492,
-      "ms_b": 0.0666,
+      "ms_a": 0.09,
+      "ms_b": 0.0614,
       "passed": true
     },
     "padded_bert": {
@@ -111,8 +111,8 @@
       "max_abs_diff_b": 2.384185791015625e-07,
       "inputs_differ": true,
       "used_cuda_graph": 1,
-      "ms_a": 0.1055,
-      "ms_b": 0.0748,
+      "ms_a": 0.0993,
+      "ms_b": 0.0702,
       "passed": true
     }
   }

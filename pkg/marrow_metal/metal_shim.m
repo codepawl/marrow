@@ -1736,6 +1736,65 @@ static NSString *const kMarrowGraphMslSource = @
 "        uchar flag = cond[p.c_len == p.n ? i : (i % p.c_len)];\n"
 "        out[i] = flag ? a[p.a_len == p.n ? i : (i % p.a_len)] : b[p.b_len == p.n ? i : (i % p.b_len)];\n"
 "    }\n"
+"}\n"
+"\n"
+"struct SdpaFlashParams {\n"
+"    uint64_t batch, heads, kv_heads, seq_q, seq_k, head_dim;\n"
+"    uint is_causal;\n"
+"    float scale;\n"
+"};\n"
+"\n"
+"kernel void g_sdpa_flash_f32(\n"
+"    device const float* q [[buffer(0)]],\n"
+"    device const float* k [[buffer(1)]],\n"
+"    device const float* v [[buffer(2)]],\n"
+"    device float* out [[buffer(3)]],\n"
+"    constant SdpaFlashParams& p [[buffer(4)]],\n"
+"    uint tgid [[threadgroup_position_in_grid]],\n"
+"    uint tid [[thread_position_in_threadgroup]],\n"
+"    uint lane [[thread_index_in_simdgroup]],\n"
+"    uint sgid [[simdgroup_index_in_threadgroup]]) {\n"
+"    uint64_t gid = uint64_t(tgid);\n"
+"    uint64_t total = p.batch * p.heads * p.seq_q;\n"
+"    if (gid >= total || p.kv_heads == 0 || p.head_dim == 0 || p.head_dim > 128) return;\n"
+"    threadgroup float sg_sums[2];\n"
+"    uint64_t sq = gid % p.seq_q;\n"
+"    uint64_t bh = gid / p.seq_q;\n"
+"    uint64_t h = bh % p.heads;\n"
+"    uint64_t b = bh / p.heads;\n"
+"    uint64_t group = p.heads / p.kv_heads;\n"
+"    uint64_t kv_h = h / group;\n"
+"    uint64_t q_base = gid * p.head_dim;\n"
+"    uint64_t kv_base = (b * p.kv_heads + kv_h) * p.seq_k * p.head_dim;\n"
+"    uint64_t max_sk = (p.is_causal != 0u && (sq + 1) < p.seq_k) ? (sq + 1) : p.seq_k;\n"
+"    float q0 = (uint64_t(tid) < p.head_dim) ? q[q_base + tid] : 0.0f;\n"
+"    float q1 = (uint64_t(tid + 64u) < p.head_dim) ? q[q_base + tid + 64u] : 0.0f;\n"
+"    float o0 = 0.0f;\n"
+"    float o1 = 0.0f;\n"
+"    float row_max = -3.402823466e+38f;\n"
+"    float denom = 0.0f;\n"
+"    for (uint64_t sk = 0; sk < max_sk; ++sk) {\n"
+"        uint64_t k_row = kv_base + sk * p.head_dim;\n"
+"        float dot = 0.0f;\n"
+"        if (uint64_t(tid) < p.head_dim) dot += q0 * k[k_row + tid];\n"
+"        if (uint64_t(tid + 64u) < p.head_dim) dot += q1 * k[k_row + tid + 64u];\n"
+"        dot = simd_sum(dot);\n"
+"        if (lane == 0u) sg_sums[sgid] = dot;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float total_dot = sg_sums[0] + sg_sums[1];\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        float score = total_dot * p.scale;\n"
+"        float new_max = (score > row_max) ? score : row_max;\n"
+"        float corr = exp(row_max - new_max);\n"
+"        float pr = exp(score - new_max);\n"
+"        denom = denom * corr + pr;\n"
+"        if (uint64_t(tid) < p.head_dim) o0 = o0 * corr + pr * v[k_row + tid];\n"
+"        if (uint64_t(tid + 64u) < p.head_dim) o1 = o1 * corr + pr * v[k_row + tid + 64u];\n"
+"        row_max = new_max;\n"
+"    }\n"
+"    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;\n"
+"    if (uint64_t(tid) < p.head_dim) out[q_base + tid] = o0 * inv;\n"
+"    if (uint64_t(tid + 64u) < p.head_dim) out[q_base + tid + 64u] = o1 * inv;\n"
 "}\n";
 
 static id<MTLLibrary> g_graph_lib = nil;
@@ -1783,6 +1842,7 @@ static id<MTLComputePipelineState> g_gpso_upsample_nearest2d = nil;
 static id<MTLComputePipelineState> g_gpso_upsample_bilinear2d = nil;
 static id<MTLComputePipelineState> g_gpso_group_norm = nil;
 static id<MTLComputePipelineState> g_gpso_where = nil;
+static id<MTLComputePipelineState> g_gpso_sdpa_flash = nil;
 
 static id<MTLComputePipelineState> build_graph_pso(NSString *name) {
     NSError *err = nil;
@@ -1854,6 +1914,7 @@ static int32_t marrow_mg_init_graph_lib(void) {
     g_gpso_upsample_bilinear2d = build_graph_pso(@"g_upsample_bilinear2d_f32");
     g_gpso_group_norm = build_graph_pso(@"g_group_norm_tg_f32");
     g_gpso_where = build_graph_pso(@"g_where_f32");
+    g_gpso_sdpa_flash = build_graph_pso(@"g_sdpa_flash_f32");
     if (!g_gpso_f32_to_f16 || !g_gpso_f16_to_f32 || !g_gpso_copy || !g_gpso_embedding ||
         !g_gpso_bin || !g_gpso_bcast_bin || !g_gpso_scalar || !g_gpso_add_bias ||
         !g_gpso_relu || !g_gpso_silu || !g_gpso_gelu_erf || !g_gpso_gelu_tanh ||
@@ -1864,7 +1925,7 @@ static int32_t marrow_mg_init_graph_lib(void) {
         !g_gpso_sigmoid || !g_gpso_tanh || !g_gpso_rsqrt || !g_gpso_exp || !g_gpso_pow_scalar ||
         !g_gpso_permute5d || !g_gpso_slice3d || !g_gpso_copy_strided3d || !g_gpso_reduce_axis ||
         !g_gpso_softmax_masked || !g_gpso_avg_pool2d || !g_gpso_adaptive_avg_pool2d ||
-        !g_gpso_upsample_nearest2d || !g_gpso_upsample_bilinear2d || !g_gpso_group_norm || !g_gpso_where) {
+        !g_gpso_upsample_nearest2d || !g_gpso_upsample_bilinear2d || !g_gpso_group_norm || !g_gpso_where || !g_gpso_sdpa_flash) {
         return -4;
     }
     return 0;
@@ -2115,6 +2176,89 @@ int32_t marrow_mg_add_gemm(
     }
 }
 
+int32_t marrow_mg_add_gemm_f16a(
+    uint64_t handle,
+    uint64_t m, uint64_t n, uint64_t k,
+    uint64_t d_a, uint64_t d_a16, uint64_t d_b, uint64_t d_c
+) {
+    @autoreleasepool {
+        MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
+        if (g->dtype_mode != 1 || d_a16 == 0) {
+            return marrow_mg_add_gemm(handle, 0, 0, m, n, k, d_a, d_b, d_c, 0, 0);
+        }
+        MmgOp *op = mmg_push_op(g, MMG_OP_GEMM);
+        if (!op) return -1;
+        op->trans_a = 0;
+        op->trans_b = 0;
+        op->p0 = d_a16;
+        op->p1 = d_b;
+        op->p2 = d_c;
+        op->p4 = 0;
+        op->u[0] = m; op->u[1] = n; op->u[2] = k;
+        op->use_f16 = 2; /* Pre-converted FP16 A (weights), F32 B -> cast B to tmp_a16 -> tmp_c16 -> F32 C */
+
+        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc]
+            initWithDevice:g_device
+                transposeLeft:NO
+               transposeRight:NO
+                   resultRows:(NSUInteger)m
+                resultColumns:(NSUInteger)n
+              interiorColumns:(NSUInteger)k
+                        alpha:1.0
+                         beta:0.0];
+        if (!mm) return -2;
+        mmg_keep_obj(g, mm);
+        op->mps_mm = (__bridge void *)mm;
+
+        size_t b_bytes = (size_t)(k * n) * sizeof(uint16_t);
+        size_t c_bytes = (size_t)(m * n) * sizeof(uint16_t);
+        if (b_bytes > g->max_a16_bytes) g->max_a16_bytes = b_bytes;
+        if (c_bytes > g->max_c16_bytes) g->max_c16_bytes = c_bytes;
+        MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:(NSUInteger)k * sizeof(uint16_t) dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)k columns:(NSUInteger)n rowBytes:(NSUInteger)n * sizeof(uint16_t) dataType:MPSDataTypeFloat16];
+        MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * sizeof(uint16_t) dataType:MPSDataTypeFloat16];
+        MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_a16) offset:mmg_buf_off(d_a16) descriptor:da];
+        mmg_keep_obj(g, da); mmg_keep_obj(g, db); mmg_keep_obj(g, dc); mmg_keep_obj(g, ma);
+        op->mps_ma = (__bridge void *)ma;
+        op->mps_db = (__bridge void *)db;
+        op->mps_dc = (__bridge void *)dc;
+        return 0;
+    }
+}
+
+static int32_t mmg_ensure_tmp_and_cache(MarrowMetalGraph *g) {
+    if (g->max_a16_bytes > 0 && !g->buf_tmp_a16) {
+        id<MTLBuffer> ta = [g_device newBufferWithLength:(NSUInteger)g->max_a16_bytes options:MTLResourceStorageModeShared];
+        if (!ta) return -2;
+        g->buf_tmp_a16 = (__bridge_retained void *)ta;
+    }
+    if (g->max_c16_bytes > 0 && !g->buf_tmp_c16) {
+        id<MTLBuffer> tc = [g_device newBufferWithLength:(NSUInteger)g->max_c16_bytes options:MTLResourceStorageModeShared];
+        if (!tc) return -3;
+        g->buf_tmp_c16 = (__bridge_retained void *)tc;
+    }
+    id<MTLBuffer> tmp_a16 = g->buf_tmp_a16 ? (__bridge id<MTLBuffer>)g->buf_tmp_a16 : nil;
+    id<MTLBuffer> tmp_c16 = g->buf_tmp_c16 ? (__bridge id<MTLBuffer>)g->buf_tmp_c16 : nil;
+    for (size_t idx = 0; idx < g->op_count; ++idx) {
+        MmgOp *op = &g->ops[idx];
+        if (op->kind != MMG_OP_GEMM) continue;
+        if (op->use_f16 == 1 && !op->mps_ma && tmp_a16 && tmp_c16) {
+            MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:tmp_a16 offset:0 descriptor:(__bridge MPSMatrixDescriptor *)op->mps_da];
+            MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:tmp_c16 offset:0 descriptor:(__bridge MPSMatrixDescriptor *)op->mps_dc];
+            mmg_keep_obj(g, ma); mmg_keep_obj(g, mc);
+            op->mps_ma = (__bridge void *)ma;
+            op->mps_mc = (__bridge void *)mc;
+        } else if (op->use_f16 == 2 && !op->mps_mb && tmp_a16 && tmp_c16) {
+            MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:tmp_a16 offset:0 descriptor:(__bridge MPSMatrixDescriptor *)op->mps_db];
+            MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:tmp_c16 offset:0 descriptor:(__bridge MPSMatrixDescriptor *)op->mps_dc];
+            mmg_keep_obj(g, mb); mmg_keep_obj(g, mc);
+            op->mps_mb = (__bridge void *)mb;
+            op->mps_mc = (__bridge void *)mc;
+        }
+    }
+    return 0;
+}
+
 int32_t marrow_mg_add_simple(
     uint64_t handle, int32_t kind,
     uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3,
@@ -2205,6 +2349,71 @@ int32_t marrow_mg_add_sdpa_masked(
         op->i[3] = ms0; op->i[4] = ms1; op->i[5] = ms2; op->i[6] = ms3;
         op->f[0] = scale;
 
+        uint64_t b_cnt = batch > 0 ? batch : 1u;
+        int32_t use_batched = (has_mask == 0 && kv_heads > 0 && (heads % kv_heads == 0) &&
+                               ((seq_k * sizeof(float)) % 16u == 0u) &&
+                               ((head_dim * sizeof(float)) % 16u == 0u)) ? 1 : 0;
+        op->i[7] = use_batched;
+        if (use_batched) {
+            NSUInteger bk = (NSUInteger)(b_cnt * kv_heads);
+            NSUInteger group = (NSUInteger)(heads / kv_heads);
+            NSUInteger m_eff = group * (NSUInteger)seq_q;
+            NSUInteger sk_u = (NSUInteger)seq_k;
+            NSUInteger hd_u = (NSUInteger)head_dim;
+            MPSMatrixMultiplication *mm1 = [[MPSMatrixMultiplication alloc]
+                initWithDevice:g_device
+                    transposeLeft:NO
+                   transposeRight:YES
+                       resultRows:m_eff
+                    resultColumns:sk_u
+                  interiorColumns:hd_u
+                            alpha:(double)scale
+                             beta:0.0];
+            mm1.batchSize = bk;
+            MPSMatrixMultiplication *mm2 = [[MPSMatrixMultiplication alloc]
+                initWithDevice:g_device
+                    transposeLeft:NO
+                   transposeRight:NO
+                       resultRows:m_eff
+                    resultColumns:hd_u
+                  interiorColumns:sk_u
+                            alpha:1.0
+                             beta:0.0];
+            mm2.batchSize = bk;
+            MPSMatrixDescriptor *da = [MPSMatrixDescriptor
+                matrixDescriptorWithRows:m_eff columns:hd_u matrices:bk
+                                rowBytes:hd_u * sizeof(float)
+                             matrixBytes:m_eff * hd_u * sizeof(float)
+                                dataType:MPSDataTypeFloat32];
+            MPSMatrixDescriptor *db = [MPSMatrixDescriptor
+                matrixDescriptorWithRows:sk_u columns:hd_u matrices:bk
+                                rowBytes:hd_u * sizeof(float)
+                             matrixBytes:sk_u * hd_u * sizeof(float)
+                                dataType:MPSDataTypeFloat32];
+            MPSMatrixDescriptor *dc = [MPSMatrixDescriptor
+                matrixDescriptorWithRows:m_eff columns:sk_u matrices:bk
+                                rowBytes:sk_u * sizeof(float)
+                             matrixBytes:m_eff * sk_u * sizeof(float)
+                                dataType:MPSDataTypeFloat32];
+            MPSMatrix *mq = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_q) offset:mmg_buf_off(d_q) descriptor:da];
+            MPSMatrix *mk = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_k) offset:mmg_buf_off(d_k) descriptor:db];
+            MPSMatrix *msc = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_scores) offset:mmg_buf_off(d_scores) descriptor:dc];
+            MPSMatrix *mv = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_v) offset:mmg_buf_off(d_v) descriptor:db];
+            MPSMatrix *mo = [[MPSMatrix alloc] initWithBuffer:mmg_get_buf(g, d_out) offset:mmg_buf_off(d_out) descriptor:da];
+            mmg_keep_obj(g, mm1); mmg_keep_obj(g, mm2);
+            mmg_keep_obj(g, da); mmg_keep_obj(g, db); mmg_keep_obj(g, dc);
+            mmg_keep_obj(g, mq); mmg_keep_obj(g, mk); mmg_keep_obj(g, msc);
+            mmg_keep_obj(g, mv); mmg_keep_obj(g, mo);
+            op->mps_mm = (__bridge void *)mm1;
+            op->mps_mm2 = (__bridge void *)mm2;
+            op->mps_ma = (__bridge void *)mq;
+            op->mps_mb = (__bridge void *)mk;
+            op->mps_mc = (__bridge void *)msc;
+            op->mps_da2 = (__bridge void *)mv;
+            op->mps_db2 = (__bridge void *)mo;
+            return 0;
+        }
+
         MPSMatrixMultiplication *mm1 = [[MPSMatrixMultiplication alloc]
             initWithDevice:g_device
                 transposeLeft:NO
@@ -2283,7 +2492,7 @@ static int32_t mmg_encode_all(MarrowMetalGraph *g, id<MTLCommandBuffer> cb) {
         switch (op->kind) {
             case MMG_OP_GEMM: {
                 uint64_t m = op->u[0], n = op->u[1], k = op->u[2];
-                if (op->use_f16) {
+                if (op->use_f16 == 1) {
                     if (!enc) enc = [cb computeCommandEncoder];
                     uint64_t ak = m * k;
                     [enc setBuffer:mmg_get_buf(g, op->p0) offset:mmg_buf_off(op->p0) atIndex:0];
@@ -2293,13 +2502,33 @@ static int32_t mmg_encode_all(MarrowMetalGraph *g, id<MTLCommandBuffer> cb) {
                     [enc endEncoding];
                     enc = nil;
 
-                    MPSMatrixDescriptor *da = (__bridge MPSMatrixDescriptor *)op->mps_da;
-                    MPSMatrixDescriptor *dc = (__bridge MPSMatrixDescriptor *)op->mps_dc;
-                    MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:tmp_a16 offset:0 descriptor:da];
-                    MPSMatrix *mb = (__bridge MPSMatrix *)op->mps_mb;
-                    MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:tmp_c16 offset:0 descriptor:dc];
                     MPSMatrixMultiplication *mm = (__bridge MPSMatrixMultiplication *)op->mps_mm;
-                    [mm encodeToCommandBuffer:cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+                    [mm encodeToCommandBuffer:cb
+                                   leftMatrix:(__bridge MPSMatrix *)op->mps_ma
+                                  rightMatrix:(__bridge MPSMatrix *)op->mps_mb
+                                 resultMatrix:(__bridge MPSMatrix *)op->mps_mc];
+
+                    enc = [cb computeCommandEncoder];
+                    uint64_t mn = m * n;
+                    [enc setBuffer:tmp_c16 offset:0 atIndex:0];
+                    [enc setBuffer:mmg_get_buf(g, op->p2) offset:mmg_buf_off(op->p2) atIndex:1];
+                    [enc setBytes:&mn length:sizeof(mn) atIndex:2];
+                    mmg_dispatch_1d(enc, g_gpso_f16_to_f32, (NSUInteger)mn);
+                } else if (op->use_f16 == 2) {
+                    if (!enc) enc = [cb computeCommandEncoder];
+                    uint64_t kn = k * n;
+                    [enc setBuffer:mmg_get_buf(g, op->p1) offset:mmg_buf_off(op->p1) atIndex:0];
+                    [enc setBuffer:tmp_a16 offset:0 atIndex:1];
+                    [enc setBytes:&kn length:sizeof(kn) atIndex:2];
+                    mmg_dispatch_1d(enc, g_gpso_f32_to_f16, (NSUInteger)kn);
+                    [enc endEncoding];
+                    enc = nil;
+
+                    MPSMatrixMultiplication *mm = (__bridge MPSMatrixMultiplication *)op->mps_mm;
+                    [mm encodeToCommandBuffer:cb
+                                   leftMatrix:(__bridge MPSMatrix *)op->mps_ma
+                                  rightMatrix:(__bridge MPSMatrix *)op->mps_mb
+                                 resultMatrix:(__bridge MPSMatrix *)op->mps_mc];
 
                     enc = [cb computeCommandEncoder];
                     uint64_t mn = m * n;
@@ -2328,6 +2557,30 @@ static int32_t mmg_encode_all(MarrowMetalGraph *g, id<MTLCommandBuffer> cb) {
             case MMG_OP_SDPA: {
                 uint64_t batch = op->u[5] > 0 ? op->u[5] : 1u;
                 uint64_t heads = op->u[0], kv_heads = op->u[1], seq_q = op->u[2], seq_k = op->u[3], hd = op->u[4];
+                if (op->i[7] == 1) {
+                    if (enc) { [enc endEncoding]; enc = nil; }
+                    MPSMatrixMultiplication *mm1 = (__bridge MPSMatrixMultiplication *)op->mps_mm;
+                    MPSMatrixMultiplication *mm2 = (__bridge MPSMatrixMultiplication *)op->mps_mm2;
+                    MPSMatrix *mq = (__bridge MPSMatrix *)op->mps_ma;
+                    MPSMatrix *mk = (__bridge MPSMatrix *)op->mps_mb;
+                    MPSMatrix *msc = (__bridge MPSMatrix *)op->mps_mc;
+                    MPSMatrix *mv = (__bridge MPSMatrix *)op->mps_da2;
+                    MPSMatrix *mo = (__bridge MPSMatrix *)op->mps_db2;
+                    [mm1 encodeToCommandBuffer:cb leftMatrix:mq rightMatrix:mk resultMatrix:msc];
+
+                    enc = [cb computeCommandEncoder];
+                    struct { uint32_t rows, cols, seq_q, is_causal; } sp = {
+                        (uint32_t)(batch * heads * seq_q), (uint32_t)seq_k, (uint32_t)seq_q, (uint32_t)op->i[0]
+                    };
+                    [enc setBuffer:mmg_get_buf(g, op->p4) offset:mmg_buf_off(op->p4) atIndex:0];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:1];
+                    mmg_dispatch_rows(enc, g_gpso_softmax, (NSUInteger)(batch * heads * seq_q));
+                    [enc endEncoding];
+                    enc = nil;
+
+                    [mm2 encodeToCommandBuffer:cb leftMatrix:msc rightMatrix:mv resultMatrix:mo];
+                    break;
+                }
                 uint64_t group = heads / kv_heads;
                 uint64_t q_stride = seq_q * hd * sizeof(float);
                 uint64_t kv_stride = seq_k * hd * sizeof(float);
@@ -2772,16 +3025,8 @@ int32_t marrow_mg_compile_and_run(
     @autoreleasepool {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
         if (!g) return -1;
-        if (g->max_a16_bytes > 0 && !g->buf_tmp_a16) {
-            id<MTLBuffer> ta = [g_device newBufferWithLength:(NSUInteger)g->max_a16_bytes options:MTLResourceStorageModeShared];
-            if (!ta) return -2;
-            g->buf_tmp_a16 = (__bridge_retained void *)ta;
-        }
-        if (g->max_c16_bytes > 0 && !g->buf_tmp_c16) {
-            id<MTLBuffer> tc = [g_device newBufferWithLength:(NSUInteger)g->max_c16_bytes options:MTLResourceStorageModeShared];
-            if (!tc) return -3;
-            g->buf_tmp_c16 = (__bridge_retained void *)tc;
-        }
+        int32_t crc = mmg_ensure_tmp_and_cache(g);
+        if (crc != 0) return crc;
         int32_t w = warmup > 0 ? warmup : 1;
         for (int32_t i = 0; i < w; ++i) {
             @autoreleasepool {
@@ -2832,16 +3077,8 @@ int32_t marrow_mg_compile(uint64_t handle) {
     @autoreleasepool {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
         if (!g) return -1;
-        if (g->max_a16_bytes > 0 && !g->buf_tmp_a16) {
-            id<MTLBuffer> ta = [g_device newBufferWithLength:(NSUInteger)g->max_a16_bytes options:MTLResourceStorageModeShared];
-            if (!ta) return -2;
-            g->buf_tmp_a16 = (__bridge_retained void *)ta;
-        }
-        if (g->max_c16_bytes > 0 && !g->buf_tmp_c16) {
-            id<MTLBuffer> tc = [g_device newBufferWithLength:(NSUInteger)g->max_c16_bytes options:MTLResourceStorageModeShared];
-            if (!tc) return -3;
-            g->buf_tmp_c16 = (__bridge_retained void *)tc;
-        }
+        int32_t crc = mmg_ensure_tmp_and_cache(g);
+        if (crc != 0) return crc;
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         if (mmg_encode_all(g, cb) != 0) return -10;
         [cb commit];
@@ -2895,16 +3132,8 @@ int32_t marrow_mg_compile_and_run_dual(
     @autoreleasepool {
         MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
         if (!g) return -1;
-        if (g->max_a16_bytes > 0 && !g->buf_tmp_a16) {
-            id<MTLBuffer> ta = [g_device newBufferWithLength:(NSUInteger)g->max_a16_bytes options:MTLResourceStorageModeShared];
-            if (!ta) return -2;
-            g->buf_tmp_a16 = (__bridge_retained void *)ta;
-        }
-        if (g->max_c16_bytes > 0 && !g->buf_tmp_c16) {
-            id<MTLBuffer> tc = [g_device newBufferWithLength:(NSUInteger)g->max_c16_bytes options:MTLResourceStorageModeShared];
-            if (!tc) return -3;
-            g->buf_tmp_c16 = (__bridge_retained void *)tc;
-        }
+        int32_t crc = mmg_ensure_tmp_and_cache(g);
+        if (crc != 0) return crc;
         int32_t w = warmup > 0 ? warmup : 1;
         for (int32_t i = 0; i < w; ++i) {
             @autoreleasepool {
@@ -3006,6 +3235,9 @@ static NSString *const kMarrowTrainMslSource = @
 "}\n"
 "kernel void mt_f16_to_f32(device const half* inp [[buffer(0)]], device float* out [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "    if (ulong(gid) < n) out[gid] = float(inp[gid]);\n"
+"}\n"
+"kernel void mt_f16_accum_f32(device const half* inp [[buffer(0)]], device float* out [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) out[gid] += float(inp[gid]);\n"
 "}\n"
 "kernel void mt_relu_fwd(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "    if (ulong(gid) < n) { float v = x[gid]; y[gid] = v > 0.0f ? v : 0.0f; }\n"
@@ -3412,7 +3644,7 @@ static id<MTLBuffer> g_mt_b16 = nil;
 static id<MTLBuffer> g_mt_c16 = nil;
 
 static id<MTLComputePipelineState> g_mt_zero, g_mt_add, g_mt_add_ip, g_mt_scale, g_mt_add_rb, g_mt_sum_r;
-static id<MTLComputePipelineState> g_mt_f32_to_f16, g_mt_f16_to_f32;
+static id<MTLComputePipelineState> g_mt_f32_to_f16, g_mt_f16_to_f32, g_mt_f16_accum_f32;
 static id<MTLComputePipelineState> g_mt_relu_f, g_mt_relu_b, g_mt_silu_f, g_mt_silu_b, g_mt_swi_f, g_mt_swi_b;
 static id<MTLComputePipelineState> g_mt_rms_f, g_mt_rms_bdx, g_mt_rms_bdw;
 static id<MTLComputePipelineState> g_mt_bn_f, g_mt_bn_b;
@@ -3492,6 +3724,7 @@ int32_t marrow_metal_train_init(void) {
         g_mt_sum_r = mt_build_pso(@"mt_sum_rows_f32");
         g_mt_f32_to_f16 = mt_build_pso(@"mt_f32_to_f16");
         g_mt_f16_to_f32 = mt_build_pso(@"mt_f16_to_f32");
+        g_mt_f16_accum_f32 = mt_build_pso(@"mt_f16_accum_f32");
         g_mt_relu_f = mt_build_pso(@"mt_relu_fwd");
         g_mt_relu_b = mt_build_pso(@"mt_relu_bwd");
         g_mt_silu_f = mt_build_pso(@"mt_silu_fwd");
@@ -3638,8 +3871,108 @@ int32_t marrow_metal_train_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
     return 0;
 }
 
+typedef struct {
+    int32_t valid;
+    int32_t ta, tb, is_f16;
+    uint64_t m, n, k;
+    uint32_t alpha_bits, beta_bits;
+    void *mm;
+    void *da;
+    void *db;
+    void *dc;
+} MtGemmCacheEntry;
+
+typedef struct {
+    int32_t valid;
+    void *buf_ptr;
+    NSUInteger rows, cols;
+    int32_t is_f16;
+    void *mat;
+} MtMatCacheEntry;
+
+#define MT_GEMM_CACHE_MAX 256
+#define MT_MAT_CACHE_MAX 512
+static MtGemmCacheEntry g_mt_gemm_cache[MT_GEMM_CACHE_MAX];
+static MtMatCacheEntry g_mt_mat_cache[MT_MAT_CACHE_MAX];
+
+static void mt_invalidate_mat_cache(void *buf_ptr) {
+    if (!buf_ptr) return;
+    for (int32_t i = 0; i < MT_MAT_CACHE_MAX; ++i) {
+        if (g_mt_mat_cache[i].valid && g_mt_mat_cache[i].buf_ptr == buf_ptr) {
+            id _old = (__bridge_transfer id)g_mt_mat_cache[i].mat; (void)_old;
+            g_mt_mat_cache[i].valid = 0;
+            g_mt_mat_cache[i].buf_ptr = NULL;
+            g_mt_mat_cache[i].mat = NULL;
+        }
+    }
+}
+
+static MPSMatrix *mt_get_cached_mat(id<MTLBuffer> buf, NSUInteger rows, NSUInteger cols, int32_t is_f16, MPSMatrixDescriptor *desc) {
+    void *bp = (__bridge void *)buf;
+    for (int32_t i = 0; i < MT_MAT_CACHE_MAX; ++i) {
+        MtMatCacheEntry *e = &g_mt_mat_cache[i];
+        if (e->valid && e->buf_ptr == bp && e->rows == rows && e->cols == cols && e->is_f16 == is_f16) {
+            return (__bridge MPSMatrix *)e->mat;
+        }
+    }
+    MPSMatrix *mat = [[MPSMatrix alloc] initWithBuffer:buf descriptor:desc];
+    for (int32_t i = 0; i < MT_MAT_CACHE_MAX; ++i) {
+        if (!g_mt_mat_cache[i].valid) {
+            g_mt_mat_cache[i].valid = 1;
+            g_mt_mat_cache[i].buf_ptr = bp;
+            g_mt_mat_cache[i].rows = rows;
+            g_mt_mat_cache[i].cols = cols;
+            g_mt_mat_cache[i].is_f16 = is_f16;
+            g_mt_mat_cache[i].mat = (__bridge_retained void *)mat;
+            break;
+        }
+    }
+    return mat;
+}
+
+static MtGemmCacheEntry *mt_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, uint64_t n, uint64_t k, float alpha, float beta, int32_t is_f16) {
+    uint32_t ab = 0, bb = 0;
+    memcpy(&ab, &alpha, 4);
+    memcpy(&bb, &beta, 4);
+    for (int32_t i = 0; i < MT_GEMM_CACHE_MAX; ++i) {
+        MtGemmCacheEntry *e = &g_mt_gemm_cache[i];
+        if (e->valid && e->ta == ta && e->tb == tb && e->is_f16 == is_f16 &&
+            e->m == m && e->n == n && e->k == k && e->alpha_bits == ab && e->beta_bits == bb) {
+            return e;
+        }
+    }
+    int32_t slot = -1;
+    for (int32_t i = 0; i < MT_GEMM_CACHE_MAX; ++i) {
+        if (!g_mt_gemm_cache[i].valid) { slot = i; break; }
+    }
+    if (slot < 0) return NULL;
+    NSUInteger ar = ta ? (NSUInteger)k : (NSUInteger)m;
+    NSUInteger ac = ta ? (NSUInteger)m : (NSUInteger)k;
+    NSUInteger br = tb ? (NSUInteger)n : (NSUInteger)k;
+    NSUInteger bc_cols = tb ? (NSUInteger)k : (NSUInteger)n;
+    size_t esz = is_f16 ? 2u : 4u;
+    MPSDataType dt = is_f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
+    MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac rowBytes:ac * esz dataType:dt];
+    MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc_cols rowBytes:bc_cols * esz dataType:dt];
+    MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * esz dataType:dt];
+    MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc]
+        initWithDevice:g_device transposeLeft:(ta != 0) transposeRight:(tb != 0)
+        resultRows:(NSUInteger)m resultColumns:(NSUInteger)n interiorColumns:(NSUInteger)k alpha:alpha beta:beta];
+    MtGemmCacheEntry *e = &g_mt_gemm_cache[slot];
+    e->valid = 1;
+    e->ta = ta; e->tb = tb; e->is_f16 = is_f16;
+    e->m = m; e->n = n; e->k = k;
+    e->alpha_bits = ab; e->beta_bits = bb;
+    e->mm = (__bridge_retained void *)mm;
+    e->da = (__bridge_retained void *)da;
+    e->db = (__bridge_retained void *)db;
+    e->dc = (__bridge_retained void *)dc;
+    return e;
+}
+
 static id<MTLBuffer> mt_ensure_f16(id<MTLBuffer> __strong *slot, size_t need) {
     if (*slot && [*slot length] >= need) return *slot;
+    if (*slot) mt_invalidate_mat_cache((__bridge void *)*slot);
     size_t cap = (need + 4095u) & ~((size_t)4095u);
     *slot = [g_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
     return *slot;
@@ -3654,7 +3987,8 @@ int32_t marrow_metal_train_gemm_f32(int32_t ta, int32_t tb, uint64_t m, uint64_t
         NSUInteger ac = ta ? (NSUInteger)m : (NSUInteger)k;
         NSUInteger br = tb ? (NSUInteger)n : (NSUInteger)k;
         NSUInteger bc_cols = tb ? (NSUInteger)k : (NSUInteger)n;
-        if (prec == 2 && beta == 0.0f) {
+        uint64_t min_dim = m < n ? (m < k ? m : k) : (n < k ? n : k);
+        if (prec == 2 && (beta == 0.0f || beta == 1.0f) && min_dim >= 64ULL && (m * n * k) >= 4000000ULL) {
             uint64_t na = m * k, nb = k * n, nc = m * n;
             id<MTLBuffer> a16 = mt_ensure_f16(&g_mt_a16, (size_t)na * 2u);
             id<MTLBuffer> b16 = mt_ensure_f16(&g_mt_b16, (size_t)nb * 2u);
@@ -3665,20 +3999,27 @@ int32_t marrow_metal_train_gemm_f32(int32_t ta, int32_t tb, uint64_t m, uint64_t
             [e setBuffer:bb offset:0 atIndex:0]; [e setBuffer:b16 offset:0 atIndex:1]; [e setBytes:&nb length:8 atIndex:2];
             mt_disp_1d(e, g_mt_f32_to_f16, nb);
             mt_end_enc();
-            MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac rowBytes:ac * 2u dataType:MPSDataTypeFloat16];
-            MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc_cols rowBytes:bc_cols * 2u dataType:MPSDataTypeFloat16];
-            MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * 2u dataType:MPSDataTypeFloat16];
-            MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:a16 descriptor:da];
-            MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:b16 descriptor:db];
-            MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:c16 descriptor:dc];
-            MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_device transposeLeft:(ta != 0) transposeRight:(tb != 0) resultRows:(NSUInteger)m resultColumns:(NSUInteger)n interiorColumns:(NSUInteger)k alpha:alpha beta:beta];
-            [mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
-            id<MTLComputeCommandEncoder> e2 = mt_enc();
-            [e2 setBuffer:c16 offset:0 atIndex:0]; [e2 setBuffer:bc offset:0 atIndex:1]; [e2 setBytes:&nc length:8 atIndex:2];
-            mt_disp_1d(e2, g_mt_f16_to_f32, nc);
-            return 0;
+            MtGemmCacheEntry *ge = mt_get_gemm_entry(ta, tb, m, n, k, alpha, 0.0f, 1);
+            if (ge) {
+                MPSMatrix *ma = mt_get_cached_mat(a16, ar, ac, 1, (__bridge MPSMatrixDescriptor *)ge->da);
+                MPSMatrix *mb = mt_get_cached_mat(b16, br, bc_cols, 1, (__bridge MPSMatrixDescriptor *)ge->db);
+                MPSMatrix *mc = mt_get_cached_mat(c16, (NSUInteger)m, (NSUInteger)n, 1, (__bridge MPSMatrixDescriptor *)ge->dc);
+                [(__bridge MPSMatrixMultiplication *)ge->mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+                id<MTLComputeCommandEncoder> e2 = mt_enc();
+                [e2 setBuffer:c16 offset:0 atIndex:0]; [e2 setBuffer:bc offset:0 atIndex:1]; [e2 setBytes:&nc length:8 atIndex:2];
+                mt_disp_1d(e2, (beta == 1.0f) ? g_mt_f16_accum_f32 : g_mt_f16_to_f32, nc);
+                return 0;
+            }
         }
         mt_end_enc();
+        MtGemmCacheEntry *ge = mt_get_gemm_entry(ta, tb, m, n, k, alpha, beta, 0);
+        if (ge) {
+            MPSMatrix *ma = mt_get_cached_mat(ba, ar, ac, 0, (__bridge MPSMatrixDescriptor *)ge->da);
+            MPSMatrix *mb = mt_get_cached_mat(bb, br, bc_cols, 0, (__bridge MPSMatrixDescriptor *)ge->db);
+            MPSMatrix *mc = mt_get_cached_mat(bc, (NSUInteger)m, (NSUInteger)n, 0, (__bridge MPSMatrixDescriptor *)ge->dc);
+            [(__bridge MPSMatrixMultiplication *)ge->mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+            return 0;
+        }
         MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac rowBytes:ac * 4u dataType:MPSDataTypeFloat32];
         MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc_cols rowBytes:bc_cols * 4u dataType:MPSDataTypeFloat32];
         MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * 4u dataType:MPSDataTypeFloat32];

@@ -151,3 +151,54 @@ Every process loads real weights from disk, runs eval/`inference_mode`, computes
 - **GPU-resident KV-cache decode loop** for autoregressive token generation.
 - **Operator fusion pass** (RMSNorm/LayerNorm + Linear, bias + GELU/SiLU/ReLU, QKV projection fusion).
 - **Windows multi-threaded BLAS** backend (or parallel tiled SIMD GEMM inside `marrow_core`).
+
+## Phase 13 Before/After Verification
+
+Phase 13 fixed the P0 CUDA shared-memory race and added GQA-folded batched SDPA on CUDA and Metal. It also added mixed-precision GEMM and descriptor caches, safe-alias Conv2D plus BatchNorm folding, and a roofline `min(m, n, k) >= 64` FP16 gate.
+
+All accuracy checks passed (`67/67` tests, `15/15` Phase 9 checks, Phase 10 `LEAK_OK`, and `parity_pass=True` across every Track 1 row). On CUDA `llama_4l`, `loss0` became deterministic (`7.307083`, `HD=64` spread `4.80e-07` in Phase 10).
+
+### RTX 3060 (Windows) Phase 12 (`c4614b4`) to Phase 13
+
+Values are `host_med_ms` (`dev_med_ms` in parentheses). Lower is better.
+
+| Track | Workload | Precision | Phase 12 (ms) | Phase 13 (ms) | Delta |
+| --- | --- | --- | ---: | ---: | ---: |
+| Track 1 | `bge_small_en_v1_5` | F32 | `3.84` (`3.54`) | `2.50` (`2.49`) | `-34.8%` |
+| Track 1 | `bge_small_en_v1_5` | TF32 | `3.09` (`2.85`) | `1.97` (`1.76`) | `-36.4%` |
+| Track 1 | `bge_small_en_v1_5` | FP16 | `2.73` (`2.49`) | `1.29` (`1.27`) | `-52.8%` |
+| Track 1 | `llama_85m_prefill` | F32 | `8.53` (`8.28`) | `6.74` (`6.71`) | `-21.0%` |
+| Track 1 | `llama_85m_prefill` | TF32 | `6.73` (`6.50`) | `5.41` (`5.38`) | `-19.7%` |
+| Track 1 | `llama_85m_prefill` | FP16 | `5.06` (`5.03`) | `3.57` (`3.54`) | `-29.5%` |
+| Track 1 | `resnet18_224` | F32 | `1.64` (`1.63`) | `1.64` (`1.62`) | `0.0%` |
+| Track 1 | `resnet18_224` | TF32 | `1.32` (`1.21`) | `1.23` (`1.22`) | `-7.2%` |
+| Track 1 | `resnet18_224` | FP16 | `1.42` (`1.29`) | `1.39` (`1.36`) | `-1.9%` |
+| Track 2 | `llama_4l` | F32 | `6.37` (`6.34`)* | `5.95` (`5.91`) | `-6.6%` |
+| Track 2 | `llama_4l` | TF32 | `5.98` (`5.89`)* | `5.77` (`5.74`) | `-3.5%` |
+| Track 2 | `llama_4l` | FP16 | `6.09` (`6.07`)* | `6.09` (`6.07`) | `0.0%` |
+| Track 2 | `resnet_mini` | F32 | `4.98` (`4.96`) | `4.29` (`4.27`) | `-13.8%` |
+| Track 2 | `resnet_mini` | TF32 | `4.55` (`4.54`) | `4.52` (`4.47`) | `-0.7%` |
+| Track 2 | `resnet_mini` | FP16 | `5.26` (`5.24`) | `4.16` (`4.15`) | `-20.9%` |
+
+### Apple M5 (macOS) Phase 12 (`c4614b4`) to Phase 13
+
+| Track | Workload | Precision | Phase 12 (ms) | Phase 13 (ms) | Delta |
+| --- | --- | --- | ---: | ---: | ---: |
+| Track 1 | `bge_small_en_v1_5` | F32 | `9.00` (`4.37`) | `7.66` (`5.57`) | `-14.9%` |
+| Track 1 | `bge_small_en_v1_5` | FP16 | `8.34` (`3.74`) | `6.17` (`4.16`) | `-26.0%` |
+| Track 1 | `llama_85m_prefill` | F32 | `17.61` (`12.52`) | `14.07` (`12.18`) | `-20.1%` |
+| Track 1 | `llama_85m_prefill` | FP16 | `13.04` (`7.87`) | `9.33` (`7.29`) | `-28.4%` |
+| Track 1 | `resnet18_224` | F32 | `6.57` (`5.71`) | `6.78` (`5.95`) | `+3.3%` |
+| Track 1 | `resnet18_224` | FP16 | `6.55` (`5.78`) | `6.49` (`5.73`) | `-0.9%` |
+| Track 2 | `llama_4l` | F32 | `10.78` (`7.95`) | `9.73` (`7.74`) | `-9.7%` |
+| Track 2 | `llama_4l` | FP16 | `10.54` (`7.78`) | `8.55` (`6.99`) | `-18.8%` |
+| Track 2 | `resnet_mini` | F32 | `6.72` (`6.07`) | `6.54` (`6.05`) | `-2.6%` |
+| Track 2 | `resnet_mini` | FP16 | `8.01` (`7.34`) | `6.50` (`6.01`) | `-18.8%` |
+
+### Remaining gaps against competitors
+
+- On RTX 3060 FP16 inference, `pytorch_cuda_graph` (`0.77 ms` on `bge`, `2.43 ms` on `llama`, `1.03 ms` on `resnet18`) and `ort_cuda_graph` (`1.11 ms`, `2.93 ms`, `0.97 ms`) remain faster than `marrow_cuda_graph` (`1.29 ms`, `3.57 ms`, `1.39 ms`).
+- On Apple M5 inference, `ort_coreml` FP16 (`1.60 ms` on `bge`, `0.62 ms` on `resnet18`), `pytorch_mps_eager` FP16 (`3.58 ms`, `4.76 ms`, `2.31 ms`), and `mlx_compile` remain ahead. `marrow_metal_graph` beats `candle_metal` across all three models (`6.17` vs `8.53 ms`, `9.33` vs `23.18 ms`, `6.49` vs `12.32 ms`).
+- On `resnet_mini` training, `marrow` trails eager PyTorch F32 (`4.29` vs `1.94 ms` CUDA, `6.54` vs `2.35 ms` Metal).
+- On `marrow_run` Track 3 cold start, binary size is `1.34 MB` (PC) and `1.20 MB` (Mac). Peak RSS on `bge` stays `392 MB` (PC) and `469 MB` (Mac) because `Pt2Program.load` holds the archive and extracted tensors simultaneously. Streaming `.pt2` loading is deferred to `v0.3.0`.
+- Mac note: `~/.local/bin/python3.12` is a broken recursive stub on the Mac host. Benchmarks ran cleanly via `build/bench_venv_mac/bin/python`.

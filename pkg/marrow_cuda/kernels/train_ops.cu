@@ -207,6 +207,7 @@ __global__ void t_layernorm_fwd(const float* x, const float* w, const float* b, 
         __syncthreads();
     }
     float mean = smem[0] / (float)cols;
+    __syncthreads();
     float v_val = 0.0f;
     for (uint64_t c = threadIdx.x; c < cols; c += blockDim.x) {
         float d = x[base + c] - mean;
@@ -304,6 +305,7 @@ __global__ void t_batchnorm2d_fwd(
             __syncthreads();
         }
         mean = smem[0] / (float)m_total;
+        __syncthreads();
         float v_val = 0.0f;
         for (uint64_t idx = threadIdx.x; idx < m_total; idx += blockDim.x) {
             uint64_t n = idx / hw;
@@ -493,6 +495,7 @@ __global__ void t_sdpa_fwd(
             }
         }
         row_max = new_max;
+        __syncthreads();
     }
     float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     if (fast_d128) {
@@ -586,6 +589,7 @@ __global__ void t_sdpa_bwd_dq(
         } else {
             for (uint64_t d = tid; d < head_dim; d += blockDim.x) dq[q_base + d] += ds * k[k_row + d];
         }
+        __syncthreads();
     }
     if (fast_d128) {
         if (tid < head_dim) dq[q_base + tid] = dq0;
@@ -678,6 +682,7 @@ __global__ void t_sdpa_bwd_dkv(
                     dk[kv_row + d] += ds * q[q_row + d];
                 }
             }
+            __syncthreads();
         }
     }
     if (fast_d128) {
@@ -867,6 +872,7 @@ __global__ void t_cross_entropy_fwd_bwd(
         __syncthreads();
     }
     float row_max = smem[0];
+    __syncthreads();
     float local_sum = 0.0f;
     for (uint64_t v = threadIdx.x; v < vocab; v += blockDim.x) {
         local_sum += expf(logits[base + v] - row_max);

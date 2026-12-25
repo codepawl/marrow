@@ -68,6 +68,8 @@ typedef struct {
 #define CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE 26
 #define CUBLASLT_EPILOGUE_BIAS 4
 #define CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES 1
+#define CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT 5
+#define CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET 6
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
 #define CU_MEMHOSTALLOC_PORTABLE 1
@@ -122,6 +124,7 @@ static cublasStatus_t (*p_cublasLtMatmulDescCreate)(cublasLtMatmulDesc_t*, int32
 static cublasStatus_t (*p_cublasLtMatmulDescDestroy)(cublasLtMatmulDesc_t) = NULL;
 static cublasStatus_t (*p_cublasLtMatmulDescSetAttribute)(cublasLtMatmulDesc_t, int32_t, const void*, size_t) = NULL;
 static cublasStatus_t (*p_cublasLtMatrixLayoutCreate)(cublasLtMatrixLayout_t*, int32_t, uint64_t, uint64_t, int64_t) = NULL;
+static cublasStatus_t (*p_cublasLtMatrixLayoutSetAttribute)(cublasLtMatrixLayout_t, int32_t, const void*, size_t) = NULL;
 static cublasStatus_t (*p_cublasLtMatrixLayoutDestroy)(cublasLtMatrixLayout_t) = NULL;
 static cublasStatus_t (*p_cublasLtMatmulPreferenceCreate)(cublasLtMatmulPreference_t*) = NULL;
 static cublasStatus_t (*p_cublasLtMatmulPreferenceDestroy)(cublasLtMatmulPreference_t) = NULL;
@@ -209,6 +212,7 @@ MARROW_API int32_t marrow_cuda_init(void) {
     p_cublasLtMatmulDescDestroy = shim_dlsym(lt_mod, "cublasLtMatmulDescDestroy");
     p_cublasLtMatmulDescSetAttribute = shim_dlsym(lt_mod, "cublasLtMatmulDescSetAttribute");
     p_cublasLtMatrixLayoutCreate = shim_dlsym(lt_mod, "cublasLtMatrixLayoutCreate");
+    p_cublasLtMatrixLayoutSetAttribute = shim_dlsym(lt_mod, "cublasLtMatrixLayoutSetAttribute");
     p_cublasLtMatrixLayoutDestroy = shim_dlsym(lt_mod, "cublasLtMatrixLayoutDestroy");
     p_cublasLtMatmulPreferenceCreate = shim_dlsym(lt_mod, "cublasLtMatmulPreferenceCreate");
     p_cublasLtMatmulPreferenceDestroy = shim_dlsym(lt_mod, "cublasLtMatmulPreferenceDestroy");
@@ -791,6 +795,7 @@ typedef struct {
     int32_t trans_b;
     int32_t use_f16_bias;
     int32_t fused_bias;
+    int32_t out_is_f32;
     CUdeviceptr p0;
     CUdeviceptr p1;
     CUdeviceptr p2;
@@ -885,6 +890,7 @@ typedef struct {
     CUfunction fn_group_norm;
     CUfunction fn_where;
     CUfunction fn_add_row_bias;
+    CUfunction fn_sdpa_flash;
 } MarrowCudaGraph;
 
 static void mg_track_ptr(MarrowCudaGraph* g, CUdeviceptr ptr) {
@@ -1013,6 +1019,7 @@ MARROW_API int32_t marrow_cg_create(
     ok |= mg_load_fn(g->mod, "k_group_norm_f32", &g->fn_group_norm);
     ok |= mg_load_fn(g->mod, "k_where_f32", &g->fn_where);
     ok |= mg_load_fn(g->mod, "k_add_row_bias_f32", &g->fn_add_row_bias);
+    ok |= mg_load_fn(g->mod, "k_sdpa_flash_f32", &g->fn_sdpa_flash);
     if (ok != 0) return 49;
 
     *out_handle = (uint64_t)(uintptr_t)g;
@@ -1107,7 +1114,7 @@ MARROW_API int32_t marrow_cg_update_f32(uint64_t dptr, const float* src, uint64_
     return p_cuMemcpyHtoD_v2((CUdeviceptr)dptr, src, (size_t)numel * 4u);
 }
 
-static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_t compute_type, int32_t use_bias) {
+static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_t out_dt, int32_t compute_type, int32_t use_bias) {
     int32_t ta = op->trans_a;
     int32_t tb = op->trans_b;
     int64_t m = (int64_t)op->u[0];
@@ -1129,17 +1136,21 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
     if (p_cublasLtMatmulDescCreate(&desc, compute_type, CUDA_R_32F) != 0) return -1;
     p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_left, sizeof(op_left));
     p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_right, sizeof(op_right));
-    if (use_bias && op->p3 != 0) {
-        int32_t epi = CUBLASLT_EPILOGUE_BIAS;
-        void* bp = (void*)(uintptr_t)op->p3;
-        int32_t bdt = dt;
-        p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-        p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp));
-        p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bdt, sizeof(bdt));
+    if (use_bias) {
+        int32_t bdt = (out_dt == CUDA_R_32F) ? CUDA_R_32F : dt;
+        void* bp = (out_dt == CUDA_R_32F) ? (void*)(uintptr_t)op->p4 : (void*)(uintptr_t)op->p3;
+        if (bp != NULL) {
+            int32_t epi = CUBLASLT_EPILOGUE_BIAS;
+            p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+            p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp));
+            p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bdt, sizeof(bdt));
+        } else {
+            use_bias = 0;
+        }
     }
     p_cublasLtMatrixLayoutCreate(&lb, dt, b_rows, b_cols, ldb);
     p_cublasLtMatrixLayoutCreate(&la, dt, a_rows, a_cols, lda);
-    p_cublasLtMatrixLayoutCreate(&lc, dt, (uint64_t)n, (uint64_t)m, ldc);
+    p_cublasLtMatrixLayoutCreate(&lc, out_dt, (uint64_t)n, (uint64_t)m, ldc);
     p_cublasLtMatmulPreferenceCreate(&pref);
     size_t ws = g->ws_bytes;
     p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
@@ -1161,6 +1172,7 @@ static int32_t mg_build_lt_gemm(MarrowCudaGraph* g, MgOp* op, int32_t dt, int32_
     op->algo = hres.algo;
     op->ws_size = ws;
     op->fused_bias = use_bias;
+    op->out_is_f32 = (out_dt == CUDA_R_32F) ? 1 : 0;
     op->has_lt = 1;
     return 0;
 }
@@ -1188,11 +1200,17 @@ MARROW_API int32_t marrow_cg_add_gemm(
     op->i[0] = (g->dtype_mode == 2 && d_b16) ? 1 : 0;
     if (g->dtype_mode == 2 && d_b16 != 0) {
         mg_ensure_tmp(&g->d_tmp_a16, &g->tmp_a16_bytes, (size_t)(m * k) * 2u);
+        /* Fast path: mixed FP16 inputs -> F32 output (skips k_f16_to_f32 and uses F32 bias epilogue). */
+        if (d_bias != 0) {
+            if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 1) == 0) return 0;
+        }
+        if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
+        /* Fallback: FP16 output + k_f16_to_f32 */
         mg_ensure_tmp(&g->d_tmp_c16, &g->tmp_c16_bytes, (size_t)(m * n) * 2u);
         if (d_bias != 0) {
-            if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUBLAS_COMPUTE_32F, 1) == 0) return 0;
+            if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F, 1) == 0) return 0;
         }
-        if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
+        if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
     }
     /* Fallback to TF32 (if mode==1) or exact F32 whenever FP16 weight copy is absent. */
     op->p1 = (CUdeviceptr)d_b;
@@ -1201,10 +1219,50 @@ MARROW_API int32_t marrow_cg_add_gemm(
     op->i[0] = 0;
     int32_t fb_ct = (g->dtype_mode == 1 || g->dtype_mode == 2) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
     if (d_bias != 0) {
-        if (mg_build_lt_gemm(g, op, CUDA_R_32F, fb_ct, 1) == 0) return 0;
+        if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUDA_R_32F, fb_ct, 1) == 0) return 0;
     }
-    if (mg_build_lt_gemm(g, op, CUDA_R_32F, fb_ct, 0) != 0) {
-        if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUBLAS_COMPUTE_32F, 0) != 0) return -3;
+    if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUDA_R_32F, fb_ct, 0) != 0) {
+        if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 0) != 0) return -3;
+    }
+    return 0;
+}
+
+MARROW_API int32_t marrow_cg_add_gemm_f16a(
+    uint64_t handle,
+    uint64_t m, uint64_t n, uint64_t k,
+    uint64_t d_a, uint64_t d_a16, uint64_t d_b, uint64_t d_c, uint64_t d_bias
+) {
+    MarrowCudaGraph* g = (MarrowCudaGraph*)(uintptr_t)handle;
+    MgOp* op = mg_push_op(g, MG_OP_GEMM);
+    if (!op) return -1;
+    op->trans_a = 0;
+    op->trans_b = 0;
+    op->p0 = (CUdeviceptr)d_a16;
+    op->p1 = (CUdeviceptr)d_b;
+    op->p2 = (CUdeviceptr)d_c;
+    op->p3 = (CUdeviceptr)d_bias;
+    op->p4 = (CUdeviceptr)d_bias;
+    op->u[0] = m;
+    op->u[1] = n;
+    op->u[2] = k;
+    op->i[0] = 2; /* Pre-converted FP16 A (weights), F32 B (im2col/input) -> cast B to tmp_a16 -> F32 C */
+    if (g->dtype_mode == 2 && d_a16 != 0) {
+        mg_ensure_tmp(&g->d_tmp_a16, &g->tmp_a16_bytes, (size_t)(k * n) * 2u);
+        if (d_bias != 0) {
+            if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 1) == 0) return 0;
+        }
+        if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
+        mg_ensure_tmp(&g->d_tmp_c16, &g->tmp_c16_bytes, (size_t)(m * n) * 2u);
+        if (mg_build_lt_gemm(g, op, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F, 0) == 0) return 0;
+    }
+    op->p0 = (CUdeviceptr)d_a;
+    op->i[0] = 0;
+    int32_t fb_ct = (g->dtype_mode == 1 || g->dtype_mode == 2) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    if (d_bias != 0) {
+        if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUDA_R_32F, fb_ct, 1) == 0) return 0;
+    }
+    if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUDA_R_32F, fb_ct, 0) != 0) {
+        if (mg_build_lt_gemm(g, op, CUDA_R_32F, CUDA_R_32F, CUBLAS_COMPUTE_32F, 0) != 0) return -3;
     }
     return 0;
 }
@@ -1264,11 +1322,81 @@ MARROW_API int32_t marrow_cg_add_sdpa_masked(
     op->i[6] = ms3;
     op->f[0] = scale;
     /* Pre-build Q@K^T and P@V cublasLt descriptors (reuse one per shape!). */
-    int32_t ct = (g->dtype_mode == 1) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    int32_t ct = (g->dtype_mode >= 1) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    int32_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+    size_t ws = g->ws_bytes;
+    op->i[7] = 0;
+
+    if (has_mask == 0 && kv_heads > 0 && (heads % kv_heads == 0) && p_cublasLtMatrixLayoutSetAttribute != NULL) {
+        uint64_t b_cnt = batch > 0 ? batch : 1u;
+        int32_t bk = (int32_t)(b_cnt * kv_heads);
+        uint64_t group = heads / kv_heads;
+        uint64_t m_eff = group * seq_q;
+        int64_t stride_q = (int64_t)(m_eff * head_dim);
+        int64_t stride_kv = (int64_t)(seq_k * head_dim);
+        int64_t stride_sc = (int64_t)(m_eff * seq_k);
+
+        cublasLtMatmulDesc_t d1 = NULL;
+        cublasLtMatrixLayout_t lb = NULL, la = NULL, lc = NULL;
+        cublasLtMatmulPreference_t pref = NULL;
+        p_cublasLtMatmulDescCreate(&d1, ct, CUDA_R_32F);
+        p_cublasLtMatmulDescSetAttribute(d1, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+        p_cublasLtMatmulDescSetAttribute(d1, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+        p_cublasLtMatrixLayoutCreate(&lb, CUDA_R_32F, head_dim, seq_k, head_dim);
+        p_cublasLtMatrixLayoutSetAttribute(lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bk, sizeof(bk));
+        p_cublasLtMatrixLayoutSetAttribute(lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_kv, sizeof(stride_kv));
+        p_cublasLtMatrixLayoutCreate(&la, CUDA_R_32F, head_dim, m_eff, head_dim);
+        p_cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bk, sizeof(bk));
+        p_cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_q, sizeof(stride_q));
+        p_cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, seq_k, m_eff, seq_k);
+        p_cublasLtMatrixLayoutSetAttribute(lc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bk, sizeof(bk));
+        p_cublasLtMatrixLayoutSetAttribute(lc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_sc, sizeof(stride_sc));
+        p_cublasLtMatmulPreferenceCreate(&pref);
+        p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+        cublasLtMatmulHeuristicResult_t hres1;
+        int ret1 = 0;
+        cublasStatus_t st1 = p_cublasLtMatmulAlgoGetHeuristic(g_lt, d1, lb, la, lc, lc, pref, 1, &hres1, &ret1);
+        p_cublasLtMatmulPreferenceDestroy(pref);
+
+        cublasLtMatmulDesc_t d2 = NULL;
+        cublasLtMatrixLayout_t lb2 = NULL, la2 = NULL, lc2 = NULL;
+        cublasLtMatmulPreference_t pref2 = NULL;
+        p_cublasLtMatmulDescCreate(&d2, ct, CUDA_R_32F);
+        p_cublasLtMatmulDescSetAttribute(d2, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n));
+        p_cublasLtMatmulDescSetAttribute(d2, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+        p_cublasLtMatrixLayoutCreate(&lb2, CUDA_R_32F, head_dim, seq_k, head_dim);
+        p_cublasLtMatrixLayoutSetAttribute(lb2, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bk, sizeof(bk));
+        p_cublasLtMatrixLayoutSetAttribute(lb2, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_kv, sizeof(stride_kv));
+        p_cublasLtMatrixLayoutCreate(&la2, CUDA_R_32F, seq_k, m_eff, seq_k);
+        p_cublasLtMatrixLayoutSetAttribute(la2, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bk, sizeof(bk));
+        p_cublasLtMatrixLayoutSetAttribute(la2, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_sc, sizeof(stride_sc));
+        p_cublasLtMatrixLayoutCreate(&lc2, CUDA_R_32F, head_dim, m_eff, head_dim);
+        p_cublasLtMatrixLayoutSetAttribute(lc2, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bk, sizeof(bk));
+        p_cublasLtMatrixLayoutSetAttribute(lc2, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_q, sizeof(stride_q));
+        p_cublasLtMatmulPreferenceCreate(&pref2);
+        p_cublasLtMatmulPreferenceSetAttribute(pref2, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+        cublasLtMatmulHeuristicResult_t hres2;
+        int ret2 = 0;
+        cublasStatus_t st2 = p_cublasLtMatmulAlgoGetHeuristic(g_lt, d2, lb2, la2, lc2, lc2, pref2, 1, &hres2, &ret2);
+        p_cublasLtMatmulPreferenceDestroy(pref2);
+
+        if (st1 == 0 && ret1 > 0 && st2 == 0 && ret2 > 0) {
+            op->lt_desc = d1; op->lay_b = lb; op->lay_a = la; op->lay_c = lc;
+            op->algo = hres1.algo; op->ws_size = ws; op->has_lt = 1;
+            op->lt_desc2 = d2; op->lay_b2 = lb2; op->lay_a2 = la2; op->lay_c2 = lc2;
+            op->algo2 = hres2.algo; op->has_lt2 = 1;
+            op->i[7] = 1;
+            return 0;
+        }
+        p_cublasLtMatrixLayoutDestroy(lc2); p_cublasLtMatrixLayoutDestroy(la2); p_cublasLtMatrixLayoutDestroy(lb2);
+        p_cublasLtMatmulDescDestroy(d2);
+        p_cublasLtMatrixLayoutDestroy(lc); p_cublasLtMatrixLayoutDestroy(la); p_cublasLtMatrixLayoutDestroy(lb);
+        p_cublasLtMatmulDescDestroy(d1);
+    }
+
     cublasLtMatmulDesc_t d1 = NULL;
     cublasLtMatrixLayout_t lb = NULL, la = NULL, lc = NULL;
     cublasLtMatmulPreference_t pref = NULL;
-    int32_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
     p_cublasLtMatmulDescCreate(&d1, ct, CUDA_R_32F);
     p_cublasLtMatmulDescSetAttribute(d1, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
     p_cublasLtMatmulDescSetAttribute(d1, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
@@ -1276,7 +1404,6 @@ MARROW_API int32_t marrow_cg_add_sdpa_masked(
     p_cublasLtMatrixLayoutCreate(&la, CUDA_R_32F, head_dim, seq_q, head_dim);
     p_cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, seq_k, seq_q, seq_k);
     p_cublasLtMatmulPreferenceCreate(&pref);
-    size_t ws = g->ws_bytes;
     p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
     cublasLtMatmulHeuristicResult_t hres;
     int ret = 0;
@@ -1352,15 +1479,53 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                     uint64_t ak = m * k;
                     void* c1[3] = { &op->p0, &g->d_tmp_a16, &ak };
                     launch_1d(g->fn_f32_to_f16, st, ak, c1);
-                    p_cublasLtMatmul(g_lt, op->lt_desc, &one,
-                        (const void*)(uintptr_t)op->p1, op->lay_b,
-                        (const void*)(uintptr_t)g->d_tmp_a16, op->lay_a,
-                        &zero, (const void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
-                        (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
-                        &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
-                    uint64_t mn = m * n;
-                    void* c2[3] = { &g->d_tmp_c16, &op->p2, &mn };
-                    launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                    if (op->out_is_f32) {
+                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                            (const void*)(uintptr_t)op->p1, op->lay_b,
+                            (const void*)(uintptr_t)g->d_tmp_a16, op->lay_a,
+                            &zero, (const void*)(uintptr_t)op->p2, op->lay_c,
+                            (void*)(uintptr_t)op->p2, op->lay_c,
+                            &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    } else {
+                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                            (const void*)(uintptr_t)op->p1, op->lay_b,
+                            (const void*)(uintptr_t)g->d_tmp_a16, op->lay_a,
+                            &zero, (const void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
+                            (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
+                            &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        uint64_t mn = m * n;
+                        void* c2[3] = { &g->d_tmp_c16, &op->p2, &mn };
+                        launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                    }
+                    if (!op->fused_bias && op->p4 != 0) {
+                        void* bp[4] = { &op->p2, &op->p4, &m, &n };
+                        launch_1d(g->fn_add_bias, st, m * n, bp);
+                    }
+                    break;
+                }
+                if (op->i[0] == 2) {
+                    uint64_t m = op->u[0], n = op->u[1], k = op->u[2];
+                    uint64_t kn = k * n;
+                    void* c1[3] = { &op->p1, &g->d_tmp_a16, &kn };
+                    launch_1d(g->fn_f32_to_f16, st, kn, c1);
+                    if (op->out_is_f32) {
+                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                            (const void*)(uintptr_t)g->d_tmp_a16, op->lay_b,
+                            (const void*)(uintptr_t)op->p0, op->lay_a,
+                            &zero, (const void*)(uintptr_t)op->p2, op->lay_c,
+                            (void*)(uintptr_t)op->p2, op->lay_c,
+                            &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    } else {
+                        p_cublasLtMatmul(g_lt, op->lt_desc, &one,
+                            (const void*)(uintptr_t)g->d_tmp_a16, op->lay_b,
+                            (const void*)(uintptr_t)op->p0, op->lay_a,
+                            &zero, (const void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
+                            (void*)(uintptr_t)g->d_tmp_c16, op->lay_c,
+                            &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                        uint64_t mn = m * n;
+                        void* c2[3] = { &g->d_tmp_c16, &op->p2, &mn };
+                        launch_1d(g->fn_f16_to_f32, st, mn, c2);
+                    }
                     if (!op->fused_bias && op->p4 != 0) {
                         void* bp[4] = { &op->p2, &op->p4, &m, &n };
                         launch_1d(g->fn_add_bias, st, m * n, bp);
@@ -1503,6 +1668,24 @@ static int32_t mg_replay_ops(MarrowCudaGraph* g) {
                 float scale = op->f[0];
                 uint32_t r32 = (uint32_t)sq, c32 = (uint32_t)sk, cs32 = (uint32_t)op->i[0];
                 uint32_t has_mask = (uint32_t)op->i[1], mask_is_bool = (uint32_t)op->i[2];
+                if (op->i[7] == 1) {
+                    p_cublasLtMatmul(g_lt, op->lt_desc, &scale,
+                        (const void*)(uintptr_t)op->p1, op->lay_b,
+                        (const void*)(uintptr_t)op->p0, op->lay_a,
+                        &zero, (const void*)(uintptr_t)op->p4, op->lay_c,
+                        (void*)(uintptr_t)op->p4, op->lay_c,
+                        &op->algo, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    uint32_t total_rows = (uint32_t)(batch * heads * sq);
+                    void* smp[5] = { &op->p4, &total_rows, &c32, &r32, &cs32 };
+                    p_cuLaunchKernel(g->fn_softmax_causal, total_rows, 1, 1, 256, 1, 1, 0, st, smp, NULL);
+                    p_cublasLtMatmul(g_lt, op->lt_desc2, &one,
+                        (const void*)(uintptr_t)op->p2, op->lay_b2,
+                        (const void*)(uintptr_t)op->p4, op->lay_a2,
+                        &zero, (const void*)(uintptr_t)op->p3, op->lay_c2,
+                        (void*)(uintptr_t)op->p3, op->lay_c2,
+                        &op->algo2, (void*)(uintptr_t)g->d_ws, op->ws_size, st);
+                    break;
+                }
                 uint32_t ms0 = (uint32_t)op->i[3], ms1 = (uint32_t)op->i[4], ms2 = (uint32_t)op->i[5], ms3 = (uint32_t)op->i[6];
                 for (uint64_t b = 0; b < batch; ++b) {
                     for (uint64_t h = 0; h < heads; ++h) {
@@ -1866,7 +2049,7 @@ typedef struct TrBlock {
 
 typedef struct TrGemmCacheEntry {
     int32_t valid;
-    int32_t ta, tb, dt, ct;
+    int32_t ta, tb, dt, out_dt, ct;
     uint64_t m, n, k;
     cublasLtMatmulDesc_t desc;
     cublasLtMatrixLayout_t lb, la, lc;
@@ -2163,10 +2346,10 @@ MARROW_API int32_t marrow_cuda_train_event_elapsed(uint64_t ev0, uint64_t ev1, d
     return cr;
 }
 
-static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, uint64_t n, uint64_t k, int32_t dt, int32_t ct) {
+static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, uint64_t n, uint64_t k, int32_t dt, int32_t out_dt, int32_t ct) {
     for (int32_t i = 0; i < TR_GEMM_CACHE_MAX; ++i) {
         TrGemmCacheEntry* e = &g_tr_gemm_cache[i];
-        if (e->valid && e->ta == ta && e->tb == tb && e->m == m && e->n == n && e->k == k && e->dt == dt && e->ct == ct) {
+        if (e->valid && e->ta == ta && e->tb == tb && e->m == m && e->n == n && e->k == k && e->dt == dt && e->out_dt == out_dt && e->ct == ct) {
             return e;
         }
     }
@@ -2193,7 +2376,7 @@ static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     p_cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_right, sizeof(op_right));
     p_cublasLtMatrixLayoutCreate(&lb, dt, b_rows, b_cols, ldb);
     p_cublasLtMatrixLayoutCreate(&la, dt, a_rows, a_cols, lda);
-    p_cublasLtMatrixLayoutCreate(&lc, dt, n, m, ldc);
+    p_cublasLtMatrixLayoutCreate(&lc, out_dt, n, m, ldc);
     p_cublasLtMatmulPreferenceCreate(&pref);
     size_t ws = g_tr_ws_bytes;
     p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
@@ -2210,7 +2393,7 @@ static TrGemmCacheEntry* tr_get_gemm_entry(int32_t ta, int32_t tb, uint64_t m, u
     }
     TrGemmCacheEntry* e = &g_tr_gemm_cache[slot];
     e->valid = 1;
-    e->ta = ta; e->tb = tb; e->dt = dt; e->ct = ct;
+    e->ta = ta; e->tb = tb; e->dt = dt; e->out_dt = out_dt; e->ct = ct;
     e->m = m; e->n = n; e->k = k;
     e->desc = desc; e->lb = lb; e->la = la; e->lc = lc;
     e->algo = hres.algo;
@@ -2225,14 +2408,14 @@ MARROW_API int32_t marrow_cuda_train_gemm_f32(
     int32_t precision_mode
 ) {
     /* precision_mode: 0=exact F32, 1=TF32, 2=AMP FP16 Tensor Core */
-    if (precision_mode == 2 && beta == 0.0f) {
+    uint64_t min_dim = m < n ? (m < k ? m : k) : (n < k ? n : k);
+    if (precision_mode == 2 && min_dim >= 64ULL && (m * n * k) >= 4000000ULL) {
         uint64_t na = m * k;
         uint64_t nb = k * n;
-        uint64_t nc = m * n;
         if (tr_ensure_tmp(&g_tr_a16, &g_tr_a16_bytes, (size_t)na * 2u) == 0 &&
-            tr_ensure_tmp(&g_tr_b16, &g_tr_b16_bytes, (size_t)nb * 2u) == 0 &&
-            tr_ensure_tmp(&g_tr_c16, &g_tr_c16_bytes, (size_t)nc * 2u) == 0) {
-            TrGemmCacheEntry* e16 = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_16F, CUBLAS_COMPUTE_32F);
+            tr_ensure_tmp(&g_tr_b16, &g_tr_b16_bytes, (size_t)nb * 2u) == 0) {
+            /* Preferred: mixed FP16 inputs -> F32 output (supports beta != 0, skips f16_to_f32). */
+            TrGemmCacheEntry* e16 = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
             if (e16) {
                 void* pa[3] = { &d_a, &g_tr_a16, &na };
                 void* pb[3] = { &d_b, &g_tr_b16, &nb };
@@ -2243,22 +2426,46 @@ MARROW_API int32_t marrow_cuda_train_gemm_f32(
                     (const void*)(uintptr_t)g_tr_b16, e16->lb,
                     (const void*)(uintptr_t)g_tr_a16, e16->la,
                     &beta,
-                    (const void*)(uintptr_t)g_tr_c16, e16->lc,
-                    (void*)(uintptr_t)g_tr_c16, e16->lc,
+                    (const void*)(uintptr_t)d_c, e16->lc,
+                    (void*)(uintptr_t)d_c, e16->lc,
                     &e16->algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
                 );
-                if (st == 0) {
-                    void* pc[3] = { &g_tr_c16, &d_c, &nc };
-                    tr_launch_1d(g_fn_f16_to_f32, nc, pc);
-                    return 0;
+                if (st == 0) return 0;
+            }
+        }
+        if (beta == 0.0f) {
+            uint64_t nc = m * n;
+            if (tr_ensure_tmp(&g_tr_a16, &g_tr_a16_bytes, (size_t)na * 2u) == 0 &&
+                tr_ensure_tmp(&g_tr_b16, &g_tr_b16_bytes, (size_t)nb * 2u) == 0 &&
+                tr_ensure_tmp(&g_tr_c16, &g_tr_c16_bytes, (size_t)nc * 2u) == 0) {
+                TrGemmCacheEntry* e16 = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F);
+                if (e16) {
+                    void* pa[3] = { &d_a, &g_tr_a16, &na };
+                    void* pb[3] = { &d_b, &g_tr_b16, &nb };
+                    tr_launch_1d(g_fn_f32_to_f16, na, pa);
+                    tr_launch_1d(g_fn_f32_to_f16, nb, pb);
+                    cublasStatus_t st = p_cublasLtMatmul(
+                        g_lt, e16->desc, &alpha,
+                        (const void*)(uintptr_t)g_tr_b16, e16->lb,
+                        (const void*)(uintptr_t)g_tr_a16, e16->la,
+                        &beta,
+                        (const void*)(uintptr_t)g_tr_c16, e16->lc,
+                        (void*)(uintptr_t)g_tr_c16, e16->lc,
+                        &e16->algo, (void*)(uintptr_t)g_tr_ws, g_tr_ws_bytes, g_tr_stream
+                    );
+                    if (st == 0) {
+                        void* pc[3] = { &g_tr_c16, &d_c, &nc };
+                        tr_launch_1d(g_fn_f16_to_f32, nc, pc);
+                        return 0;
+                    }
                 }
             }
         }
     }
     int32_t ct = (precision_mode >= 1) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    TrGemmCacheEntry* e = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_32F, ct);
+    TrGemmCacheEntry* e = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_32F, CUDA_R_32F, ct);
     if (!e) {
-        e = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_32F, CUBLAS_COMPUTE_32F);
+        e = tr_get_gemm_entry(trans_a, trans_b, m, n, k, CUDA_R_32F, CUDA_R_32F, CUBLAS_COMPUTE_32F);
     }
     if (!e) return -2;
     return p_cublasLtMatmul(

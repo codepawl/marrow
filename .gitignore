@@ -1,6 +1,7 @@
 .blood/
 build/
 spikes/**/target/
+tools/candle_bench/target/
 spikes/**/.blood/
 spikes/**/ir_out/
 spikes/artifacts/

@@ -913,6 +913,24 @@ def main() -> None:
         ms_vals = [float(line.split("MS_", 1)[1].split()[0].split("=")[1]) for line in txt.splitlines() if line.startswith("MS_")]
         llama_bench[pname] = float(np.median(ms_vals))
 
+    # HD=64 multi-run determinism & F32 loss0 check (catches shared-memory barriers / races)
+    det_cfg = np.array([
+        lbcfg["n_layers"], lbcfg["batch"], lbcfg["seq_len"], lbcfg["dim"],
+        lbcfg["heads"], lbcfg["kv_heads"], lbcfg["head_dim"], lbcfg["hidden_dim"],
+        lbcfg["vocab"], lbcfg["eps"], lbcfg["rope_theta"], lr, wd, 0, 0, 1,
+    ], dtype=np.float32)
+    save_f32_raw(lbdir / "cfg.bin", det_cfg)
+    det_losses = []
+    for _det_run in range(3):
+        det_txt = run_driver(bin_path, "llama_bench", cubin_path, lbdir, WORK_DIR / "llama_bench_out")
+        for det_line in det_txt.splitlines():
+            if det_line.startswith("MS_0="):
+                det_losses.append(float(det_line.split("LOSS=", 1)[1]))
+    det_spread = max(det_losses) - min(det_losses)
+    print(f"[Det:llama_hd64] losses={det_losses} spread={det_spread:.3e} {'PASS' if det_spread <= 1e-4 else 'FAIL'}")
+    if det_spread > 1e-4:
+        raise AssertionError(f"Llama HD=64 non-deterministic loss across 3 runs: {det_losses}")
+
     llama_bench["torch_cpu"] = bench_torch_llama(lbcfg, "cpu", warmup=2, iters=5)
     if backend == "cuda" and torch.cuda.is_available():
         llama_bench["torch_gpu"] = bench_torch_llama(lbcfg, "cuda", warmup=3, iters=10)

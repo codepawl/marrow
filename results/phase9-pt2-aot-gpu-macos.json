@@ -87,12 +87,12 @@
   "part_c_gpu_session": {
     "convnext": {
       "backend": "metal",
-      "max_abs_diff_a": 2.2351741790771484e-08,
+      "max_abs_diff_a": 3.725290298461914e-08,
       "max_abs_diff_b": 2.9802322387695312e-08,
       "inputs_differ": true,
       "used_cuda_graph": null,
-      "ms_a": 0.6,
-      "ms_b": 0.6012,
+      "ms_a": 0.6247,
+      "ms_b": 0.6436,
       "passed": true
     },
     "unet": {
@@ -101,8 +101,8 @@
       "max_abs_diff_b": 9.238719940185547e-07,
       "inputs_differ": true,
       "used_cuda_graph": null,
-      "ms_a": 0.3814,
-      "ms_b": 0.3755,
+      "ms_a": 0.3901,
+      "ms_b": 0.387,
       "passed": true
     },
     "padded_bert": {
@@ -111,8 +111,8 @@
       "max_abs_diff_b": 2.384185791015625e-07,
       "inputs_differ": true,
       "used_cuda_graph": null,
-      "ms_a": 0.2059,
-      "ms_b": 0.305,
+      "ms_a": 0.2229,
+      "ms_b": 0.2286,
       "passed": true
     }
   }
