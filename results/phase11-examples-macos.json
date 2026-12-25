@@ -1,0 +1,25 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "examples": {
+    "quickstart": {
+      "stdout": "marrow quickstart ok | loss 0.33192 -> 0.00223 | safetensors=503 bytes",
+      "passed": true
+    },
+    "cnn_resnet": {
+      "stdout": "marrow cnn_resnet ok | loss 1.09840 -> 0.37876 | fused_bn_diff=0.0000012",
+      "passed": true
+    },
+    "rnn_sequence": {
+      "stdout": "marrow rnn_sequence ok | loss 1.12225 -> 0.00425",
+      "passed": true
+    },
+    "transformer_lm": {
+      "stdout": "marrow transformer_lm ok | loss 3.16108 -> 0.00073 | generated=6 toks",
+      "passed": true
+    },
+    "pt2_inference": {
+      "stdout": "marrow pt2_inference ok | out_len=16 | first=-0.270937 | ms=0.296",
+      "passed": true
+    }
+  }
+}
