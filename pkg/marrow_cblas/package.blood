@@ -1,7 +1,7 @@
 /// BLAS Backend adapter over pure-Blood `pkg/blas` reference routines.
 Package {
     name: "marrow_cblas"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

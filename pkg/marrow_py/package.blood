@@ -1,7 +1,7 @@
 /// Zero-copy C ABI cdylib and DLPack definitions for PyTorch and HuggingFace differential oracle testing.
 Package {
     name: "marrow_py"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     ffi: Ffi {
         symbols: ["marrow_*"]

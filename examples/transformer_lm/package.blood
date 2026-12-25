@@ -1,0 +1,13 @@
+/// Tiny causal Transformer LM example: training with AdamW and cached autoregressive decode.
+Package {
+    name: "marrow_transformer_lm"
+    version: "0.2.0"
+    entry: "marrow_transformer_lm.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_optim" }
+    ]
+}

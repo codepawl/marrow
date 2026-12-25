@@ -1,0 +1,86 @@
+/// Train a tiny causal Transformer LM with RoPE/GQA and run cached autoregressive decoding.
+namespace marrow_transformer_lm
+
+fn fmt_f(val: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, val, digits)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(17u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = marrow_nn.ModuleRegistry.new()
+        let root = reg.add_module("tiny_lm")
+
+        let emb = marrow_nn.Embedding.new(mut ctx, mut reg, "emb", 16u64, 16u64) catch { _ => return 1u8 }
+        let block = marrow_nn.TransformerBlock.new(mut ctx, mut reg, "block0", 16u64, 32u64, 4u64, 2u64, 1e-5f32) catch { _ => return 1u8 }
+        let norm_f = marrow_nn.RMSNorm.new(mut ctx, mut reg, "norm_f", 16u64, 1e-5f32) catch { _ => return 1u8 }
+        let lm_head = marrow_nn.Linear.new(mut ctx, mut reg, "lm_head", 16u64, 16u64, false) catch { _ => return 1u8 }
+        reg.register_child(root, "emb", emb.mod_id)
+        reg.register_child(root, "block0", block.mod_id)
+        reg.register_child(root, "norm_f", norm_f.mod_id)
+        reg.register_child(root, "lm_head", lm_head.mod_id)
+
+        let params = reg.parameters(root)
+        let opt = marrow_optim.AdamW.new(ctx, params.view_of(), 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => return 2u8 }
+
+        let tokens = ctx.from_i64_slice([1i64, 2i64, 3i64, 4i64, 5i64, 6i64], [1u64, 6u64], true) catch { _ => return 3u8 }
+        let targets = ctx.from_i64_slice([2i64, 3i64, 4i64, 5i64, 6i64, 7i64], [6u64], true) catch { _ => return 3u8 }
+
+        let first_loss: f32 = 0.0f32
+        let last_loss: f32 = 0.0f32
+        for step in 0u64..15u64 {
+            let mark = ctx.begin_scope()
+            opt.zero_grad(mut ctx) catch { _ => return 4u8 }
+            tape.clear()
+            let h0 = emb.forward(mut ctx, mut tape, tokens) catch { _ => return 5u8 }
+            let h1 = block.forward_with_options(mut ctx, mut tape, h0, .None, true, true, 10000.0f32) catch { _ => return 5u8 }
+            let h2 = norm_f.forward(mut ctx, mut tape, h1) catch { _ => return 5u8 }
+            let logits_3d = lm_head.forward(mut ctx, mut tape, h2) catch { _ => return 5u8 }
+            let logits_2d = marrow_autograd.ag_reshape(mut ctx, mut tape, logits_3d, [6u64, 16u64]) catch { _ => return 5u8 }
+            let loss = marrow_nn.cross_entropy_loss(mut ctx, mut tape, logits_2d, targets, -100i64, 0.0f32) catch { _ => return 5u8 }
+            let lv = ctx.to_f32_vec(loss) catch { _ => return 5u8 }
+            if step == 0u64 { first_loss = lv[0u64] }
+            last_loss = lv[0u64]
+            tape.backward(mut ctx, loss, .None, false) catch { _ => return 6u8 }
+            opt.step(mut ctx) catch { _ => return 7u8 }
+            ctx.end_scope(mark)
+        }
+
+        // Autoregressive greedy decode using KVCache.
+        let cache = marrow_nn.KVCache.new(1u64)
+        let generated = Vec.new<i64>()
+        generated.push(1i64)
+        generated.push(2i64)
+        tape.grad_enabled = false
+        let cfg = marrow_nn.GenerateConfig {
+            max_new_tokens: 4u64,
+            temperature: 0.0f32,
+            top_k: 0u64,
+            top_p: 1.0f32,
+            repetition_penalty: 1.0f32,
+            eos_token_id: -1i64,
+            seed: 42u64,
+        }
+        let rng = marrow_core.PhiloxState { seed: 42u64, offset: 0u64 }
+        for d_step in 0u64..4u64 {
+            let feed = if d_step == 0u64 {
+                ctx.from_i64_slice([1i64, 2i64], [1u64, 2u64], false) catch { _ => return 8u8 }
+            } else {
+                ctx.from_i64_slice([generated[generated.len() - 1u64]], [1u64, 1u64], false) catch { _ => return 8u8 }
+            }
+            let h0 = emb.forward(mut ctx, mut tape, feed) catch { _ => return 8u8 }
+            let h1 = block.forward_cached(mut ctx, mut tape, h0, mut cache, 0u64, true, 10000.0f32) catch { _ => return 8u8 }
+            let h2 = norm_f.forward(mut ctx, mut tape, h1) catch { _ => return 8u8 }
+            let lg = lm_head.forward(mut ctx, mut tape, h2) catch { _ => return 8u8 }
+            let lv = ctx.to_f32_vec(lg) catch { _ => return 8u8 }
+            let last_off = lv.len() - 16u64
+            let next_tok = marrow_nn.sample_next_token(lv[last_off..lv.len()], generated.view_of(), cfg, mut rng)
+            generated.push(next_tok)
+        }
+        std.sys.Stdio.write_out("marrow transformer_lm ok | loss ${fmt_f(first_loss.to_f64(), 5u8)} -> ${fmt_f(last_loss.to_f64(), 5u8)} | generated=${generated.len()} toks\n") catch { _ => {} }
+    }
+    0u8
+}

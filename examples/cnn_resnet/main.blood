@@ -1,0 +1,74 @@
+/// Train a small residual CNN with Conv2d + BatchNorm2d + skip connection, then verify eval fusion.
+namespace marrow_cnn_resnet
+
+fn fmt_f(val: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, val, digits)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(7u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = marrow_nn.ModuleRegistry.new()
+        let root = reg.add_module("resnet")
+
+        let stem = marrow_nn.Conv2d.new(mut ctx, mut reg, "stem", 3u64, 4u64, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, true) catch { _ => return 1u8 }
+        let stem_bn = marrow_nn.BatchNorm2d.new(mut ctx, mut reg, "stem_bn", 4u64, 1e-5f32, 0.1f32) catch { _ => return 1u8 }
+        let blk1 = marrow_nn.Conv2d.new(mut ctx, mut reg, "blk1", 4u64, 4u64, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, false) catch { _ => return 1u8 }
+        let blk_bn = marrow_nn.BatchNorm2d.new(mut ctx, mut reg, "blk_bn", 4u64, 1e-5f32, 0.1f32) catch { _ => return 1u8 }
+        let head = marrow_nn.Linear.new(mut ctx, mut reg, "head", 4u64, 3u64, true) catch { _ => return 1u8 }
+        reg.register_child(root, "stem", stem.mod_id)
+        reg.register_child(root, "stem_bn", stem_bn.mod_id)
+        reg.register_child(root, "blk1", blk1.mod_id)
+        reg.register_child(root, "blk_bn", blk_bn.mod_id)
+        reg.register_child(root, "head", head.mod_id)
+
+        let params = reg.parameters(root)
+        let opt = marrow_optim.AdamW.new(ctx, params.view_of(), 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => return 2u8 }
+
+        let images = ctx.randn_f32([4u64, 3u64, 6u64, 6u64], true) catch { _ => return 3u8 }
+        let targets = ctx.from_i64_slice([0i64, 1i64, 2i64, 1i64], [4u64], true) catch { _ => return 3u8 }
+
+        let first_loss: f32 = 0.0f32
+        let last_loss: f32 = 0.0f32
+        for step in 0u64..10u64 {
+            let mark = ctx.begin_scope()
+            opt.zero_grad(mut ctx) catch { _ => return 4u8 }
+            tape.clear()
+            let s0 = stem.forward(mut ctx, mut tape, images) catch { _ => return 5u8 }
+            let s1 = stem_bn.forward(mut ctx, mut tape, reg, s0) catch { _ => return 5u8 }
+            let s2 = marrow_autograd.ag_relu(mut ctx, mut tape, s1) catch { _ => return 5u8 }
+            let b0 = blk1.forward(mut ctx, mut tape, s2) catch { _ => return 5u8 }
+            let b1 = blk_bn.forward(mut ctx, mut tape, reg, b0) catch { _ => return 5u8 }
+            let b_sum = marrow_autograd.ag_add(mut ctx, mut tape, b1, s2) catch { _ => return 5u8 }
+            let b_out = marrow_autograd.ag_relu(mut ctx, mut tape, b_sum) catch { _ => return 5u8 }
+            let pool_h = marrow_autograd.ag_mean_dim(mut ctx, mut tape, b_out, 3i64, false) catch { _ => return 5u8 }
+            let pooled = marrow_autograd.ag_mean_dim(mut ctx, mut tape, pool_h, 2i64, false) catch { _ => return 5u8 }
+            let logits = head.forward(mut ctx, mut tape, pooled) catch { _ => return 5u8 }
+            let loss = marrow_nn.cross_entropy_loss(mut ctx, mut tape, logits, targets, -100i64, 0.0f32) catch { _ => return 5u8 }
+            let lv = ctx.to_f32_vec(loss) catch { _ => return 5u8 }
+            if step == 0u64 { first_loss = lv[0u64] }
+            last_loss = lv[0u64]
+            tape.backward(mut ctx, loss, .None, false) catch { _ => return 6u8 }
+            opt.step(mut ctx) catch { _ => return 7u8 }
+            ctx.end_scope(mark)
+        }
+
+        reg.eval(root)
+        let sep_c = stem.forward(mut ctx, mut tape, images) catch { _ => return 8u8 }
+        let sep_b = stem_bn.forward(mut ctx, mut tape, reg, sep_c) catch { _ => return 8u8 }
+        let sep_v = ctx.to_f32_vec(sep_b) catch { _ => return 8u8 }
+        let fused = marrow_nn.fuse_conv_bn_eval(mut ctx, mut reg, "fused_stem", stem, stem_bn) catch { _ => return 8u8 }
+        let f_out = fused.forward(mut ctx, mut tape, images) catch { _ => return 8u8 }
+        let f_v = ctx.to_f32_vec(f_out) catch { _ => return 8u8 }
+        let max_diff: f32 = 0.0f32
+        for i in 0u64..sep_v.len() {
+            let diff = std.f32.abs(sep_v[i] - f_v[i])
+            if diff > max_diff { max_diff = diff }
+        }
+        std.sys.Stdio.write_out("marrow cnn_resnet ok | loss ${fmt_f(first_loss.to_f64(), 5u8)} -> ${fmt_f(last_loss.to_f64(), 5u8)} | fused_bn_diff=${fmt_f(max_diff.to_f64(), 7u8)}\n") catch { _ => {} }
+    }
+    0u8
+}

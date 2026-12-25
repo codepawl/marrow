@@ -1,0 +1,12 @@
+/// Zero-CPython .pt2 inference example with Perfetto trace recording.
+Package {
+    name: "marrow_pt2_inference"
+    version: "0.2.0"
+    entry: "marrow_pt2_inference.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_io" }
+        Dep { name: "marrow_prof" }
+    ]
+}

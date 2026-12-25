@@ -1,0 +1,47 @@
+/// Load an exported `.pt2` model and `.npy` input, run zero-CPython inference, and report timing.
+namespace marrow_pt2_inference
+
+fn fmt_f(val: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, val, digits)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: pt2_inference <model.pt2> <input.npy> [trace.json]")
+        return 2u8
+    }
+    let model_path = args[0u64].clone()
+    let input_path = args[1u64].clone()
+    let trace_path = if args.len() >= 3u64 { args[2u64].clone() } else { "" }
+
+    let recorder = marrow_prof.TraceRecorder.new()
+    let ctx = marrow_core.Context.default(0u64)
+    let pt2_bytes = std.sys.Fs.read(model_path) catch { _ => return 3u8 }
+    let npy_bytes = std.sys.Fs.read(input_path) catch { _ => return 4u8 }
+
+    let prog = marrow_io.Pt2Program.load(mut ctx, pt2_bytes.view_of(), true) catch { _ => return 5u8 }
+    let input_t = marrow_io.read_npy_tensor(mut ctx, npy_bytes.view_of(), true) catch { _ => return 6u8 }
+
+    let t0 = std.perf.now_ns()
+    let out_len: u64 = 0u64
+    let first_val: f32 = 0.0f32
+    provide { marrow_core.Backend.CpuSimd } {
+        let outputs = prog.run(mut ctx, [input_t]) catch { _ => return 7u8 }
+        if outputs.is_empty() { return 8u8 }
+        let out_v = ctx.to_f32_vec(outputs[0u64]) catch { _ => return 9u8 }
+        out_len = out_v.len()
+        if out_len > 0u64 { first_val = out_v[0u64] }
+    }
+    let t1 = std.perf.now_ns()
+    let elapsed_ms = (t1 - t0).to_f64() / 1_000_000.0f64
+    recorder.record("pt2.infer", "compute", 0u64, (t1 - t0) / 1000u64, model_path)
+    if !trace_path.is_empty() {
+        let json = recorder.to_perfetto_json()
+        std.sys.Fs.write_atomic(trace_path, std.bytes.of_str(json).view_of()) catch { _ => {} }
+    }
+    std.sys.Stdio.write_out("marrow pt2_inference ok | out_len=${out_len} | first=${fmt_f(first_val.to_f64(), 6u8)} | ms=${fmt_f(elapsed_ms, 3u8)}\n") catch { _ => {} }
+    0u8
+}

@@ -1,6 +1,6 @@
 /// Perfetto / Chrome Trace JSON profiler for marrow execution (`caps: []`, zero `unsafe`).
 Package {
     name: "marrow_prof"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
 }

@@ -1,0 +1,50 @@
+/// Train an LSTM sequence classifier with global L2 gradient clipping and AdamW.
+namespace marrow_rnn_sequence
+
+fn fmt_f(val: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, val, digits)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(11u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = marrow_nn.ModuleRegistry.new()
+        let root = reg.add_module("seq_clf")
+
+        let lstm = marrow_nn.LSTM.new(mut ctx, mut reg, "lstm", 4u64, 6u64, 1u64, false, true, true) catch { _ => return 1u8 }
+        let head = marrow_nn.Linear.new(mut ctx, mut reg, "head", 6u64, 3u64, true) catch { _ => return 1u8 }
+        reg.register_child(root, "lstm", lstm.mod_id)
+        reg.register_child(root, "head", head.mod_id)
+
+        let params = reg.parameters(root)
+        let opt = marrow_optim.AdamW.new(ctx, params.view_of(), 0.08f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => return 2u8 }
+
+        let seq_x = ctx.randn_f32([4u64, 5u64, 4u64], true) catch { _ => return 3u8 }
+        let targets = ctx.from_i64_slice([2i64, 0i64, 1i64, 2i64], [4u64], true) catch { _ => return 3u8 }
+
+        let first_loss: f32 = 0.0f32
+        let last_loss: f32 = 0.0f32
+        for step in 0u64..15u64 {
+            let mark = ctx.begin_scope()
+            opt.zero_grad(mut ctx) catch { _ => return 4u8 }
+            tape.clear()
+            let (out_seq, _h_n, _c_n) = lstm.forward(mut ctx, mut tape, seq_x, .None, .None) catch { _ => return 5u8 }
+            let last_step = marrow_autograd.ag_slice_dim(mut ctx, mut tape, out_seq, 1i64, 4i64, 5i64) catch { _ => return 5u8 }
+            let pooled = marrow_autograd.ag_squeeze(mut ctx, mut tape, last_step, 1i64) catch { _ => return 5u8 }
+            let logits = head.forward(mut ctx, mut tape, pooled) catch { _ => return 5u8 }
+            let loss = marrow_nn.cross_entropy_loss(mut ctx, mut tape, logits, targets, -100i64, 0.0f32) catch { _ => return 5u8 }
+            let lv = ctx.to_f32_vec(loss) catch { _ => return 5u8 }
+            if step == 0u64 { first_loss = lv[0u64] }
+            last_loss = lv[0u64]
+            tape.backward(mut ctx, loss, .None, false) catch { _ => return 6u8 }
+            let _norm = marrow_nn.clip_grad_norm_(mut ctx, params.view_of(), 1.0f32) catch { _ => return 6u8 }
+            opt.step(mut ctx) catch { _ => return 7u8 }
+            ctx.end_scope(mark)
+        }
+        std.sys.Stdio.write_out("marrow rnn_sequence ok | loss ${fmt_f(first_loss.to_f64(), 5u8)} -> ${fmt_f(last_loss.to_f64(), 5u8)}\n") catch { _ => {} }
+    }
+    0u8
+}

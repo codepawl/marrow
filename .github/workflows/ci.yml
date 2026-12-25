@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-test:
+    name: check-test-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      BLOOD_VERSION: "0.0.22"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ASSET="blood-v${BLOOD_VERSION}-aarch64-apple-darwin.tar.gz"
+          else
+            ASSET="blood-v${BLOOD_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          fi
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" -o "/tmp/${ASSET}"
+          tar -xzf "/tmp/${ASSET}" -C "$HOME/.local/bin" --strip-components=1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $asset = "blood-v$env:BLOOD_VERSION-x86_64-pc-windows-msvc.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$asset" -OutFile "$env:RUNNER_TEMP/$asset"
+          Expand-Archive -Path "$env:RUNNER_TEMP/$asset" -DestinationPath $dest -Force
+          $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
+      - name: Check and test workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check | tee ci-check.log
+          blood test | tee ci-test.log
+
+      - name: Build marrow_run
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            blood build marrow_run.main --release -o build/marrow_run.exe
+          else
+            blood build marrow_run.main --release -o build/marrow_run
+          fi
+
+      - name: Upload CI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-${{ matrix.os }}
+          path: |
+            ci-check.log
+            ci-test.log
+          retention-days: 7
