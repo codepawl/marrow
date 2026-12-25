@@ -8,7 +8,7 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 | --- | --- | --- |
 | **Phase 0 (COMPLETE)** | [VERIFICATION.md](VERIFICATION.md), [specs/01..04](specs/README.md) | `4/4` spikes green on Blood `v0.0.22` + `torch 2.16.0+cpu` |
 | Phase 1 (COMPLETE) | [Spec 01](specs/01-core-memory-and-tensor.md), [Spec 02](specs/02-core-aten-197-op-matrix.md) (Tier-0), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`safetensors`/`GGUF`/`marrow_py`) | Win + macOS `13/13` tests (`0` steady heap allocs), `26/26` PyTorch parity, `0` lint findings, macOS A/A `7/7` PASS (`0.38%` to `1.27%` CV), Apple Accelerate `1/1` PASS |
-| Phase 2 | [Spec 03](specs/03-autograd-nn-optim-data.md), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.mckpt`) | End-to-end training parity, `gradcheck` green, HF `tokenizer.json` parity |
+| Phase 2 (COMPLETE) | [Spec 03](specs/03-autograd-nn-optim-data.md), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.mckpt`) | Win + macOS `37/37` tests (`0` warnings, `0` unsafe), `12/12` training/AdamW/Muon parity, `9/9` HF `tokenizers` parity, `.mckpt` resume determinism |
 | Phase 3 | [Spec 02](specs/02-core-aten-197-op-matrix.md) (all `197` ops), [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`.pt2`/`marrow-aot`) | `5+` real `.pt2` models running zero-CPython at parity |
 | Phase 4 | [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md) (`marrow_cuda`, `marrow_metal`), [Spec 03](specs/03-autograd-nn-optim-data.md) (AMP) | Competitive GPU train and infer throughput vs PyTorch CUDA/MPS |
 | Phase 5 | Publishing rules in [blood-ecosystem-audit.md](literature/blood-ecosystem-audit.md) | `blood pkg add` install verified on macOS and Linux, `v0.1.0` tagged |
@@ -35,15 +35,16 @@ All Phase 0 audits, empirical verification spikes, and zero-TBD specifications a
 9. Kept `marrow_cblas` (`blas.Ref`) in the default workspace. `blas.cblas` fails linking on Windows `an-2` (`undefined symbol: cblas_sgemm`). Added opt-in `pkg/marrow_cblas_sys` for macOS/Linux LP64 Accelerate/OpenBLAS.
 10. Built `tools/marrow_bench` (`0` lint findings, `heap_allocs_delta: 0` on all `7` kernels). macOS ARM64 receipt [results/phase1-bench-aa-macos.json](results/phase1-bench-aa-macos.json) passes `7/7` (`cv_pct` `0.38%` to `1.27%`, `all_gates_pass: true`). Windows receipt [results/phase1-bench-aa.json](results/phase1-bench-aa.json) ran under ~49% desktop load (`cv_pct` `9.6%` to `30.5%`). Native Apple Accelerate (`pkg/marrow_cblas_sys`) also passed `1/1` on macOS ARM64 (`cblas_sgemm` parity `< 1e-4`).
 
-### Phase 2: Autograd, Native `nn`, Optimizers, Data, and Tokenizer
+### Phase 2: Autograd, Native `nn`, Optimizers, Data, and Tokenizer (COMPLETE)
 
-1. Implement `marrow_autograd` per [Spec 03](specs/03-autograd-nn-optim-data.md): `GradNode` enum, `CustomBackwardFn` registry, `compute_dependencies`, eager release.
-2. Add `version_counter` traps, `no_grad`, `checkpoint` with `Philox` replay, tensor/module hooks, and `gradcheck`.
-3. Implement `marrow_nn` explicit `ModuleRegistry`, dotted `StateDict`, core layers, `LoRALinear`, losses, `15` inits, and `nn.utils`.
-4. Implement `marrow_optim`: `SGD`, `Adam`, `AdamW`, `Adafactor`, `Muon` (`5`-step Newton-Schulz), and LR schedulers.
-5. Implement `marrow_data` (`std.tasks` over `pkg/parquet`, `arrow`, `csv`, `image`, `audio`).
-6. Implement pure-Blood `marrow_tokenizer` reading HuggingFace `tokenizer.json` (BPE, Unigram, WordPiece, chat templates).
-7. Implement `.mckpt` resume bundles (`weights`, `optim`, `meta.json`) per [Spec 04](specs/04-serialization-pt2-interop-and-gpu.md).
+1. Implemented `marrow_autograd` per [Spec 03](specs/03-autograd-nn-optim-data.md): `GradNode` enum, `CustomBackwardFn` registry (using `Result` return values because Blood `v0.0.22` rejects `needs`/`fails` in struct `fn(...)` fields), `compute_dependencies`, eager release.
+2. Added `version_counter` traps, `no_grad`, `checkpoint` with `Philox` replay, tensor/module hooks, and `marrow_test.gradcheck`.
+3. Implemented `marrow_nn` explicit `ModuleRegistry`, dotted `StateDict`, core layers (`Linear`, `LoRALinear`, `Embedding`, `RMSNorm`, `LayerNorm`, `GroupNorm`, `BatchNorm2d`, `Conv2d`, `Dropout`, `TransformerBlock`), losses (`cross_entropy`, `nll`, `mse`, `l1`, `smooth_l1`, `huber`, `bce`, `bce_with_logits`, `kl_div`), `15` inits, and `nn.utils` (`clip_grad_norm_`, `clip_grad_value_`, `parameters_to_vector`, `vector_to_parameters`, `pad_sequence`).
+4. Implemented `marrow_optim`: `SGD`, `AdamW` (decoupled/coupled), `Adafactor`, `Muon` (`5`-step Newton-Schulz), state dict export/load, `GradScaler`, and LR schedulers (`cosine_annealing_lr`, `step_lr`, `linear_warmup_lr`, `exponential_lr`, `multi_step_lr`, `cosine_annealing_warm_restarts_lr`, `one_cycle_lr`, `ReduceLROnPlateau`). Verified `12/12` PyTorch parity in [results/phase2-training-parity.json](results/phase2-training-parity.json).
+5. Implemented `marrow_data` (`caps: [.Fs, .Scheduler]`, `0` unsafe): `TensorDataset`, `CsvDataset` (`pkg/csv`), `IterableSampleStream`, `Philox` `Random`/`Distributed` samplers, parallel `DataLoader` (`std.tasks.par_map` under both `Tasks.Deterministic` and `PoolTasks`), and atomic `.mckpt` file IO.
+6. Implemented pure-Blood `marrow_tokenizer` (`caps: []`, `0` unsafe) reading HuggingFace `tokenizer.json` (BPE string and array merges, Unigram Viterbi, WordPiece, `added_tokens`, normalizers, pre-tokenizers, `TemplateProcessing`, decoders, and Llama 3/Qwen/ChatML/Gemma chat templates). Verified `9/9` exact `encode`/`decode` parity against HuggingFace `tokenizers==0.22.2` in [results/phase2-tokenizer-parity.json](results/phase2-tokenizer-parity.json).
+7. Implemented `.mckpt` resume bundles (`weights.safetensors`, `optim.safetensors`, `meta.json` over `pkg/zip`) and `.npy` v1.0 `<f4` IO in `marrow_io` (`caps: []`, `0` unsafe). Verified end-to-end 6-step uninterrupted vs 3+3 resume determinism (`< 1e-6` loss and weight match with `AdamW` + `Philox` dropout).
+8. Cleared `blood check`, `blood lint` (`0` warnings), `blood test` (`37/37` PASS), `26/26` oracle parity, `12/12` training parity, `9/9` HF tokenizer parity, and `0` `unsafe` uses.
 
 ### Phase 3: Full `197`-Op `.pt2` Runtime, `marrow-aot`, and Profiling
 

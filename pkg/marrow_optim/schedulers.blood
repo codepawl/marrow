@@ -30,6 +30,96 @@ pub fn exponential_lr(base_lr: f32, gamma: f32, step: u64) -> f32 {
     base_lr * std.f32.pow(gamma, step.to_f32())
 }
 
+pub fn multi_step_lr(base_lr: f32, gamma: f32, step: u64, milestones: [u64]) -> f32 {
+    let count: u64 = 0u64
+    for i in 0u64..milestones.len() {
+        if step >= milestones[i] {
+            count += 1u64
+        }
+    }
+    base_lr * std.f32.pow(gamma, count.to_f32())
+}
+
+pub fn cosine_annealing_warm_restarts_lr(base_lr: f32, min_lr: f32, step: u64, t_0: u64, t_mult: u64) -> f32 {
+    if t_0 == 0u64 {
+        return base_lr
+    }
+    let pi = 3.141592653589793f32
+    let t_i = t_0
+    let t_cur = step
+    let mult = if t_mult < 1u64 { 1u64 } else { t_mult }
+    while t_cur >= t_i {
+        t_cur -= t_i
+        t_i = t_i * mult
+    }
+    let progress = t_cur.to_f32() / t_i.to_f32()
+    min_lr + 0.5f32 * (base_lr - min_lr) * (1.0f32 + std.f32.cos(pi * progress))
+}
+
+pub fn one_cycle_lr(max_lr: f32, step: u64, total_steps: u64, pct_start: f32, div_factor: f32, final_div_factor: f32) -> f32 {
+    if total_steps == 0u64 {
+        return max_lr
+    }
+    let initial_lr = max_lr / div_factor
+    let min_lr = initial_lr / final_div_factor
+    let up_steps = (total_steps.to_f32() * pct_start).to_u64()
+    if up_steps == 0u64 {
+        return cosine_annealing_lr(max_lr, min_lr, step, total_steps)
+    }
+    let pi = 3.141592653589793f32
+    if step < up_steps {
+        let p = step.to_f32() / up_steps.to_f32()
+        return initial_lr + 0.5f32 * (max_lr - initial_lr) * (1.0f32 - std.f32.cos(pi * p))
+    }
+    let down_steps = total_steps - up_steps
+    cosine_annealing_lr(max_lr, min_lr, step - up_steps, down_steps)
+}
+
+@derive(Copy)
+pub struct ReduceLROnPlateau {
+    pub current_lr: f32
+    pub factor: f32
+    pub patience: u64
+    pub min_lr: f32
+    pub threshold: f32
+    pub best_metric: f32
+    pub bad_epochs: u64
+    pub minimize: bool
+}
+
+pub fn ReduceLROnPlateau.new(initial_lr: f32, factor: f32, patience: u64, min_lr: f32, minimize: bool) -> ReduceLROnPlateau {
+    ReduceLROnPlateau {
+        current_lr: initial_lr,
+        factor: factor,
+        patience: patience,
+        min_lr: min_lr,
+        threshold: 1e-4f32,
+        best_metric: if minimize { 1.0e30f32 } else { -1.0e30f32 },
+        bad_epochs: 0u64,
+        minimize: minimize,
+    }
+}
+
+pub fn ReduceLROnPlateau.step(mut scheduler: ReduceLROnPlateau, metric: f32) -> f32 {
+    let improved = if scheduler.minimize {
+        metric < scheduler.best_metric * (1.0f32 - scheduler.threshold)
+    } else {
+        metric > scheduler.best_metric * (1.0f32 + scheduler.threshold)
+    }
+    if improved {
+        scheduler.best_metric = metric
+        scheduler.bad_epochs = 0u64
+    } else {
+        scheduler.bad_epochs += 1u64
+        if scheduler.bad_epochs > scheduler.patience {
+            let next_lr = scheduler.current_lr * scheduler.factor
+            scheduler.current_lr = if next_lr < scheduler.min_lr { scheduler.min_lr } else { next_lr }
+            scheduler.bad_epochs = 0u64
+        }
+    }
+    scheduler.current_lr
+}
+
 @derive(Copy)
 pub struct GradScaler {
     pub scale: f32

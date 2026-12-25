@@ -1,0 +1,172 @@
+/// Pure-data Dataset, CsvDataset (`pkg/csv`), IterableSampleStream, and atomic `.mckpt` file IO (Spec 03 §4).
+namespace marrow_data
+
+pub struct Sample {
+    pub features: Vec<f32>
+    pub feature_shape: Vec<u64>
+    pub target: Vec<f32>
+    pub target_shape: Vec<u64>
+    pub target_id: i64
+}
+
+pub struct TensorDataset {
+    pub samples: Vec<Sample>
+}
+
+pub fn TensorDataset.new(move samples: Vec<Sample>) -> TensorDataset {
+    TensorDataset { samples: move samples }
+}
+
+pub fn TensorDataset.len(dataset: TensorDataset) -> u64 {
+    dataset.samples.len()
+}
+
+pub fn TensorDataset.get(dataset: TensorDataset, index: u64) -> Sample fails { marrow_core.MarrowError } {
+    if dataset.samples.get_view(index) is .Some(sample) {
+        let feat = Vec.with_capacity<f32>(sample.features.len())
+        for i in 0u64..sample.features.len() { feat.push(sample.features[i]) }
+        let fshape = Vec.with_capacity<u64>(sample.feature_shape.len())
+        for i in 0u64..sample.feature_shape.len() { fshape.push(sample.feature_shape[i]) }
+        let tgt = Vec.with_capacity<f32>(sample.target.len())
+        for i in 0u64..sample.target.len() { tgt.push(sample.target[i]) }
+        let tshape = Vec.with_capacity<u64>(sample.target_shape.len())
+        for i in 0u64..sample.target_shape.len() { tshape.push(sample.target_shape[i]) }
+        return Sample {
+            features: feat,
+            feature_shape: fshape,
+            target: tgt,
+            target_shape: tshape,
+            target_id: sample.target_id,
+        }
+    }
+    fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: dataset.samples.len() }
+}
+
+pub fn csv_dataset_from_bytes(data: [u8], has_header: bool, label_col: u64) -> TensorDataset fails { marrow_core.MarrowError } {
+    let cursor = csv.Cursor.new(0u64, 1u64)
+    let opts = csv.Options.rfc4180()
+    let rec = csv.OwnedRecord.new()
+    let samples = Vec.new<Sample>()
+    let is_first = true
+    while true {
+        let row_opt = cursor.next_record(data, opts, mut rec) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "malformed csv row" }
+        }
+        let .Some(_row) = row_opt else { break }
+        if is_first && has_header {
+            is_first = false
+            continue
+        }
+        is_first = false
+        let nfields = rec.len()
+        if nfields == 0u64 {
+            continue
+        }
+        let features = Vec.new<f32>()
+        let target = Vec.new<f32>()
+        let target_id: i64 = 0i64
+        for col in 0u64..nfields {
+            let field_bytes = rec.field(col)
+            if col == label_col {
+                let parsed_id = std.num.parse_f32_bytes(field_bytes) catch {
+                    _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid csv label value" }
+                }
+                target_id = parsed_id.to_i64()
+                target.push(parsed_id)
+            } else {
+                let val = std.num.parse_f32_bytes(field_bytes) catch {
+                    _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid csv numeric feature" }
+                }
+                features.push(val)
+            }
+        }
+        let feat_len = features.len()
+        samples.push(Sample {
+            features: features,
+            feature_shape: [feat_len],
+            target: target,
+            target_shape: [1u64],
+            target_id: target_id,
+        })
+    }
+    TensorDataset { samples: samples }
+}
+
+pub fn csv_dataset_from_file(path: str, has_header: bool, label_col: u64) -> TensorDataset needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let raw = std.sys.Fs.read(path) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed to read csv file" }
+    }
+    csv_dataset_from_bytes(raw.view_of(), has_header, label_col)?
+}
+
+pub struct IterableSampleStream {
+    pub data: Vec<u8>
+    pub cursor: csv.Cursor
+    pub has_header: bool
+    pub skipped_header: bool
+    pub label_col: u64
+}
+
+pub fn IterableSampleStream.new(move data: Vec<u8>, has_header: bool, label_col: u64) -> IterableSampleStream {
+    IterableSampleStream {
+        data: move data,
+        cursor: csv.Cursor.new(0u64, 1u64),
+        has_header: has_header,
+        skipped_header: false,
+        label_col: label_col,
+    }
+}
+
+pub fn IterableSampleStream.next(mut stream: IterableSampleStream) -> Option<Sample> fails { marrow_core.MarrowError } {
+    let opts = csv.Options.rfc4180()
+    let rec = csv.OwnedRecord.new()
+    while true {
+        let row_opt = stream.cursor.next_record(stream.data.view_of(), opts, mut rec) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "malformed csv stream row" }
+        }
+        let .Some(_row) = row_opt else { return .None }
+        if stream.has_header && !stream.skipped_header {
+            stream.skipped_header = true
+            continue
+        }
+        stream.skipped_header = true
+        let nfields = rec.len()
+        if nfields == 0u64 { continue }
+        let features = Vec.new<f32>()
+        let target = Vec.new<f32>()
+        let target_id: i64 = 0i64
+        for col in 0u64..nfields {
+            let field_bytes = rec.field(col)
+            let val = std.num.parse_f32_bytes(field_bytes) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid stream numeric value" }
+            }
+            if col == stream.label_col {
+                target_id = val.to_i64()
+                target.push(val)
+            } else {
+                features.push(val)
+            }
+        }
+        let flen = features.len()
+        return .Some(Sample {
+            features: features,
+            feature_shape: [flen],
+            target: target,
+            target_shape: [1u64],
+            target_id: target_id,
+        })
+    }
+    .None
+}
+
+pub fn save_mckpt_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed to write mckpt file" }
+    }
+}
+
+pub fn load_mckpt_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.read(path) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "failed to read mckpt file" }
+    }
+}

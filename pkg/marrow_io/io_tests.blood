@@ -119,3 +119,52 @@ test "gguf adapter reads and dequantizes Q8_0 tensor" {
     assert(vals[16u64] == 0.0f32)
     assert(vals[31u64] == 7.5f32)
 }
+
+test "mckpt zip bundle round-trips weights optim state and metadata" {
+    let ctx = marrow_core.Context.default(123u64)
+    let w = ctx.from_f32_slice([1.0f32, -2.0, 3.5, 4.25], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+    let m = ctx.from_f32_slice([0.1f32, 0.2, 0.3, 0.4], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+    let v = ctx.from_f32_slice([0.01f32, 0.02, 0.03, 0.04], [2u64, 2u64], true) catch { _ => { assert(false); return } }
+    let weights = Map.new<str, marrow_core.Tensor>()
+    weights.insert("fc.weight", w)
+    let optim = Map.new<str, marrow_core.Tensor>()
+    optim.insert("fc.weight.m", m)
+    optim.insert("fc.weight.v", v)
+    let meta = CheckpointMeta {
+        step: 42u64,
+        epoch: 3u64,
+        lr: 0.0015f64,
+        grad_scaler: 32768.0f64,
+        philox_seed: 999u64,
+        philox_offset: 17u64,
+        scheduler_name: "cosine",
+        scheduler_last_step: 42u64,
+    }
+    let packed = write_mckpt_bytes(ctx, weights, optim, meta) catch { _ => { assert(false); return } }
+
+    let fresh_ctx = marrow_core.Context.default(0u64)
+    let bundle = read_mckpt_bytes(mut fresh_ctx, packed.view_of(), true) catch { _ => { assert(false); return } }
+    assert(bundle.meta.step == 42u64)
+    assert(bundle.meta.epoch == 3u64)
+    assert(std.f64.abs(bundle.meta.lr - 0.0015f64) < 1e-9f64)
+    assert(bundle.meta.grad_scaler == 32768.0f64)
+    assert(bundle.meta.philox_seed == 999u64)
+    assert(bundle.meta.philox_offset == 17u64)
+    assert(bundle.meta.scheduler_name == "cosine")
+    let lw = bundle.weights.get("fc.weight") catch { _ => { assert(false); return } }
+    let wv = fresh_ctx.to_f32_vec(lw) catch { _ => { assert(false); return } }
+    assert(wv[2u64] == 3.5f32)
+    let lm = bundle.optim_state.get("fc.weight.m") catch { _ => { assert(false); return } }
+    let mv = fresh_ctx.to_f32_vec(lm) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(mv[1u64] - 0.2f32) < 1e-6f32)
+}
+
+test "npy v1.0 f32 round-trip preserves shape and values" {
+    let vals = [1.5f32, -2.25, 0.0, 42.0, -0.5, 9.75]
+    let shape = [2u64, 3u64]
+    let blob = write_npy_f32(vals, shape) catch { _ => { assert(false); return } }
+    let parsed = read_npy_f32(blob.view_of()) catch { _ => { assert(false); return } }
+    assert(parsed.shape.len() == 2u64 && parsed.shape[0u64] == 2u64 && parsed.shape[1u64] == 3u64)
+    assert(parsed.data.len() == 6u64)
+    assert(parsed.data[0u64] == 1.5f32 && parsed.data[5u64] == 9.75f32)
+}

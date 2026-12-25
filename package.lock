@@ -10,6 +10,15 @@ Lock {
       path: "pkg/blas"
     }
     LockedDep {
+      name: "csv"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:55d4510318efeb8abf7ea1fba95a827e9fa093de31e53256f9345c092cb3a2d8"
+      path: "pkg/csv"
+    }
+    LockedDep {
       name: "gguf"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -17,6 +26,15 @@ Lock {
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:b9df1cfb531a2dc16595e1d11f1aa96418bb0540d71bb24f1c3b9db814d6e78c"
       path: "pkg/gguf"
+    }
+    LockedDep {
+      name: "zip"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
+      path: "pkg/zip"
     }
   ]
 }

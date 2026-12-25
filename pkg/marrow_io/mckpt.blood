@@ -1,0 +1,153 @@
+/// Native `.mckpt` training resume bundles (`weights.safetensors`, `optim.safetensors`, `meta.json`) (Spec 04 §2).
+namespace marrow_io
+
+pub struct CheckpointMeta {
+    pub step: u64
+    pub epoch: u64
+    pub lr: f64
+    pub grad_scaler: f64
+    pub philox_seed: u64
+    pub philox_offset: u64
+    pub scheduler_name: str
+    pub scheduler_last_step: u64
+}
+
+pub struct MckptBundle {
+    pub weights: Map<str, marrow_core.Tensor>
+    pub optim_state: Map<str, marrow_core.Tensor>
+    pub meta: CheckpointMeta
+}
+
+pub fn encode_checkpoint_meta_json(meta: CheckpointMeta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"mckpt\",\"version\":1,\"step\":")
+    out.push_u64(meta.step)
+    out.push_str(",\"epoch\":")
+    out.push_u64(meta.epoch)
+    out.push_str(",\"lr\":")
+    let lr_text = ""
+    std.text.push_f64_shortest(mut lr_text, meta.lr)
+    out.push_str(lr_text)
+    out.push_str(",\"grad_scaler\":")
+    let gs_text = ""
+    std.text.push_f64_shortest(mut gs_text, meta.grad_scaler)
+    out.push_str(gs_text)
+    out.push_str(",\"philox_seed\":")
+    out.push_u64(meta.philox_seed)
+    out.push_str(",\"philox_offset\":")
+    out.push_u64(meta.philox_offset)
+    out.push_str(",\"scheduler_state\":{\"name\":\"")
+    out.push_str(meta.scheduler_name)
+    out.push_str("\",\"last_step\":")
+    out.push_u64(meta.scheduler_last_step)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn parse_checkpoint_meta_json(bytes: [u8]) -> CheckpointMeta fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid mckpt meta.json" }
+    }
+    let root = doc.root()
+    let .Some(fmt_node) = root.get("format") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt meta.json missing format" }
+    }
+    let .Some(fmt_str) = fmt_node.as_str() else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt format must be string" }
+    }
+    if fmt_str != "mckpt" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected mckpt format" }
+    }
+    let .Some(ver_node) = root.get("version") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt meta.json missing version" }
+    }
+    let .Some(ver) = ver_node.as_u64() else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt version must be u64" }
+    }
+    if ver != 1u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported mckpt version" }
+    }
+
+    let step: u64 = 0u64
+    let epoch: u64 = 0u64
+    let lr: f64 = 0.0f64
+    let grad_scaler: f64 = 1.0f64
+    let philox_seed: u64 = 0u64
+    let philox_offset: u64 = 0u64
+    let sched_name = "none"
+    let sched_last_step: u64 = 0u64
+
+    if root.get("step") is .Some(n) { if n.as_u64() is .Some(v) { step = v } }
+    if root.get("epoch") is .Some(n) { if n.as_u64() is .Some(v) { epoch = v } }
+    if root.get("lr") is .Some(n) { if n.as_f64() is .Some(v) { lr = v } }
+    if root.get("grad_scaler") is .Some(n) { if n.as_f64() is .Some(v) { grad_scaler = v } }
+    if root.get("philox_seed") is .Some(n) { if n.as_u64() is .Some(v) { philox_seed = v } }
+    if root.get("philox_offset") is .Some(n) { if n.as_u64() is .Some(v) { philox_offset = v } }
+    if root.get("scheduler_state") is .Some(sched) {
+        if sched.get("name") is .Some(n) { if n.as_str() is .Some(v) { sched_name = v } }
+        if sched.get("last_step") is .Some(n) { if n.as_u64() is .Some(v) { sched_last_step = v } }
+    }
+
+    CheckpointMeta {
+        step: step,
+        epoch: epoch,
+        lr: lr,
+        grad_scaler: grad_scaler,
+        philox_seed: philox_seed,
+        philox_offset: philox_offset,
+        scheduler_name: sched_name,
+        scheduler_last_step: sched_last_step,
+    }
+}
+
+pub fn write_mckpt_bytes(
+    ctx: marrow_core.Context,
+    weights: Map<str, marrow_core.Tensor>,
+    optim_state: Map<str, marrow_core.Tensor>,
+    meta: CheckpointMeta,
+) -> Vec<u8> fails { marrow_core.MarrowError } {
+    let weights_bytes = write_safetensors(ctx, weights)?
+    let optim_bytes = write_safetensors(ctx, optim_state)?
+    let meta_json = encode_checkpoint_meta_json(meta)
+
+    let archive = zip.Archive.new()
+    archive.put("weights.safetensors", weights_bytes.view_of(), zip.Method.Stored) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack weights.safetensors" }
+    }
+    archive.put("optim.safetensors", optim_bytes.view_of(), zip.Method.Stored) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack optim.safetensors" }
+    }
+    let meta_bytes = std.bytes.of_str(meta_json)
+    archive.put("meta.json", meta_bytes.view_of(), zip.Method.Stored) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to pack meta.json" }
+    }
+    archive.to_bytes()
+}
+
+pub fn read_mckpt_bytes(
+    mut ctx: marrow_core.Context,
+    bytes: [u8],
+    pinned: bool,
+) -> MckptBundle fails { marrow_core.MarrowError } {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(bytes, opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid mckpt zip archive" }
+    }
+    let meta_raw = archive.bytes("meta.json", opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt missing meta.json" }
+    }
+    let meta = parse_checkpoint_meta_json(meta_raw.view_of())?
+    let weights_raw = archive.bytes("weights.safetensors", opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt missing weights.safetensors" }
+    }
+    let optim_raw = archive.bytes("optim.safetensors", opts) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "mckpt missing optim.safetensors" }
+    }
+    let weights = read_safetensors(mut ctx, weights_raw.view_of(), pinned)?
+    let optim_state = read_safetensors(mut ctx, optim_raw.view_of(), pinned)?
+    MckptBundle {
+        weights: weights,
+        optim_state: optim_state,
+        meta: meta,
+    }
+}

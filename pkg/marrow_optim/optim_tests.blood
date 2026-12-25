@@ -91,3 +91,21 @@ test "GradScaler backs off on inf and grows after interval" {
     assert(scaler.unscale_and_check(mut ctx, [p]) catch { _ => { assert(false); return } })
     assert(scaler.scale == 65536.0f32)
 }
+
+test "multi_step warm_restarts one_cycle and ReduceLROnPlateau" {
+    let ms = multi_step_lr(1.0f32, 0.1f32, 15u64, [10u64, 20u64])
+    assert(std.f32.abs(ms - 0.1f32) < 1e-5f32)
+
+    let wr0 = cosine_annealing_warm_restarts_lr(1.0f32, 0.0f32, 0u64, 4u64, 2u64)
+    let wr4 = cosine_annealing_warm_restarts_lr(1.0f32, 0.0f32, 4u64, 4u64, 2u64)
+    assert(std.f32.abs(wr0 - 1.0f32) < 1e-5f32)
+    assert(std.f32.abs(wr4 - 1.0f32) < 1e-5f32)
+
+    let oc_peak = one_cycle_lr(0.1f32, 30u64, 100u64, 0.3f32, 25.0f32, 1000.0f32)
+    assert(std.f32.abs(oc_peak - 0.1f32) < 1e-4f32)
+
+    let plateau = ReduceLROnPlateau.new(0.01f32, 0.5f32, 1u64, 1e-4f32, true)
+    assert(std.f32.abs(plateau.step(1.0f32) - 0.01f32) < 1e-6f32)
+    assert(std.f32.abs(plateau.step(1.0f32) - 0.01f32) < 1e-6f32)
+    assert(std.f32.abs(plateau.step(1.0f32) - 0.005f32) < 1e-6f32)
+}

@@ -114,3 +114,91 @@ pub fn vector_to_parameters(mut ctx: marrow_core.Context, vec: [f32], params: [m
         offset += numel
     }
 }
+
+pub fn nll_loss(mut ctx: marrow_core.Context, log_probs: marrow_core.Tensor, targets: marrow_core.Tensor, ignore_index: i64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(log_probs)?
+    if meta.rank != 2u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "nll_loss expects [N, C]" }
+    }
+    let batch = meta.shape[0u64]
+    let classes = meta.shape[1u64]
+    let lp = ctx.to_f32_vec(log_probs)?
+    let tv = ctx.to_i64_vec(targets)?
+    let total: f64 = 0.0f64
+    let valid: u64 = 0u64
+    for n in 0u64..batch {
+        let t = tv[n]
+        if t == ignore_index { continue }
+        if t < 0i64 || t.to_u64() >= classes {
+            fail marrow_core.MarrowError.OutOfBounds { index: t, size: classes }
+        }
+        total += -lp[n * classes + t.to_u64()].to_f64()
+        valid += 1u64
+    }
+    let out = if valid > 0u64 { (total / valid.to_f64()).to_f32() } else { 0.0f32 }
+    ctx.from_f32_slice([out], [], false)?
+}
+
+pub fn kl_div_loss(mut ctx: marrow_core.Context, log_input: marrow_core.Tensor, target: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let lv = ctx.to_f32_vec(log_input)?
+    let tv = ctx.to_f32_vec(target)?
+    if lv.len() != tv.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "kl_div_loss shape mismatch" }
+    }
+    let total: f64 = 0.0f64
+    for i in 0u64..lv.len() {
+        let p = tv[i].to_f64()
+        if p > 0.0f64 {
+            total += p * (std.f64.ln(p) - lv[i].to_f64())
+        }
+    }
+    let out = if lv.len() > 0u64 { (total / lv.len().to_f64()).to_f32() } else { 0.0f32 }
+    ctx.from_f32_slice([out], [], false)?
+}
+
+pub fn bce_loss(mut ctx: marrow_core.Context, pred: marrow_core.Tensor, target: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pv = ctx.to_f32_vec(pred)?
+    let tv = ctx.to_f32_vec(target)?
+    if pv.len() != tv.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "bce_loss shape mismatch" }
+    }
+    let total: f64 = 0.0f64
+    let clamp_min = 1e-12f64
+    let clamp_max = 1.0f64 - 1e-12f64
+    for i in 0u64..pv.len() {
+        let p_raw = pv[i].to_f64()
+        let p = if p_raw < clamp_min { clamp_min } else if p_raw > clamp_max { clamp_max } else { p_raw }
+        let y = tv[i].to_f64()
+        total += -(y * std.f64.ln(p) + (1.0f64 - y) * std.f64.ln(1.0f64 - p))
+    }
+    let out = if pv.len() > 0u64 { (total / pv.len().to_f64()).to_f32() } else { 0.0f32 }
+    ctx.from_f32_slice([out], [], false)?
+}
+
+/// Pads a batch of 2D `[seq_i, dim]` tensors into `[batch, max_seq, dim]` with `padding_value`.
+pub fn pad_sequence(mut ctx: marrow_core.Context, sequences: [marrow_core.Tensor], padding_value: f32) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    if sequences.is_empty() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "pad_sequence requires non-empty input" }
+    }
+    let first_meta = ctx.resolve_meta(sequences[0u64])?
+    let max_seq: u64 = 0u64
+    let dim = if first_meta.rank >= 2u8 { first_meta.shape[1u64] } else { 1u64 }
+    for i in 0u64..sequences.len() {
+        let meta = ctx.resolve_meta(sequences[i])?
+        if meta.shape[0u64] > max_seq { max_seq = meta.shape[0u64] }
+    }
+    let batch = sequences.len()
+    let out = Vec.with_capacity<f32>(batch * max_seq * dim)
+    for _i in 0u64..(batch * max_seq * dim) { out.push(padding_value) }
+    for b in 0u64..batch {
+        let meta = ctx.resolve_meta(sequences[b])?
+        let seq_len = meta.shape[0u64]
+        let sv = ctx.to_f32_vec(sequences[b])?
+        for s in 0u64..seq_len {
+            for d in 0u64..dim {
+                out[(b * max_seq + s) * dim + d] = sv[s * dim + d]
+            }
+        }
+    }
+    ctx.from_f32_slice(out.view_of(), [batch, max_seq, dim], false)?
+}

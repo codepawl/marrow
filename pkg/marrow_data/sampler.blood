@@ -1,0 +1,59 @@
+/// Sequential, deterministic Philox Random, and Distributed shard samplers (Spec 03 §4).
+namespace marrow_data
+
+@derive(Copy, Eq)
+pub enum SamplerKind {
+    Sequential
+    Random { seed: u64, epoch: u64 }
+    Distributed { rank: u64, world_size: u64, shuffle: bool, seed: u64, epoch: u64 }
+}
+
+@overflow(wrap)
+fn fisher_yates_philox(mut indices: Vec<u64>, seed: u64, epoch: u64) {
+    let n = indices.len()
+    if n < 2u64 {
+        return ()
+    }
+    let state = marrow_core.PhiloxState {
+        seed: seed ^ (epoch * 0x9E37_79B9_7F4A_7C15u64),
+        offset: 0u64,
+    }
+    let i = n - 1u64
+    while i > 0u64 {
+        let rand4 = marrow_core.philox_next_4(mut state)
+        let j = rand4.c0.to_u64() % (i + 1u64)
+        let tmp = indices[i]
+        indices[i] = indices[j]
+        indices[j] = tmp
+        i -= 1u64
+    }
+}
+
+pub fn sample_indices(kind: SamplerKind, dataset_len: u64) -> Vec<u64> {
+    let full = Vec.with_capacity<u64>(dataset_len)
+    for i in 0u64..dataset_len {
+        full.push(i)
+    }
+    match kind {
+        SamplerKind.Sequential => full
+        SamplerKind.Random { seed, epoch } => {
+            fisher_yates_philox(mut full, seed, epoch)
+            full
+        }
+        SamplerKind.Distributed { rank, world_size, shuffle, seed, epoch } => {
+            if shuffle {
+                fisher_yates_philox(mut full, seed, epoch)
+            }
+            if world_size == 0u64 {
+                return full
+            }
+            let shard = Vec.new<u64>()
+            let pos = rank % world_size
+            while pos < dataset_len {
+                shard.push(full[pos])
+                pos += world_size
+            }
+            shard
+        }
+    }
+}

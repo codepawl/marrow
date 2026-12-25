@@ -377,3 +377,75 @@ pub fn marrow_muon_polar_f32(grad: [f32], mut out: [f32], rows: u64, cols: u64, 
     }
     0i32
 }
+
+@export("marrow_tokenize_encode_json")
+pub fn marrow_tokenize_encode_json(
+    json_bytes: [u8],
+    text_bytes: [u8],
+    add_special: i32,
+    mut out_ids: [u32],
+    mut out_len: [u64],
+) -> i32 {
+    if out_len.len() < 1u64 {
+        return 1i32
+    }
+    let tokenizer = marrow_tokenizer.Tokenizer.from_json_bytes(json_bytes) catch {
+        marrow_core.MarrowError.ShapeMismatch { .. }
+        | marrow_core.MarrowError.DTypeMismatch { .. }
+        | marrow_core.MarrowError.DeviceMismatch { .. }
+        | marrow_core.MarrowError.OutOfBounds { .. }
+        | marrow_core.MarrowError.InvalidStride { .. }
+        | marrow_core.MarrowError.StaleHandle { .. }
+        | marrow_core.MarrowError.InplaceVersionConflict { .. }
+        | marrow_core.MarrowError.UnsupportedOp { .. }
+        | marrow_core.MarrowError.InvalidArchive { .. }
+        | marrow_core.MarrowError.Io { .. } => return 2i32
+    }
+    let text = std.text.from_utf8_slice(text_bytes) catch {
+        std.Malformed => return 3i32
+    }
+    let ids = tokenizer.encode(text, add_special != 0i32)
+    out_len[0u64] = ids.len()
+    if ids.len() > out_ids.len() {
+        return 4i32
+    }
+    for idx in 0u64..ids.len() {
+        out_ids[idx] = ids[idx]
+    }
+    0i32
+}
+
+@export("marrow_tokenize_decode_json")
+pub fn marrow_tokenize_decode_json(
+    json_bytes: [u8],
+    ids: [u32],
+    skip_special: i32,
+    mut out_bytes: [u8],
+    mut out_len: [u64],
+) -> i32 {
+    if out_len.len() < 1u64 {
+        return 1i32
+    }
+    let tokenizer = marrow_tokenizer.Tokenizer.from_json_bytes(json_bytes) catch {
+        marrow_core.MarrowError.ShapeMismatch { .. }
+        | marrow_core.MarrowError.DTypeMismatch { .. }
+        | marrow_core.MarrowError.DeviceMismatch { .. }
+        | marrow_core.MarrowError.OutOfBounds { .. }
+        | marrow_core.MarrowError.InvalidStride { .. }
+        | marrow_core.MarrowError.StaleHandle { .. }
+        | marrow_core.MarrowError.InplaceVersionConflict { .. }
+        | marrow_core.MarrowError.UnsupportedOp { .. }
+        | marrow_core.MarrowError.InvalidArchive { .. }
+        | marrow_core.MarrowError.Io { .. } => return 2i32
+    }
+    let decoded = tokenizer.decode(ids, skip_special != 0i32)
+    let raw = std.bytes.of_str(decoded)
+    out_len[0u64] = raw.len()
+    if raw.len() > out_bytes.len() {
+        return 4i32
+    }
+    for idx in 0u64..raw.len() {
+        out_bytes[idx] = raw[idx]
+    }
+    0i32
+}

@@ -66,6 +66,30 @@ pub fn SGD.zero_grad(opt: SGD, mut ctx: marrow_core.Context) fails { marrow_core
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
 }
 
+pub fn SGD.export_state_dict(opt: SGD, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if opt.velocities.get_view(i) is .Some(.Some(vel)) {
+            let meta = ctx.resolve_meta(opt.params[i])?
+            let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+            for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+            let t = ctx.from_f32_slice(vel.view_of(), dims.view_of(), false)?
+            out.insert("${name}.v", t)
+        }
+    }
+    out
+}
+
+pub fn SGD.load_state_dict(mut opt: SGD, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.v") is .Some(vt) {
+            opt.velocities[i] = .Some(ctx.to_f32_vec(vt)?)
+        }
+    }
+}
+
 pub struct AdamW {
     pub params: Vec<marrow_core.Tensor>
     pub m_states: Vec<Vec<f32>>
@@ -152,6 +176,45 @@ pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_c
 
 pub fn AdamW.zero_grad(opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn AdamW.export_state_dict(opt: AdamW, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    let step_t = ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?
+    out.insert("__step__", step_t)
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+        for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+        if opt.m_states.get_view(i) is .Some(mv) {
+            let mt = ctx.from_f32_slice(mv.view_of(), dims.view_of(), false)?
+            out.insert("${name}.m", mt)
+        }
+        if opt.v_states.get_view(i) is .Some(vv) {
+            let vt = ctx.from_f32_slice(vv.view_of(), dims.view_of(), false)?
+            out.insert("${name}.v", vt)
+        }
+    }
+    out
+}
+
+pub fn AdamW.load_state_dict(mut opt: AdamW, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    if state.lookup("__step__") is .Some(st) {
+        let sv = ctx.to_f32_vec(st)?
+        if !sv.is_empty() {
+            opt.step_count = sv[0u64].to_u64()
+        }
+    }
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.m") is .Some(mt) {
+            opt.m_states[i] = ctx.to_f32_vec(mt)?
+        }
+        if state.lookup("${name}.v") is .Some(vt) {
+            opt.v_states[i] = ctx.to_f32_vec(vt)?
+        }
+    }
 }
 
 /// 5-step Newton-Schulz orthogonalization (`polar(G)`) matching Spec 03 §3.1 verbatim.
@@ -274,6 +337,30 @@ pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_cor
 
 pub fn Muon.zero_grad(opt: Muon, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     for i in 0u64..opt.params.len() { ctx.zero_grad(opt.params[i])? }
+}
+
+pub fn Muon.export_state_dict(opt: Muon, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        let meta = ctx.resolve_meta(opt.params[i])?
+        let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+        for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
+        if opt.momentum_bufs.get_view(i) is .Some(mv) {
+            let mt = ctx.from_f32_slice(mv.view_of(), dims.view_of(), false)?
+            out.insert("${name}.m", mt)
+        }
+    }
+    out
+}
+
+pub fn Muon.load_state_dict(mut opt: Muon, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    for i in 0u64..opt.params.len() {
+        let name = param_names[i].clone()
+        if state.lookup("${name}.m") is .Some(mt) {
+            opt.momentum_bufs[i] = ctx.to_f32_vec(mt)?
+        }
+    }
 }
 
 /// Memory-efficient Adafactor optimizer (row/col factored second moments for 2D params).

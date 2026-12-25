@@ -1,0 +1,119 @@
+/// Parallel DataLoader built on `std.tasks` (`par_map` over `Shareable` read-only dataset) (Spec 03 §4).
+namespace marrow_data
+
+@derive(Copy)
+pub struct DataLoaderConfig {
+    pub batch_size: u64
+    pub shuffle: bool
+    pub drop_last: bool
+    pub num_workers: u64
+    pub prefetch_factor: u64
+    pub seed: u64
+}
+
+@derive(Copy)
+pub struct Batch {
+    pub inputs: marrow_core.Tensor
+    pub targets: marrow_core.Tensor
+    pub target_ids: marrow_core.Tensor
+    pub batch_size: u64
+}
+
+@derive(Copy)
+pub struct DataLoader {
+    pub config: DataLoaderConfig
+    pub dataset_len: u64
+}
+
+pub fn DataLoader.new(config: DataLoaderConfig, dataset_len: u64) -> DataLoader {
+    DataLoader { config: config, dataset_len: dataset_len }
+}
+
+pub fn DataLoader.plan_epoch(loader: DataLoader, epoch: u64) -> Vec<Vec<u64>> {
+    let kind = if loader.config.shuffle {
+        SamplerKind.Random { seed: loader.config.seed, epoch: epoch }
+    } else {
+        SamplerKind.Sequential
+    }
+    let indices = sample_indices(kind, loader.dataset_len)
+    let batches = Vec.new<Vec<u64>>()
+    let bs = if loader.config.batch_size == 0u64 { 1u64 } else { loader.config.batch_size }
+    let pos: u64 = 0u64
+    while pos < indices.len() {
+        let remaining = indices.len() - pos
+        if remaining < bs && loader.config.drop_last {
+            break
+        }
+        let take = if remaining < bs { remaining } else { bs }
+        let batch = Vec.with_capacity<u64>(take)
+        for i in 0u64..take {
+            batch.push(indices[pos + i])
+        }
+        batches.push(move batch)
+        pos += take
+    }
+    batches
+}
+
+pub fn collate_samples(mut ctx: marrow_core.Context, samples: [Sample], pinned: bool) -> Batch fails { marrow_core.MarrowError } {
+    let batch_size = samples.len()
+    if batch_size == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "cannot collate empty batch" }
+    }
+    let feat_dim = samples[0u64].features.len()
+    let tgt_dim = samples[0u64].target.len()
+    let inputs_flat = Vec.with_capacity<f32>(batch_size * feat_dim)
+    let targets_flat = Vec.with_capacity<f32>(batch_size * tgt_dim)
+    let ids_flat = Vec.with_capacity<i64>(batch_size)
+    for i in 0u64..batch_size {
+        let sample = samples[i]
+        for j in 0u64..sample.features.len() { inputs_flat.push(sample.features[j]) }
+        for j in 0u64..sample.target.len() { targets_flat.push(sample.target[j]) }
+        ids_flat.push(sample.target_id)
+    }
+    let inputs_t = ctx.from_f32_slice(inputs_flat.view_of(), [batch_size, feat_dim], pinned)?
+    let targets_t = ctx.from_f32_slice(targets_flat.view_of(), [batch_size, tgt_dim], pinned)?
+    let ids_t = ctx.from_i64_slice(ids_flat.view_of(), [batch_size], pinned)?
+    Batch {
+        inputs: inputs_t,
+        targets: targets_t,
+        target_ids: ids_t,
+        batch_size: batch_size,
+    }
+}
+
+pub fn load_batch_parallel(
+    mut ctx: marrow_core.Context,
+    dataset: TensorDataset,
+    batch_indices: [u64],
+    pinned: bool,
+) -> Batch needs { std.tasks.Tasks } fails { marrow_core.MarrowError } {
+    let loaded = std.tasks.par_map(batch_indices, |idx: u64| {
+        dataset.get(idx) catch {
+            marrow_core.MarrowError.ShapeMismatch { .. }
+            | marrow_core.MarrowError.DTypeMismatch { .. }
+            | marrow_core.MarrowError.DeviceMismatch { .. }
+            | marrow_core.MarrowError.OutOfBounds { .. }
+            | marrow_core.MarrowError.InvalidStride { .. }
+            | marrow_core.MarrowError.StaleHandle { .. }
+            | marrow_core.MarrowError.InplaceVersionConflict { .. }
+            | marrow_core.MarrowError.UnsupportedOp { .. }
+            | marrow_core.MarrowError.InvalidArchive { .. }
+            | marrow_core.MarrowError.Io { .. } => Sample {
+                features: Vec.new<f32>(),
+                feature_shape: Vec.new<u64>(),
+                target: Vec.new<f32>(),
+                target_shape: Vec.new<u64>(),
+                target_id: -1i64,
+            }
+        }
+    })
+    for i in 0u64..loaded.len() {
+        if loaded.get_view(i) is .Some(sample) {
+            if sample.target_id == -1i64 && sample.features.is_empty() {
+                fail marrow_core.MarrowError.OutOfBounds { index: batch_indices[i].to_i64(), size: dataset.len() }
+            }
+        }
+    }
+    collate_samples(mut ctx, loaded.view_of(), pinned)?
+}

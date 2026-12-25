@@ -1,0 +1,175 @@
+/// Tests for marrow_data (`pkg/csv`, Philox samplers, parallel DataLoader) and `.mckpt` resume determinism.
+namespace marrow_data
+
+test "csv_dataset_from_bytes parses header features and labels" {
+    let csv_text = "x0,x1,label\n1.5,-2.0,0\n3.25,4.5,1\n-0.5,0.25,2\n"
+    let csv_bytes = std.bytes.of_str(csv_text)
+    let ds = csv_dataset_from_bytes(csv_bytes.view_of(), true, 2u64) catch { _ => { assert(false); return } }
+    assert(ds.len() == 3u64)
+    let s1 = ds.get(1u64) catch { _ => { assert(false); return } }
+    assert(s1.features.len() == 2u64)
+    assert(s1.features[0u64] == 3.25f32 && s1.features[1u64] == 4.5f32)
+    assert(s1.target_id == 1i64)
+}
+
+test "Philox Random sampler is deterministic and Distributed shards do not overlap" {
+    let r1 = sample_indices(SamplerKind.Random { seed: 42u64, epoch: 1u64 }, 16u64)
+    let r2 = sample_indices(SamplerKind.Random { seed: 42u64, epoch: 1u64 }, 16u64)
+    let r3 = sample_indices(SamplerKind.Random { seed: 42u64, epoch: 2u64 }, 16u64)
+    let same_count: u64 = 0u64
+    let diff_epoch = false
+    for i in 0u64..16u64 {
+        assert(r1[i] == r2[i])
+        if r1[i] != r3[i] { diff_epoch = true }
+        if r1[i] == i { same_count += 1u64 }
+    }
+    assert(diff_epoch)
+    assert(same_count < 16u64)
+
+    let s0 = sample_indices(SamplerKind.Distributed { rank: 0u64, world_size: 2u64, shuffle: true, seed: 7u64, epoch: 0u64 }, 10u64)
+    let s1 = sample_indices(SamplerKind.Distributed { rank: 1u64, world_size: 2u64, shuffle: true, seed: 7u64, epoch: 0u64 }, 10u64)
+    assert(s0.len() == 5u64 && s1.len() == 5u64)
+    for i in 0u64..5u64 {
+        for j in 0u64..5u64 {
+            assert(s0[i] != s1[j])
+        }
+    }
+}
+
+test "DataLoader loads parallel batches under Deterministic and PoolTasks" {
+    let csv_text = "x0,x1,y\n1.0,2.0,0\n3.0,4.0,1\n5.0,6.0,0\n7.0,8.0,1\n"
+    let csv_bytes = std.bytes.of_str(csv_text)
+    let ds = csv_dataset_from_bytes(csv_bytes.view_of(), true, 2u64) catch { _ => { assert(false); return } }
+    let loader = DataLoader.new(
+        DataLoaderConfig { batch_size: 2u64, shuffle: true, drop_last: false, num_workers: 2u64, prefetch_factor: 2u64, seed: 99u64 },
+        ds.len(),
+    )
+    let plan = loader.plan_epoch(0u64)
+    assert(plan.len() == 2u64)
+    let first_idx = plan.get_view(0u64)
+    if first_idx is .Some(b_idx) {
+        let ctx = marrow_core.Context.default(1u64)
+        let batch_det = provide { std.tasks.Tasks.Deterministic } {
+            load_batch_parallel(mut ctx, ds, b_idx.view_of(), false) catch { _ => { assert(false); return } }
+        }
+        let batch_pool = provide { std.tasks.PoolTasks } {
+            load_batch_parallel(mut ctx, ds, b_idx.view_of(), false) catch { _ => { assert(false); return } }
+        }
+        let det_vals = ctx.to_f32_vec(batch_det.inputs) catch { _ => { assert(false); return } }
+        let pool_vals = ctx.to_f32_vec(batch_pool.inputs) catch { _ => { assert(false); return } }
+        assert(det_vals.len() == 4u64 && pool_vals.len() == 4u64)
+        for i in 0u64..4u64 {
+            assert(det_vals[i] == pool_vals[i])
+        }
+    }
+}
+
+fn step_mlp_with_dropout(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    fc1: marrow_nn.Linear,
+    fc2: marrow_nn.Linear,
+    mut opt: marrow_optim.AdamW,
+    x: marrow_core.Tensor,
+    target: marrow_core.Tensor,
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    opt.zero_grad(mut ctx)?
+    ctx.set_grad_node(fc1.weight, marrow_core.NO_GRAD_NODE)?
+    if fc1.bias is .Some(b1) { ctx.set_grad_node(b1, marrow_core.NO_GRAD_NODE)? }
+    ctx.set_grad_node(fc2.weight, marrow_core.NO_GRAD_NODE)?
+    if fc2.bias is .Some(b2) { ctx.set_grad_node(b2, marrow_core.NO_GRAD_NODE)? }
+    tape.clear()
+    let h0 = fc1.forward(mut ctx, mut tape, x)?
+    let h1 = marrow_autograd.ag_relu(mut ctx, mut tape, h0)?
+    let hd = marrow_autograd.ag_dropout(mut ctx, mut tape, h1, 0.25f32, true)?
+    let out = fc2.forward(mut ctx, mut tape, hd)?
+    let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, out, target)?
+    let loss_val = (ctx.to_f32_vec(loss)?)[0u64]
+    tape.backward(mut ctx, loss, .None, false)?
+    opt.step(mut ctx)?
+    loss_val
+}
+
+test "end-to-end mckpt resume matches uninterrupted 6-step AdamW plus Philox dropout run" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let param_names = ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"]
+
+        // Run A: 6 uninterrupted steps.
+        let ctx_a = marrow_core.Context.default(2026u64)
+        let reg_a = marrow_nn.ModuleRegistry.new()
+        let root_a = reg_a.add_module("mlp")
+        let fc1_a = marrow_nn.Linear.new(mut ctx_a, mut reg_a, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
+        let fc2_a = marrow_nn.Linear.new(mut ctx_a, mut reg_a, "fc2", 6u64, 2u64, true) catch { _ => { assert(false); return } }
+        reg_a.register_child(root_a, "fc1", fc1_a.mod_id)
+        reg_a.register_child(root_a, "fc2", fc2_a.mod_id)
+        let x_a = ctx_a.from_f32_slice([0.2f32, -0.4, 0.7, 0.1, -0.3, 0.5, 0.8, -0.2], [2u64, 4u64], false) catch { _ => { assert(false); return } }
+        let y_a = ctx_a.from_f32_slice([1.0f32, -1.0, -0.5, 0.5], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let opt_a = marrow_optim.AdamW.new(ctx_a, reg_a.parameters(root_a), 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { assert(false); return } }
+        let tape_a = marrow_autograd.Tape.new()
+        let final_loss_a: f32 = 0.0f32
+        for _step in 0u64..6u64 {
+            final_loss_a = step_mlp_with_dropout(mut ctx_a, mut tape_a, fc1_a, fc2_a, mut opt_a, x_a, y_a) catch { _ => { assert(false); return } }
+        }
+
+        // Run B: 3 steps -> save .mckpt -> fresh Context/model/AdamW -> resume 3 steps.
+        let ctx_b1 = marrow_core.Context.default(2026u64)
+        let reg_b1 = marrow_nn.ModuleRegistry.new()
+        let root_b1 = reg_b1.add_module("mlp")
+        let fc1_b1 = marrow_nn.Linear.new(mut ctx_b1, mut reg_b1, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
+        let fc2_b1 = marrow_nn.Linear.new(mut ctx_b1, mut reg_b1, "fc2", 6u64, 2u64, true) catch { _ => { assert(false); return } }
+        reg_b1.register_child(root_b1, "fc1", fc1_b1.mod_id)
+        reg_b1.register_child(root_b1, "fc2", fc2_b1.mod_id)
+        let x_b1 = ctx_b1.from_f32_slice([0.2f32, -0.4, 0.7, 0.1, -0.3, 0.5, 0.8, -0.2], [2u64, 4u64], false) catch { _ => { assert(false); return } }
+        let y_b1 = ctx_b1.from_f32_slice([1.0f32, -1.0, -0.5, 0.5], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let opt_b1 = marrow_optim.AdamW.new(ctx_b1, reg_b1.parameters(root_b1), 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { assert(false); return } }
+        let tape_b1 = marrow_autograd.Tape.new()
+        for _step in 0u64..3u64 {
+            let _l = step_mlp_with_dropout(mut ctx_b1, mut tape_b1, fc1_b1, fc2_b1, mut opt_b1, x_b1, y_b1) catch { _ => { assert(false); return } }
+        }
+        let optim_sd = opt_b1.export_state_dict(mut ctx_b1, param_names) catch { _ => { assert(false); return } }
+        let ckpt_meta = marrow_io.CheckpointMeta {
+            step: opt_b1.step_count,
+            epoch: 0u64,
+            lr: opt_b1.lr.to_f64(),
+            grad_scaler: 1.0f64,
+            philox_seed: ctx_b1.rng.seed,
+            philox_offset: ctx_b1.rng.offset,
+            scheduler_name: "constant",
+            scheduler_last_step: opt_b1.step_count,
+        }
+        let ckpt_bytes = marrow_io.write_mckpt_bytes(ctx_b1, reg_b1.state_dict(root_b1), optim_sd, ckpt_meta) catch { _ => { assert(false); return } }
+
+        // Resume into a completely fresh Context/model/optimizer.
+        let ctx_b2 = marrow_core.Context.default(0u64)
+        let reg_b2 = marrow_nn.ModuleRegistry.new()
+        let root_b2 = reg_b2.add_module("mlp")
+        let fc1_b2 = marrow_nn.Linear.new(mut ctx_b2, mut reg_b2, "fc1", 4u64, 6u64, true) catch { _ => { assert(false); return } }
+        let fc2_b2 = marrow_nn.Linear.new(mut ctx_b2, mut reg_b2, "fc2", 6u64, 2u64, true) catch { _ => { assert(false); return } }
+        reg_b2.register_child(root_b2, "fc1", fc1_b2.mod_id)
+        reg_b2.register_child(root_b2, "fc2", fc2_b2.mod_id)
+        let bundle = marrow_io.read_mckpt_bytes(mut ctx_b2, ckpt_bytes.view_of(), true) catch { _ => { assert(false); return } }
+        reg_b2.load_state_dict(mut ctx_b2, root_b2, bundle.weights, true) catch { _ => { assert(false); return } }
+        ctx_b2.rng = marrow_core.PhiloxState { seed: bundle.meta.philox_seed, offset: bundle.meta.philox_offset }
+        let opt_b2 = marrow_optim.AdamW.new(ctx_b2, reg_b2.parameters(root_b2), bundle.meta.lr.to_f32(), 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { assert(false); return } }
+        opt_b2.load_state_dict(ctx_b2, param_names, bundle.optim_state) catch { _ => { assert(false); return } }
+        let x_b2 = ctx_b2.from_f32_slice([0.2f32, -0.4, 0.7, 0.1, -0.3, 0.5, 0.8, -0.2], [2u64, 4u64], false) catch { _ => { assert(false); return } }
+        let y_b2 = ctx_b2.from_f32_slice([1.0f32, -1.0, -0.5, 0.5], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let tape_b2 = marrow_autograd.Tape.new()
+        let final_loss_b: f32 = 0.0f32
+        for _step in 0u64..3u64 {
+            final_loss_b = step_mlp_with_dropout(mut ctx_b2, mut tape_b2, fc1_b2, fc2_b2, mut opt_b2, x_b2, y_b2) catch { _ => { assert(false); return } }
+        }
+
+        assert(std.f32.abs(final_loss_a - final_loss_b) < 1e-6f32)
+        let wa = ctx_a.to_f32_vec(fc1_a.weight) catch { _ => { assert(false); return } }
+        let wb = ctx_b2.to_f32_vec(fc1_b2.weight) catch { _ => { assert(false); return } }
+        for i in 0u64..wa.len() {
+            assert(std.f32.abs(wa[i] - wb[i]) < 1e-6f32)
+        }
+        let w2a = ctx_a.to_f32_vec(fc2_a.weight) catch { _ => { assert(false); return } }
+        let w2b = ctx_b2.to_f32_vec(fc2_b2.weight) catch { _ => { assert(false); return } }
+        for i in 0u64..w2a.len() {
+            assert(std.f32.abs(w2a[i] - w2b[i]) < 1e-6f32)
+        }
+    }
+}

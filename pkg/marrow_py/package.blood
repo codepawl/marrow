@@ -1,4 +1,4 @@
-/// Zero-copy C ABI cdylib and DLPack definitions for PyTorch differential oracle testing.
+/// Zero-copy C ABI cdylib and DLPack definitions for PyTorch and HuggingFace differential oracle testing.
 Package {
     name: "marrow_py"
     version: "0.1.0"
@@ -11,5 +11,6 @@ Package {
         Dep { name: "marrow_autograd" }
         Dep { name: "marrow_nn" }
         Dep { name: "marrow_optim" }
+        Dep { name: "marrow_tokenizer" }
     ]
 }

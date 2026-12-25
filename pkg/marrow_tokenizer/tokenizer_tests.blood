@@ -1,0 +1,55 @@
+/// Unit tests for marrow_tokenizer: BPE (string and array merges), Unigram Viterbi, WordPiece, added_tokens, and chat templates.
+namespace marrow_tokenizer
+
+test "BPE handles both string and array merges plus ByteLevel and special tokens" {
+    let json = "{\"added_tokens\":[{\"id\":0,\"content\":\"<bos>\",\"special\":true},{\"id\":1,\"content\":\"<eos>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true},\"post_processor\":{\"type\":\"TemplateProcessing\",\"single\":[{\"SpecialToken\":{\"id\":\"<bos>\"}},{\"Sequence\":{\"id\":\"A\"}},{\"SpecialToken\":{\"id\":\"<eos>\"}}],\"special_tokens\":{\"<bos>\":{\"ids\":[0]},\"<eos>\":{\"ids\":[1]}}},\"decoder\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"<bos>\":0,\"<eos>\":1,\"h\":2,\"e\":3,\"l\":4,\"o\":5,\"he\":6,\"ll\":7,\"hello\":8,\"Ġ\":9,\"w\":10,\"r\":11,\"d\":12,\"Ġw\":13},\"merges\":[[\"h\",\"e\"],\"l l\",[\"he\",\"ll\"],[\"hell\",\"o\"],[\"Ġ\",\"w\"]]}}"
+    let json_bytes = std.bytes.of_str(json)
+    let tokenizer = Tokenizer.from_json_bytes(json_bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(tokenizer.vocab_size() == 14u64)
+
+    let ids = tokenizer.encode("hello", true)
+    assert(ids.len() == 3u64)
+    assert(ids[0u64] == 0u32 && ids[1u64] == 8u32 && ids[2u64] == 1u32)
+
+    let decoded = tokenizer.decode(ids.view_of(), true)
+    assert(decoded == "hello")
+}
+
+test "WordPiece lowercase and continuing subword prefix round-trip" {
+    let json = "{\"normalizer\":{\"type\":\"Lowercase\"},\"pre_tokenizer\":{\"type\":\"Whitespace\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":true},\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"vocab\":{\"[UNK]\":0,\"un\":1,\"##break\":2,\"##able\":3,\"hi\":4,\".\":5}}}"
+    let json_bytes = std.bytes.of_str(json)
+    let tokenizer = Tokenizer.from_json_bytes(json_bytes.view_of()) catch { _ => { assert(false); return } }
+    let ids = tokenizer.encode("Hi Unbreakable.", false)
+    assert(ids.len() == 5u64)
+    assert(ids[0u64] == 4u32 && ids[1u64] == 1u32 && ids[2u64] == 2u32 && ids[3u64] == 3u32 && ids[4u64] == 5u32)
+    let text = tokenizer.decode(ids.view_of(), false)
+    assert(text == "hi unbreakable.")
+}
+
+test "Unigram Viterbi selects highest log-probability segmentation" {
+    let json = "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"always\"},\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"always\"},\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",-100.0],[\"▁\",-5.0],[\"a\",-2.0],[\"b\",-2.0],[\"ab\",-1.0],[\"▁ab\",-0.5]]}}"
+    let json_bytes = std.bytes.of_str(json)
+    let tokenizer = Tokenizer.from_json_bytes(json_bytes.view_of()) catch { _ => { assert(false); return } }
+    let ids = tokenizer.encode("ab", false)
+    assert(ids.len() == 1u64 && ids[0u64] == 5u32)
+    let text = tokenizer.decode(ids.view_of(), false)
+    assert(text == "ab")
+}
+
+test "chat_template formats Llama3 Qwen ChatML and Gemma roles" {
+    let msgs = [
+        ChatMessage { role: ChatRole.System, content: "Be concise." },
+        ChatMessage { role: ChatRole.User, content: "Hello" },
+    ]
+    let llama = format_chat(ChatFormat.Llama3, msgs, true)
+    assert(std.text.contains(llama, "<|begin_of_text|>"))
+    assert(std.text.contains(llama, "<|start_header_id|>assistant<|end_header_id|>"))
+
+    let qwen = format_chat(ChatFormat.Qwen, msgs, true)
+    assert(std.text.contains(qwen, "<|im_start|>system\nBe concise.<|im_end|>"))
+    assert(std.text.ends_with(qwen, "<|im_start|>assistant\n"))
+
+    let gemma = format_chat(ChatFormat.Gemma, msgs, true)
+    assert(std.text.starts_with(gemma, "<bos><start_of_turn>user\nBe concise.\n\nHello<end_of_turn>\n"))
+    assert(std.text.ends_with(gemma, "<start_of_turn>model\n"))
+}

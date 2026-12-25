@@ -5,6 +5,8 @@ Workspace {
         "pkg/marrow_nn",
         "pkg/marrow_optim",
         "pkg/marrow_io",
+        "pkg/marrow_tokenizer",
+        "pkg/marrow_data",
         "pkg/marrow_test",
         "pkg/marrow_cblas",
         "pkg/marrow_py",

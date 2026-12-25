@@ -85,3 +85,48 @@ test "TransformerBlock forward and backward produce gradients on all params" {
         assert(norm > 0.0f32)
     }
 }
+
+test "GroupNorm BatchNorm2d Conv2d Dropout and extra losses run cleanly" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(77u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let x = ctx.randn_f32([2u64, 4u64, 3u64, 3u64], false) catch { _ => { assert(false); return } }
+
+        let gn = GroupNorm.new(mut ctx, mut reg, "gn", 2u64, 4u64, 1e-5f32) catch { _ => { assert(false); return } }
+        let gn_out = gn.forward(mut ctx, x) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(gn_out) catch { _ => { assert(false); return } }).len() == 72u64)
+
+        let bn = BatchNorm2d.new(mut ctx, mut reg, "bn", 4u64, 1e-5f32, 0.1f32) catch { _ => { assert(false); return } }
+        let bn_out = bn.forward(mut ctx, reg, x) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(bn_out) catch { _ => { assert(false); return } }).len() == 72u64)
+
+        let conv = Conv2d.new(mut ctx, mut reg, "conv", 4u64, 2u64, 3u64, 3u64, 1i64, 1i64, 0i64, 0i64, true) catch { _ => { assert(false); return } }
+        let c_out = conv.forward(mut ctx, x) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(c_out) catch { _ => { assert(false); return } }).len() == 4u64)
+
+        let drop = Dropout.new(mut reg, "drop", 0.5f32)
+        reg.set_training(drop.mod_id, false)
+        let d_out = drop.forward(mut ctx, mut tape, reg, x) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(d_out) catch { _ => { assert(false); return } }).len() == 72u64)
+
+        let lp = ctx.from_f32_slice([-0.2f32, -1.6f32, -1.5f32, -0.3f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let tgt = ctx.from_i64_slice([0i64, 1i64], [2u64], false) catch { _ => { assert(false); return } }
+        let nll = nll_loss(mut ctx, lp, tgt, -100i64) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((ctx.to_f32_vec(nll) catch { _ => { assert(false); return } })[0u64] - 0.25f32) < 1e-5f32)
+
+        let p = ctx.from_f32_slice([0.8f32, 0.2f32], [2u64], false) catch { _ => { assert(false); return } }
+        let y = ctx.from_f32_slice([1.0f32, 0.0f32], [2u64], false) catch { _ => { assert(false); return } }
+        let bce = bce_loss(mut ctx, p, y) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(bce) catch { _ => { assert(false); return } })[0u64] > 0.2f32)
+
+        let kl = kl_div_loss(mut ctx, lp, ctx.from_f32_slice([0.8f32, 0.2f32, 0.2f32, 0.8f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(kl) catch { _ => { assert(false); return } }).len() == 1u64)
+
+        let s1 = ctx.ones_f32([2u64, 3u64], false) catch { _ => { assert(false); return } }
+        let s2 = ctx.ones_f32([4u64, 3u64], false) catch { _ => { assert(false); return } }
+        let padded = pad_sequence(mut ctx, [s1, s2], -1.0f32) catch { _ => { assert(false); return } }
+        let pm = ctx.resolve_meta(padded) catch { _ => { assert(false); return } }
+        assert(pm.shape[0u64] == 2u64 && pm.shape[1u64] == 4u64 && pm.shape[2u64] == 3u64)
+    }
+}

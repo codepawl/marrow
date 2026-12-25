@@ -1,0 +1,1392 @@
+/// Pure-Blood HuggingFace `tokenizer.json` reader, encoder, and decoder (Spec 03 §5).
+namespace marrow_tokenizer
+
+@derive(Copy, Eq, Show)
+pub enum ModelKind {
+    Bpe
+    Unigram
+    WordPiece
+}
+
+pub struct AddedToken {
+    pub content: str
+    pub id: u32
+    pub special: bool
+    pub lstrip: bool
+    pub rstrip: bool
+    pub normalized: bool
+    pub single_word: bool
+}
+
+pub enum NormalizerStep {
+    Lowercase
+    ReplaceStr { pattern: str, content: str }
+    Strip { strip_left: bool, strip_right: bool }
+    Prepend { text: str }
+    Identity
+}
+
+pub enum PreTokenizerStep {
+    ByteLevel { add_prefix_space: bool, use_regex: bool }
+    Metaspace { replacement: str, prepend_always: bool, prepend_first: bool }
+    Whitespace
+    WhitespaceSplit
+    Digits { individual_digits: bool }
+    SplitLiteral { pattern: str, isolate: bool }
+}
+
+pub enum DecoderStep {
+    ByteLevel
+    Metaspace { replacement: str, prepend_always: bool, prepend_first: bool }
+    WordPiece { prefix: str, cleanup: bool }
+    ByteFallback
+    Fuse
+    Strip { content: str, start: u64, stop: u64 }
+    Ctc { pad_token: str, word_delimiter_token: str, cleanup: bool }
+}
+
+@derive(Copy)
+pub enum TemplateItem {
+    SpecialToken { id: u32 }
+    SequenceA
+}
+
+pub struct UnigramPiece {
+    pub token: str
+    pub score: f64
+}
+
+pub struct Tokenizer {
+    pub model_kind: ModelKind
+    pub vocab: Map<str, u32>
+    pub id_to_token_vec: Vec<str>
+    pub id_is_special: Vec<bool>
+    pub bpe_merges: Map<str, u32>
+    pub bpe_byte_fallback: bool
+    pub bpe_continuing_prefix: str
+    pub bpe_end_suffix: str
+    pub unigram_pieces: Vec<UnigramPiece>
+    pub unigram_unk_id: u32
+    pub unk_token: Option<str>
+    pub wp_continuing_prefix: str
+    pub wp_max_chars: u64
+    pub added_tokens: Vec<AddedToken>
+    pub normalizers: Vec<NormalizerStep>
+    pub pre_tokenizers: Vec<PreTokenizerStep>
+    pub decoders: Vec<DecoderStep>
+    pub post_single: Vec<TemplateItem>
+    pub has_template_post: bool
+}
+
+fn str_sub(source: str, start: u64, end_pos: u64) -> str {
+    let builder = std.bytes.Bytes.with_capacity(end_pos - start)
+    builder.push_str_range(source, start, end_pos - start)
+    std.bytes.Bytes.into_str_lossy(move builder)
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8
+}
+
+fn is_gpt2_direct_byte(b: u8) -> bool {
+    (b >= 33u8 && b <= 126u8) || (b >= 161u8 && b <= 172u8) || b >= 174u8
+}
+
+fn build_byte_to_unicode_table() -> Vec<u32> {
+    let table = Vec.with_capacity<u32>(256u64)
+    for _i in 0u64..256u64 {
+        table.push(0u32)
+    }
+    let next_code: u32 = 256u32
+    for b in 0u64..256u64 {
+        if is_gpt2_direct_byte(b.to_u8()) {
+            table[b] = b.to_u32()
+        } else {
+            table[b] = next_code
+            next_code += 1u32
+        }
+    }
+    table
+}
+
+fn build_unicode_to_byte_map() -> Map<u32, u8> {
+    let table = build_byte_to_unicode_table()
+    let inverse = Map.new<u32, u8>()
+    for b in 0u64..256u64 {
+        inverse.insert(table[b], b.to_u8())
+    }
+    inverse
+}
+
+fn encode_byte_level(input: str) -> str {
+    let table = build_byte_to_unicode_table()
+    let out = std.bytes.Bytes.with_capacity(input.len() * 2u64)
+    for idx in 0u64..input.len() {
+        let b = std.text.byte(input, idx)
+        let _written = out.push_scalar(table[b.to_u64()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn decode_utf8_scalar_at(text: str, pos: u64) -> (u32, u64) {
+    let b0 = std.text.byte(text, pos).to_u32()
+    if b0 < 0x80u32 {
+        return (b0, 1u64)
+    }
+    if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < text.len() {
+        let b1 = std.text.byte(text, pos + 1u64).to_u32()
+        return (((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32), 2u64)
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < text.len() {
+        let b1 = std.text.byte(text, pos + 1u64).to_u32()
+        let b2 = std.text.byte(text, pos + 2u64).to_u32()
+        return (((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32), 3u64)
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && pos + 3u64 < text.len() {
+        let b1 = std.text.byte(text, pos + 1u64).to_u32()
+        let b2 = std.text.byte(text, pos + 2u64).to_u32()
+        let b3 = std.text.byte(text, pos + 3u64).to_u32()
+        let code = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
+        return (code, 4u64)
+    }
+    (b0, 1u64)
+}
+
+fn decode_byte_level(input: str) -> str {
+    let inverse = build_unicode_to_byte_map()
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let (code, width) = decode_utf8_scalar_at(input, pos)
+        if inverse.lookup(code) is .Some(b) {
+            out.push_byte(b)
+        } else {
+            out.push_str_range(input, pos, width)
+        }
+        pos += width
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn parse_byte_fallback_token(token: str) -> Option<u8> {
+    // Format: <0xHH>
+    if token.len() != 6u64 {
+        return .None
+    }
+    if std.text.byte(token, 0u64) != 60u8 || std.text.byte(token, 1u64) != 48u8 {
+        return .None
+    }
+    let ch_x = std.text.byte(token, 2u64)
+    if ch_x != 120u8 && ch_x != 88u8 {
+        return .None
+    }
+    if std.text.byte(token, 5u64) != 62u8 {
+        return .None
+    }
+    let .Some(hi) = hex_nibble(std.text.byte(token, 3u64)) else { return .None }
+    let .Some(lo) = hex_nibble(std.text.byte(token, 4u64)) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+fn byte_fallback_str(b: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    out.push_str("<0x")
+    out.push_hex(b.to_u64(), 2u64, std.enc.Case.Upper)
+    out.push_str(">")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
+    let .Some(kind_node) = node.get("type") else { return () }
+    let .Some(kind) = kind_node.as_str() else { return () }
+    if kind == "Sequence" {
+        if node.get("normalizers") is .Some(arr) {
+            let iter = arr.elems()
+            while iter.next(arr) is .Some(child) {
+                push_normalizer_node(child, mut out)
+            }
+        }
+    } else if kind == "Lowercase" {
+        out.push(NormalizerStep.Lowercase)
+    } else if kind == "Replace" {
+        let pat_str = ""
+        if node.get("pattern") is .Some(pat_node) {
+            if pat_node.get("String") is .Some(s_node) {
+                if s_node.as_str() is .Some(s_val) {
+                    pat_str = s_val
+                }
+            }
+        }
+        let content_str = ""
+        if node.get("content") is .Some(c_node) {
+            if c_node.as_str() is .Some(c_val) {
+                content_str = c_val
+            }
+        }
+        if !pat_str.is_empty() {
+            out.push(NormalizerStep.ReplaceStr { pattern: pat_str, content: content_str })
+        }
+    } else if kind == "Strip" {
+        let sl = true
+        let sr = true
+        if node.get("strip_left") is .Some(n) {
+            if n.as_bool() is .Some(v) { sl = v }
+        }
+        if node.get("strip_right") is .Some(n) {
+            if n.as_bool() is .Some(v) { sr = v }
+        }
+        out.push(NormalizerStep.Strip { strip_left: sl, strip_right: sr })
+    } else if kind == "Prepend" {
+        if node.get("prepend") is .Some(n) {
+            if n.as_str() is .Some(v) {
+                out.push(NormalizerStep.Prepend { text: v })
+            }
+        }
+    } else {
+        out.push(NormalizerStep.Identity)
+    }
+}
+
+fn push_pre_tokenizer_node(node: std.json.DocNode, mut out: Vec<PreTokenizerStep>) {
+    let .Some(kind_node) = node.get("type") else { return () }
+    let .Some(kind) = kind_node.as_str() else { return () }
+    if kind == "Sequence" {
+        if node.get("pretokenizers") is .Some(arr) {
+            let iter = arr.elems()
+            while iter.next(arr) is .Some(child) {
+                push_pre_tokenizer_node(child, mut out)
+            }
+        }
+    } else if kind == "ByteLevel" {
+        let add_prefix_space = false
+        let use_regex = true
+        if node.get("add_prefix_space") is .Some(n) {
+            if n.as_bool() is .Some(v) { add_prefix_space = v }
+        }
+        if node.get("use_regex") is .Some(n) {
+            if n.as_bool() is .Some(v) { use_regex = v }
+        }
+        out.push(PreTokenizerStep.ByteLevel { add_prefix_space: add_prefix_space, use_regex: use_regex })
+    } else if kind == "Metaspace" {
+        let repl = "▁"
+        let prepend_always = true
+        let prepend_first = false
+        if node.get("replacement") is .Some(n) {
+            if n.as_str() is .Some(v) { repl = v }
+        }
+        if node.get("prepend_scheme") is .Some(n) {
+            if n.as_str() is .Some(scheme) {
+                if scheme == "never" {
+                    prepend_always = false
+                    prepend_first = false
+                } else if scheme == "first" {
+                    prepend_always = false
+                    prepend_first = true
+                } else {
+                    prepend_always = true
+                    prepend_first = false
+                }
+            }
+        } else if node.get("add_prefix_space") is .Some(n) {
+            if n.as_bool() is .Some(v) {
+                prepend_always = v
+            }
+        }
+        out.push(PreTokenizerStep.Metaspace { replacement: repl, prepend_always: prepend_always, prepend_first: prepend_first })
+    } else if kind == "Whitespace" {
+        out.push(PreTokenizerStep.Whitespace)
+    } else if kind == "WhitespaceSplit" {
+        out.push(PreTokenizerStep.WhitespaceSplit)
+    } else if kind == "Digits" {
+        let individual = false
+        if node.get("individual_digits") is .Some(n) {
+            if n.as_bool() is .Some(v) { individual = v }
+        }
+        out.push(PreTokenizerStep.Digits { individual_digits: individual })
+    } else if kind == "Split" {
+        let pat_str = ""
+        if node.get("pattern") is .Some(pat_node) {
+            if pat_node.get("String") is .Some(s_node) {
+                if s_node.as_str() is .Some(v) { pat_str = v }
+            }
+        }
+        let isolate = false
+        if node.get("behavior") is .Some(b_node) {
+            if b_node.as_str() is .Some(bv) {
+                isolate = bv == "Isolated"
+            }
+        }
+        if !pat_str.is_empty() {
+            out.push(PreTokenizerStep.SplitLiteral { pattern: pat_str, isolate: isolate })
+        }
+    }
+}
+
+fn push_decoder_node(node: std.json.DocNode, mut out: Vec<DecoderStep>) {
+    let .Some(kind_node) = node.get("type") else { return () }
+    let .Some(kind) = kind_node.as_str() else { return () }
+    if kind == "Sequence" {
+        if node.get("decoders") is .Some(arr) {
+            let iter = arr.elems()
+            while iter.next(arr) is .Some(child) {
+                push_decoder_node(child, mut out)
+            }
+        }
+    } else if kind == "ByteLevel" {
+        out.push(DecoderStep.ByteLevel)
+    } else if kind == "Metaspace" {
+        let repl = "▁"
+        let prepend_always = true
+        let prepend_first = false
+        if node.get("replacement") is .Some(n) {
+            if n.as_str() is .Some(v) { repl = v }
+        }
+        if node.get("prepend_scheme") is .Some(n) {
+            if n.as_str() is .Some(scheme) {
+                if scheme == "never" {
+                    prepend_always = false
+                    prepend_first = false
+                } else if scheme == "first" {
+                    prepend_always = false
+                    prepend_first = true
+                }
+            }
+        } else if node.get("add_prefix_space") is .Some(n) {
+            if n.as_bool() is .Some(v) { prepend_always = v }
+        }
+        out.push(DecoderStep.Metaspace { replacement: repl, prepend_always: prepend_always, prepend_first: prepend_first })
+    } else if kind == "WordPiece" {
+        let prefix = "##"
+        let cleanup = true
+        if node.get("prefix") is .Some(n) {
+            if n.as_str() is .Some(v) { prefix = v }
+        }
+        if node.get("cleanup") is .Some(n) {
+            if n.as_bool() is .Some(v) { cleanup = v }
+        }
+        out.push(DecoderStep.WordPiece { prefix: prefix, cleanup: cleanup })
+    } else if kind == "ByteFallback" {
+        out.push(DecoderStep.ByteFallback)
+    } else if kind == "Fuse" {
+        out.push(DecoderStep.Fuse)
+    } else if kind == "Strip" {
+        let content = " "
+        let start: u64 = 0u64
+        let stop: u64 = 0u64
+        if node.get("content") is .Some(n) {
+            if n.as_str() is .Some(v) { content = v }
+        }
+        if node.get("start") is .Some(n) {
+            if n.as_u64() is .Some(v) { start = v }
+        }
+        if node.get("stop") is .Some(n) {
+            if n.as_u64() is .Some(v) { stop = v }
+        }
+        out.push(DecoderStep.Strip { content: content, start: start, stop: stop })
+    } else if kind == "CTC" {
+        let pad_token = "<pad>"
+        let word_delim = "|"
+        let cleanup = true
+        if node.get("pad_token") is .Some(n) {
+            if n.as_str() is .Some(v) { pad_token = v }
+        }
+        if node.get("word_delimiter_token") is .Some(n) {
+            if n.as_str() is .Some(v) { word_delim = v }
+        }
+        if node.get("cleanup") is .Some(n) {
+            if n.as_bool() is .Some(v) { cleanup = v }
+        }
+        out.push(DecoderStep.Ctc { pad_token: pad_token, word_delimiter_token: word_delim, cleanup: cleanup })
+    }
+}
+
+fn ensure_id_slot(mut id_to_token: Vec<str>, mut id_is_special: Vec<bool>, id: u32, move token: str, is_special: bool) {
+    let target = id.to_u64()
+    while id_to_token.len() <= target {
+        id_to_token.push("")
+        id_is_special.push(false)
+    }
+    id_to_token[target] = move token
+    id_is_special[target] = is_special
+}
+
+fn merge_key(first: str, second: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(first.len() + 1u64 + second.len())
+    out.push_str(first)
+    out.push_byte(0u8)
+    out.push_str(second)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn parse_template_post(node: std.json.DocNode, vocab: Map<str, u32>, mut out_single: Vec<TemplateItem>) -> bool {
+    let .Some(kind_node) = node.get("type") else { return false }
+    let .Some(kind) = kind_node.as_str() else { return false }
+    if kind != "TemplateProcessing" {
+        return false
+    }
+    let special_ids = Map.new<str, u32>()
+    if node.get("special_tokens") is .Some(spec_obj) {
+        let fields_it = spec_obj.fields()
+        while fields_it.next(spec_obj) is .Some(field) {
+            if field.value.get("ids") is .Some(ids_arr) {
+                let id_it = ids_arr.elems()
+                if id_it.next(ids_arr) is .Some(id_node) {
+                    if id_node.as_u64() is .Some(id_val) {
+                        special_ids.insert(field.key_str(), id_val.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    if node.get("single") is .Some(single_arr) {
+        let iter = single_arr.elems()
+        while iter.next(single_arr) is .Some(item) {
+            if item.get("SpecialToken") is .Some(st_node) {
+                if st_node.get("id") is .Some(id_node) {
+                    if id_node.as_str() is .Some(tok_name) {
+                        if special_ids.lookup(tok_name.clone()) is .Some(tid) {
+                            out_single.push(TemplateItem.SpecialToken { id: tid })
+                        } else if vocab.lookup(tok_name) is .Some(vid) {
+                            out_single.push(TemplateItem.SpecialToken { id: vid })
+                        }
+                    }
+                }
+            } else if item.get("Sequence") is .Some(seq_node) {
+                if seq_node.get("id") is .Some(seq_id) {
+                    if seq_id.as_str() is .Some(sname) {
+                        if sname == "A" {
+                            out_single.push(TemplateItem.SequenceA)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    !out_single.is_empty()
+}
+
+pub fn Tokenizer.from_json_bytes(bytes: [u8]) -> Tokenizer fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid tokenizer.json" }
+    }
+    let root = doc.root()
+    let .Some(model_node) = root.get("model") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "tokenizer.json missing model object" }
+    }
+
+    let model_type = "BPE"
+    if model_node.get("type") is .Some(t_node) {
+        if t_node.as_str() is .Some(t_str) {
+            model_type = t_str
+        }
+    }
+    let model_kind = if model_type == "Unigram" {
+        ModelKind.Unigram
+    } else if model_type == "WordPiece" {
+        ModelKind.WordPiece
+    } else {
+        ModelKind.Bpe
+    }
+
+    let vocab = Map.new<str, u32>()
+    let id_to_token_vec = Vec.new<str>()
+    let id_is_special = Vec.new<bool>()
+    let bpe_merges = Map.new<str, u32>()
+    let bpe_byte_fallback = false
+    let bpe_continuing_prefix = ""
+    let bpe_end_suffix = ""
+    let unigram_pieces = Vec.new<UnigramPiece>()
+    let unigram_unk_id: u32 = 0u32
+    let unk_token: Option<str> = .None
+    let wp_continuing_prefix = "##"
+    let wp_max_chars: u64 = 100u64
+
+    if model_node.get("unk_token") is .Some(u_node) {
+        if u_node.as_str() is .Some(u_str) {
+            unk_token = .Some(u_str)
+        }
+    }
+    if model_node.get("unk_id") is .Some(uid_node) {
+        if uid_node.as_u64() is .Some(uid_val) {
+            unigram_unk_id = uid_val.to_u32()
+        }
+    }
+    if model_node.get("byte_fallback") is .Some(bf_node) {
+        if bf_node.as_bool() is .Some(bf_val) {
+            bpe_byte_fallback = bf_val
+        }
+    }
+    if model_node.get("continuing_subword_prefix") is .Some(cp_node) {
+        if cp_node.as_str() is .Some(cp_str) {
+            bpe_continuing_prefix = cp_str.clone()
+            wp_continuing_prefix = cp_str
+        }
+    }
+    if model_node.get("end_of_word_suffix") is .Some(ew_node) {
+        if ew_node.as_str() is .Some(ew_str) {
+            bpe_end_suffix = ew_str
+        }
+    }
+    if model_node.get("max_input_chars_per_word") is .Some(mc_node) {
+        if mc_node.as_u64() is .Some(mc_val) {
+            wp_max_chars = mc_val
+        }
+    }
+
+    match model_kind {
+        ModelKind.Unigram => {
+            if model_node.get("vocab") is .Some(vocab_arr) {
+                let iter = vocab_arr.elems()
+                let piece_id: u32 = 0u32
+                while iter.next(vocab_arr) is .Some(entry) {
+                    let e_it = entry.elems()
+                    if e_it.next(entry) is .Some(tok_node) {
+                        if e_it.next(entry) is .Some(score_node) {
+                            let tok_str = match tok_node.as_str() {
+                                .Some(val) => val
+                                .None => ""
+                            }
+                            let score_val = match score_node.as_f64() {
+                                .Some(val) => val
+                                .None => -10.0f64
+                            }
+                            vocab.insert(tok_str.clone(), piece_id)
+                            ensure_id_slot(mut id_to_token_vec, mut id_is_special, piece_id, tok_str.clone(), false)
+                            unigram_pieces.push(UnigramPiece { token: tok_str, score: score_val })
+                            piece_id += 1u32
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if model_node.get("vocab") is .Some(vocab_obj) {
+                let fields_it = vocab_obj.fields()
+                while fields_it.next(vocab_obj) is .Some(field) {
+                    if field.value.as_u64() is .Some(id_val) {
+                        let id = id_val.to_u32()
+                        let key_text = field.key_str()
+                        vocab.insert(key_text.clone(), id)
+                        ensure_id_slot(mut id_to_token_vec, mut id_is_special, id, key_text, false)
+                    }
+                }
+            }
+            if model_node.get("merges") is .Some(merges_arr) {
+                let iter = merges_arr.elems()
+                let rank: u32 = 0u32
+                while iter.next(merges_arr) is .Some(m_node) {
+                    if m_node.is_str() {
+                        if m_node.as_str() is .Some(pair_str) {
+                            let pair_split = std.text.split_once(pair_str, " ") catch {
+                                NotFound => continue
+                            }
+                            bpe_merges.insert(merge_key(pair_split.before, pair_split.after), rank)
+                            rank += 1u32
+                        }
+                    } else if m_node.is_array() {
+                        let p_it = m_node.elems()
+                        if p_it.next(m_node) is .Some(first_n) {
+                            if p_it.next(m_node) is .Some(second_n) {
+                                if first_n.as_str() is .Some(first_s) {
+                                    if second_n.as_str() is .Some(second_s) {
+                                        bpe_merges.insert(merge_key(first_s, second_s), rank)
+                                        rank += 1u32
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let added_tokens = Vec.new<AddedToken>()
+    if root.get("added_tokens") is .Some(at_arr) {
+        let iter = at_arr.elems()
+        while iter.next(at_arr) is .Some(entry) {
+            let .Some(id_node) = entry.get("id") else { continue }
+            let .Some(id_val) = id_node.as_u64() else { continue }
+            let .Some(content_node) = entry.get("content") else { continue }
+            let .Some(content_str) = content_node.as_str() else { continue }
+            let special = false
+            let lstrip = false
+            let rstrip = false
+            let normalized = false
+            let single_word = false
+            if entry.get("special") is .Some(n) { if n.as_bool() is .Some(v) { special = v } }
+            if entry.get("lstrip") is .Some(n) { if n.as_bool() is .Some(v) { lstrip = v } }
+            if entry.get("rstrip") is .Some(n) { if n.as_bool() is .Some(v) { rstrip = v } }
+            if entry.get("normalized") is .Some(n) { if n.as_bool() is .Some(v) { normalized = v } }
+            if entry.get("single_word") is .Some(n) { if n.as_bool() is .Some(v) { single_word = v } }
+            let id = id_val.to_u32()
+            vocab.insert(content_str.clone(), id)
+            ensure_id_slot(mut id_to_token_vec, mut id_is_special, id, content_str.clone(), special)
+            added_tokens.push(AddedToken {
+                content: content_str,
+                id: id,
+                special: special,
+                lstrip: lstrip,
+                rstrip: rstrip,
+                normalized: normalized,
+                single_word: single_word,
+            })
+        }
+    }
+
+    let normalizers = Vec.new<NormalizerStep>()
+    if root.get("normalizer") is .Some(norm_node) {
+        if !norm_node.is_null() {
+            push_normalizer_node(norm_node, mut normalizers)
+        }
+    }
+
+    let pre_tokenizers = Vec.new<PreTokenizerStep>()
+    if root.get("pre_tokenizer") is .Some(pt_node) {
+        if !pt_node.is_null() {
+            push_pre_tokenizer_node(pt_node, mut pre_tokenizers)
+        }
+    }
+
+    let decoders = Vec.new<DecoderStep>()
+    if root.get("decoder") is .Some(dec_node) {
+        if !dec_node.is_null() {
+            push_decoder_node(dec_node, mut decoders)
+        }
+    }
+
+    let post_single = Vec.new<TemplateItem>()
+    let has_template_post = false
+    if root.get("post_processor") is .Some(pp_node) {
+        if !pp_node.is_null() {
+            has_template_post = parse_template_post(pp_node, vocab, mut post_single)
+        }
+    }
+
+    Tokenizer {
+        model_kind: model_kind,
+        vocab: vocab,
+        id_to_token_vec: id_to_token_vec,
+        id_is_special: id_is_special,
+        bpe_merges: bpe_merges,
+        bpe_byte_fallback: bpe_byte_fallback,
+        bpe_continuing_prefix: bpe_continuing_prefix,
+        bpe_end_suffix: bpe_end_suffix,
+        unigram_pieces: unigram_pieces,
+        unigram_unk_id: unigram_unk_id,
+        unk_token: unk_token,
+        wp_continuing_prefix: wp_continuing_prefix,
+        wp_max_chars: wp_max_chars,
+        added_tokens: added_tokens,
+        normalizers: normalizers,
+        pre_tokenizers: pre_tokenizers,
+        decoders: decoders,
+        post_single: post_single,
+        has_template_post: has_template_post,
+    }
+}
+
+pub fn Tokenizer.vocab_size(tokenizer: Tokenizer) -> u64 {
+    tokenizer.id_to_token_vec.len()
+}
+
+pub fn Tokenizer.token_to_id(tokenizer: Tokenizer, token: str) -> Option<u32> {
+    tokenizer.vocab.lookup(token)
+}
+
+pub fn Tokenizer.id_to_token(tokenizer: Tokenizer, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if tokenizer.id_to_token_vec.get_view(idx) is .Some(token) {
+        return .Some(token.to_owned())
+    }
+    .None
+}
+
+fn apply_normalizers(steps: [NormalizerStep], input: str) -> str {
+    let text = input.clone()
+    for idx in 0u64..steps.len() {
+        let step = steps[idx]
+        match step {
+            NormalizerStep.Lowercase => {
+                text = std.text.lower(text)
+            }
+            NormalizerStep.ReplaceStr { pattern, content } => {
+                text = std.text.replace(text, pattern, content)
+            }
+            NormalizerStep.Strip { strip_left, strip_right } => {
+                if strip_left && strip_right {
+                    text = std.text.trim(text)
+                } else if strip_left {
+                    text = std.text.trim_start(text)
+                } else if strip_right {
+                    text = std.text.trim_end(text)
+                }
+            }
+            NormalizerStep.Prepend { text: prefix } => {
+                text = "${prefix}${text}"
+            }
+            NormalizerStep.Identity => {}
+        }
+    }
+    text
+}
+
+fn is_ascii_punct(b: u8) -> bool {
+    !std.text.is_ascii_alnum(b) && !std.text.is_ascii_space(b) && b < 128u8
+}
+
+fn split_gpt2_regex_approx(text: str) -> Vec<str> {
+    // Splits into contractions ('s/'t/'re/'ve/'m/'ll/'d), optional-leading-space words,
+    // optional-leading-space numbers, optional-leading-space punct runs, and whitespace.
+    let pieces = Vec.new<str>()
+    let length = text.len()
+    let pos: u64 = 0u64
+    while pos < length {
+        let start = pos
+        let b0 = std.text.byte(text, pos)
+        if b0 == 39u8 && pos + 1u64 < length {
+            let b1 = std.text.byte(text, pos + 1u64)
+            if b1 == 115u8 || b1 == 116u8 || b1 == 109u8 || b1 == 100u8 {
+                pieces.push(str_sub(text, start, pos + 2u64))
+                pos += 2u64
+                continue
+            }
+            if pos + 2u64 < length {
+                let b2 = std.text.byte(text, pos + 2u64)
+                if (b1 == 114u8 && b2 == 101u8) || (b1 == 118u8 && b2 == 101u8) || (b1 == 108u8 && b2 == 108u8) {
+                    pieces.push(str_sub(text, start, pos + 3u64))
+                    pos += 3u64
+                    continue
+                }
+            }
+        }
+        if b0 == 32u8 && pos + 1u64 < length {
+            let b1 = std.text.byte(text, pos + 1u64)
+            if std.text.is_ascii_alpha(b1) || b1 >= 128u8 {
+                pos += 2u64
+                while pos < length {
+                    let bx = std.text.byte(text, pos)
+                    if std.text.is_ascii_alpha(bx) || bx >= 128u8 { pos += 1u64 } else { break }
+                }
+                pieces.push(str_sub(text, start, pos))
+                continue
+            }
+            if std.text.is_ascii_digit(b1) {
+                pos += 2u64
+                while pos < length && std.text.is_ascii_digit(std.text.byte(text, pos)) { pos += 1u64 }
+                pieces.push(str_sub(text, start, pos))
+                continue
+            }
+            if is_ascii_punct(b1) {
+                pos += 2u64
+                while pos < length && is_ascii_punct(std.text.byte(text, pos)) { pos += 1u64 }
+                pieces.push(str_sub(text, start, pos))
+                continue
+            }
+        }
+        if std.text.is_ascii_alpha(b0) || b0 >= 128u8 {
+            pos += 1u64
+            while pos < length {
+                let bx = std.text.byte(text, pos)
+                if std.text.is_ascii_alpha(bx) || bx >= 128u8 { pos += 1u64 } else { break }
+            }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        if std.text.is_ascii_digit(b0) {
+            pos += 1u64
+            while pos < length && std.text.is_ascii_digit(std.text.byte(text, pos)) { pos += 1u64 }
+            pieces.push(str_sub(text, start, pos))
+            continue
+        }
+        if std.text.is_ascii_space(b0) {
+            pos += 1u64
+            while pos < length && std.text.is_ascii_space(std.text.byte(text, pos)) { pos += 1u64 }
+            if pos < length && (pos - start) > 1u64 {
+                // Keep trailing single space attached to next token in GPT-2 style.
+                pieces.push(str_sub(text, start, pos - 1u64))
+                pos -= 1u64
+            } else {
+                pieces.push(str_sub(text, start, pos))
+            }
+            continue
+        }
+        pos += 1u64
+        while pos < length && is_ascii_punct(std.text.byte(text, pos)) { pos += 1u64 }
+        pieces.push(str_sub(text, start, pos))
+    }
+    pieces
+}
+
+fn split_whitespace_and_punct(text: str, split_punct: bool) -> Vec<str> {
+    let pieces = Vec.new<str>()
+    let length = text.len()
+    let pos: u64 = 0u64
+    while pos < length {
+        while pos < length && std.text.is_ascii_space(std.text.byte(text, pos)) {
+            pos += 1u64
+        }
+        if pos >= length {
+            break
+        }
+        if split_punct && is_ascii_punct(std.text.byte(text, pos)) {
+            pieces.push(str_sub(text, pos, pos + 1u64))
+            pos += 1u64
+            continue
+        }
+        let start = pos
+        while pos < length {
+            let b = std.text.byte(text, pos)
+            if std.text.is_ascii_space(b) || (split_punct && is_ascii_punct(b)) {
+                break
+            }
+            pos += 1u64
+        }
+        pieces.push(str_sub(text, start, pos))
+    }
+    pieces
+}
+
+fn apply_pre_tokenizers(steps: [PreTokenizerStep], input: str) -> Vec<str> {
+    let current = Vec.new<str>()
+    if input.is_empty() {
+        return current
+    }
+    current.push(input.clone())
+    for s_idx in 0u64..steps.len() {
+        let step = steps[s_idx]
+        let next_pieces = Vec.new<str>()
+            for p_idx in 0u64..current.len() {
+                if current.get_view(p_idx) is .Some(piece) {
+                    match step {
+                        PreTokenizerStep.ByteLevel { add_prefix_space, use_regex } => {
+                            let prepared = if add_prefix_space && p_idx == 0u64 && !piece.is_empty() && std.text.byte(piece.to_owned(), 0u64) != 32u8 {
+                                " ${piece}"
+                            } else {
+                                piece.to_owned()
+                            }
+                            if use_regex {
+                                let parts = split_gpt2_regex_approx(prepared)
+                                for k in 0u64..parts.len() {
+                                    if parts.get_view(k) is .Some(part) {
+                                        next_pieces.push(encode_byte_level(part.to_owned()))
+                                    }
+                                }
+                            } else {
+                                next_pieces.push(encode_byte_level(prepared))
+                            }
+                        }
+                        PreTokenizerStep.Metaspace { replacement, prepend_always, prepend_first } => {
+                            let replaced = std.text.replace(piece.to_owned(), " ", replacement)
+                            if (prepend_always) || (prepend_first && p_idx == 0u64) {
+                                if !replaced.is_empty() && !std.text.starts_with(replaced, replacement) {
+                                    replaced = "${replacement}${replaced}"
+                                }
+                            }
+                            next_pieces.push(replaced)
+                        }
+                        PreTokenizerStep.Whitespace => {
+                            let parts = split_whitespace_and_punct(piece.to_owned(), true)
+                            for k in 0u64..parts.len() {
+                                if parts.get_view(k) is .Some(part) { next_pieces.push(part.to_owned()) }
+                            }
+                        }
+                        PreTokenizerStep.WhitespaceSplit => {
+                            let parts = split_whitespace_and_punct(piece.to_owned(), false)
+                            for k in 0u64..parts.len() {
+                                if parts.get_view(k) is .Some(part) { next_pieces.push(part.to_owned()) }
+                            }
+                        }
+                        PreTokenizerStep.Digits { individual_digits } => {
+                            let pos: u64 = 0u64
+                            let len = piece.len()
+                            while pos < len {
+                                if std.text.is_ascii_digit(std.text.byte(piece.to_owned(), pos)) {
+                                    if individual_digits {
+                                        next_pieces.push(str_sub(piece.to_owned(), pos, pos + 1u64))
+                                        pos += 1u64
+                                    } else {
+                                        let st = pos
+                                        while pos < len && std.text.is_ascii_digit(std.text.byte(piece.to_owned(), pos)) { pos += 1u64 }
+                                        next_pieces.push(str_sub(piece.to_owned(), st, pos))
+                                    }
+                                } else {
+                                    let st = pos
+                                    while pos < len && !std.text.is_ascii_digit(std.text.byte(piece.to_owned(), pos)) { pos += 1u64 }
+                                    next_pieces.push(str_sub(piece.to_owned(), st, pos))
+                                }
+                            }
+                        }
+                        PreTokenizerStep.SplitLiteral { pattern, isolate } => {
+                            let pos: u64 = 0u64
+                            let plen = pattern.len()
+                            while pos < piece.len() {
+                                let found = std.text.find_from(piece.to_owned(), pattern, pos) catch {
+                                    NotFound => {
+                                        next_pieces.push(str_sub(piece.to_owned(), pos, piece.len()))
+                                        break
+                                    }
+                                }
+                                if found > pos {
+                                    next_pieces.push(str_sub(piece.to_owned(), pos, found))
+                                }
+                                if isolate {
+                                    next_pieces.push(pattern.clone())
+                                }
+                                pos = found + plen
+                            }
+                        }
+                    }
+                }
+            }
+            current = move next_pieces
+    }
+    current
+}
+
+fn encode_bpe_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>) {
+    if piece.is_empty() {
+        return ()
+    }
+    let tokens = Vec.new<str>()
+    let pos: u64 = 0u64
+    while pos < piece.len() {
+        let (_code, width) = decode_utf8_scalar_at(piece, pos)
+        tokens.push(str_sub(piece, pos, pos + width))
+        pos += width
+    }
+    if !tokenizer.bpe_end_suffix.is_empty() && !tokens.is_empty() {
+        let last_idx = tokens.len() - 1u64
+        tokens[last_idx] = "${tokens[last_idx]}${tokenizer.bpe_end_suffix}"
+    }
+
+    while tokens.len() >= 2u64 {
+        let best_rank: u32 = 0xFFFF_FFFFu32
+        let best_pos: u64 = 0u64
+        let found = false
+        for idx in 0u64..(tokens.len() - 1u64) {
+            let key = merge_key(tokens[idx].clone(), tokens[idx + 1u64].clone())
+            if tokenizer.bpe_merges.lookup(key) is .Some(rank) {
+                if rank < best_rank {
+                    best_rank = rank
+                    best_pos = idx
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let merged = "${tokens[best_pos]}${tokens[best_pos + 1u64]}"
+        let next_tokens = Vec.with_capacity<str>(tokens.len() - 1u64)
+        for idx in 0u64..tokens.len() {
+            if idx == best_pos {
+                next_tokens.push(merged.clone())
+            } else if idx != best_pos + 1u64 {
+                next_tokens.push(tokens[idx].clone())
+            }
+        }
+        tokens = move next_tokens
+    }
+
+    for idx in 0u64..tokens.len() {
+        let symbol = tokens[idx].clone()
+        if tokenizer.vocab.lookup(symbol.clone()) is .Some(id) {
+            out_ids.push(id)
+        } else if tokenizer.bpe_byte_fallback {
+            for b_idx in 0u64..symbol.len() {
+                let btok = byte_fallback_str(std.text.byte(symbol, b_idx))
+                if tokenizer.vocab.lookup(btok) is .Some(bid) {
+                    out_ids.push(bid)
+                }
+            }
+        } else if tokenizer.unk_token is .Some(unk) {
+            if tokenizer.vocab.lookup(unk.clone()) is .Some(uid) {
+                out_ids.push(uid)
+            }
+        }
+    }
+}
+
+fn encode_wordpiece_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>) {
+    if piece.is_empty() {
+        return ()
+    }
+    let unk_id: Option<u32> = match tokenizer.unk_token {
+        .Some(unk) => tokenizer.vocab.lookup(unk.clone())
+        .None => .None
+    }
+    if piece.len() > tokenizer.wp_max_chars {
+        if unk_id is .Some(uid) { out_ids.push(uid) }
+        return ()
+    }
+    let sub_ids = Vec.new<u32>()
+    let start: u64 = 0u64
+    let is_bad = false
+    while start < piece.len() {
+        let end_pos = piece.len()
+        let matched: Option<u32> = .None
+        while start < end_pos {
+            let sub = str_sub(piece, start, end_pos)
+            let candidate = if start > 0u64 { "${tokenizer.wp_continuing_prefix}${sub}" } else { sub }
+            if tokenizer.vocab.lookup(candidate) is .Some(cid) {
+                matched = .Some(cid)
+                break
+            }
+            end_pos -= 1u64
+            while end_pos > start && !std.text.is_char_boundary(piece, end_pos) {
+                end_pos -= 1u64
+            }
+        }
+        if matched is .Some(mid) {
+            sub_ids.push(mid)
+            start = end_pos
+        } else {
+            is_bad = true
+            break
+        }
+    }
+    if is_bad {
+        if unk_id is .Some(uid) { out_ids.push(uid) }
+    } else {
+        for idx in 0u64..sub_ids.len() { out_ids.push(sub_ids[idx]) }
+    }
+}
+
+fn encode_unigram_piece(tokenizer: Tokenizer, piece: str, mut out_ids: Vec<u32>) {
+    if piece.is_empty() {
+        return ()
+    }
+    // Collect UTF-8 char boundary offsets: boundaries[0] == 0, boundaries[m] == piece.len()
+    let boundaries = Vec.new<u64>()
+    let pos: u64 = 0u64
+    while pos < piece.len() {
+        boundaries.push(pos)
+        let (_code, width) = decode_utf8_scalar_at(piece, pos)
+        pos += width
+    }
+    boundaries.push(piece.len())
+    let num_chars = boundaries.len() - 1u64
+
+    let neg_inf = -1.0e30f64
+    let best_score = Vec.with_capacity<f64>(num_chars + 1u64)
+    let best_prev = Vec.with_capacity<u64>(num_chars + 1u64)
+    let best_id = Vec.with_capacity<u32>(num_chars + 1u64)
+    for _i in 0u64..(num_chars + 1u64) {
+        best_score.push(neg_inf)
+        best_prev.push(0u64)
+        best_id.push(tokenizer.unigram_unk_id)
+    }
+    best_score[0u64] = 0.0f64
+
+    let unk_penalty = -100.0f64
+    for i in 0u64..num_chars {
+        if best_score[i] <= neg_inf * 0.5f64 {
+            continue
+        }
+        let found_any = false
+        for j in (i + 1u64)..(num_chars + 1u64) {
+            let sub = str_sub(piece, boundaries[i], boundaries[j])
+            if tokenizer.vocab.lookup(sub) is .Some(pid) {
+                let p_idx = pid.to_u64()
+                let piece_score = if tokenizer.unigram_pieces.get_view(p_idx) is .Some(up) {
+                    up.score
+                } else {
+                    -10.0f64
+                }
+                let cand = best_score[i] + piece_score
+                if cand > best_score[j] {
+                    best_score[j] = cand
+                    best_prev[j] = i
+                    best_id[j] = pid
+                }
+                if j == i + 1u64 {
+                    found_any = true
+                }
+            }
+        }
+        if !found_any {
+            let cand_unk = best_score[i] + unk_penalty
+            if cand_unk > best_score[i + 1u64] {
+                best_score[i + 1u64] = cand_unk
+                best_prev[i + 1u64] = i
+                best_id[i + 1u64] = tokenizer.unigram_unk_id
+            }
+        }
+    }
+
+    let rev_ids = Vec.new<u32>()
+    let cur = num_chars
+    while cur > 0u64 {
+        rev_ids.push(best_id[cur])
+        cur = best_prev[cur]
+    }
+    let idx = rev_ids.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out_ids.push(rev_ids[idx])
+    }
+}
+
+fn encode_segment(tokenizer: Tokenizer, raw_text: str, mut out_ids: Vec<u32>) {
+    if raw_text.is_empty() {
+        return ()
+    }
+    let normalized = apply_normalizers(tokenizer.normalizers.view_of(), raw_text)
+    let pieces = apply_pre_tokenizers(tokenizer.pre_tokenizers.view_of(), normalized)
+    for idx in 0u64..pieces.len() {
+        if pieces.get_view(idx) is .Some(piece) {
+            match tokenizer.model_kind {
+                ModelKind.Bpe => encode_bpe_piece(tokenizer, piece.to_owned(), mut out_ids)
+                ModelKind.Unigram => encode_unigram_piece(tokenizer, piece.to_owned(), mut out_ids)
+                ModelKind.WordPiece => encode_wordpiece_piece(tokenizer, piece.to_owned(), mut out_ids)
+            }
+        }
+    }
+}
+
+fn added_token_matches(text: str, pos: u64, token: AddedToken) -> bool {
+    if !std.text.matches_at(text, pos, token.content) {
+        return false
+    }
+    if token.single_word {
+        if pos > 0u64 && is_ascii_word_byte(std.text.byte(text, pos - 1u64)) {
+            return false
+        }
+        let end_pos = pos + token.content.len()
+        if end_pos < text.len() && is_ascii_word_byte(std.text.byte(text, end_pos)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Tokenizer.encode(tokenizer: Tokenizer, text: str, add_special_tokens: bool) -> Vec<u32> {
+    let raw_ids = Vec.new<u32>()
+    let seg_start: u64 = 0u64
+    let pos: u64 = 0u64
+    let length = text.len()
+
+    while pos < length {
+        let best_len: u64 = 0u64
+        let best_idx: u64 = 0u64
+        let found = false
+        for idx in 0u64..tokenizer.added_tokens.len() {
+            if tokenizer.added_tokens.get_view(idx) is .Some(at) {
+                if !at.content.is_empty() && at.content.len() > best_len && added_token_matches(text, pos, at) {
+                    best_len = at.content.len()
+                    best_idx = idx
+                    found = true
+                }
+            }
+        }
+        if found {
+            if tokenizer.added_tokens.get_view(best_idx) is .Some(at) {
+                let seg_end = pos
+                if at.lstrip {
+                    while seg_end > seg_start && std.text.is_ascii_space(std.text.byte(text, seg_end - 1u64)) {
+                        seg_end -= 1u64
+                    }
+                }
+                if seg_end > seg_start {
+                    encode_segment(tokenizer, str_sub(text, seg_start, seg_end), mut raw_ids)
+                }
+                raw_ids.push(at.id)
+                pos += at.content.len()
+                if at.rstrip {
+                    while pos < length && std.text.is_ascii_space(std.text.byte(text, pos)) {
+                        pos += 1u64
+                    }
+                }
+                seg_start = pos
+            } else {
+                pos += 1u64
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    if seg_start < length {
+        encode_segment(tokenizer, str_sub(text, seg_start, length), mut raw_ids)
+    }
+
+    if !add_special_tokens || !tokenizer.has_template_post {
+        return raw_ids
+    }
+    let final_ids = Vec.with_capacity<u32>(raw_ids.len() + tokenizer.post_single.len())
+    for idx in 0u64..tokenizer.post_single.len() {
+        if tokenizer.post_single.get_view(idx) is .Some(item) {
+            match item {
+                TemplateItem.SpecialToken { id } => final_ids.push(id)
+                TemplateItem.SequenceA => {
+                    for k in 0u64..raw_ids.len() {
+                        final_ids.push(raw_ids[k])
+                    }
+                }
+            }
+        }
+    }
+    final_ids
+}
+
+fn wordpiece_cleanup(text: str) -> str {
+    let out = std.text.replace(text, " .", ".")
+    out = std.text.replace(out, " ?", "?")
+    out = std.text.replace(out, " !", "!")
+    out = std.text.replace(out, " ,", ",")
+    out = std.text.replace(out, " ' ", "'")
+    out = std.text.replace(out, " n't", "n't")
+    out = std.text.replace(out, " 'm", "'m")
+    out = std.text.replace(out, " 's", "'s")
+    out = std.text.replace(out, " 've", "'ve")
+    out = std.text.replace(out, " 're", "'re")
+    out
+}
+
+pub fn Tokenizer.decode(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool) -> str {
+    let tokens = Vec.new<str>()
+    for idx in 0u64..ids.len() {
+        let id = ids[idx].to_u64()
+        let is_spec = if id < tokenizer.id_is_special.len() { tokenizer.id_is_special[id] } else { false }
+        if skip_special_tokens && is_spec {
+            continue
+        }
+        if tokenizer.id_to_token_vec.get_view(id) is .Some(tok) {
+            tokens.push(tok.to_owned())
+        }
+    }
+    if tokenizer.decoders.is_empty() {
+        let out = std.bytes.Bytes.new()
+        for idx in 0u64..tokens.len() {
+            if tokens.get_view(idx) is .Some(tok) {
+                out.push_str(tok.clone())
+            }
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+
+    let text = ""
+    let has_joined = false
+    for d_idx in 0u64..tokenizer.decoders.len() {
+        if tokenizer.decoders.get_view(d_idx) is .Some(step) {
+            match step {
+                DecoderStep.ByteLevel => {
+                    if !has_joined {
+                        let out = std.bytes.Bytes.new()
+                        for k in 0u64..tokens.len() {
+                            if tokens.get_view(k) is .Some(t) { out.push_str(t.clone()) }
+                        }
+                        text = std.bytes.Bytes.into_str_lossy(move out)
+                        has_joined = true
+                    }
+                    text = decode_byte_level(text)
+                }
+                DecoderStep.Metaspace { replacement, prepend_always, prepend_first } => {
+                    if !has_joined {
+                        let out = std.bytes.Bytes.new()
+                        for k in 0u64..tokens.len() {
+                            if tokens.get_view(k) is .Some(t) { out.push_str(t.clone()) }
+                        }
+                        text = std.bytes.Bytes.into_str_lossy(move out)
+                        has_joined = true
+                    }
+                    text = std.text.replace(text, replacement, " ")
+                    if (prepend_always || prepend_first) && std.text.starts_with(text, " ") {
+                        text = str_sub(text, 1u64, text.len())
+                    }
+                }
+                DecoderStep.WordPiece { prefix, cleanup } => {
+                    let out = std.bytes.Bytes.new()
+                    for k in 0u64..tokens.len() {
+                        if tokens.get_view(k) is .Some(t) {
+                            if k > 0u64 && std.text.starts_with(t.clone(), prefix) {
+                                out.push_str_range(t.clone(), prefix.len(), t.len() - prefix.len())
+                            } else {
+                                if k > 0u64 {
+                                    out.push_str(" ")
+                                }
+                                out.push_str(t.clone())
+                            }
+                        }
+                    }
+                    text = std.bytes.Bytes.into_str_lossy(move out)
+                    if cleanup {
+                        text = wordpiece_cleanup(text)
+                    }
+                    has_joined = true
+                }
+                DecoderStep.ByteFallback => {
+                    let out = std.bytes.Bytes.new()
+                    for k in 0u64..tokens.len() {
+                        if tokens.get_view(k) is .Some(t) {
+                            if parse_byte_fallback_token(t.clone()) is .Some(raw_b) {
+                                out.push_byte(raw_b)
+                            } else {
+                                out.push_str(t.clone())
+                            }
+                        }
+                    }
+                    text = std.bytes.Bytes.into_str_lossy(move out)
+                    has_joined = true
+                }
+                DecoderStep.Fuse => {
+                    let out = std.bytes.Bytes.new()
+                    for k in 0u64..tokens.len() {
+                        if tokens.get_view(k) is .Some(t) { out.push_str(t.clone()) }
+                    }
+                    text = std.bytes.Bytes.into_str_lossy(move out)
+                    has_joined = true
+                }
+                DecoderStep.Strip { content, start, stop } => {
+                    if !has_joined {
+                        let out = std.bytes.Bytes.new()
+                        for k in 0u64..tokens.len() {
+                            if tokens.get_view(k) is .Some(t) { out.push_str(t.clone()) }
+                        }
+                        text = std.bytes.Bytes.into_str_lossy(move out)
+                        has_joined = true
+                    }
+                    let removed_left: u64 = 0u64
+                    while removed_left < start && std.text.starts_with(text, content) {
+                        text = str_sub(text, content.len(), text.len())
+                        removed_left += 1u64
+                    }
+                    let removed_right: u64 = 0u64
+                    while removed_right < stop && std.text.ends_with(text, content) {
+                        text = str_sub(text, 0u64, text.len() - content.len())
+                        removed_right += 1u64
+                    }
+                }
+                DecoderStep.Ctc { pad_token, word_delimiter_token, cleanup } => {
+                    let out = std.bytes.Bytes.new()
+                    let prev = ""
+                    for k in 0u64..tokens.len() {
+                        if tokens.get_view(k) is .Some(t) {
+                            if t != prev && t != pad_token {
+                                if t == word_delimiter_token {
+                                    out.push_str(" ")
+                                } else {
+                                    out.push_str(t.clone())
+                                }
+                            }
+                            prev = t.to_owned()
+                        }
+                    }
+                    text = std.bytes.Bytes.into_str_lossy(move out)
+                    if cleanup {
+                        text = wordpiece_cleanup(text)
+                    }
+                    has_joined = true
+                }
+            }
+        }
+    }
+    text
+}

@@ -1,0 +1,111 @@
+/// Built-in chat prompt formatters for Llama 3, Qwen, ChatML, and Gemma (`caps: []`, zero `unsafe`).
+namespace marrow_tokenizer
+
+@derive(Copy, Eq, Show)
+pub enum ChatRole {
+    System
+    User
+    Assistant
+}
+
+pub struct ChatMessage {
+    pub role: ChatRole
+    pub content: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChatFormat {
+    Llama3
+    Qwen
+    ChatML
+    Gemma
+}
+
+fn role_name(role: ChatRole) -> str {
+    match role {
+        ChatRole.System => "system"
+        ChatRole.User => "user"
+        ChatRole.Assistant => "assistant"
+    }
+}
+
+pub fn format_chat(format: ChatFormat, messages: [ChatMessage], add_generation_prompt: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    match format {
+        ChatFormat.Llama3 => {
+            out.push_str("<|begin_of_text|>")
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                out.push_str("<|start_header_id|>")
+                out.push_str(role_name(message.role))
+                out.push_str("<|end_header_id|>\n\n")
+                out.push_str(message.content)
+                out.push_str("<|eot_id|>")
+            }
+            if add_generation_prompt {
+                out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n")
+            }
+        }
+        ChatFormat.Qwen => {
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                out.push_str("<|im_start|>")
+                out.push_str(role_name(message.role))
+                out.push_str("\n")
+                out.push_str(message.content)
+                out.push_str("<|im_end|>\n")
+            }
+            if add_generation_prompt {
+                out.push_str("<|im_start|>assistant\n")
+            }
+        }
+        ChatFormat.ChatML => {
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                out.push_str("<|im_start|>")
+                out.push_str(role_name(message.role))
+                out.push_str("\n")
+                out.push_str(message.content)
+                out.push_str("<|im_end|>\n")
+            }
+            if add_generation_prompt {
+                out.push_str("<|im_start|>assistant\n")
+            }
+        }
+        ChatFormat.Gemma => {
+            out.push_str("<bos>")
+            let pending_system = ""
+            for idx in 0u64..messages.len() {
+                let message = messages[idx]
+                match message.role {
+                    ChatRole.System => {
+                        if pending_system.is_empty() {
+                            pending_system = message.content.clone()
+                        } else {
+                            pending_system = "${pending_system}\n${message.content}"
+                        }
+                    }
+                    ChatRole.User => {
+                        out.push_str("<start_of_turn>user\n")
+                        if !pending_system.is_empty() {
+                            out.push_str(pending_system)
+                            out.push_str("\n\n")
+                            pending_system = ""
+                        }
+                        out.push_str(message.content)
+                        out.push_str("<end_of_turn>\n")
+                    }
+                    ChatRole.Assistant => {
+                        out.push_str("<start_of_turn>model\n")
+                        out.push_str(message.content)
+                        out.push_str("<end_of_turn>\n")
+                    }
+                }
+            }
+            if add_generation_prompt {
+                out.push_str("<start_of_turn>model\n")
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
