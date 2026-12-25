@@ -18,7 +18,7 @@
       "passed": true
     },
     "pt2_inference": {
-      "stdout": "marrow pt2_inference ok | out_len=16 | first=-0.270937 | ms=0.189",
+      "stdout": "marrow pt2_inference ok | out_len=16 | first=-0.270937 | ms=0.295",
       "passed": true
     }
   }

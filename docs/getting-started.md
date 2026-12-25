@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers installation, running the five examples, and using the `marrow_run` command-line tool.
+This guide covers installation, minimal Blood setup, running the five examples, and using the `marrow_run` command-line tool.
 
 ## Prerequisites
 
@@ -21,7 +21,7 @@ git clone https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
-2. Run the setup script for your platform. It verifies the workspace and builds `build/marrow_run` and `build/marrow_bench`.
+2. Run the setup script for your platform. It runs `blood check` and `blood test`, builds CPU CLIs, and prints GPU check commands.
 
 macOS / Linux:
 
@@ -35,6 +35,16 @@ Windows (PowerShell 5.1+):
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1
 ```
 
+`scripts/install.ps1` checks `$env:BLOOD_CC` before searching `PATH` for `clang.exe`.
+
+3. Run the core workspace test suite anytime from the repository root.
+
+```bash
+blood test
+```
+
+Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N failed=0 skipped=0 refused=0 cached=...`, where `picked` and `passed` equal the total test count and `cached` counts unchanged suites reused from cache.
+
 ## Add `marrow` to an existing Blood project
 
 Run `blood pkg add` for each package you need, pinned to `v0.2.0`:
@@ -45,11 +55,36 @@ blood pkg add github:codepawl/marrow --name=marrow_autograd --path=pkg/marrow_au
 blood pkg add github:codepawl/marrow --name=marrow_nn --path=pkg/marrow_nn --tag=v0.2.0
 blood pkg add github:codepawl/marrow --name=marrow_optim --path=pkg/marrow_optim --tag=v0.2.0
 blood pkg add github:codepawl/marrow --name=marrow_io --path=pkg/marrow_io --tag=v0.2.0
+blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_tokenizer --tag=v0.2.0
+```
+
+`--tag=v0.2.0` pins the tagged release, while `main` includes subsequent bugfixes, documentation updates, and GPU improvements.
+
+## Minimal Blood program
+
+Core ops that require a compute backend expect `provide { marrow_core.Backend.CpuSimd }` inside `main`. Allocate temporary tensors inside `begin_scope` and `end_scope`:
+
+```blood
+namespace my_app
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let ctx = marrow_core.Context.default(42u64)
+    let mark = ctx.begin_scope()
+    provide { marrow_core.Backend.CpuSimd } {
+        let a = ctx.from_f32_slice([1.0f32, 2.0f32], [2u64], false) catch { _ => return 1u8 }
+        let b = ctx.from_f32_slice([3.0f32, 4.0f32], [2u64], false) catch { _ => return 1u8 }
+        let sum = ctx.add(a, b) catch { _ => return 1u8 }
+        let vals = ctx.to_f32_vec(sum) catch { _ => return 1u8 }
+        std.sys.Stdio.write_out("len=${vals.len()}\n") catch { _ => {} }
+    }
+    ctx.end_scope(mark)
+    0u8
+}
 ```
 
 ## Run the five examples
 
-Run the example verification script to compile and execute all five examples under `examples/`.
+Run the example verification script to compile and execute all five examples under [examples/](../examples/README.md).
 
 ```bash
 uv run --no-project --with torch --with numpy python tests/phase11_examples_gate.py
@@ -67,6 +102,8 @@ The script prints `PASS` for `quickstart`, `cnn_resnet`, `rnn_sequence`, `transf
 
 ## `marrow_run` CLI reference
 
+`marrow_run` executes `.pt2` graphs on CPU (`Backend.CpuSimd`).
+
 ```text
 marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]
 ```
@@ -77,7 +114,9 @@ marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.jso
 | `--out <file.npy>` | Write an output tensor file (repeat for multi-output models) |
 | `--trace <trace.json>` | Export a Perfetto / Chrome Trace JSON file |
 | `--warmup <N>` | Run `N` unmeasured warmup passes before timing |
-| `--iters <M>` | Run `M` timed inference passes |
-| `--bench` | Print median and minimum latency in milliseconds |
-| `--version`, `-V` | Print the `marrow_run` version and exit |
+| `--iters <M>` | Run `M` timed inference passes (`M >= 1`) |
+| `--bench` | Print JSON latency summary (`load_ms`, `warmup`, `iters`, `median_ms`, `mean_ms`, `min_ms`, `nodes`) |
+| `--version`, `-V`, `-v` | Print the `marrow_run` version and exit |
 | `--help`, `-h` | Print CLI usage text and exit |
+
+For `Bf16` and `F16` `.pt2` models, `marrow_run` accepts `float32` `.npy` inputs because NumPy `.npy` lacks `bfloat16`. It prints a `stderr` warning and upcasts weights to `F32` on CPU. Integer inputs (`I64`) must match the expected input dtype and fail with `DTypeMismatch` if given `float32`.

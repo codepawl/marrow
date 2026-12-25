@@ -8,17 +8,27 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         let reg = marrow_nn.ModuleRegistry.new()
         let root = reg.add_module("model")
 
-        let fc1 = marrow_nn.Linear.new(mut ctx, mut reg, "fc1", 4u64, 8u64, true) catch { _ => { return 1u8 } }
-        let fc2 = marrow_nn.Linear.new(mut ctx, mut reg, "fc2", 8u64, 2u64, true) catch { _ => { return 1u8 } }
+        let fc1 = marrow_nn.Linear.new(mut ctx, mut reg, "fc1", 4u64, 8u64, true) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed creating fc1: ${std.text.show(err)}"); return 1u8 }
+        }
+        let fc2 = marrow_nn.Linear.new(mut ctx, mut reg, "fc2", 8u64, 2u64, true) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed creating fc2: ${std.text.show(err)}"); return 1u8 }
+        }
         reg.register_child(root, "fc1", fc1.mod_id)
         reg.register_child(root, "fc2", fc2.mod_id)
 
         let params = reg.parameters(root)
         for p in params {
-            ctx.set_requires_grad(p, true) catch { _ => { return 2u8 } }
-            ctx.pin(p) catch { _ => { return 2u8 } }
+            ctx.set_requires_grad(p, true) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed setting requires_grad: ${std.text.show(err)}"); return 2u8 }
+            }
+            ctx.pin(p) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed pinning parameter: ${std.text.show(err)}"); return 2u8 }
+            }
         }
-        let opt = marrow_optim.AdamW.new(ctx, params, 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch { _ => { return 2u8 } }
+        let opt = marrow_optim.AdamW.new(ctx, params, 0.05f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, true) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed creating AdamW: ${std.text.show(err)}"); return 2u8 }
+        }
 
         let x_data = [
             1.0f32, 0.5f32, -0.5f32, 0.25f32,
@@ -28,31 +38,57 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             0.5f32, -0.5f32,
             -0.25f32, 0.75f32,
         ]
-        let x = ctx.from_f32_slice(x_data, [2u64, 4u64], false) catch { _ => { return 3u8 } }
-        let y = ctx.from_f32_slice(y_data, [2u64, 2u64], false) catch { _ => { return 3u8 } }
-        ctx.pin(x) catch { _ => { return 3u8 } }
-        ctx.pin(y) catch { _ => { return 3u8 } }
+        let x = ctx.from_f32_slice(x_data, [2u64, 4u64], false) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed creating input tensor: ${std.text.show(err)}"); return 3u8 }
+        }
+        let y = ctx.from_f32_slice(y_data, [2u64, 2u64], false) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed creating target tensor: ${std.text.show(err)}"); return 3u8 }
+        }
+        ctx.pin(x) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed pinning input: ${std.text.show(err)}"); return 3u8 }
+        }
+        ctx.pin(y) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed pinning target: ${std.text.show(err)}"); return 3u8 }
+        }
 
         let first_loss: f32 = 0.0f32
         let last_loss: f32 = 0.0f32
         for step in 0u64..20u64 {
             let scope_mark = ctx.begin_scope()
-            opt.zero_grad(mut ctx) catch { _ => { return 4u8 } }
+            opt.zero_grad(mut ctx) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in zero_grad: ${std.text.show(err)}"); return 4u8 }
+            }
             tape.clear()
-            let h1 = fc1.forward(mut ctx, mut tape, x) catch { _ => { return 5u8 } }
-            let a1 = marrow_autograd.ag_relu(mut ctx, mut tape, h1) catch { _ => { return 5u8 } }
-            let pred = fc2.forward(mut ctx, mut tape, a1) catch { _ => { return 5u8 } }
-            let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y) catch { _ => { return 5u8 } }
-            let lv = ctx.to_f32_vec(loss) catch { _ => { return 5u8 } }
+            let h1 = fc1.forward(mut ctx, mut tape, x) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in fc1.forward: ${std.text.show(err)}"); return 5u8 }
+            }
+            let a1 = marrow_autograd.ag_relu(mut ctx, mut tape, h1) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in ag_relu: ${std.text.show(err)}"); return 5u8 }
+            }
+            let pred = fc2.forward(mut ctx, mut tape, a1) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in fc2.forward: ${std.text.show(err)}"); return 5u8 }
+            }
+            let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in ag_mse_loss: ${std.text.show(err)}"); return 5u8 }
+            }
+            let lv = ctx.to_f32_vec(loss) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed reading loss scalar: ${std.text.show(err)}"); return 5u8 }
+            }
             if step == 0u64 { first_loss = lv[0u64] }
             last_loss = lv[0u64]
-            tape.backward(mut ctx, loss, .None, false) catch { _ => { return 6u8 } }
-            opt.step(mut ctx) catch { _ => { return 7u8 } }
+            tape.backward(mut ctx, loss, .None, false) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in backward: ${std.text.show(err)}"); return 6u8 }
+            }
+            opt.step(mut ctx) catch {
+                err => { std.sys.Stdio.eprintln("quickstart failed in opt.step: ${std.text.show(err)}"); return 7u8 }
+            }
             ctx.end_scope(scope_mark)
         }
 
         let sd = reg.state_dict(root)
-        let bytes = marrow_io.write_safetensors(ctx, sd) catch { _ => { return 8u8 } }
+        let bytes = marrow_io.write_safetensors(ctx, sd) catch {
+            err => { std.sys.Stdio.eprintln("quickstart failed serializing safetensors: ${std.text.show(err)}"); return 8u8 }
+        }
 
         let l0_s = ""
         let l1_s = ""

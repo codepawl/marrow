@@ -149,10 +149,12 @@ Source: [phase6-metal4-nax-bench.json](../results/phase6-metal4-nax-bench.json) 
 - **Windows `uv` launcher RSS**: `tools/bench_cold_start.py` reads `K32GetProcessMemoryInfo(GetCurrentProcess())` inside the child process on Windows and `/usr/bin/time -l` on macOS.
 - **Windows `ort_cuda_graph_f32` jitter**: the latest `resnet18_224` run hit `7.50 ms` median (`1.20 ms` min, `28.9%` CV) from brief desktop GPU scheduling jitter.
 - **macOS `marrow_metal` `commitAndContinue`**: when `MPSGraphExecutable` splits a command buffer, `marrow_metal` reports full-step wall clock instead of the trailing sub-CB timestamp.
+- **Blood `0.0.22` AOT resolve depth**: `tools/marrow_aot.py` splits graphs over `40` emitted nodes into `<= 32`-node helpers. This keeps `llama_85m_prefill.pt2` (`591` nodes) within compiler nesting limits.
+- **GPU shim pool and descriptor caches**: `cuda_shim.c` and `metal_shim.m` dynamically grow pools past `4096` allocations. Both shims evict cached `cublasLt` and `MPSMatrixMultiplication` descriptors at capacity (`256` and `128` entries).
 
 ## Reproduce
 
-Windows CUDA (`build\bench_venv_cuda` has `torch 2.11.0+cu128`):
+CPU model exports and example checks run cleanly with `uv run --no-project --with torch --with numpy`. Full Windows CUDA competitor benchmarks require CUDA-enabled PyTorch in `build\bench_venv_cuda\Scripts\python.exe`:
 
 ```powershell
 build\bench_venv_cuda\Scripts\python.exe tools\export_competitor_models.py

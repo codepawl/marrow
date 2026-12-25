@@ -2,6 +2,27 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## [Unreleased]
+
+### Fixed
+
+- Added bounds and view checks in `Context.conv2d`, `ag_group_norm`, `ag_instance_norm2d`, `linalg_solve`, and `replace_f32_data`.
+- Fixed `.pt2` `aten.sub.Tensor` and `add.Tensor` `alpha` scaling in the interpreter, compiled runner, and `tools/marrow_aot.py`.
+- Split large graphs (`> 40` nodes) into `<= 32`-node helpers in `tools/marrow_aot.py` so `llama_85m_prefill.pt2` passes `blood check`.
+- Added single-pass ZIP parsing, dead weight filtering, FP16 fold guards, and symbolic-dim warnings in `tools/marrow_aot.py`.
+- Fixed `CachingAllocator` split-block base tracking, coalescing, byte accounting, and stream event cleanup in `marrow_cuda`.
+- Fixed `to_device`, `to_cpu`, and `ModuleRegistry.to_device` to preserve raw bytes across `F32`, `I64`, `F16`, `Bf16`, `Bool`, and `C64`.
+- Fixed `TransformerBlock.forward_cached` causal masking on chunked prefill (`past_len > 0`). Added `Context.unpin` and fixed `KVCache` and cross-scope `grad_key` leaks.
+- Fixed `tape.grad_enabled` error recovery, leaf multi-hook chaining, `Tape.clear` cleanup, and `ag_rope` odd `head_dim` validation.
+- Fixed numerical and error-variant edge cases in `special`, `linalg`, `distributions`, `ReduceLROnPlateau`, and `RMSprop`.
+- Shared RFC 8259 JSON escaping across `safetensors`, `.mckpt`, and `marrow_prof`. Added `TokenSample` `i64` batching and error propagation in `marrow_data`.
+- Hardened `marrow_run` CLI parsing, `examples/` stderr reporting, and `scripts/install.ps1` `BLOOD_CC` precedence.
+- Fixed `cuda_shim.c` and `metal_shim.m` `cuGetErrorString` logs, CUDA 12 fallback, dynamic pool growth, and descriptor eviction.
+
+### Changed
+
+- Updated `docs/` and `examples/` guides with `workspace.blood` snippets, Windows `.exe` commands, and an index at `examples/README.md`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

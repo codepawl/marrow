@@ -26,11 +26,11 @@ cd marrow
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1
 ```
 
-Both scripts run `blood check` and `blood test`, build `build/marrow_run` and `build/marrow_bench`, and detect CUDA or Metal.
+Both scripts run `blood check` and `blood test` and build the CPU CLIs (`build/marrow_run` and `build/marrow_bench`). They print GPU check commands when CUDA or Metal is present.
 
 ### Add packages to a Blood project
 
-Pin packages to `v0.2.0` from GitHub:
+Pin packages to `v0.2.0` from GitHub. `--tag=v0.2.0` pins the tagged release, while `main` includes subsequent bugfixes, docs updates, and GPU improvements:
 
 ```bash
 blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.2.0
@@ -43,11 +43,13 @@ blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_t
 
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `73` passing tests.
+1. Run the test suite in the repository root. It prints `114` passing tests.
 
 ```bash
 blood test
 ```
+
+Blood prints `ok listed=0 picked=114 executed=... passed=114 failed=0 skipped=0 refused=0 cached=...`. `picked` and `passed` equal the workspace test count, while `cached` shows unchanged suites reused from cache.
 
 2. Export a PyTorch model and sample input to `.pt2` and `.npy`.
 
@@ -55,13 +57,13 @@ blood test
 uv run --no-project --with torch --with numpy python tools/marrow_export.py --builtin convnext --out model.pt2 --save-input input.npy
 ```
 
-3. Run the exported model without Python using `marrow_run`. It writes `output.npy` and prints latency stats.
+3. Run the exported model without Python using `marrow_run`. It writes `output.npy` and prints `--bench` JSON (`load_ms`, `warmup`, `iters`, `median_ms`, `mean_ms`, `min_ms`, `nodes`).
 
 ```bash
 ./build/marrow_run model.pt2 --in input.npy --out output.npy --warmup 3 --iters 10 --bench
 ```
 
-See [examples/](examples/quickstart/README.md) for five runnable programs covering MLP, ResNet, LSTM, Transformer LM with KV cache, and `.pt2` inference.
+See [examples/](examples/README.md) for five runnable programs covering MLP, ResNet, LSTM, Transformer LM with KV cache, and `.pt2` inference.
 
 ## Benchmarks
 

@@ -19,19 +19,34 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
     let recorder = marrow_prof.TraceRecorder.new()
     let ctx = marrow_core.Context.default(0u64)
-    let pt2_bytes = std.sys.Fs.read(model_path) catch { _ => return 3u8 }
-    let npy_bytes = std.sys.Fs.read(input_path) catch { _ => return 4u8 }
+    let pt2_bytes = std.sys.Fs.read(model_path) catch {
+        err => { std.sys.Stdio.eprintln("failed to read model '${model_path}': ${std.text.show(err)}"); return 3u8 }
+    }
+    let npy_bytes = std.sys.Fs.read(input_path) catch {
+        err => { std.sys.Stdio.eprintln("failed to read input '${input_path}': ${std.text.show(err)}"); return 4u8 }
+    }
 
-    let prog = marrow_io.Pt2Program.load(mut ctx, pt2_bytes.view_of(), true) catch { _ => return 5u8 }
-    let input_t = marrow_io.read_npy_tensor(mut ctx, npy_bytes.view_of(), true) catch { _ => return 6u8 }
+    let prog = marrow_io.Pt2Program.load(mut ctx, pt2_bytes.view_of(), true) catch {
+        err => { std.sys.Stdio.eprintln("failed to load pt2 '${model_path}': ${std.text.show(err)}"); return 5u8 }
+    }
+    let input_t = marrow_io.read_npy_tensor(mut ctx, npy_bytes.view_of(), true) catch {
+        err => { std.sys.Stdio.eprintln("failed to read npy '${input_path}': ${std.text.show(err)}"); return 6u8 }
+    }
 
     let t0 = std.perf.now_ns()
     let out_len: u64 = 0u64
     let first_val: f32 = 0.0f32
     provide { marrow_core.Backend.CpuSimd } {
-        let outputs = prog.run(mut ctx, [input_t]) catch { _ => return 7u8 }
-        if outputs.is_empty() { return 8u8 }
-        let out_v = ctx.to_f32_vec(outputs[0u64]) catch { _ => return 9u8 }
+        let outputs = prog.run(mut ctx, [input_t]) catch {
+            err => { std.sys.Stdio.eprintln("pt2 inference failed: ${std.text.show(err)}"); return 7u8 }
+        }
+        if outputs.is_empty() {
+            std.sys.Stdio.eprintln("pt2 inference produced 0 outputs")
+            return 8u8
+        }
+        let out_v = ctx.to_f32_vec(outputs[0u64]) catch {
+            err => { std.sys.Stdio.eprintln("failed to read output tensor: ${std.text.show(err)}"); return 9u8 }
+        }
         out_len = out_v.len()
         if out_len > 0u64 { first_val = out_v[0u64] }
     }
@@ -40,7 +55,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     recorder.record("pt2.infer", "compute", 0u64, (t1 - t0) / 1000u64, model_path)
     if !trace_path.is_empty() {
         let json = recorder.to_perfetto_json()
-        std.sys.Fs.write_atomic(trace_path, std.bytes.of_str(json).view_of()) catch { _ => {} }
+        std.sys.Fs.write_atomic(trace_path, std.bytes.of_str(json).view_of()) catch {
+            err => { std.sys.Stdio.eprintln("failed to write trace '${trace_path}': ${std.text.show(err)}"); return 10u8 }
+        }
     }
     std.sys.Stdio.write_out("marrow pt2_inference ok | out_len=${out_len} | first=${fmt_f(first_val.to_f64(), 6u8)} | ms=${fmt_f(elapsed_ms, 3u8)}\n") catch { _ => {} }
     0u8
