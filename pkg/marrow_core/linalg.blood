@@ -1,0 +1,440 @@
+/// Linear algebra primitives matching `torch.linalg` (`caps: []`, zero `unsafe`).
+namespace marrow_core
+
+/// Computes vector Lp norm over the whole flattened tensor.
+pub fn Context.vector_norm(ctx: Context, a: Tensor, ord: f64) -> f64 fails { MarrowError } {
+    let xv = ctx.to_f32_vec(a)?
+    if xv.is_empty() { return 0.0f64 }
+    if ord == 2.0f64 {
+        let acc = 0.0f64
+        for i in 0u64..xv.len() {
+            let v = xv[i].to_f64()
+            acc += v * v
+        }
+        return std.f64.sqrt(acc)
+    }
+    if ord == 1.0f64 {
+        let acc = 0.0f64
+        for i in 0u64..xv.len() { acc += std.f64.abs(xv[i].to_f64()) }
+        return acc
+    }
+    if ord >= 1.0e30f64 {
+        let best = 0.0f64
+        for i in 0u64..xv.len() {
+            let av = std.f64.abs(xv[i].to_f64())
+            if av > best { best = av }
+        }
+        return best
+    }
+    let acc = 0.0f64
+    for i in 0u64..xv.len() { acc += std.f64.pow(std.f64.abs(xv[i].to_f64()), ord) }
+    std.f64.pow(acc, 1.0f64 / ord)
+}
+
+/// Computes matrix Frobenius (`ord=2`) or max-abs-col-sum (`ord=1`) / max-abs-row-sum (`ord>=1e30`) norm.
+pub fn Context.matrix_norm(ctx: Context, a: Tensor, ord: f64) -> f64 fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "matrix_norm expects 2D tensor" }
+    }
+    let rows = meta.shape[0u64]
+    let cols = meta.shape[1u64]
+    if ord == 2.0f64 { return ctx.vector_norm(a, 2.0f64)? }
+    let xv = ctx.to_f32_vec(a)?
+    if ord == 1.0f64 {
+        let best = 0.0f64
+        for c in 0u64..cols {
+            let s = 0.0f64
+            for r in 0u64..rows { s += std.f64.abs(xv[r * cols + c].to_f64()) }
+            if s > best { best = s }
+        }
+        return best
+    }
+    let best = 0.0f64
+    for r in 0u64..rows {
+        let s = 0.0f64
+        for c in 0u64..cols { s += std.f64.abs(xv[r * cols + c].to_f64()) }
+        if s > best { best = s }
+    }
+    best
+}
+
+pub fn Context.linalg_norm(mut ctx: Context, a: Tensor, ord: f64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let val = if meta.rank == 2u8 { ctx.matrix_norm(a, ord)? } else { ctx.vector_norm(a, ord)? }
+    let (out_data, bucket) = ctx.pop_f32_buf(1u64)
+    out_data[0u64] = val.to_f32()
+    ctx.register_f32_tensor(move out_data, bucket, zero_shape(), 0u8, false)
+}
+
+/// Computes exact orthogonal polar factor `P` (`P P^T = I`) via scaled cubic Newton-Schulz iteration.
+pub fn Context.polar(mut ctx: Context, a: Tensor, steps: u64) -> Tensor needs { Backend } fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "polar expects 2D matrix" }
+    }
+    let rows = meta.shape[0u64]
+    let cols = meta.shape[1u64]
+    let transposed = rows > cols
+    let x = if transposed { ctx.transpose(a, 0i64, 1i64)? } else { ctx.clone_tensor(a)? }
+    let norm = ctx.vector_norm(x, 2.0f64)?
+    let inv = if norm > 1.0e-7f64 { (1.0f64 / norm).to_f32() } else { 1.0f32 }
+    x = ctx.mul_scalar(x, inv)?
+    let iters = if steps > 0u64 { steps } else { 15u64 }
+    for _st in 0u64..iters {
+        let xt = ctx.transpose(x, 0i64, 1i64)?
+        let gram = ctx.mm(x, xt)?
+        let gx = ctx.mm(gram, x)?
+        let t1 = ctx.mul_scalar(x, 1.5f32)?
+        let t2 = ctx.mul_scalar(gx, -0.5f32)?
+        x = ctx.add(t1, t2)?
+    }
+    if transposed { ctx.transpose(x, 0i64, 1i64)? } else { x }
+}
+
+/// Lower-triangular Cholesky decomposition `A = L L^T` for symmetric positive-definite matrices.
+pub fn Context.cholesky(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.rank != 2u8 || meta.shape[0u64] != meta.shape[1u64] {
+        fail MarrowError.ShapeMismatch { detail: "cholesky expects square 2D matrix" }
+    }
+    let n = meta.shape[0u64]
+    let av = ctx.to_f32_vec(a)?
+    let lf = Vec.with_capacity<f64>(n * n)
+    for _i in 0u64..(n * n) { lf.push(0.0f64) }
+    for i in 0u64..n {
+        for j in 0u64..(i + 1u64) {
+            let s = 0.0f64
+            for k in 0u64..j { s += lf[i * n + k] * lf[j * n + k] }
+            if i == j {
+                let diag = av[i * n + i].to_f64() - s
+                if diag <= 0.0f64 {
+                    fail MarrowError.InvalidStride { detail: "cholesky matrix is not positive definite" }
+                }
+                lf[i * n + j] = std.f64.sqrt(diag)
+            } else {
+                lf[i * n + j] = (av[i * n + j].to_f64() - s) / lf[j * n + j]
+            }
+        }
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(n * n)
+    for i in 0u64..(n * n) { out_data[i] = lf[i].to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, 2u8, false)
+}
+
+/// Solves `A X = B` using Gaussian elimination with partial pivoting (f64 working precision).
+pub fn Context.linalg_solve(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+    let am = ctx.resolve_meta(a)?
+    let bm = ctx.resolve_meta(b)?
+    if am.rank != 2u8 || am.shape[0u64] != am.shape[1u64] {
+        fail MarrowError.ShapeMismatch { detail: "linalg_solve expects square 2D A" }
+    }
+    let n = am.shape[0u64]
+    let b_is_1d = bm.rank == 1u8
+    let rhs_cols = if b_is_1d { 1u64 } else { bm.shape[1u64] }
+    if bm.shape[0u64] != n {
+        fail MarrowError.ShapeMismatch { detail: "linalg_solve row mismatch" }
+    }
+    let av = ctx.to_f32_vec(a)?
+    let bv = ctx.to_f32_vec(b)?
+    let m_buf = Vec.with_capacity<f64>(n * n)
+    let r_buf = Vec.with_capacity<f64>(n * rhs_cols)
+    for i in 0u64..(n * n) { m_buf.push(av[i].to_f64()) }
+    for i in 0u64..(n * rhs_cols) { r_buf.push(bv[i].to_f64()) }
+    for col in 0u64..n {
+        let piv = col
+        let best = std.f64.abs(m_buf[col * n + col])
+        for row in (col + 1u64)..n {
+            let cand = std.f64.abs(m_buf[row * n + col])
+            if cand > best { best = cand; piv = row }
+        }
+        if best < 1.0e-14f64 {
+            fail MarrowError.InvalidStride { detail: "linalg_solve singular matrix" }
+        }
+        if piv != col {
+            for k in col..n {
+                let tmp = m_buf[col * n + k]
+                m_buf[col * n + k] = m_buf[piv * n + k]
+                m_buf[piv * n + k] = tmp
+            }
+            for k in 0u64..rhs_cols {
+                let tmp = r_buf[col * rhs_cols + k]
+                r_buf[col * rhs_cols + k] = r_buf[piv * rhs_cols + k]
+                r_buf[piv * rhs_cols + k] = tmp
+            }
+        }
+        let diag = m_buf[col * n + col]
+        for row in (col + 1u64)..n {
+            let factor = m_buf[row * n + col] / diag
+            m_buf[row * n + col] = 0.0f64
+            for k in (col + 1u64)..n { m_buf[row * n + k] -= factor * m_buf[col * n + k] }
+            for k in 0u64..rhs_cols { r_buf[row * rhs_cols + k] -= factor * r_buf[col * rhs_cols + k] }
+        }
+    }
+    let x_buf = Vec.with_capacity<f64>(n * rhs_cols)
+    for _i in 0u64..(n * rhs_cols) { x_buf.push(0.0f64) }
+    for step in 0u64..n {
+        let row = n - 1u64 - step
+        let diag = m_buf[row * n + row]
+        for c in 0u64..rhs_cols {
+            let acc = r_buf[row * rhs_cols + c]
+            for k in (row + 1u64)..n { acc -= m_buf[row * n + k] * x_buf[k * rhs_cols + c] }
+            x_buf[row * rhs_cols + c] = acc / diag
+        }
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(n * rhs_cols)
+    for i in 0u64..(n * rhs_cols) { out_data[i] = x_buf[i].to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, bm.shape, bm.rank, false)
+}
+
+/// Reduced Householder QR decomposition `A = Q R` (`m x n`).
+pub fn Context.qr(mut ctx: Context, a: Tensor) -> (Tensor, Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "qr expects 2D matrix" }
+    }
+    let m_rows = meta.shape[0u64]
+    let n_cols = meta.shape[1u64]
+    let k_dim = if m_rows < n_cols { m_rows } else { n_cols }
+    let av = ctx.to_f32_vec(a)?
+    let r_buf = Vec.with_capacity<f64>(m_rows * n_cols)
+    let q_buf = Vec.with_capacity<f64>(m_rows * m_rows)
+    for i in 0u64..(m_rows * n_cols) { r_buf.push(av[i].to_f64()) }
+    for i in 0u64..m_rows {
+        for j in 0u64..m_rows { q_buf.push(if i == j { 1.0f64 } else { 0.0f64 }) }
+    }
+    let v_vec = Vec.with_capacity<f64>(m_rows)
+    for _i in 0u64..m_rows { v_vec.push(0.0f64) }
+    for col in 0u64..k_dim {
+        let norm_sq = 0.0f64
+        for i in col..m_rows {
+            let val = r_buf[i * n_cols + col]
+            v_vec[i] = val
+            norm_sq += val * val
+        }
+        let norm = std.f64.sqrt(norm_sq)
+        if norm < 1.0e-15f64 { continue }
+        let sgn = if v_vec[col] >= 0.0f64 { 1.0f64 } else { -1.0f64 }
+        v_vec[col] += sgn * norm
+        let v_sq = 0.0f64
+        for i in col..m_rows { v_sq += v_vec[i] * v_vec[i] }
+        if v_sq < 1.0e-30f64 { continue }
+        let beta = 2.0f64 / v_sq
+        for j in col..n_cols {
+            let dot = 0.0f64
+            for i in col..m_rows { dot += v_vec[i] * r_buf[i * n_cols + j] }
+            for i in col..m_rows { r_buf[i * n_cols + j] -= beta * dot * v_vec[i] }
+        }
+        for i in 0u64..m_rows {
+            let dot = 0.0f64
+            for j in col..m_rows { dot += q_buf[i * m_rows + j] * v_vec[j] }
+            for j in col..m_rows { q_buf[i * m_rows + j] -= beta * dot * v_vec[j] }
+        }
+    }
+    let (q_out, qb) = ctx.pop_f32_buf(m_rows * k_dim)
+    let (r_out, rb) = ctx.pop_f32_buf(k_dim * n_cols)
+    for i in 0u64..m_rows {
+        for j in 0u64..k_dim { q_out[i * k_dim + j] = q_buf[i * m_rows + j].to_f32() }
+    }
+    for i in 0u64..k_dim {
+        for j in 0u64..n_cols { r_out[i * n_cols + j] = r_buf[i * n_cols + j].to_f32() }
+    }
+    let q_sh = zero_shape()
+    q_sh[0u64] = m_rows
+    q_sh[1u64] = k_dim
+    let r_sh = zero_shape()
+    r_sh[0u64] = k_dim
+    r_sh[1u64] = n_cols
+    let qt = ctx.register_f32_tensor(move q_out, qb, q_sh, 2u8, false)
+    let rt = ctx.register_f32_tensor(move r_out, rb, r_sh, 2u8, false)
+    (qt, rt)
+}
+
+/// Symmetric eigendecomposition `A = V diag(w) V^T` via cyclic Jacobi rotations (`w` ascending).
+pub fn Context.eigh(mut ctx: Context, a: Tensor) -> (Tensor, Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.rank != 2u8 || meta.shape[0u64] != meta.shape[1u64] {
+        fail MarrowError.ShapeMismatch { detail: "eigh expects square 2D symmetric matrix" }
+    }
+    let n = meta.shape[0u64]
+    let av = ctx.to_f32_vec(a)?
+    let d_buf = Vec.with_capacity<f64>(n * n)
+    let v_buf = Vec.with_capacity<f64>(n * n)
+    for i in 0u64..n {
+        for j in 0u64..n {
+            d_buf.push(0.5f64 * (av[i * n + j].to_f64() + av[j * n + i].to_f64()))
+            v_buf.push(if i == j { 1.0f64 } else { 0.0f64 })
+        }
+    }
+    for _sweep in 0u64..60u64 {
+        let max_off = 0.0f64
+        for p in 0u64..n {
+            for q in (p + 1u64)..n {
+                let apq = d_buf[p * n + q]
+                let aabs = std.f64.abs(apq)
+                if aabs > max_off { max_off = aabs }
+                if aabs < 1.0e-13f64 { continue }
+                let app = d_buf[p * n + p]
+                let aqq = d_buf[q * n + q]
+                let tau = (aqq - app) / (2.0f64 * apq)
+                let t = if tau >= 0.0f64 {
+                    1.0f64 / (tau + std.f64.sqrt(1.0f64 + tau * tau))
+                } else {
+                    -1.0f64 / (-tau + std.f64.sqrt(1.0f64 + tau * tau))
+                }
+                let c = 1.0f64 / std.f64.sqrt(1.0f64 + t * t)
+                let s = t * c
+                for r in 0u64..n {
+                    if r != p && r != q {
+                        let drp = d_buf[r * n + p]
+                        let drq = d_buf[r * n + q]
+                        d_buf[r * n + p] = c * drp - s * drq
+                        d_buf[p * n + r] = d_buf[r * n + p]
+                        d_buf[r * n + q] = s * drp + c * drq
+                        d_buf[q * n + r] = d_buf[r * n + q]
+                    }
+                }
+                d_buf[p * n + p] = c * c * app - 2.0f64 * s * c * apq + s * s * aqq
+                d_buf[q * n + q] = s * s * app + 2.0f64 * s * c * apq + c * c * aqq
+                d_buf[p * n + q] = 0.0f64
+                d_buf[q * n + p] = 0.0f64
+                for r in 0u64..n {
+                    let vrp = v_buf[r * n + p]
+                    let vrq = v_buf[r * n + q]
+                    v_buf[r * n + p] = c * vrp - s * vrq
+                    v_buf[r * n + q] = s * vrp + c * vrq
+                }
+            }
+        }
+        if max_off < 1.0e-12f64 { break }
+    }
+    let vals = Vec.with_capacity<f64>(n)
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { vals.push(d_buf[i * n + i]); order.push(i) }
+    for i in 1u64..n {
+        let kv = vals[i]
+        let ko = order[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > kv {
+            vals[j] = vals[j - 1u64]
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = kv
+        order[j] = ko
+    }
+    let (w_out, wb) = ctx.pop_f32_buf(n)
+    let (v_out, vb) = ctx.pop_f32_buf(n * n)
+    for i in 0u64..n {
+        w_out[i] = vals[i].to_f32()
+        let src_c = order[i]
+        for r in 0u64..n { v_out[r * n + i] = v_buf[r * n + src_c].to_f32() }
+    }
+    let w_sh = zero_shape()
+    w_sh[0u64] = n
+    let wt = ctx.register_f32_tensor(move w_out, wb, w_sh, 1u8, false)
+    let vt = ctx.register_f32_tensor(move v_out, vb, meta.shape, 2u8, false)
+    (wt, vt)
+}
+
+/// Reduced SVD `A = U diag(S) V^T` via one-sided Jacobi orthogonalization.
+pub fn Context.svd(mut ctx: Context, a: Tensor) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    if meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "svd expects 2D matrix" }
+    }
+    let m_rows = meta.shape[0u64]
+    let n_cols = meta.shape[1u64]
+    if m_rows < n_cols {
+        let at = ctx.transpose(a, 0i64, 1i64)?
+        let (ut, st, vht) = ctx.svd(at)?
+        let u_out = ctx.transpose(vht, 0i64, 1i64)?
+        let vh_out = ctx.transpose(ut, 0i64, 1i64)?
+        return (u_out, st, vh_out)
+    }
+    let av = ctx.to_f32_vec(a)?
+    let w_buf = Vec.with_capacity<f64>(m_rows * n_cols)
+    let v_buf = Vec.with_capacity<f64>(n_cols * n_cols)
+    for i in 0u64..(m_rows * n_cols) { w_buf.push(av[i].to_f64()) }
+    for i in 0u64..n_cols {
+        for j in 0u64..n_cols { v_buf.push(if i == j { 1.0f64 } else { 0.0f64 }) }
+    }
+    for _sweep in 0u64..60u64 {
+        let converged = true
+        for p in 0u64..n_cols {
+            for q in (p + 1u64)..n_cols {
+                let alpha = 0.0f64
+                let beta = 0.0f64
+                let gamma = 0.0f64
+                for r in 0u64..m_rows {
+                    let wp = w_buf[r * n_cols + p]
+                    let wq = w_buf[r * n_cols + q]
+                    alpha += wp * wp
+                    beta += wq * wq
+                    gamma += wp * wq
+                }
+                if std.f64.abs(gamma) <= 1.0e-12f64 * std.f64.sqrt(alpha * beta) { continue }
+                converged = false
+                let zeta = (beta - alpha) / (2.0f64 * gamma)
+                let t = if zeta >= 0.0f64 {
+                    1.0f64 / (zeta + std.f64.sqrt(1.0f64 + zeta * zeta))
+                } else {
+                    -1.0f64 / (-zeta + std.f64.sqrt(1.0f64 + zeta * zeta))
+                }
+                let c = 1.0f64 / std.f64.sqrt(1.0f64 + t * t)
+                let s = c * t
+                for r in 0u64..m_rows {
+                    let wp = w_buf[r * n_cols + p]
+                    let wq = w_buf[r * n_cols + q]
+                    w_buf[r * n_cols + p] = c * wp - s * wq
+                    w_buf[r * n_cols + q] = s * wp + c * wq
+                }
+                for r in 0u64..n_cols {
+                    let vp = v_buf[r * n_cols + p]
+                    let vq = v_buf[r * n_cols + q]
+                    v_buf[r * n_cols + p] = c * vp - s * vq
+                    v_buf[r * n_cols + q] = s * vp + c * vq
+                }
+            }
+        }
+        if converged { break }
+    }
+    let s_vals = Vec.with_capacity<f64>(n_cols)
+    let order = Vec.with_capacity<u64>(n_cols)
+    for j in 0u64..n_cols {
+        let sq = 0.0f64
+        for r in 0u64..m_rows { sq += w_buf[r * n_cols + j] * w_buf[r * n_cols + j] }
+        s_vals.push(std.f64.sqrt(sq))
+        order.push(j)
+    }
+    for i in 1u64..n_cols {
+        let kv = s_vals[i]
+        let ko = order[i]
+        let j = i
+        while j > 0u64 && s_vals[j - 1u64] < kv {
+            s_vals[j] = s_vals[j - 1u64]
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        s_vals[j] = kv
+        order[j] = ko
+    }
+    let (u_out, ub) = ctx.pop_f32_buf(m_rows * n_cols)
+    let (s_out, sb) = ctx.pop_f32_buf(n_cols)
+    let (vh_out, vhb) = ctx.pop_f32_buf(n_cols * n_cols)
+    for j in 0u64..n_cols {
+        let sv = s_vals[j]
+        let col = order[j]
+        s_out[j] = sv.to_f32()
+        let inv = if sv > 1.0e-15f64 { 1.0f64 / sv } else { 0.0f64 }
+        for r in 0u64..m_rows { u_out[r * n_cols + j] = (w_buf[r * n_cols + col] * inv).to_f32() }
+        for r in 0u64..n_cols { vh_out[j * n_cols + r] = v_buf[r * n_cols + col].to_f32() }
+    }
+    let u_sh = zero_shape(); u_sh[0u64] = m_rows; u_sh[1u64] = n_cols
+    let s_sh = zero_shape(); s_sh[0u64] = n_cols
+    let vh_sh = zero_shape(); vh_sh[0u64] = n_cols; vh_sh[1u64] = n_cols
+    let ut = ctx.register_f32_tensor(move u_out, ub, u_sh, 2u8, false)
+    let st = ctx.register_f32_tensor(move s_out, sb, s_sh, 1u8, false)
+    let vht = ctx.register_f32_tensor(move vh_out, vhb, vh_sh, 2u8, false)
+    (ut, st, vht)
+}

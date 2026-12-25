@@ -1,0 +1,431 @@
+/// Probability distributions matching `torch.distributions` with Philox RNG and differentiable `rsample` (`caps: []`, zero `unsafe`).
+namespace marrow_distributions
+
+priv fn lgamma_f64(x: f64) -> f64 {
+    let coeffs = [
+        0.99999999999980993f64,
+        676.5203681218851f64,
+        -1259.1392167224028f64,
+        771.32342877765313f64,
+        -176.61502916214059f64,
+        12.507343278686905f64,
+        -0.13857109526572012f64,
+        9.9843695780195716e-6f64,
+        1.5056327351493116e-7f64,
+    ]
+    let pi = 3.141592653589793f64
+    if x < 0.5f64 {
+        return std.f64.ln(pi / std.f64.sin(pi * x)) - lgamma_f64(1.0f64 - x)
+    }
+    let z = x - 1.0f64
+    let acc = coeffs[0u64]
+    for i in 1u64..9u64 { acc += coeffs[i] / (z + i.to_f64()) }
+    let t = z + 7.5f64
+    0.5f64 * std.f64.ln(2.0f64 * pi) + (z + 0.5f64) * std.f64.ln(t) - t + std.f64.ln(acc)
+}
+
+priv fn digamma_f64(x_in: f64) -> f64 {
+    let x = x_in
+    let result = 0.0f64
+    let pi = 3.141592653589793f64
+    if x <= 0.0f64 {
+        return digamma_f64(1.0f64 - x) - pi / std.f64.tan(pi * x)
+    }
+    while x < 6.0f64 { result -= 1.0f64 / x; x += 1.0f64 }
+    let inv = 1.0f64 / x
+    let inv2 = inv * inv
+    result + std.f64.ln(x) - 0.5f64 * inv - inv2 * (1.0f64 / 12.0f64 - inv2 * (1.0f64 / 120.0f64 - inv2 / 252.0f64))
+}
+
+priv fn next_uniform_f32(mut ctx: marrow_core.Context) -> f32 {
+    let quad = marrow_core.philox_next_4(mut ctx.rng)
+    let u = marrow_core.philox_u32_to_uniform_f32(quad.c0)
+    if u < 1.0e-7f32 { 1.0e-7f32 } else if u > 1.0f32 - 1.0e-7f32 { 1.0f32 - 1.0e-7f32 } else { u }
+}
+
+priv fn sample_standard_normal(mut ctx: marrow_core.Context, shape: [u64]) -> marrow_core.Tensor {
+    let numel: u64 = 1u64
+    for i in 0u64..shape.len() { numel = numel * shape[i] }
+    let (data, bucket) = ctx.pop_f32_buf(numel)
+    let two_pi = 6.283185307179586f64
+    let i: u64 = 0u64
+    while i < numel {
+        let u1 = next_uniform_f32(mut ctx).to_f64()
+        let u2 = next_uniform_f32(mut ctx).to_f64()
+        let r = std.f64.sqrt(-2.0f64 * std.f64.ln(u1))
+        data[i] = (r * std.f64.cos(two_pi * u2)).to_f32()
+        if i + 1u64 < numel {
+            data[i + 1u64] = (r * std.f64.sin(two_pi * u2)).to_f32()
+        }
+        i += 2u64
+    }
+    let sh = marrow_core.zero_shape()
+    for ax in 0u64..shape.len() { sh[ax] = shape[ax] }
+    ctx.register_f32_tensor(move data, bucket, sh, shape.len().to_u8(), false)
+}
+
+priv fn sample_gamma_one(mut ctx: marrow_core.Context, alpha: f64, beta: f64) -> f64 {
+    // Marsaglia-Tsang method (with boost for alpha < 1).
+    if alpha < 1.0f64 {
+        let g = sample_gamma_one(mut ctx, alpha + 1.0f64, 1.0f64)
+        let u = next_uniform_f32(mut ctx).to_f64()
+        return g * std.f64.pow(u, 1.0f64 / alpha) / beta
+    }
+    let d = alpha - 1.0f64 / 3.0f64
+    let c = 1.0f64 / std.f64.sqrt(9.0f64 * d)
+    for _attempt in 0u64..1000u64 {
+        let u1 = next_uniform_f32(mut ctx).to_f64()
+        let u2 = next_uniform_f32(mut ctx).to_f64()
+        let z = std.f64.sqrt(-2.0f64 * std.f64.ln(u1)) * std.f64.cos(6.283185307179586f64 * u2)
+        let v = 1.0f64 + c * z
+        if v <= 0.0f64 { continue }
+        let v3 = v * v * v
+        let u = next_uniform_f32(mut ctx).to_f64()
+        if u < 1.0f64 - 0.0331f64 * z * z * z * z {
+            return (d * v3) / beta
+        }
+        if std.f64.ln(u) < 0.5f64 * z * z + d * (1.0f64 - v3 + std.f64.ln(v3)) {
+            return (d * v3) / beta
+        }
+    }
+    alpha / beta
+}
+
+@derive(Copy)
+pub struct Normal {
+    pub loc: marrow_core.Tensor
+    pub scale: marrow_core.Tensor
+}
+
+pub fn Normal.sample(dist: Normal, mut ctx: marrow_core.Context) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.loc)?
+    let eps = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
+    let scaled = ctx.mul(eps, dist.scale)?
+    ctx.add(dist.loc, scaled)?
+}
+
+pub fn Normal.rsample(dist: Normal, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.loc)?
+    let eps = sample_standard_normal(mut ctx, lm.shape[0u64..lm.rank.to_u64()])
+    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, eps, dist.scale)?
+    marrow_autograd.ag_add(mut ctx, mut tape, dist.loc, scaled)?
+}
+
+pub fn Normal.log_prob(dist: Normal, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.loc)?
+    let lv = ctx.to_f32_vec(dist.loc)?
+    let sv = ctx.to_f32_vec(dist.scale)?
+    let xv = ctx.to_f32_vec(value)?
+    let (out, bucket) = ctx.pop_f32_buf(xv.len())
+    let half_ln_2pi = 0.9189385332046727f64
+    for i in 0u64..xv.len() {
+        let s = sv[i].to_f64()
+        let z = (xv[i].to_f64() - lv[i].to_f64()) / s
+        out[i] = (-0.5f64 * z * z - std.f64.ln(s) - half_ln_2pi).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, lm.shape, lm.rank, false)
+}
+
+pub fn Normal.entropy(dist: Normal, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let sm = ctx.resolve_meta(dist.scale)?
+    let sv = ctx.to_f32_vec(dist.scale)?
+    let (out, bucket) = ctx.pop_f32_buf(sv.len())
+    let half_ln_2pie = 1.4189385332046727f64
+    for i in 0u64..sv.len() { out[i] = (half_ln_2pie + std.f64.ln(sv[i].to_f64())).to_f32() }
+    ctx.register_f32_tensor(move out, bucket, sm.shape, sm.rank, false)
+}
+
+@derive(Copy)
+pub struct Uniform {
+    pub low: marrow_core.Tensor
+    pub high: marrow_core.Tensor
+}
+
+pub fn Uniform.sample(dist: Uniform, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.low)?
+    let lo = ctx.to_f32_vec(dist.low)?
+    let hi = ctx.to_f32_vec(dist.high)?
+    let (out, bucket) = ctx.pop_f32_buf(lo.len())
+    for i in 0u64..lo.len() {
+        out[i] = lo[i] + (hi[i] - lo[i]) * next_uniform_f32(mut ctx)
+    }
+    ctx.register_f32_tensor(move out, bucket, lm.shape, lm.rank, false)
+}
+
+pub fn Uniform.rsample(dist: Uniform, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.low)?
+    let numel = marrow_core.compute_numel(lm.shape, lm.rank)
+    let (uv, ub) = ctx.pop_f32_buf(numel)
+    for i in 0u64..numel { uv[i] = next_uniform_f32(mut ctx) }
+    let u = ctx.register_f32_tensor(move uv, ub, lm.shape, lm.rank, false)
+    let span = marrow_autograd.ag_sub(mut ctx, mut tape, dist.high, dist.low)?
+    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, u, span)?
+    marrow_autograd.ag_add(mut ctx, mut tape, dist.low, scaled)?
+}
+
+pub fn Uniform.log_prob(dist: Uniform, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.low)?
+    let lo = ctx.to_f32_vec(dist.low)?
+    let hi = ctx.to_f32_vec(dist.high)?
+    let xv = ctx.to_f32_vec(value)?
+    let (out, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() {
+        out[i] = if xv[i] >= lo[i] && xv[i] < hi[i] { -std.f32.ln(hi[i] - lo[i]) } else { -3.4028235e38f32 }
+    }
+    ctx.register_f32_tensor(move out, bucket, lm.shape, lm.rank, false)
+}
+
+pub fn Uniform.entropy(dist: Uniform, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.low)?
+    let lo = ctx.to_f32_vec(dist.low)?
+    let hi = ctx.to_f32_vec(dist.high)?
+    let (out, bucket) = ctx.pop_f32_buf(lo.len())
+    for i in 0u64..lo.len() { out[i] = std.f32.ln(hi[i] - lo[i]) }
+    ctx.register_f32_tensor(move out, bucket, lm.shape, lm.rank, false)
+}
+
+@derive(Copy)
+pub struct Bernoulli {
+    pub probs: marrow_core.Tensor
+}
+
+pub fn Bernoulli.sample(dist: Bernoulli, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let pv = ctx.to_f32_vec(dist.probs)?
+    let (out, bucket) = ctx.pop_f32_buf(pv.len())
+    for i in 0u64..pv.len() { out[i] = if next_uniform_f32(mut ctx) < pv[i] { 1.0f32 } else { 0.0f32 } }
+    ctx.register_f32_tensor(move out, bucket, pm.shape, pm.rank, false)
+}
+
+pub fn Bernoulli.log_prob(dist: Bernoulli, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let pv = ctx.to_f32_vec(dist.probs)?
+    let xv = ctx.to_f32_vec(value)?
+    let (out, bucket) = ctx.pop_f32_buf(pv.len())
+    for i in 0u64..pv.len() {
+        let p = pv[i].to_f64()
+        if p < 1.0e-7f64 { p = 1.0e-7f64 }
+        if p > 1.0f64 - 1.0e-7f64 { p = 1.0f64 - 1.0e-7f64 }
+        let y = xv[i].to_f64()
+        out[i] = (y * std.f64.ln(p) + (1.0f64 - y) * std.f64.ln(1.0f64 - p)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, pm.shape, pm.rank, false)
+}
+
+pub fn Bernoulli.entropy(dist: Bernoulli, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let pv = ctx.to_f32_vec(dist.probs)?
+    let (out, bucket) = ctx.pop_f32_buf(pv.len())
+    for i in 0u64..pv.len() {
+        let p = pv[i].to_f64()
+        if p < 1.0e-7f64 { p = 1.0e-7f64 }
+        if p > 1.0f64 - 1.0e-7f64 { p = 1.0f64 - 1.0e-7f64 }
+        out[i] = (-p * std.f64.ln(p) - (1.0f64 - p) * std.f64.ln(1.0f64 - p)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, pm.shape, pm.rank, false)
+}
+
+@derive(Copy)
+pub struct Categorical {
+    pub probs: marrow_core.Tensor
+}
+
+pub fn Categorical.sample(dist: Categorical, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let classes = pm.shape[pm.rank.to_u64() - 1u64]
+    let pv = ctx.to_f32_vec(dist.probs)?
+    let rows = pv.len() / classes
+    let out_i = Vec.with_capacity<i64>(rows)
+    for r in 0u64..rows {
+        let sum = 0.0f64
+        for c in 0u64..classes { sum += pv[r * classes + c].to_f64() }
+        let target = next_uniform_f32(mut ctx).to_f64() * sum
+        let cdf = 0.0f64
+        let picked = (classes - 1u64).to_i64()
+        for c in 0u64..classes {
+            cdf += pv[r * classes + c].to_f64()
+            if cdf >= target { picked = c.to_i64(); break }
+        }
+        out_i.push(picked)
+    }
+    let out_sh = marrow_core.zero_shape()
+    let out_rk = if pm.rank > 1u8 { pm.rank - 1u8 } else { 0u8 }
+    for ax in 0u64..out_rk.to_u64() { out_sh[ax] = pm.shape[ax] }
+    ctx.from_i64_slice(out_i.view_of(), out_sh[0u64..out_rk.to_u64()], false)?
+}
+
+pub fn Categorical.log_prob(dist: Categorical, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let classes = pm.shape[pm.rank.to_u64() - 1u64]
+    let pv = ctx.to_f32_vec(dist.probs)?
+    let iv = ctx.to_i64_vec(value)?
+    let rows = pv.len() / classes
+    let (out, bucket) = ctx.pop_f32_buf(rows)
+    for r in 0u64..rows {
+        let sum = 0.0f64
+        for c in 0u64..classes { sum += pv[r * classes + c].to_f64() }
+        let idx = iv[r].to_u64()
+        let p = pv[r * classes + idx].to_f64() / sum
+        out[r] = std.f64.ln(if p < 1.0e-12f64 { 1.0e-12f64 } else { p }).to_f32()
+    }
+    let out_sh = marrow_core.zero_shape()
+    let out_rk = if pm.rank > 1u8 { pm.rank - 1u8 } else { 0u8 }
+    for ax in 0u64..out_rk.to_u64() { out_sh[ax] = pm.shape[ax] }
+    ctx.register_f32_tensor(move out, bucket, out_sh, out_rk, false)
+}
+
+pub fn Categorical.entropy(dist: Categorical, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let pm = ctx.resolve_meta(dist.probs)?
+    let classes = pm.shape[pm.rank.to_u64() - 1u64]
+    let pv = ctx.to_f32_vec(dist.probs)?
+    let rows = pv.len() / classes
+    let (out, bucket) = ctx.pop_f32_buf(rows)
+    for r in 0u64..rows {
+        let sum = 0.0f64
+        for c in 0u64..classes { sum += pv[r * classes + c].to_f64() }
+        let ent = 0.0f64
+        for c in 0u64..classes {
+            let p = pv[r * classes + c].to_f64() / sum
+            if p > 1.0e-12f64 { ent -= p * std.f64.ln(p) }
+        }
+        out[r] = ent.to_f32()
+    }
+    let out_sh = marrow_core.zero_shape()
+    let out_rk = if pm.rank > 1u8 { pm.rank - 1u8 } else { 0u8 }
+    for ax in 0u64..out_rk.to_u64() { out_sh[ax] = pm.shape[ax] }
+    ctx.register_f32_tensor(move out, bucket, out_sh, out_rk, false)
+}
+
+@derive(Copy)
+pub struct Gumbel {
+    pub loc: marrow_core.Tensor
+    pub scale: marrow_core.Tensor
+}
+
+pub fn Gumbel.rsample(dist: Gumbel, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.loc)?
+    let numel = marrow_core.compute_numel(lm.shape, lm.rank)
+    let (gv, gb) = ctx.pop_f32_buf(numel)
+    for i in 0u64..numel {
+        let u = next_uniform_f32(mut ctx).to_f64()
+        gv[i] = (-std.f64.ln(-std.f64.ln(u))).to_f32()
+    }
+    let eps = ctx.register_f32_tensor(move gv, gb, lm.shape, lm.rank, false)
+    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, eps, dist.scale)?
+    marrow_autograd.ag_add(mut ctx, mut tape, dist.loc, scaled)?
+}
+
+pub fn Gumbel.log_prob(dist: Gumbel, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let lm = ctx.resolve_meta(dist.loc)?
+    let lv = ctx.to_f32_vec(dist.loc)?
+    let sv = ctx.to_f32_vec(dist.scale)?
+    let xv = ctx.to_f32_vec(value)?
+    let (out, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() {
+        let s = sv[i].to_f64()
+        let y = (lv[i].to_f64() - xv[i].to_f64()) / s
+        out[i] = (y - std.f64.exp(y) - std.f64.ln(s)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, lm.shape, lm.rank, false)
+}
+
+pub fn Gumbel.entropy(dist: Gumbel, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let sm = ctx.resolve_meta(dist.scale)?
+    let sv = ctx.to_f32_vec(dist.scale)?
+    let (out, bucket) = ctx.pop_f32_buf(sv.len())
+    let euler = 0.5772156649015329f64
+    for i in 0u64..sv.len() { out[i] = (1.0f64 + euler + std.f64.ln(sv[i].to_f64())).to_f32() }
+    ctx.register_f32_tensor(move out, bucket, sm.shape, sm.rank, false)
+}
+
+@derive(Copy)
+pub struct Beta {
+    pub alpha: marrow_core.Tensor
+    pub beta: marrow_core.Tensor
+}
+
+pub fn Beta.sample(dist: Beta, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(dist.alpha)?
+    let av = ctx.to_f32_vec(dist.alpha)?
+    let bv = ctx.to_f32_vec(dist.beta)?
+    let (out, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() {
+        let x = sample_gamma_one(mut ctx, av[i].to_f64(), 1.0f64)
+        let y = sample_gamma_one(mut ctx, bv[i].to_f64(), 1.0f64)
+        out[i] = (x / (x + y)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
+}
+
+pub fn Beta.log_prob(dist: Beta, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(dist.alpha)?
+    let av = ctx.to_f32_vec(dist.alpha)?
+    let bv = ctx.to_f32_vec(dist.beta)?
+    let xv = ctx.to_f32_vec(value)?
+    let (out, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() {
+        let a = av[i].to_f64()
+        let b = bv[i].to_f64()
+        let x = xv[i].to_f64()
+        let lbeta = lgamma_f64(a) + lgamma_f64(b) - lgamma_f64(a + b)
+        out[i] = ((a - 1.0f64) * std.f64.ln(x) + (b - 1.0f64) * std.f64.ln(1.0f64 - x) - lbeta).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
+}
+
+pub fn Beta.entropy(dist: Beta, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(dist.alpha)?
+    let av = ctx.to_f32_vec(dist.alpha)?
+    let bv = ctx.to_f32_vec(dist.beta)?
+    let (out, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() {
+        let a = av[i].to_f64()
+        let b = bv[i].to_f64()
+        let lbeta = lgamma_f64(a) + lgamma_f64(b) - lgamma_f64(a + b)
+        out[i] = (lbeta - (a - 1.0f64) * digamma_f64(a) - (b - 1.0f64) * digamma_f64(b) + (a + b - 2.0f64) * digamma_f64(a + b)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
+}
+
+@derive(Copy)
+pub struct Gamma {
+    pub concentration: marrow_core.Tensor
+    pub rate: marrow_core.Tensor
+}
+
+pub fn Gamma.sample(dist: Gamma, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(dist.concentration)?
+    let av = ctx.to_f32_vec(dist.concentration)?
+    let rv = ctx.to_f32_vec(dist.rate)?
+    let (out, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() { out[i] = sample_gamma_one(mut ctx, av[i].to_f64(), rv[i].to_f64()).to_f32() }
+    ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
+}
+
+pub fn Gamma.log_prob(dist: Gamma, mut ctx: marrow_core.Context, value: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(dist.concentration)?
+    let av = ctx.to_f32_vec(dist.concentration)?
+    let rv = ctx.to_f32_vec(dist.rate)?
+    let xv = ctx.to_f32_vec(value)?
+    let (out, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() {
+        let a = av[i].to_f64()
+        let b = rv[i].to_f64()
+        let x = xv[i].to_f64()
+        out[i] = (a * std.f64.ln(b) + (a - 1.0f64) * std.f64.ln(x) - b * x - lgamma_f64(a)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
+}
+
+pub fn Gamma.entropy(dist: Gamma, mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(dist.concentration)?
+    let av = ctx.to_f32_vec(dist.concentration)?
+    let rv = ctx.to_f32_vec(dist.rate)?
+    let (out, bucket) = ctx.pop_f32_buf(av.len())
+    for i in 0u64..av.len() {
+        let a = av[i].to_f64()
+        let b = rv[i].to_f64()
+        out[i] = (a - std.f64.ln(b) + lgamma_f64(a) + (1.0f64 - a) * digamma_f64(a)).to_f32()
+    }
+    ctx.register_f32_tensor(move out, bucket, am.shape, am.rank, false)
+}

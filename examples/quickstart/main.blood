@@ -38,9 +38,6 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         for step in 0u64..20u64 {
             let scope_mark = ctx.begin_scope()
             opt.zero_grad(mut ctx) catch { _ => { return 4u8 } }
-            for p in params {
-                ctx.set_grad_node(p, marrow_core.NO_GRAD_NODE) catch { _ => { return 4u8 } }
-            }
             tape.clear()
             let h1 = fc1.forward(mut ctx, mut tape, x) catch { _ => { return 5u8 } }
             let a1 = marrow_autograd.ag_relu(mut ctx, mut tape, h1) catch { _ => { return 5u8 } }

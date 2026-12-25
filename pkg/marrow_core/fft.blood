@@ -1,0 +1,281 @@
+/// O(N log N) Cooley-Tukey radix-2 FFT (with DFT fallback), windows, STFT, and ISTFT (`caps: []`, zero `unsafe`).
+namespace marrow_core
+
+priv fn is_pow2_u64(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+priv fn fft_inplace_pow2(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n = re.len()
+    let j: u64 = 0u64
+    for i in 1u64..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let pi = 3.141592653589793f64
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let angle = sign * 2.0f64 * pi / len.to_f64()
+        let wlen_r = std.f64.cos(angle)
+        let wlen_i = std.f64.sin(angle)
+        let start: u64 = 0u64
+        while start < n {
+            let wr = 1.0f64
+            let wi = 0.0f64
+            for k in 0u64..half {
+                let u_r = re[start + k]
+                let u_i = im[start + k]
+                let v_r = re[start + k + half] * wr - im[start + k + half] * wi
+                let v_i = re[start + k + half] * wi + im[start + k + half] * wr
+                re[start + k] = u_r + v_r
+                im[start + k] = u_i + v_i
+                re[start + k + half] = u_r - v_r
+                im[start + k + half] = u_i - v_i
+                let next_wr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = next_wr
+            }
+            start += len
+        }
+        len = len << 1u64
+    }
+    if inverse {
+        let inv_n = 1.0f64 / n.to_f64()
+        for i in 0u64..n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+priv fn fft_1d_core(in_re: [f64], in_im: [f64], inverse: bool) -> (Vec<f64>, Vec<f64>) {
+    let n = in_re.len()
+    let re = Vec.with_capacity<f64>(n)
+    let im = Vec.with_capacity<f64>(n)
+    if is_pow2_u64(n) {
+        for i in 0u64..n { re.push(in_re[i]); im.push(in_im[i]) }
+        fft_inplace_pow2(mut re, mut im, inverse)
+        return (re, im)
+    }
+    let sign = if inverse { 1.0f64 } else { -1.0f64 }
+    let two_pi = 6.283185307179586f64
+    for k in 0u64..n {
+        let ar = 0.0f64
+        let ai = 0.0f64
+        for t in 0u64..n {
+            let ang = sign * two_pi * (k.to_f64() * t.to_f64()) / n.to_f64()
+            let cs = std.f64.cos(ang)
+            let sn = std.f64.sin(ang)
+            ar += in_re[t] * cs - in_im[t] * sn
+            ai += in_re[t] * sn + in_im[t] * cs
+        }
+        if inverse {
+            ar /= n.to_f64()
+            ai /= n.to_f64()
+        }
+        re.push(ar)
+        im.push(ai)
+    }
+    (re, im)
+}
+
+priv fn pack_c64_bytes(mut out_bytes: Vec<u8>, off: u64, re_val: f32, im_val: f32) {
+    let re_bits = std.f32.to_bits(re_val)
+    let im_bits = std.f32.to_bits(im_val)
+    for bi in 0u64..4u64 { out_bytes[off + bi] = ((re_bits >> (bi.to_u32() * 8u32)) & 0xFFu32).to_u8() }
+    for bi in 0u64..4u64 { out_bytes[off + 4u64 + bi] = ((im_bits >> (bi.to_u32() * 8u32)) & 0xFFu32).to_u8() }
+}
+
+pub fn Context.fft_1d(mut ctx: Context, x: Tensor, inverse: bool) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let n = m.shape[m.rank.to_u64() - 1u64]
+    let batches = compute_numel(m.shape, m.rank) / n
+    let is_complex = m.dtype == DType.C64
+    let raw = if is_complex { ctx.to_raw_bytes(x)? } else { Vec.new<u8>() }
+    let xv = if is_complex { Vec.new<f32>() } else { ctx.to_f32_vec(x)? }
+    let (out_bytes, bucket) = ctx.pop_byte_buf(batches * n * 8u64)
+    let in_re = Vec.with_capacity<f64>(n)
+    let in_im = Vec.with_capacity<f64>(n)
+    for _i in 0u64..n { in_re.push(0.0f64); in_im.push(0.0f64) }
+    for b in 0u64..batches {
+        for i in 0u64..n {
+            if is_complex {
+                let off = (b * n + i) * 8u64
+                in_re[i] = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), off)).to_f64()
+                in_im[i] = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), off + 4u64)).to_f64()
+            } else {
+                in_re[i] = xv[b * n + i].to_f64()
+                in_im[i] = 0.0f64
+            }
+        }
+        let (re, im) = fft_1d_core(in_re.view_of(), in_im.view_of(), inverse)
+        for i in 0u64..n {
+            pack_c64_bytes(mut out_bytes, (b * n + i) * 8u64, re[i].to_f32(), im[i].to_f32())
+        }
+    }
+    ctx.register_byte_tensor(move out_bytes, bucket, m.shape, m.rank, DType.C64, false)
+}
+
+pub fn Context.rfft_1d(mut ctx: Context, x: Tensor) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let n = m.shape[m.rank.to_u64() - 1u64]
+    let batches = compute_numel(m.shape, m.rank) / n
+    let out_n = n / 2u64 + 1u64
+    let xv = ctx.to_f32_vec(x)?
+    let (out_bytes, bucket) = ctx.pop_byte_buf(batches * out_n * 8u64)
+    let in_re = Vec.with_capacity<f64>(n)
+    let in_im = Vec.with_capacity<f64>(n)
+    for _i in 0u64..n { in_re.push(0.0f64); in_im.push(0.0f64) }
+    for b in 0u64..batches {
+        for i in 0u64..n { in_re[i] = xv[b * n + i].to_f64(); in_im[i] = 0.0f64 }
+        let (re, im) = fft_1d_core(in_re.view_of(), in_im.view_of(), false)
+        for k in 0u64..out_n {
+            pack_c64_bytes(mut out_bytes, (b * out_n + k) * 8u64, re[k].to_f32(), im[k].to_f32())
+        }
+    }
+    let out_sh = m.shape
+    out_sh[m.rank.to_u64() - 1u64] = out_n
+    ctx.register_byte_tensor(move out_bytes, bucket, out_sh, m.rank, DType.C64, false)
+}
+
+pub fn Context.irfft_1d(mut ctx: Context, x: Tensor, n: u64) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let in_n = m.shape[m.rank.to_u64() - 1u64]
+    let batches = compute_numel(m.shape, m.rank) / in_n
+    let raw = ctx.to_raw_bytes(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batches * n)
+    let in_re = Vec.with_capacity<f64>(n)
+    let in_im = Vec.with_capacity<f64>(n)
+    for _i in 0u64..n { in_re.push(0.0f64); in_im.push(0.0f64) }
+    for b in 0u64..batches {
+        for k in 0u64..n {
+            let is_conj = k >= in_n
+            let src_k = if is_conj { n - k } else { k }
+            let off = (b * in_n + src_k) * 8u64
+            let rv = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), off)).to_f64()
+            let iv = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), off + 4u64)).to_f64()
+            in_re[k] = rv
+            in_im[k] = if is_conj { -iv } else { iv }
+        }
+        let (re, _im) = fft_1d_core(in_re.view_of(), in_im.view_of(), true)
+        for t in 0u64..n { out_data[b * n + t] = re[t].to_f32() }
+    }
+    let out_sh = m.shape
+    out_sh[m.rank.to_u64() - 1u64] = n
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, m.rank, false)
+}
+
+pub fn Context.hann_window(mut ctx: Context, window_len: u64, periodic: bool) -> Tensor {
+    let denom = if periodic { window_len.to_f64() } else if window_len > 1u64 { (window_len - 1u64).to_f64() } else { 1.0f64 }
+    let two_pi = 6.283185307179586f64
+    let (out_data, bucket) = ctx.pop_f32_buf(window_len)
+    for i in 0u64..window_len {
+        out_data[i] = (0.5f64 - 0.5f64 * std.f64.cos(two_pi * i.to_f64() / denom)).to_f32()
+    }
+    let sh = zero_shape(); sh[0u64] = window_len
+    ctx.register_f32_tensor(move out_data, bucket, sh, 1u8, false)
+}
+
+pub fn Context.hamming_window(mut ctx: Context, window_len: u64, periodic: bool) -> Tensor {
+    let denom = if periodic { window_len.to_f64() } else if window_len > 1u64 { (window_len - 1u64).to_f64() } else { 1.0f64 }
+    let two_pi = 6.283185307179586f64
+    let (out_data, bucket) = ctx.pop_f32_buf(window_len)
+    for i in 0u64..window_len {
+        out_data[i] = (0.54f64 - 0.46f64 * std.f64.cos(two_pi * i.to_f64() / denom)).to_f32()
+    }
+    let sh = zero_shape(); sh[0u64] = window_len
+    ctx.register_f32_tensor(move out_data, bucket, sh, 1u8, false)
+}
+
+pub fn Context.blackman_window(mut ctx: Context, window_len: u64, periodic: bool) -> Tensor {
+    let denom = if periodic { window_len.to_f64() } else if window_len > 1u64 { (window_len - 1u64).to_f64() } else { 1.0f64 }
+    let two_pi = 6.283185307179586f64
+    let (out_data, bucket) = ctx.pop_f32_buf(window_len)
+    for i in 0u64..window_len {
+        let ang = two_pi * i.to_f64() / denom
+        out_data[i] = (0.42f64 - 0.5f64 * std.f64.cos(ang) + 0.08f64 * std.f64.cos(2.0f64 * ang)).to_f32()
+    }
+    let sh = zero_shape(); sh[0u64] = window_len
+    ctx.register_f32_tensor(move out_data, bucket, sh, 1u8, false)
+}
+
+/// Real 1D Short-Time Fourier Transform returning complex `[freq_bins, frames]` (`C64`).
+pub fn Context.stft(mut ctx: Context, signal: Tensor, n_fft: u64, hop_length: u64, window: Option<Tensor>) -> Tensor fails { MarrowError } {
+    let xv = ctx.to_f32_vec(signal)?
+    if xv.len() < n_fft {
+        fail MarrowError.ShapeMismatch { detail: "stft signal shorter than n_fft" }
+    }
+    let hop = if hop_length > 0u64 { hop_length } else { n_fft / 4u64 }
+    let frames = (xv.len() - n_fft) / hop + 1u64
+    let bins = n_fft / 2u64 + 1u64
+    let win_v = if window is .Some(w) { ctx.to_f32_vec(w)? } else { Vec.new<f32>() }
+    let (out_bytes, bucket) = ctx.pop_byte_buf(bins * frames * 8u64)
+    let in_re = Vec.with_capacity<f64>(n_fft)
+    let in_im = Vec.with_capacity<f64>(n_fft)
+    for _i in 0u64..n_fft { in_re.push(0.0f64); in_im.push(0.0f64) }
+    for f in 0u64..frames {
+        let start = f * hop
+        for i in 0u64..n_fft {
+            let wt = if win_v.is_empty() { 1.0f64 } else { win_v[i].to_f64() }
+            in_re[i] = xv[start + i].to_f64() * wt
+            in_im[i] = 0.0f64
+        }
+        let (re, im) = fft_1d_core(in_re.view_of(), in_im.view_of(), false)
+        for k in 0u64..bins {
+            pack_c64_bytes(mut out_bytes, (k * frames + f) * 8u64, re[k].to_f32(), im[k].to_f32())
+        }
+    }
+    let sh = zero_shape(); sh[0u64] = bins; sh[1u64] = frames
+    ctx.register_byte_tensor(move out_bytes, bucket, sh, 2u8, DType.C64, false)
+}
+
+/// Inverse STFT via overlap-add returning a 1D `F32` signal.
+pub fn Context.istft(mut ctx: Context, spec: Tensor, n_fft: u64, hop_length: u64, window: Option<Tensor>) -> Tensor fails { MarrowError } {
+    let sm = ctx.resolve_meta(spec)?
+    let bins = sm.shape[0u64]
+    let frames = sm.shape[1u64]
+    let hop = if hop_length > 0u64 { hop_length } else { n_fft / 4u64 }
+    let out_len = (frames - 1u64) * hop + n_fft
+    let raw = ctx.to_raw_bytes(spec)?
+    let win_v = if window is .Some(w) { ctx.to_f32_vec(w)? } else { Vec.new<f32>() }
+    let acc = Vec.with_capacity<f64>(out_len)
+    let norm = Vec.with_capacity<f64>(out_len)
+    for _i in 0u64..out_len { acc.push(0.0f64); norm.push(0.0f64) }
+    let in_re = Vec.with_capacity<f64>(n_fft)
+    let in_im = Vec.with_capacity<f64>(n_fft)
+    for _i in 0u64..n_fft { in_re.push(0.0f64); in_im.push(0.0f64) }
+    for f in 0u64..frames {
+        for k in 0u64..n_fft {
+            let is_conj = k >= bins
+            let src_k = if is_conj { n_fft - k } else { k }
+            let off = (src_k * frames + f) * 8u64
+            let rv = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), off)).to_f64()
+            let iv = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), off + 4u64)).to_f64()
+            in_re[k] = rv
+            in_im[k] = if is_conj { -iv } else { iv }
+        }
+        let (re, _im) = fft_1d_core(in_re.view_of(), in_im.view_of(), true)
+        let start = f * hop
+        for i in 0u64..n_fft {
+            let wt = if win_v.is_empty() { 1.0f64 } else { win_v[i].to_f64() }
+            acc[start + i] += re[i] * wt
+            norm[start + i] += wt * wt
+        }
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_len)
+    for i in 0u64..out_len {
+        out_data[i] = if norm[i] > 1.0e-11f64 { (acc[i] / norm[i]).to_f32() } else { 0.0f32 }
+    }
+    let sh = zero_shape(); sh[0u64] = out_len
+    ctx.register_f32_tensor(move out_data, bucket, sh, 1u8, false)
+}

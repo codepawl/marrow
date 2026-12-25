@@ -1,0 +1,82 @@
+{
+  "torch_version": "2.16.0+cpu",
+  "reference_dtype": "float64",
+  "checks": {
+    "erfc": {
+      "max_abs_diff": 9.383741850221838e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "ndtr": {
+      "max_abs_diff": 4.777692702573333e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "logit": {
+      "max_abs_diff": 2.446118936294539e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "gammaln": {
+      "max_abs_diff": 4.2924700127677795e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "digamma": {
+      "max_abs_diff": 5.935475688723102e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "logsumexp": {
+      "max_abs_diff": 3.736942133514276e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "eigh_vals": {
+      "max_abs_diff": 1.0476932654768234e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "svd_vals": {
+      "max_abs_diff": 1.0476932743586076e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "cholesky": {
+      "max_abs_diff": 7.60541807309778e-09,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "irfft": {
+      "max_abs_diff": 2.220446049250313e-16,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "hann": {
+      "max_abs_diff": 9.406726314553637e-09,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "sdpa_out": {
+      "max_abs_diff": 4.3475674976756196e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "sdpa_dq": {
+      "max_abs_diff": 3.864707498468789e-08,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "normal_log_prob": {
+      "max_abs_diff": 1.100981992241401e-07,
+      "tol": 0.0001,
+      "pass": true
+    },
+    "normal_entropy": {
+      "max_abs_diff": 1.073405986318221e-08,
+      "tol": 0.0001,
+      "pass": true
+    }
+  },
+  "all_pass": true
+}

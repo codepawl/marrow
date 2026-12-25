@@ -1,0 +1,53 @@
+/// Unit tests for `marrow_distributions` (`Normal`, `Uniform`, `Bernoulli`, `Categorical`, `Gumbel`, `Beta`, `Gamma`).
+namespace marrow_distributions
+
+test "normal rsample propagates gradients and log_prob matches analytic" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(123u64)
+        let tape = marrow_autograd.Tape.new()
+        let loc = ctx.from_f32_slice([1.0f32, -2.0], [2u64], true) catch { _ => { assert(false); return } }
+        let scale = ctx.from_f32_slice([0.5f32, 1.5], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(loc, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(scale, true) catch { _ => { assert(false); return } }
+        let dist = Normal { loc: loc, scale: scale }
+        let sample = dist.rsample(mut ctx, mut tape) catch { _ => { assert(false); return } }
+        let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, sample) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(gl) = (ctx.get_grad(loc) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gl_v = ctx.to_f32_vec(gl) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(gl_v[0u64] - 1.0f32) < 1e-5f32)
+        assert(std.f32.abs(gl_v[1u64] - 1.0f32) < 1e-5f32)
+        let lp = dist.log_prob(mut ctx, loc) catch { _ => { assert(false); return } }
+        let lp_v = ctx.to_f32_vec(lp) catch { _ => { assert(false); return } }
+        // At x == loc, log_prob = -log(scale) - 0.5 * log(2*pi)
+        assert(std.f32.abs(lp_v[0u64] - (-0.22579136f32)) < 1e-4f32)
+    }
+}
+
+test "uniform bernoulli categorical gumbel beta gamma smoke and entropy" {
+    let ctx = marrow_core.Context.default(99u64)
+    let lo = ctx.from_f32_slice([0.0f32, 1.0], [2u64], true) catch { _ => { assert(false); return } }
+    let hi = ctx.from_f32_slice([2.0f32, 5.0], [2u64], true) catch { _ => { assert(false); return } }
+    let u = Uniform { low: lo, high: hi }
+    let us = u.sample(mut ctx) catch { _ => { assert(false); return } }
+    let uv = ctx.to_f32_vec(us) catch { _ => { assert(false); return } }
+    assert(uv[0u64] >= 0.0f32 && uv[0u64] <= 2.0f32 && uv[1u64] >= 1.0f32 && uv[1u64] <= 5.0f32)
+    let probs = ctx.from_f32_slice([0.2f32, 0.8], [2u64], true) catch { _ => { assert(false); return } }
+    let b = Bernoulli { probs: probs }
+    let be = ctx.to_f32_vec(b.entropy(mut ctx) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(be[0u64] - be[1u64]) < 1e-5f32)
+    let c = Categorical { probs: probs }
+    let ce = ctx.to_f32_vec(c.entropy(mut ctx) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.abs(ce[0u64] - be[0u64]) < 1e-5f32)
+    let a = ctx.from_f32_slice([2.0f32, 3.0], [2u64], true) catch { _ => { assert(false); return } }
+    let r = ctx.from_f32_slice([1.0f32, 2.0], [2u64], true) catch { _ => { assert(false); return } }
+    let bt = Beta { alpha: a, beta: r }
+    let bs = ctx.to_f32_vec(bt.sample(mut ctx) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(bs[0u64] > 0.0f32 && bs[0u64] < 1.0f32)
+    let gm = Gamma { concentration: a, rate: r }
+    let gs = ctx.to_f32_vec(gm.sample(mut ctx) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(gs[0u64] > 0.0f32 && gs[1u64] > 0.0f32)
+    let gb = Gumbel { loc: lo, scale: hi }
+    let glp = ctx.to_f32_vec(gb.log_prob(mut ctx, lo) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(glp[0u64] < 0.0f32)
+}

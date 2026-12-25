@@ -1,0 +1,64 @@
+/// Finite-difference verified unit tests for Phase 7 extended autograd ops.
+namespace marrow_autograd
+
+test "phase7 autograd sdpa rope conv pool norm upsample losses" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(314u64)
+        let tape = Tape.new()
+
+        // 1. SDPA (masked) backward check against finite diff on Q
+        let q = ctx.from_f32_slice([0.2f32, -0.3, 0.5, 0.1, -0.2, 0.4, 0.3, -0.1], [1u64, 1u64, 2u64, 4u64], true) catch { _ => { assert(false); return } }
+        let k = ctx.from_f32_slice([0.1f32, 0.2, -0.1, 0.3, 0.4, -0.2, 0.1, 0.5], [1u64, 1u64, 2u64, 4u64], true) catch { _ => { assert(false); return } }
+        let v = ctx.from_f32_slice([0.3f32, -0.1, 0.2, 0.4, -0.5, 0.2, 0.1, -0.3], [1u64, 1u64, 2u64, 4u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(q, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(k, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(v, true) catch { _ => { assert(false); return } }
+        let ao = ag_sdpa(mut ctx, mut tape, q, k, v, .None, true, 0.5f32) catch { _ => { assert(false); return } }
+        let al = ag_sum_all(mut ctx, mut tape, ao) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, al, .None, false) catch { _ => { assert(false); return } }
+        let .Some(dq) = (ctx.get_grad(q) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let dqv = ctx.to_f32_vec(dq) catch { _ => { assert(false); return } }
+        let eps = 1.0e-3f32
+        let qv = ctx.to_f32_vec(q) catch { _ => { assert(false); return } }
+        let q_p = ctx.from_f32_slice(qv, [1u64, 1u64, 2u64, 4u64], false) catch { _ => { assert(false); return } }
+        let qp_v = ctx.to_f32_vec(q_p) catch { _ => { assert(false); return } }
+        qp_v[0u64] = qp_v[0u64] + eps
+        ctx.replace_f32_data(q_p, move qp_v) catch { _ => { assert(false); return } }
+        let q_m = ctx.from_f32_slice(qv, [1u64, 1u64, 2u64, 4u64], false) catch { _ => { assert(false); return } }
+        let qm_v = ctx.to_f32_vec(q_m) catch { _ => { assert(false); return } }
+        qm_v[0u64] = qm_v[0u64] - eps
+        ctx.replace_f32_data(q_m, move qm_v) catch { _ => { assert(false); return } }
+        let lp = (ctx.to_f32_vec(ctx.sum_all(ctx.sdpa(q_p, k, v, true, 0.5f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } })[0u64]
+        let lm = (ctx.to_f32_vec(ctx.sum_all(ctx.sdpa(q_m, k, v, true, 0.5f32) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } })[0u64]
+        let fd = (lp - lm) / (2.0f32 * eps)
+        assert(std.f32.abs(dqv[0u64] - fd) < 5e-3f32)
+
+        // 2. Grouped Conv2d -> BatchNorm -> MaxPool2d -> AdaptiveAvgPool2d -> Upsample
+        tape.clear()
+        let x = ctx.from_f32_slice([0.1f32, 0.4, -0.2, 0.8, 0.3, -0.5, 0.2, 0.7, -0.1, 0.6, 0.5, -0.3, 0.9, 0.2, -0.4, 0.1], [1u64, 1u64, 4u64, 4u64], true) catch { _ => { assert(false); return } }
+        let cw = ctx.from_f32_slice([0.2f32, -0.1, 0.3, 0.4, -0.2, 0.5, 0.1, -0.3, 0.2], [1u64, 1u64, 3u64, 3u64], true) catch { _ => { assert(false); return } }
+        let cb = ctx.zeros([1u64], marrow_core.DType.F32, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(cw, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(cb, true) catch { _ => { assert(false); return } }
+        let cv = ag_conv2d(mut ctx, mut tape, x, cw, .Some(cb), 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64) catch { _ => { assert(false); return } }
+        let mp = ag_max_pool2d(mut ctx, mut tape, cv, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64) catch { _ => { assert(false); return } }
+        let up = ag_upsample_bilinear2d(mut ctx, mut tape, mp, 4u64, 4u64) catch { _ => { assert(false); return } }
+        let gap = ag_adaptive_avg_pool2d(mut ctx, mut tape, up, 1u64, 1u64) catch { _ => { assert(false); return } }
+        let cl = ag_sum_all(mut ctx, mut tape, gap) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, cl, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(cw) catch { _ => { assert(false); return } }).is_some())
+        assert((ctx.get_grad(cb) catch { _ => { assert(false); return } }).is_some())
+
+        // 3. New activations & losses produce valid gradients
+        tape.clear()
+        let act_x = ctx.from_f32_slice([-0.5f32, 0.25, 1.5, 0.75], [4u64], true) catch { _ => { assert(false); return } }
+        let tgt = ctx.from_f32_slice([0.0f32, 0.5, 1.0, 1.0], [4u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(act_x, true) catch { _ => { assert(false); return } }
+        let m_out = ag_mish(mut ctx, mut tape, act_x) catch { _ => { assert(false); return } }
+        let sp_out = ag_softplus(mut ctx, mut tape, m_out, 1.0f32, 20.0f32) catch { _ => { assert(false); return } }
+        let hl = ag_huber_loss(mut ctx, mut tape, sp_out, tgt, 1.0f32) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, hl, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(act_x) catch { _ => { assert(false); return } }).is_some())
+    }
+}

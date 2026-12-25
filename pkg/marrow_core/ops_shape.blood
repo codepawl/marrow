@@ -257,6 +257,7 @@ pub fn Context.resize_inplace(mut ctx: Context, a: Tensor, new_shape: [u64]) fai
         requires_grad: meta.requires_grad,
         grad_key_raw: meta.grad_key_raw,
         grad_node_idx: meta.grad_node_idx,
+        tape_gen: meta.tape_gen,
         hook_id: meta.hook_id,
         pinned: meta.pinned,
         version_snapshot: ctx.storage_version(meta.storage_key_raw)?,

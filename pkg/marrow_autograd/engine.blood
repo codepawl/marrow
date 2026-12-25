@@ -75,6 +75,71 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
                 push_if_valid(mut stack, inputs[i].meta.grad_node_idx)
             }
         }
+        GradNode.MulScalar { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.AddScalar { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.ActExt { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Sdpa { q, k, v, .. } => {
+            push_if_valid(mut stack, q.meta.grad_node_idx)
+            push_if_valid(mut stack, k.meta.grad_node_idx)
+            push_if_valid(mut stack, v.meta.grad_node_idx)
+        }
+        GradNode.RoPE { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Conv1d { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, weight.meta.grad_node_idx)
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.Conv2d { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, weight.meta.grad_node_idx)
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.ConvTranspose2d { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, weight.meta.grad_node_idx)
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.BatchNorm { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            if weight is .Some(w) { push_if_valid(mut stack, w.meta.grad_node_idx) }
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.GroupNorm { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            if weight is .Some(w) { push_if_valid(mut stack, w.meta.grad_node_idx) }
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.MaxPool2d { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.AvgPool2d { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.AdaptiveAvgPool2d { input } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Upsample2d { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Pad { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.MatMulNd { lhs, rhs } => {
+            push_if_valid(mut stack, lhs.meta.grad_node_idx)
+            push_if_valid(mut stack, rhs.meta.grad_node_idx)
+        }
+        GradNode.Permute { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Expand { input } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Cat { inputs, .. } => {
+            for i in 0u64..inputs.len() { push_if_valid(mut stack, inputs[i].meta.grad_node_idx) }
+        }
+        GradNode.SliceDim { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Select { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Where { lhs, rhs, .. } => {
+            push_if_valid(mut stack, lhs.meta.grad_node_idx)
+            push_if_valid(mut stack, rhs.meta.grad_node_idx)
+        }
+        GradNode.Clamp { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.Gather { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.IndexSelect { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.MeanDim { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.MinMaxDim { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.VarDim { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.TopK { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.LossExt { a, b, .. } => {
+            push_if_valid(mut stack, a.meta.grad_node_idx)
+            push_if_valid(mut stack, b.meta.grad_node_idx)
+        }
     }
 }
 
@@ -200,6 +265,20 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
             clone_grad_node(tape.nodes[cur])
         } else {
             std.Vec.replace(mut tape.nodes, cur, GradNode.Released) catch { NotFound => GradNode.Released }
+        }
+        // Apply non-leaf tensor hooks before dispatching op backward (AccumulateGrad applies leaf hooks itself).
+        if !(node is GradNode.AccumulateGrad { .. }) && !(node is GradNode.Released) {
+            for nh_i in 0u64..tape.node_hooks.len() {
+                let nh = tape.node_hooks[nh_i]
+                if nh.node_idx == cur && nh.hook_id != 0u32 {
+                    let h_idx = (nh.hook_id - 1u32).to_u64()
+                    let h_fn = tape.tensor_hooks[h_idx].func
+                    g = match h_fn(mut ctx, g) {
+                        .Ok(val) => val
+                        .Err(err) => fail clone_marrow_error(err)
+                    }
+                }
+            }
         }
 
         match node {
@@ -662,6 +741,257 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
                     }
                 }
                 ctx.end_step_keep(local_mark, saved_grads)
+            }
+            GradNode.MulScalar { input, scalar } => {
+                if input.meta.requires_grad {
+                    let dx = ctx.mul_scalar(g, scalar)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.AddScalar { input, .. } => {
+                if input.meta.requires_grad {
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, g)?
+                }
+            }
+            GradNode.ActExt { op, input } => {
+                if input.meta.requires_grad {
+                    let dx = backward_act_ext(mut ctx, op, input, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Sdpa { q, k, v, mask, is_causal, scale } => {
+                let (dq, dk, dv) = backward_sdpa(mut ctx, q, k, v, mask, is_causal, scale, g)?
+                if q.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, q.meta.grad_node_idx, dq)? }
+                if k.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, k.meta.grad_node_idx, dk)? }
+                if v.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, v.meta.grad_node_idx, dv)? }
+            }
+            GradNode.RoPE { input, theta, seq_len } => {
+                if input.meta.requires_grad {
+                    let dx = backward_rope(mut ctx, input, theta, seq_len, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Conv1d { input, weight, bias, stride, pad, dilation, groups } => {
+                let (dx, dw, db) = ctx.conv1d_backward(g, input.tensor, weight.tensor, stride, pad, dilation, groups)?
+                if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                if weight.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dw)? }
+                if bias is .Some(bs) {
+                    if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.Conv2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => {
+                let (dx, dwt, db) = ctx.convolution_backward_2d_ext(g, input.tensor, weight.tensor, sh, sw, ph, pw, dh, dw, groups)?
+                if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                if weight.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dwt)? }
+                if bias is .Some(bs) {
+                    if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.ConvTranspose2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => {
+                let (dx, dwt, db) = ctx.conv_transpose2d_backward(g, input.tensor, weight.tensor, sh, sw, ph, pw, dh, dw, groups)?
+                if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                if weight.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dwt)? }
+                if bias is .Some(bs) {
+                    if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.BatchNorm { input, weight, bias, mean, rstd, .. } => {
+                let (dx, dw, db) = backward_batch_norm(mut ctx, input, weight, mean, rstd, g)?
+                if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                if weight is .Some(ws) {
+                    if ws.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, ws.meta.grad_node_idx, dw)? }
+                }
+                if bias is .Some(bs) {
+                    if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.GroupNorm { input, weight, bias, mean, rstd, groups } => {
+                let (dx, dw, db) = backward_group_norm(mut ctx, input, weight, mean, rstd, groups, g)?
+                if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                if weight is .Some(ws) {
+                    if ws.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, ws.meta.grad_node_idx, dw)? }
+                }
+                if bias is .Some(bs) {
+                    if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.MaxPool2d { input, indices } => {
+                if input.meta.requires_grad {
+                    let dx = ctx.max_pool2d_with_indices_backward(g, indices.tensor, input.meta.shape[2u64], input.meta.shape[3u64])?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.AvgPool2d { input, kh, kw, sh, sw, ph, pw } => {
+                if input.meta.requires_grad {
+                    let dx = ctx.avg_pool2d_backward(g, input.meta.shape[2u64], input.meta.shape[3u64], kh, kw, sh, sw, ph, pw)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.AdaptiveAvgPool2d { input } => {
+                if input.meta.requires_grad {
+                    let dx = ctx.adaptive_avg_pool2d_backward(g, input.meta.shape[2u64], input.meta.shape[3u64])?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Upsample2d { input, bilinear } => {
+                if input.meta.requires_grad {
+                    let dx = backward_upsample2d(mut ctx, input, bilinear, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Pad { input, p0, p2, .. } => {
+                if input.meta.requires_grad {
+                    let im = input.meta
+                    let ih = im.shape[im.rank.to_u64() - 2u64]
+                    let iw = im.shape[im.rank.to_u64() - 1u64]
+                    let r_dim = im.rank.to_i64() - 2i64
+                    let w_dim = im.rank.to_i64() - 1i64
+                    let g1 = ctx.slice_dim(g, r_dim, p2, p2 + ih.to_i64(), 1i64)?
+                    let dx = ctx.slice_dim(g1, w_dim, p0, p0 + iw.to_i64(), 1i64)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.MatMulNd { lhs, rhs } => {
+                let lm = lhs.meta
+                let rm = rhs.meta
+                if lm.rank == 1u8 && rm.rank == 1u8 {
+                    let gs = (ctx.to_f32_vec(g)?)[0u64]
+                    if lm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm.grad_node_idx, ctx.mul_scalar(rhs.tensor, gs)?)? }
+                    if rm.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rm.grad_node_idx, ctx.mul_scalar(lhs.tensor, gs)?)? }
+                } else {
+                    if lm.requires_grad {
+                        let rt = if rm.rank == 1u8 { ctx.unsqueeze(rhs.tensor, 1i64)? } else { ctx.transpose(rhs.tensor, -2i64, -1i64)? }
+                        let gu = if rm.rank == 1u8 { ctx.unsqueeze(g, -1i64)? } else { g }
+                        let dl_raw = ctx.matmul(gu, rt)?
+                        let dl = backward_reduce_to_shape(mut ctx, dl_raw, lm)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lm.grad_node_idx, dl)?
+                    }
+                    if rm.requires_grad {
+                        let lt = if lm.rank == 1u8 { ctx.unsqueeze(lhs.tensor, 0i64)? } else { ctx.transpose(lhs.tensor, -2i64, -1i64)? }
+                        let gu = if lm.rank == 1u8 { ctx.unsqueeze(g, -2i64)? } else { g }
+                        let dr_raw = ctx.matmul(lt, gu)?
+                        let dr = backward_reduce_to_shape(mut ctx, dr_raw, rm)?
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rm.grad_node_idx, dr)?
+                    }
+                }
+            }
+            GradNode.Permute { input, order, rank } => {
+                if input.meta.requires_grad {
+                    let inv = Vec.with_capacity<i64>(rank.to_u64())
+                    for _i in 0u64..rank.to_u64() { inv.push(0i64) }
+                    for i in 0u64..rank.to_u64() { inv[order[i].to_u64()] = i.to_i64() }
+                    let dx = ctx.permute(g, inv.view_of())?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Expand { input } => {
+                if input.meta.requires_grad {
+                    let dx = backward_reduce_to_shape(mut ctx, g, input.meta)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Cat { inputs, dim } => {
+                let d_norm = if dim < 0i64 { inputs[0u64].meta.rank.to_i64() + dim } else { dim }
+                let sizes = Vec.with_capacity<u64>(inputs.len())
+                for i in 0u64..inputs.len() { sizes.push(inputs[i].meta.shape[d_norm.to_u64()]) }
+                let parts = ctx.split_with_sizes(g, sizes.view_of(), d_norm)?
+                for i in 0u64..inputs.len() {
+                    if inputs[i].meta.requires_grad {
+                        add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, inputs[i].meta.grad_node_idx, parts[i])?
+                    }
+                }
+            }
+            GradNode.SliceDim { input, dim, start, stop } => {
+                if input.meta.requires_grad {
+                    let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    let dx = ctx.slice_scatter(zeros, g, dim, start, stop, 1i64)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Select { input, dim, index } => {
+                if input.meta.requires_grad {
+                    let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    let dx = ctx.select_scatter(zeros, g, dim, index)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.Where { cond, lhs, rhs } => {
+                let gm = ctx.resolve_meta(g)?
+                let zero_g = ctx.zeros(gm.shape[0u64..gm.rank.to_u64()], marrow_core.DType.F32, false)?
+                if lhs.meta.requires_grad {
+                    let gl = ctx.where_self(cond.tensor, g, zero_g)?
+                    let dlr = backward_reduce_to_shape(mut ctx, gl, lhs.meta)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, lhs.meta.grad_node_idx, dlr)?
+                }
+                if rhs.meta.requires_grad {
+                    let gr = ctx.where_self(cond.tensor, zero_g, g)?
+                    let drr = backward_reduce_to_shape(mut ctx, gr, rhs.meta)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, rhs.meta.grad_node_idx, drr)?
+                }
+            }
+            GradNode.Clamp { input, lo, hi } => {
+                if input.meta.requires_grad {
+                    let xv = ctx.to_f32_vec(input.tensor)?
+                    let gv = ctx.to_f32_vec(g)?
+                    let (dx, dx_b) = ctx.pop_f32_buf(gv.len())
+                    for i in 0u64..gv.len() {
+                        dx[i] = if xv[i] >= lo && xv[i] <= hi { gv[i] } else { 0.0f32 }
+                    }
+                    let dxt = ctx.register_f32_tensor(move dx, dx_b, input.meta.shape, input.meta.rank, false)
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dxt)?
+                }
+            }
+            GradNode.Gather { input, index, dim } => {
+                if input.meta.requires_grad {
+                    let dx = backward_scatter_indices(mut ctx, input, index, dim, g, true)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.IndexSelect { input, index, dim } => {
+                if input.meta.requires_grad {
+                    let dx = backward_scatter_indices(mut ctx, input, index, dim, g, false)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.MeanDim { input, dim, keepdim } => {
+                if input.meta.requires_grad {
+                    let d = if dim < 0i64 { (input.meta.rank.to_i64() + dim).to_u64() } else { dim.to_u64() }
+                    let g_exp = if keepdim { g } else { ctx.unsqueeze(g, d.to_i64())? }
+                    let g_b = ctx.expand(g_exp, input.meta.shape[0u64..input.meta.rank.to_u64()])?
+                    let dx = ctx.mul_scalar(g_b, 1.0f32 / input.meta.shape[d].to_f32())?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.MinMaxDim { input, indices, dim, keepdim } => {
+                if input.meta.requires_grad {
+                    let d = if dim < 0i64 { (input.meta.rank.to_i64() + dim).to_u64() } else { dim.to_u64() }
+                    let g_exp = if keepdim { g } else { ctx.unsqueeze(g, d.to_i64())? }
+                    let i_exp = if keepdim { indices.tensor } else { ctx.unsqueeze(indices.tensor, d.to_i64())? }
+                    let i_saved = save_tensor(ctx, i_exp)?
+                    let dx = backward_scatter_indices(mut ctx, input, i_saved, d.to_i64(), g_exp, true)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.VarDim { input, dim, keepdim, correction } => {
+                if input.meta.requires_grad {
+                    let dx = backward_var_dim(mut ctx, input, dim, keepdim, correction, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.TopK { input, indices, dim } => {
+                if input.meta.requires_grad {
+                    let dx = backward_scatter_indices(mut ctx, input, indices, dim, g, true)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
+            GradNode.LossExt { kind, a, b, c } => {
+                let (da_opt, db_opt) = backward_loss_ext(mut ctx, kind, a, b, c, g)?
+                if a.meta.requires_grad {
+                    if da_opt is .Some(da) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, a.meta.grad_node_idx, da)? }
+                }
+                if b.meta.requires_grad {
+                    if db_opt is .Some(db) { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, b.meta.grad_node_idx, db)? }
+                }
             }
         }
     }

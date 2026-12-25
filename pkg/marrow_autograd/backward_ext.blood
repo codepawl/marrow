@@ -1,0 +1,545 @@
+/// Exact analytic backward kernels for Phase 7 extended `GradNode` variants (`caps: []`, zero `unsafe`).
+namespace marrow_autograd
+
+pub fn backward_act_ext(mut ctx: marrow_core.Context, op: ActExtKind, input: SavedTensor, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xv = ctx.to_f32_vec(input.tensor)?
+    let gv = ctx.to_f32_vec(g)?
+    let (out, bucket) = ctx.pop_f32_buf(gv.len())
+    for i in 0u64..gv.len() {
+        let x = xv[i]
+        let gi = gv[i]
+        let dx = match op {
+            ActExtKind.LeakyRelu { slope } => if x > 0.0f32 { gi } else { gi * slope }
+            ActExtKind.Elu { alpha } => if x > 0.0f32 { gi } else { gi * alpha * std.f32.exp(x) }
+            ActExtKind.Hardtanh { lo, hi } => if x > lo && x < hi { gi } else { 0.0f32 }
+            ActExtKind.Relu6 => if x > 0.0f32 && x < 6.0f32 { gi } else { 0.0f32 }
+            ActExtKind.Hardsigmoid => if x > -3.0f32 && x < 3.0f32 { gi / 6.0f32 } else { 0.0f32 }
+            ActExtKind.Hardswish => {
+                if x <= -3.0f32 { 0.0f32 }
+                else if x >= 3.0f32 { gi }
+                else { gi * (2.0f32 * x + 3.0f32) / 6.0f32 }
+            }
+            ActExtKind.Softplus { beta, threshold } => {
+                let bx = beta * x
+                if bx > threshold { gi } else { gi / (1.0f32 + std.f32.exp(-bx)) }
+            }
+            ActExtKind.Mish => {
+                let sp = if x > 20.0f32 { x } else { std.f32.ln(1.0f32 + std.f32.exp(x)) }
+                let th = std.f32.tanh(sp)
+                let sig = 1.0f32 / (1.0f32 + std.f32.exp(-x))
+                gi * (th + x * (1.0f32 - th * th) * sig)
+            }
+        }
+        out[i] = dx
+    }
+    ctx.register_f32_tensor(move out, bucket, input.meta.shape, input.meta.rank, false)
+}
+
+pub fn backward_sdpa(
+    mut ctx: marrow_core.Context,
+    q: SavedTensor,
+    k: SavedTensor,
+    v: SavedTensor,
+    mask: Option<SavedTensor>,
+    is_causal: bool,
+    scale: f32,
+    g: marrow_core.Tensor,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let qm = q.meta
+    let km = k.meta
+    let batch = qm.shape[0u64]
+    let heads = qm.shape[1u64]
+    let seq_q = qm.shape[2u64]
+    let head_dim = qm.shape[3u64]
+    let kv_heads = km.shape[1u64]
+    let seq_k = km.shape[2u64]
+    let group_sz = heads / kv_heads
+    let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }
+    let qv = ctx.to_f32_vec(q.tensor)?
+    let kv = ctx.to_f32_vec(k.tensor)?
+    let vv = ctx.to_f32_vec(v.tensor)?
+    let gv = ctx.to_f32_vec(g)?
+    let has_mask = mask.is_some()
+    let mask_is_bool = false
+    let mask_f = Vec.new<f32>()
+    let mask_b = Vec.new<u8>()
+    let m_pad = [1u64, 1u64, 1u64, 1u64]
+    if mask is .Some(ms) {
+        mask_is_bool = ms.meta.dtype == marrow_core.DType.Bool
+        if mask_is_bool { mask_b = ctx.to_raw_bytes(ms.tensor)? } else { mask_f = ctx.to_f32_vec(ms.tensor)? }
+        let off = 4u64 - ms.meta.rank.to_u64()
+        for i in 0u64..ms.meta.rank.to_u64() { m_pad[off + i] = ms.meta.shape[i] }
+    }
+    let (dq, dq_b) = ctx.pop_f32_buf(qv.len())
+    let (dk, dk_b) = ctx.pop_f32_buf(kv.len())
+    let (dv, dv_b) = ctx.pop_f32_buf(vv.len())
+    for i in 0u64..qv.len() { dq[i] = 0.0f32 }
+    for i in 0u64..kv.len() { dk[i] = 0.0f32 }
+    for i in 0u64..vv.len() { dv[i] = 0.0f32 }
+    let probs = Vec.with_capacity<f64>(seq_k)
+    let dp = Vec.with_capacity<f64>(seq_k)
+    for _j in 0u64..seq_k { probs.push(0.0f64); dp.push(0.0f64) }
+    for bi in 0u64..batch {
+        let m_bi = if m_pad[0u64] == 1u64 { 0u64 } else { bi }
+        for hi in 0u64..heads {
+            let m_hi = if m_pad[1u64] == 1u64 { 0u64 } else { hi }
+            let kvh = hi / group_sz
+            for sq in 0u64..seq_q {
+                let m_sq = if m_pad[2u64] == 1u64 { 0u64 } else { sq }
+                let q_base = ((bi * heads + hi) * seq_q + sq) * head_dim
+                let rmax = -1.0e38f64
+                for sk in 0u64..seq_k {
+                    if is_causal && sk > sq {
+                        probs[sk] = -1.0e38f64
+                        continue
+                    }
+                    let k_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                    let dot = 0.0f64
+                    for d in 0u64..head_dim { dot += qv[q_base + d].to_f64() * kv[k_base + d].to_f64() }
+                    let val = dot * eff_scale.to_f64()
+                    if has_mask {
+                        let m_sk = if m_pad[3u64] == 1u64 { 0u64 } else { sk }
+                        let m_idx = ((m_bi * m_pad[1u64] + m_hi) * m_pad[2u64] + m_sq) * m_pad[3u64] + m_sk
+                        if mask_is_bool {
+                            if mask_b[m_idx] == 0u8 { val = -1.0e38f64 }
+                        } else {
+                            val += mask_f[m_idx].to_f64()
+                        }
+                    }
+                    probs[sk] = val
+                    if val > rmax { rmax = val }
+                }
+                let denom = 0.0f64
+                for sk in 0u64..seq_k {
+                    let e = if probs[sk] < -1.0e30f64 { 0.0f64 } else { std.f64.exp(probs[sk] - rmax) }
+                    probs[sk] = e
+                    denom += e
+                }
+                let inv_d = if denom > 0.0f64 { 1.0f64 / denom } else { 0.0f64 }
+                let p_dot_dp = 0.0f64
+                for sk in 0u64..seq_k {
+                    let p = probs[sk] * inv_d
+                    probs[sk] = p
+                    let v_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                    let dpi = 0.0f64
+                    for d in 0u64..head_dim {
+                        dpi += gv[q_base + d].to_f64() * vv[v_base + d].to_f64()
+                        dv[v_base + d] = dv[v_base + d] + (p * gv[q_base + d].to_f64()).to_f32()
+                    }
+                    dp[sk] = dpi
+                    p_dot_dp += p * dpi
+                }
+                for sk in 0u64..seq_k {
+                    let ds = probs[sk] * (dp[sk] - p_dot_dp) * eff_scale.to_f64()
+                    let k_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
+                    for d in 0u64..head_dim {
+                        dq[q_base + d] = dq[q_base + d] + (ds * kv[k_base + d].to_f64()).to_f32()
+                        dk[k_base + d] = dk[k_base + d] + (ds * qv[q_base + d].to_f64()).to_f32()
+                    }
+                }
+            }
+        }
+    }
+    let dqt = ctx.register_f32_tensor(move dq, dq_b, q.meta.shape, 4u8, false)
+    let dkt = ctx.register_f32_tensor(move dk, dk_b, k.meta.shape, 4u8, false)
+    let dvt = ctx.register_f32_tensor(move dv, dv_b, v.meta.shape, 4u8, false)
+    (dqt, dkt, dvt)
+}
+
+pub fn backward_rope(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let xm = input.meta
+    let batch = xm.shape[0u64]
+    let heads = xm.shape[1u64]
+    let head_dim = xm.shape[3u64]
+    let half = head_dim / 2u64
+    let gv = ctx.to_f32_vec(g)?
+    let (out_data, bucket) = ctx.pop_f32_buf(gv.len())
+    for bi in 0u64..batch {
+        for hi in 0u64..heads {
+            for pos in 0u64..seq_len {
+                let base = ((bi * heads + hi) * seq_len + pos) * head_dim
+                for d in 0u64..half {
+                    let freq = std.f32.pow(theta, -2.0f32 * d.to_f32() / head_dim.to_f32())
+                    let ang = pos.to_f32() * freq
+                    let c = std.f32.cos(ang)
+                    let s = std.f32.sin(ang)
+                    let g0 = gv[base + d]
+                    let g1 = gv[base + d + half]
+                    out_data[base + d] = g0 * c + g1 * s
+                    out_data[base + d + half] = -g0 * s + g1 * c
+                }
+            }
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, xm.shape, 4u8, false)
+}
+
+pub fn backward_batch_norm(
+    mut ctx: marrow_core.Context,
+    input: SavedTensor,
+    weight: Option<SavedTensor>,
+    mean: SavedTensor,
+    rstd: SavedTensor,
+    g: marrow_core.Tensor,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let xm = input.meta
+    let batch = xm.shape[0u64]
+    let channels = xm.shape[1u64]
+    let spatial = marrow_core.compute_numel(xm.shape, xm.rank) / (batch * channels)
+    let count = (batch * spatial).to_f64()
+    let xv = ctx.to_f32_vec(input.tensor)?
+    let gv = ctx.to_f32_vec(g)?
+    let mv = ctx.to_f32_vec(mean.tensor)?
+    let rv = ctx.to_f32_vec(rstd.tensor)?
+    let wv = if weight is .Some(wt) { ctx.to_f32_vec(wt.tensor)? } else { Vec.new<f32>() }
+    let (dx, dx_b) = ctx.pop_f32_buf(xv.len())
+    let (dw, dw_b) = ctx.pop_f32_buf(channels)
+    let (db, db_b) = ctx.pop_f32_buf(channels)
+    for c in 0u64..channels {
+        let mc = mv[c].to_f64()
+        let rc = rv[c].to_f64()
+        let wc = if wv.is_empty() { 1.0f64 } else { wv[c].to_f64() }
+        let sum_g = 0.0f64
+        let sum_gx = 0.0f64
+        for n in 0u64..batch {
+            let base = (n * channels + c) * spatial
+            for sp in 0u64..spatial {
+                let xhat = (xv[base + sp].to_f64() - mc) * rc
+                let gy = gv[base + sp].to_f64()
+                sum_g += gy
+                sum_gx += gy * xhat
+            }
+        }
+        dw[c] = sum_gx.to_f32()
+        db[c] = sum_g.to_f32()
+        let scale = wc * rc / count
+        for n in 0u64..batch {
+            let base = (n * channels + c) * spatial
+            for sp in 0u64..spatial {
+                let xhat = (xv[base + sp].to_f64() - mc) * rc
+                dx[base + sp] = (scale * (count * gv[base + sp].to_f64() - sum_g - xhat * sum_gx)).to_f32()
+            }
+        }
+    }
+    let ch_sh = marrow_core.zero_shape()
+    ch_sh[0u64] = channels
+    let dxt = ctx.register_f32_tensor(move dx, dx_b, xm.shape, xm.rank, false)
+    let dwt = ctx.register_f32_tensor(move dw, dw_b, ch_sh, 1u8, false)
+    let dbt = ctx.register_f32_tensor(move db, db_b, ch_sh, 1u8, false)
+    (dxt, dwt, dbt)
+}
+
+pub fn backward_group_norm(
+    mut ctx: marrow_core.Context,
+    input: SavedTensor,
+    weight: Option<SavedTensor>,
+    mean: SavedTensor,
+    rstd: SavedTensor,
+    groups: u64,
+    g: marrow_core.Tensor,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let xm = input.meta
+    let batch = xm.shape[0u64]
+    let channels = xm.shape[1u64]
+    let spatial = marrow_core.compute_numel(xm.shape, xm.rank) / (batch * channels)
+    let c_per_g = channels / groups
+    let g_elems = (c_per_g * spatial).to_f64()
+    let xv = ctx.to_f32_vec(input.tensor)?
+    let gv = ctx.to_f32_vec(g)?
+    let mv = ctx.to_f32_vec(mean.tensor)?
+    let rv = ctx.to_f32_vec(rstd.tensor)?
+    let wv = if weight is .Some(wt) { ctx.to_f32_vec(wt.tensor)? } else { Vec.new<f32>() }
+    let (dx, dx_b) = ctx.pop_f32_buf(xv.len())
+    let (dw, dw_b) = ctx.pop_f32_buf(channels)
+    let (db, db_b) = ctx.pop_f32_buf(channels)
+    for c in 0u64..channels { dw[c] = 0.0f32; db[c] = 0.0f32 }
+    for n in 0u64..batch {
+        for grp in 0u64..groups {
+            let mng = mv[n * groups + grp].to_f64()
+            let rng = rv[n * groups + grp].to_f64()
+            let ds = 0.0f64
+            let db_sum = 0.0f64
+            for co in 0u64..c_per_g {
+                let c = grp * c_per_g + co
+                let wc = if wv.is_empty() { 1.0f64 } else { wv[c].to_f64() }
+                let base = (n * channels + c) * spatial
+                for sp in 0u64..spatial {
+                    let xhat = (xv[base + sp].to_f64() - mng) * rng
+                    let gy = gv[base + sp].to_f64()
+                    dw[c] = dw[c] + (gy * xhat).to_f32()
+                    db[c] = db[c] + gy.to_f32()
+                    ds += gy * wc * xhat
+                    db_sum += gy * wc
+                }
+            }
+            for co in 0u64..c_per_g {
+                let c = grp * c_per_g + co
+                let wc = if wv.is_empty() { 1.0f64 } else { wv[c].to_f64() }
+                let base = (n * channels + c) * spatial
+                for sp in 0u64..spatial {
+                    let xhat = (xv[base + sp].to_f64() - mng) * rng
+                    let gy = gv[base + sp].to_f64() * wc
+                    dx[base + sp] = (rng * (gy - (db_sum + xhat * ds) / g_elems)).to_f32()
+                }
+            }
+        }
+    }
+    let ch_sh = marrow_core.zero_shape()
+    ch_sh[0u64] = channels
+    let dxt = ctx.register_f32_tensor(move dx, dx_b, xm.shape, xm.rank, false)
+    let dwt = ctx.register_f32_tensor(move dw, dw_b, ch_sh, 1u8, false)
+    let dbt = ctx.register_f32_tensor(move db, db_b, ch_sh, 1u8, false)
+    (dxt, dwt, dbt)
+}
+
+pub fn backward_upsample2d(mut ctx: marrow_core.Context, input: SavedTensor, bilinear: bool, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let im = input.meta
+    let gm = ctx.resolve_meta(g)?
+    let batch = im.shape[0u64]
+    let channels = im.shape[1u64]
+    let ih = im.shape[2u64]
+    let iw = im.shape[3u64]
+    let oh = gm.shape[2u64]
+    let ow = gm.shape[3u64]
+    let gv = ctx.to_f32_vec(g)?
+    let (dx, dx_b) = ctx.pop_f32_buf(batch * channels * ih * iw)
+    for i in 0u64..(batch * channels * ih * iw) { dx[i] = 0.0f32 }
+    if !bilinear {
+        for n in 0u64..batch {
+            for c in 0u64..channels {
+                for oy in 0u64..oh {
+                    let iy = (oy * ih) / oh
+                    for ox in 0u64..ow {
+                        let ix = (ox * iw) / ow
+                        let dst = ((n * channels + c) * ih + iy) * iw + ix
+                        dx[dst] = dx[dst] + gv[((n * channels + c) * oh + oy) * ow + ox]
+                    }
+                }
+            }
+        }
+    } else {
+        let r_h = ih.to_f64() / oh.to_f64()
+        let r_w = iw.to_f64() / ow.to_f64()
+        for n in 0u64..batch {
+            for c in 0u64..channels {
+                for oy in 0u64..oh {
+                    let sy = (oy.to_f64() + 0.5f64) * r_h - 0.5f64
+                    if sy < 0.0f64 { sy = 0.0f64 }
+                    let y0 = sy.to_u64()
+                    if y0 >= ih - 1u64 { y0 = if ih > 1u64 { ih - 2u64 } else { 0u64 } }
+                    let y1 = if y0 + 1u64 < ih { y0 + 1u64 } else { y0 }
+                    let wy = sy - y0.to_f64()
+                    if wy < 0.0f64 { wy = 0.0f64 }
+                    if wy > 1.0f64 { wy = 1.0f64 }
+                    for ox in 0u64..ow {
+                        let sx = (ox.to_f64() + 0.5f64) * r_w - 0.5f64
+                        if sx < 0.0f64 { sx = 0.0f64 }
+                        let x0 = sx.to_u64()
+                        if x0 >= iw - 1u64 { x0 = if iw > 1u64 { iw - 2u64 } else { 0u64 } }
+                        let x1 = if x0 + 1u64 < iw { x0 + 1u64 } else { x0 }
+                        let wx = sx - x0.to_f64()
+                        if wx < 0.0f64 { wx = 0.0f64 }
+                        if wx > 1.0f64 { wx = 1.0f64 }
+                        let grad_val = gv[((n * channels + c) * oh + oy) * ow + ox].to_f64()
+                        let base = (n * channels + c) * ih * iw
+                        dx[base + y0 * iw + x0] += (grad_val * (1.0f64 - wy) * (1.0f64 - wx)).to_f32()
+                        dx[base + y0 * iw + x1] += (grad_val * (1.0f64 - wy) * wx).to_f32()
+                        dx[base + y1 * iw + x0] += (grad_val * wy * (1.0f64 - wx)).to_f32()
+                        dx[base + y1 * iw + x1] += (grad_val * wy * wx).to_f32()
+                    }
+                }
+            }
+        }
+    }
+    ctx.register_f32_tensor(move dx, dx_b, im.shape, 4u8, false)
+}
+
+pub fn backward_loss_ext(
+    mut ctx: marrow_core.Context,
+    kind: LossExtKind,
+    a: SavedTensor,
+    b: SavedTensor,
+    c: Option<SavedTensor>,
+    g: marrow_core.Tensor,
+) -> (Option<marrow_core.Tensor>, Option<marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    let g_scale = (ctx.to_f32_vec(g)?)[0u64]
+    match kind {
+        LossExtKind.Nll { ignore_index } => {
+            let am = a.meta
+            let n = am.shape[0u64]
+            let cols = am.shape[1u64]
+            let tv = ctx.to_i64_vec(b.tensor)?
+            let cnt: u64 = 0u64
+            for i in 0u64..n { if tv[i] != ignore_index { cnt += 1u64 } }
+            let sc = if cnt > 0u64 { -g_scale / cnt.to_f32() } else { 0.0f32 }
+            let (da, da_b) = ctx.pop_f32_buf(n * cols)
+            for i in 0u64..(n * cols) { da[i] = 0.0f32 }
+            for i in 0u64..n {
+                if tv[i] != ignore_index { da[i * cols + tv[i].to_u64()] = sc }
+            }
+            (.Some(ctx.register_f32_tensor(move da, da_b, am.shape, am.rank, false)), .None)
+        }
+        LossExtKind.SmoothL1 { beta } => {
+            let pv = ctx.to_f32_vec(a.tensor)?
+            let tv = ctx.to_f32_vec(b.tensor)?
+            let sc = g_scale / pv.len().to_f32()
+            let (da, da_b) = ctx.pop_f32_buf(pv.len())
+            let (db, db_b) = ctx.pop_f32_buf(pv.len())
+            for i in 0u64..pv.len() {
+                let d = pv[i] - tv[i]
+                let ad = std.f32.abs(d)
+                let gd = if ad < beta { sc * d / beta } else if d > 0.0f32 { sc } else { -sc }
+                da[i] = gd; db[i] = -gd
+            }
+            (.Some(ctx.register_f32_tensor(move da, da_b, a.meta.shape, a.meta.rank, false)), .Some(ctx.register_f32_tensor(move db, db_b, b.meta.shape, b.meta.rank, false)))
+        }
+        LossExtKind.Huber { delta } => {
+            let pv = ctx.to_f32_vec(a.tensor)?
+            let tv = ctx.to_f32_vec(b.tensor)?
+            let sc = g_scale / pv.len().to_f32()
+            let (da, da_b) = ctx.pop_f32_buf(pv.len())
+            let (db, db_b) = ctx.pop_f32_buf(pv.len())
+            for i in 0u64..pv.len() {
+                let d = pv[i] - tv[i]
+                let ad = std.f32.abs(d)
+                let gd = if ad <= delta { sc * d } else if d > 0.0f32 { sc * delta } else { -sc * delta }
+                da[i] = gd; db[i] = -gd
+            }
+            (.Some(ctx.register_f32_tensor(move da, da_b, a.meta.shape, a.meta.rank, false)), .Some(ctx.register_f32_tensor(move db, db_b, b.meta.shape, b.meta.rank, false)))
+        }
+        LossExtKind.Bce => {
+            let pv = ctx.to_f32_vec(a.tensor)?
+            let tv = ctx.to_f32_vec(b.tensor)?
+            let sc = g_scale / pv.len().to_f32()
+            let (da, da_b) = ctx.pop_f32_buf(pv.len())
+            let (db, db_b) = ctx.pop_f32_buf(pv.len())
+            for i in 0u64..pv.len() {
+                let p = pv[i].to_f64()
+                if p < 1.0e-7f64 { p = 1.0e-7f64 }
+                if p > 1.0f64 - 1.0e-7f64 { p = 1.0f64 - 1.0e-7f64 }
+                let y = tv[i].to_f64()
+                da[i] = (sc.to_f64() * (p - y) / (p * (1.0f64 - p))).to_f32()
+                db[i] = (sc.to_f64() * (std.f64.ln(1.0f64 - p) - std.f64.ln(p))).to_f32()
+            }
+            (.Some(ctx.register_f32_tensor(move da, da_b, a.meta.shape, a.meta.rank, false)), .Some(ctx.register_f32_tensor(move db, db_b, b.meta.shape, b.meta.rank, false)))
+        }
+        LossExtKind.KlDiv => {
+            let tv = ctx.to_f32_vec(b.tensor)?
+            let sc = g_scale / tv.len().to_f32()
+            let (da, da_b) = ctx.pop_f32_buf(tv.len())
+            for i in 0u64..tv.len() { da[i] = -tv[i] * sc }
+            (.Some(ctx.register_f32_tensor(move da, da_b, a.meta.shape, a.meta.rank, false)), .None)
+        }
+        LossExtKind.CosineEmbedding { margin } => {
+            let m1 = a.meta
+            let rows = if m1.rank == 1u8 { 1u64 } else { m1.shape[0u64] }
+            let cols = marrow_core.compute_numel(m1.shape, m1.rank) / rows
+            let v1 = ctx.to_f32_vec(a.tensor)?
+            let v2 = ctx.to_f32_vec(b.tensor)?
+            let tv = if c is .Some(cs) { ctx.to_f32_vec(cs.tensor)? } else { Vec.new<f32>() }
+            let sc = g_scale.to_f64() / rows.to_f64()
+            let (d1, d1_b) = ctx.pop_f32_buf(v1.len())
+            let (d2, d2_b) = ctx.pop_f32_buf(v2.len())
+            for i in 0u64..v1.len() { d1[i] = 0.0f32; d2[i] = 0.0f32 }
+            for r in 0u64..rows {
+                let dot = 0.0f64; let n1 = 0.0f64; let n2 = 0.0f64
+                for col in 0u64..cols {
+                    let av = v1[r * cols + col].to_f64()
+                    let bv = v2[r * cols + col].to_f64()
+                    dot += av * bv; n1 += av * av; n2 += bv * bv
+                }
+                let r1 = std.f64.sqrt(n1)
+                let r2 = std.f64.sqrt(n2)
+                let denom = r1 * r2 + 1.0e-12f64
+                let cos = dot / denom
+                let y = if tv.is_empty() { 1.0f64 } else { tv[r].to_f64() }
+                let coeff = if y > 0.0f64 { -sc } else if cos > margin.to_f64() { sc } else { 0.0f64 }
+                if coeff != 0.0f64 {
+                    for col in 0u64..cols {
+                        let av = v1[r * cols + col].to_f64()
+                        let bv = v2[r * cols + col].to_f64()
+                        d1[r * cols + col] = (coeff * (bv / denom - cos * av / (n1 + 1.0e-12f64))).to_f32()
+                        d2[r * cols + col] = (coeff * (av / denom - cos * bv / (n2 + 1.0e-12f64))).to_f32()
+                    }
+                }
+            }
+            (.Some(ctx.register_f32_tensor(move d1, d1_b, a.meta.shape, a.meta.rank, false)), .Some(ctx.register_f32_tensor(move d2, d2_b, b.meta.shape, b.meta.rank, false)))
+        }
+    }
+}
+
+pub fn backward_reduce_to_shape(mut ctx: marrow_core.Context, grad: marrow_core.Tensor, target_meta: marrow_core.TensorMeta) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let gm = ctx.resolve_meta(grad)?
+    let t_numel = marrow_core.compute_numel(target_meta.shape, target_meta.rank)
+    let g_numel = marrow_core.compute_numel(gm.shape, gm.rank)
+    if gm.rank == target_meta.rank && g_numel == t_numel {
+        return grad
+    }
+    let gv = ctx.to_f32_vec(grad)?
+    let (out, bucket) = ctx.pop_f32_buf(t_numel)
+    for i in 0u64..t_numel { out[i] = 0.0f32 }
+    let g_strides = marrow_core.contiguous_strides(gm.shape, gm.rank)
+    let t_strides = marrow_core.contiguous_strides(target_meta.shape, target_meta.rank)
+    let off = gm.rank.to_u64() - target_meta.rank.to_u64()
+    for lin in 0u64..g_numel {
+        let rem = lin
+        let t_lin: u64 = 0u64
+        for ax in 0u64..gm.rank.to_u64() {
+            let st = g_strides[ax].to_u64()
+            let coord = rem / st
+            rem = rem % st
+            if ax >= off {
+                let tax = ax - off
+                if target_meta.shape[tax] > 1u64 {
+                    t_lin += coord * t_strides[tax].to_u64()
+                }
+            }
+        }
+        out[t_lin] = out[t_lin] + gv[lin]
+    }
+    ctx.register_f32_tensor(move out, bucket, target_meta.shape, target_meta.rank, false)
+}
+
+pub fn backward_var_dim(mut ctx: marrow_core.Context, input: SavedTensor, dim: i64, keepdim: bool, correction: f64, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let im = input.meta
+    let d = if dim < 0i64 { (im.rank.to_i64() + dim).to_u64() } else { dim.to_u64() }
+    let mean_t = ctx.mean_dim(input.tensor, d.to_i64(), true)?
+    let diff_t = ctx.sub(input.tensor, mean_t)?
+    let g_exp = if keepdim { g } else { ctx.unsqueeze(g, d.to_i64())? }
+    let dim_sz = im.shape[d].to_f64()
+    let denom = if dim_sz > correction { dim_sz - correction } else { 1.0f64 }
+    let scale = (2.0f64 / denom).to_f32()
+    let scaled_diff = ctx.mul_scalar(diff_t, scale)?
+    ctx.mul(scaled_diff, g_exp)?
+}
+
+pub fn backward_scatter_indices(mut ctx: marrow_core.Context, input: SavedTensor, indices: SavedTensor, dim: i64, g: marrow_core.Tensor, is_gather: bool) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let im = input.meta
+    let d = if dim < 0i64 { (im.rank.to_i64() + dim).to_u64() } else { dim.to_u64() }
+    let in_numel = marrow_core.compute_numel(im.shape, im.rank)
+    let (out, bucket) = ctx.pop_f32_buf(in_numel)
+    for i in 0u64..in_numel { out[i] = 0.0f32 }
+    let gv = ctx.to_f32_vec(g)?
+    let gm = ctx.resolve_meta(g)?
+    let iv = ctx.to_i64_vec(indices.tensor)?
+    let in_st = marrow_core.contiguous_strides(im.shape, im.rank)
+    let g_st = marrow_core.contiguous_strides(gm.shape, gm.rank)
+    let g_numel = marrow_core.compute_numel(gm.shape, gm.rank)
+    for lin in 0u64..g_numel {
+        let rem = lin
+        let dst: u64 = 0u64
+        let sel_idx = if is_gather { iv[lin].to_u64() } else { 0u64 }
+        for ax in 0u64..im.rank.to_u64() {
+            let coord = rem / g_st[ax].to_u64()
+            rem = rem % g_st[ax].to_u64()
+            if ax == d {
+                let target_c = if is_gather { sel_idx } else { iv[coord].to_u64() }
+                dst += target_c * in_st[ax].to_u64()
+            } else {
+                dst += coord * in_st[ax].to_u64()
+            }
+        }
+        out[dst] = out[dst] + gv[lin]
+    }
+    ctx.register_f32_tensor(move out, bucket, im.shape, im.rank, false)
+}

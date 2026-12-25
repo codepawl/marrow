@@ -124,3 +124,56 @@ test "autograd checkpoint replays philox dropout identically" {
         }
     }
 }
+
+test "autograd accumulate_grad reclaims replaced pinned grads across 50 micro-batches" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(7u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [4u64], true) catch { _ => { assert(false); return } }
+        let w = ctx.from_f32_slice([0.5f32, -0.5, 1.0, 0.25], [4u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(w, true) catch { _ => { assert(false); return } }
+        for _step in 0u64..50u64 {
+            let mark = ctx.begin_scope()
+            tape.clear()
+            let y = ag_mul(mut ctx, mut tape, x, w) catch { _ => { assert(false); return } }
+            let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+            tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+            ctx.end_scope(mark)
+        }
+        let (live_metas, live_storages) = ctx.live_counts()
+        // Only x, w, and the single accumulated grad for w stay alive.
+        assert(live_metas <= 4u64)
+        assert(live_storages <= 4u64)
+        let .Some(gw) = (ctx.get_grad(w) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let gw_v = ctx.to_f32_vec(gw) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(gw_v[0u64] - 50.0f32) < 1e-3f32)
+        assert(std.f32.abs(gw_v[3u64] - 200.0f32) < 1e-2f32)
+    }
+}
+
+test "autograd tape_clear invalidates stale leaf node and fires non-leaf hooks" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(9u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([2.0f32, 3.0], [2u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        // Step 1 with non-leaf hook on intermediate tensor z.
+        let z = ag_mul_scalar(mut ctx, mut tape, x, 2.0f32) catch { _ => { assert(false); return } }
+        let _hz = tape.register_tensor_hook(mut ctx, z, hook_scale_3x) catch { _ => { assert(false); return } }
+        let l1 = ag_sum_all(mut ctx, mut tape, z) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, l1, .None, false) catch { _ => { assert(false); return } }
+        let .Some(g1) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let g1_v = ctx.to_f32_vec(g1) catch { _ => { assert(false); return } }
+        // d(sum(2*x))/dx = 2, scaled by 3x hook => 6.
+        assert(std.f32.abs(g1_v[0u64] - 6.0f32) < 1e-5f32)
+        // Step 2 WITHOUT manual set_grad_node reset!
+        ctx.zero_grad(x) catch { _ => { assert(false); return } }
+        tape.clear()
+        let z2 = ag_mul_scalar(mut ctx, mut tape, x, 5.0f32) catch { _ => { assert(false); return } }
+        let l2 = ag_sum_all(mut ctx, mut tape, z2) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, l2, .None, false) catch { _ => { assert(false); return } }
+        let .Some(g2) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let g2_v = ctx.to_f32_vec(g2) catch { _ => { assert(false); return } }
+        assert(std.f32.abs(g2_v[0u64] - 5.0f32) < 1e-5f32)
+    }
+}

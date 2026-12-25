@@ -288,6 +288,18 @@ pub fn Context.convolution(
         out_sh[3u64] = ow
         return ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
     }
+    if im.rank == 5u8 && !transposed {
+        let sd = if !stride.is_empty() { stride[0u64].to_u64() } else { 1u64 }
+        let sh = if stride.len() > 1u64 { stride[1u64].to_u64() } else { sd }
+        let sw = if stride.len() > 2u64 { stride[2u64].to_u64() } else { sh }
+        let pd = if !padding.is_empty() { padding[0u64].to_u64() } else { 0u64 }
+        let ph = if padding.len() > 1u64 { padding[1u64].to_u64() } else { pd }
+        let pw = if padding.len() > 2u64 { padding[2u64].to_u64() } else { ph }
+        let dd = if !dilation.is_empty() { dilation[0u64].to_u64() } else { 1u64 }
+        let dh = if dilation.len() > 1u64 { dilation[1u64].to_u64() } else { dd }
+        let dw = if dilation.len() > 2u64 { dilation[2u64].to_u64() } else { dh }
+        return ctx.conv3d(input, weight, bias, sd, sh, sw, pd, ph, pw, dd, dh, dw, g_u)?
+    }
     fail MarrowError.ShapeMismatch { detail: "unsupported convolution rank/mode" }
 }
 

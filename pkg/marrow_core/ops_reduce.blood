@@ -181,7 +181,7 @@ pub fn Context.amin(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> 
     ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
 }
 
-fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, pick_max: bool) -> (Tensor, Tensor) fails { MarrowError } {
+priv fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, pick_max: bool) -> (Tensor, Tensor) fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
     let d = normalize_dim(dim, meta.rank)?
     let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, [d.to_i64()], keepdim)?

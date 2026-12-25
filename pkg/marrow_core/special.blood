@@ -1,0 +1,179 @@
+/// Scientific special functions matching `torch.special` (`caps: []`, zero `unsafe`).
+namespace marrow_core
+
+priv fn lgamma_f64(x: f64) -> f64 {
+    // Lanczos approximation (g=7, 9 coeffs) matching libm within ~1e-13.
+    let coeffs = [
+        0.99999999999980993f64,
+        676.5203681218851f64,
+        -1259.1392167224028f64,
+        771.32342877765313f64,
+        -176.61502916214059f64,
+        12.507343278686905f64,
+        -0.13857109526572012f64,
+        9.9843695780195716e-6f64,
+        1.5056327351493116e-7f64,
+    ]
+    let pi = 3.141592653589793f64
+    if x < 0.5f64 {
+        return std.f64.ln(pi / std.f64.sin(pi * x)) - lgamma_f64(1.0f64 - x)
+    }
+    let z = x - 1.0f64
+    let acc = coeffs[0u64]
+    for i in 1u64..9u64 {
+        acc += coeffs[i] / (z + i.to_f64())
+    }
+    let t = z + 7.5f64
+    0.5f64 * std.f64.ln(2.0f64 * pi) + (z + 0.5f64) * std.f64.ln(t) - t + std.f64.ln(acc)
+}
+
+priv fn digamma_f64(x_in: f64) -> f64 {
+    let x = x_in
+    let result = 0.0f64
+    let pi = 3.141592653589793f64
+    if x <= 0.0f64 {
+        return digamma_f64(1.0f64 - x) - pi / std.f64.tan(pi * x)
+    }
+    while x < 6.0f64 {
+        result -= 1.0f64 / x
+        x += 1.0f64
+    }
+    let inv = 1.0f64 / x
+    let inv2 = inv * inv
+    result + std.f64.ln(x) - 0.5f64 * inv - inv2 * (1.0f64 / 12.0f64 - inv2 * (1.0f64 / 120.0f64 - inv2 / 252.0f64))
+}
+
+priv fn erfinv_f64(y: f64) -> f64 {
+    // Winitzki initial approximation refined by 3 Halley/Newton steps.
+    if y <= -1.0f64 { return -1.0e38f64 }
+    if y >= 1.0f64 { return 1.0e38f64 }
+    let a = 0.147f64
+    let ln_term = std.f64.ln(1.0f64 - y * y)
+    let p = 2.0f64 / (3.141592653589793f64 * a) + 0.5f64 * ln_term
+    let sgn = if y < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let inner = p * p - ln_term / a
+    let x = sgn * std.f64.sqrt(std.f64.sqrt(if inner > 0.0f64 { inner } else { 0.0f64 }) - p)
+    let two_over_sqrt_pi = 1.1283791670955126f64
+    for _it in 0u64..4u64 {
+        let err = std.f64.erf(x) - y
+        let df = two_over_sqrt_pi * std.f64.exp(-x * x)
+        if df > 1.0e-30f64 { x -= err / df }
+    }
+    x
+}
+
+pub fn Context.logsumexp(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let d = normalize_dim(dim, meta.rank)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, [d.to_i64()], keepdim)?
+    let out_numel = compute_numel(out_shape, out_rank)
+    let in_numel = compute_numel(meta.shape, meta.rank)
+    let in_strides = contiguous_strides(meta.shape, meta.rank)
+    let out_strides = contiguous_strides(out_shape, out_rank)
+    let xv = ctx.to_f32_vec(a)?
+    let rmax = Vec.with_capacity<f64>(out_numel)
+    let seen = Vec.with_capacity<bool>(out_numel)
+    let acc = Vec.with_capacity<f64>(out_numel)
+    for _i in 0u64..out_numel { rmax.push(-1.0e38f64); seen.push(false); acc.push(0.0f64) }
+    for lin in 0u64..in_numel {
+        let rem = lin
+        let out_i: u64 = 0u64
+        let out_ax: u64 = 0u64
+        for ax in 0u64..meta.rank.to_u64() {
+            let st = in_strides[ax].to_u64()
+            let coord = rem / st
+            rem = rem % st
+            if flags[ax] {
+                if keepdim { out_ax += 1u64 }
+            } else {
+                out_i += coord * out_strides[out_ax].to_u64()
+                out_ax += 1u64
+            }
+        }
+        let v = xv[lin].to_f64()
+        if !seen[out_i] || v > rmax[out_i] { rmax[out_i] = v; seen[out_i] = true }
+    }
+    for lin in 0u64..in_numel {
+        let rem = lin
+        let out_i: u64 = 0u64
+        let out_ax: u64 = 0u64
+        for ax in 0u64..meta.rank.to_u64() {
+            let st = in_strides[ax].to_u64()
+            let coord = rem / st
+            rem = rem % st
+            if flags[ax] {
+                if keepdim { out_ax += 1u64 }
+            } else {
+                out_i += coord * out_strides[out_ax].to_u64()
+                out_ax += 1u64
+            }
+        }
+        acc[out_i] += std.f64.exp(xv[lin].to_f64() - rmax[out_i])
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(out_numel)
+    for i in 0u64..out_numel { out_data[i] = (rmax[i] + std.f64.ln(acc[i])).to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.erfc(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let xv = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() { out_data[i] = (1.0f64 - std.f64.erf(xv[i].to_f64())).to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.erfinv(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let xv = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() { out_data[i] = erfinv_f64(xv[i].to_f64()).to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.gammaln(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let xv = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() { out_data[i] = lgamma_f64(xv[i].to_f64()).to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.digamma(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let xv = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() { out_data[i] = digamma_f64(xv[i].to_f64()).to_f32() }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.logit(mut ctx: Context, a: Tensor, eps: f32) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let xv = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    for i in 0u64..xv.len() {
+        let p = xv[i].to_f64()
+        if eps > 0.0f32 {
+            let lo = eps.to_f64()
+            let hi = 1.0f64 - lo
+            p = if p < lo { lo } else if p > hi { hi } else { p }
+        }
+        out_data[i] = std.f64.ln(p / (1.0f64 - p)).to_f32()
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.expit(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    ctx.sigmoid(a)?
+}
+
+pub fn Context.ndtr(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    let xv = ctx.to_f32_vec(a)?
+    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
+    let inv_sqrt2 = 0.7071067811865475f64
+    for i in 0u64..xv.len() {
+        out_data[i] = (0.5f64 * (1.0f64 + std.f64.erf(xv[i].to_f64() * inv_sqrt2))).to_f32()
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}

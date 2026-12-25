@@ -282,13 +282,13 @@ fn decode_pt2_arg(arg_node: std.json.DocNode) -> Pt2Arg {
 fn load_weights_config_into(
     mut ctx: marrow_core.Context,
     archive: zip.Archive,
-    opts: zip.Options,
+    options: zip.Options,
     config_path: str,
     blob_dir: str,
     pinned: bool,
     mut out_map: Map<str, marrow_core.Tensor>,
 ) fails { marrow_core.MarrowError } {
-    let raw_cfg = archive.bytes(config_path, opts) catch {
+    let raw_cfg = archive.bytes(config_path, options) catch {
         err => fail marrow_core.MarrowError.InvalidArchive { detail: "missing weights config json: ${std.text.show(err)}" }
     }
     let doc = std.json.Doc.parse_bytes(raw_cfg.view_of()) catch {
@@ -326,7 +326,7 @@ fn load_weights_config_into(
                 }
             }
         }
-        let blob = archive.bytes("${blob_dir}/${path_name}", opts) catch {
+        let blob = archive.bytes("${blob_dir}/${path_name}", options) catch {
             _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing pt2 weight blob: ${path_name}" }
         }
         let tensor = ctx.from_raw_bytes(blob.view_of(), dims.view_of(), dtype, pinned)?
@@ -1282,6 +1282,7 @@ fn compile_pt2_program(
                 s0 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "query", 0u64, true)
                 s1 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "key", 1u64, true)
                 s2 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "value", 2u64, true)
+                s3 = find_arg_slot(nv, mut name_to_slot, mut next_slot, "attn_mask", 3u64, false)
                 b0 = view_opt_bool(nv, "is_causal", false)
                 f0 = view_opt_f64(nv, "scale", -1.0f64).to_f32()
             } else if op_id == 45u8 {
@@ -1521,7 +1522,7 @@ fn dispatch_compiled_node(mut ctx: marrow_core.Context, node: view CompiledPt2No
             let head_dim = qm.shape[qm.rank.to_u64() - 1u64]
             (1.0f64 / std.f64.sqrt(head_dim.to_f64())).to_f32()
         }
-        set_slot_out(mut slots, node.out_slot0, ctx.sdpa(q, slots[node.in_slot1], slots[node.in_slot2], node.b_arg0, scale)?)
+        set_slot_out(mut slots, node.out_slot0, ctx.sdpa_masked(q, slots[node.in_slot1], slots[node.in_slot2], opt_slot_tensor(slots.view_of(), node.in_slot3), node.b_arg0, scale)?)
     } else if op == 45u8 {
         set_slot_out(mut slots, node.out_slot0, ctx.convolution(slots[node.in_slot0], slots[node.in_slot1], opt_slot_tensor(slots.view_of(), node.in_slot2), node.ints0.view_of(), node.ints1.view_of(), node.ints2.view_of(), node.b_arg0, node.ints3.view_of(), node.i_arg0)?)
     } else if op == 46u8 {

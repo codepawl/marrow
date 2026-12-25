@@ -1,0 +1,10 @@
+/// Pure-Blood probability distributions (`sample`, differentiable `rsample`, `log_prob`, `entropy`).
+Package {
+    name: "marrow_distributions"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+    ]
+}
