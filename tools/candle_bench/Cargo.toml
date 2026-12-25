@@ -1,0 +1,10 @@
+[package]
+name = "candle_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+candle-core = { version = "0.9", features = ["metal"] }
+candle-nn = { version = "0.9", features = ["metal"] }
+anyhow = "1"
+serde_json = "1"

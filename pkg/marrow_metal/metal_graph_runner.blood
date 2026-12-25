@@ -20,6 +20,7 @@ pub extern service MetalGraphSys {
     fn compile(handle: u64) -> i32 = "marrow_mg_compile"
     fn run_once(handle: u64, d_out: u64, @ptr mut host_out: [f32], out_numel: u64, mut out_elapsed_ms: f64) -> i32 = "marrow_mg_run_once"
     fn compile_and_run(handle: u64, d_out: u64, @ptr mut host_out: [f32], out_numel: u64, warmup: i32, iters: i32, mut out_median_ms: f64, mut out_min_ms: f64) -> i32 = "marrow_mg_compile_and_run"
+    fn compile_and_run_dual(handle: u64, d_out: u64, @ptr mut host_out: [f32], out_numel: u64, warmup: i32, iters: i32, mut out_dev_med_ms: f64, mut out_dev_min_ms: f64, mut out_host_med_ms: f64, mut out_host_p95_ms: f64, mut out_host_cv_pct: f64) -> i32 = "marrow_mg_compile_and_run_dual"
 }
 
 pub struct MetalGraphResult {
@@ -761,6 +762,48 @@ pub fn run_pt2_metal_graph(
         output: host_out,
         median_ms: med_ms,
         min_ms: min_ms,
+        arena_bytes: arena_bytes,
+    }
+}
+
+pub struct MetalGraphDualResult {
+    pub output: Vec<f32>
+    pub dev_med_ms: f64
+    pub dev_min_ms: f64
+    pub host_med_ms: f64
+    pub host_p95_ms: f64
+    pub host_cv_pct: f64
+    pub arena_bytes: u64
+}
+
+pub fn run_pt2_metal_graph_dual(
+    prog: marrow_io.Pt2Program,
+    mut ctx: marrow_core.Context,
+    user_inputs: [marrow_core.Tensor],
+    dtype_mode: i32,
+    warmup: i32,
+    iters: i32,
+) -> MetalGraphDualResult needs { MetalGraphSys, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (handle, _in_ptrs, _in_dtypes, _in_numels, out_ptr, out_numel, arena_bytes) = build_metal_graph_handle(prog, mut ctx, user_inputs, dtype_mode)?
+    let host_out = Vec.with_capacity<f32>(out_numel)
+    for _k in 0u64..out_numel { host_out.push(0.0f32) }
+    let dev_med: f64 = 0.0f64
+    let dev_min: f64 = 0.0f64
+    let host_med: f64 = 0.0f64
+    let host_p95: f64 = 0.0f64
+    let host_cv: f64 = 0.0f64
+    let run_rc = MetalGraphSys.compile_and_run_dual(handle, out_ptr, mut host_out, out_numel, warmup, iters, mut dev_med, mut dev_min, mut host_med, mut host_p95, mut host_cv)
+    MetalGraphSys.destroy(handle)
+    if run_rc != 0i32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "metal_graph dual run failed rc=${run_rc}" }
+    }
+    MetalGraphDualResult {
+        output: host_out,
+        dev_med_ms: dev_med,
+        dev_min_ms: dev_min,
+        host_med_ms: host_med,
+        host_p95_ms: host_p95,
+        host_cv_pct: host_cv,
         arena_bytes: arena_bytes,
     }
 }

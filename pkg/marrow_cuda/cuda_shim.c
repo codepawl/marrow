@@ -1747,6 +1747,113 @@ MARROW_API int32_t marrow_cg_run_once(
     return 0;
 }
 
+#ifdef _WIN32
+extern int32_t WINCALL QueryPerformanceCounter(int64_t* count);
+extern int32_t WINCALL QueryPerformanceFrequency(int64_t* freq);
+static double shim_host_now_ms(void) {
+    int64_t c = 0, f = 0;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (f > 0) ? ((double)c * 1000.0 / (double)f) : 0.0;
+}
+#else
+#include <time.h>
+static double shim_host_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+#endif
+
+MARROW_API int32_t marrow_cg_compile_and_run_dual(
+    uint64_t handle,
+    uint64_t d_out,
+    float* host_out,
+    uint64_t out_numel,
+    int32_t warmup,
+    int32_t iters,
+    int32_t* out_used_graph,
+    double* out_dev_med_ms,
+    double* out_dev_min_ms,
+    double* out_host_med_ms,
+    double* out_host_p95_ms,
+    double* out_host_cv_pct
+) {
+    MarrowCudaGraph* g = (MarrowCudaGraph*)(uintptr_t)handle;
+    if (!g) return -1;
+    int32_t rc = mg_replay_ops(g);
+    if (rc != 0) return rc;
+    p_cuStreamSynchronize(g->stream);
+    g->used_graph = 0;
+    CUgraph graph = NULL;
+    if (p_cuStreamBeginCapture_v2(g->stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == 0) {
+        if (mg_replay_ops(g) == 0 && p_cuStreamEndCapture(g->stream, &graph) == 0) {
+            if (p_cuGraphInstantiateWithFlags(&g->graph_exec, graph, 0) == 0) {
+                g->graph_ready = 1;
+                g->used_graph = 1;
+            }
+            p_cuGraphDestroy(graph);
+        } else {
+            p_cuStreamEndCapture(g->stream, &graph);
+            if (graph) p_cuGraphDestroy(graph);
+        }
+    }
+    if (out_used_graph) *out_used_graph = g->used_graph;
+    for (int32_t w = 0; w < warmup; ++w) {
+        if (g->graph_ready) p_cuGraphLaunch(g->graph_exec, g->stream);
+        else mg_replay_ops(g);
+        p_cuStreamSynchronize(g->stream);
+    }
+    int32_t n_it = iters > 0 ? iters : 1;
+    double* dev_ms = (double*)calloc((size_t)n_it, sizeof(double));
+    double* host_ms = (double*)calloc((size_t)n_it, sizeof(double));
+    CUevent ev0 = NULL, ev1 = NULL;
+    p_cuEventCreate(&ev0, CU_EVENT_DEFAULT);
+    p_cuEventCreate(&ev1, CU_EVENT_DEFAULT);
+    double h_sum = 0.0;
+    for (int32_t it = 0; it < n_it; ++it) {
+        double t0 = shim_host_now_ms();
+        p_cuEventRecord(ev0, g->stream);
+        if (g->graph_ready) p_cuGraphLaunch(g->graph_exec, g->stream);
+        else mg_replay_ops(g);
+        p_cuEventRecord(ev1, g->stream);
+        p_cuEventSynchronize(ev1);
+        double t1 = shim_host_now_ms();
+        float elapsed_ms = 0.0f;
+        p_cuEventElapsedTime(&elapsed_ms, ev0, ev1);
+        dev_ms[it] = (double)elapsed_ms;
+        host_ms[it] = t1 - t0;
+        h_sum += host_ms[it];
+    }
+    p_cuEventDestroy_v2(ev0);
+    p_cuEventDestroy_v2(ev1);
+    double h_mean = h_sum / (double)n_it;
+    double h_var = 0.0;
+    for (int32_t it = 0; it < n_it; ++it) {
+        double d = host_ms[it] - h_mean;
+        h_var += d * d;
+    }
+    double h_cv = (h_mean > 0.0 && n_it > 1) ? (sqrt(h_var / (double)(n_it - 1)) / h_mean * 100.0) : 0.0;
+    qsort(dev_ms, (size_t)n_it, sizeof(double), cmp_double);
+    qsort(host_ms, (size_t)n_it, sizeof(double), cmp_double);
+    int32_t p95_idx = (int32_t)ceil(0.95 * (double)n_it) - 1;
+    if (p95_idx < 0) p95_idx = 0;
+    if (p95_idx >= n_it) p95_idx = n_it - 1;
+    double d_med = (n_it % 2 == 1) ? dev_ms[n_it / 2] : 0.5 * (dev_ms[n_it / 2 - 1] + dev_ms[n_it / 2]);
+    double h_med = (n_it % 2 == 1) ? host_ms[n_it / 2] : 0.5 * (host_ms[n_it / 2 - 1] + host_ms[n_it / 2]);
+    if (out_dev_med_ms) *out_dev_med_ms = d_med;
+    if (out_dev_min_ms) *out_dev_min_ms = dev_ms[0];
+    if (out_host_med_ms) *out_host_med_ms = h_med;
+    if (out_host_p95_ms) *out_host_p95_ms = host_ms[p95_idx];
+    if (out_host_cv_pct) *out_host_cv_pct = h_cv;
+    free(dev_ms);
+    free(host_ms);
+    if (host_out && out_numel > 0 && d_out != 0) {
+        p_cuMemcpyDtoH_v2(host_out, (CUdeviceptr)d_out, (size_t)out_numel * 4u);
+    }
+    return 0;
+}
+
 /* =========================================================================
  * Phase 10: Device-resident GPU Training Engine (marrow_cuda_train_*)
  * ========================================================================= */

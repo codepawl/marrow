@@ -2879,6 +2879,91 @@ int32_t marrow_mg_run_once(
     }
 }
 
+int32_t marrow_mg_compile_and_run_dual(
+    uint64_t handle,
+    uint64_t d_out,
+    float *host_out,
+    uint64_t out_numel,
+    int32_t warmup,
+    int32_t iters,
+    double *out_dev_med_ms,
+    double *out_dev_min_ms,
+    double *out_host_med_ms,
+    double *out_host_p95_ms,
+    double *out_host_cv_pct
+) {
+    @autoreleasepool {
+        MarrowMetalGraph *g = (MarrowMetalGraph *)(uintptr_t)handle;
+        if (!g) return -1;
+        if (g->max_a16_bytes > 0 && !g->buf_tmp_a16) {
+            id<MTLBuffer> ta = [g_device newBufferWithLength:(NSUInteger)g->max_a16_bytes options:MTLResourceStorageModeShared];
+            if (!ta) return -2;
+            g->buf_tmp_a16 = (__bridge_retained void *)ta;
+        }
+        if (g->max_c16_bytes > 0 && !g->buf_tmp_c16) {
+            id<MTLBuffer> tc = [g_device newBufferWithLength:(NSUInteger)g->max_c16_bytes options:MTLResourceStorageModeShared];
+            if (!tc) return -3;
+            g->buf_tmp_c16 = (__bridge_retained void *)tc;
+        }
+        int32_t w = warmup > 0 ? warmup : 1;
+        for (int32_t i = 0; i < w; ++i) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+                if (mmg_encode_all(g, cb) != 0) return -10;
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) return -4;
+            }
+        }
+        int32_t n = iters > 0 ? iters : 1;
+        double *dev_ms = (double *)malloc((size_t)n * sizeof(double));
+        double *host_ms = (double *)malloc((size_t)n * sizeof(double));
+        double h_sum = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+            @autoreleasepool {
+                double t0 = CFAbsoluteTimeGetCurrent();
+                id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+                if (mmg_encode_all(g, cb) != 0) { free(dev_ms); free(host_ms); return -10; }
+                [cb commit];
+                [cb waitUntilCompleted];
+                double t1 = CFAbsoluteTimeGetCurrent();
+                if ([cb status] != MTLCommandBufferStatusCompleted) { free(dev_ms); free(host_ms); return -5; }
+                double gpu_s = [cb GPUEndTime] - [cb GPUStartTime];
+                dev_ms[i] = ((gpu_s > 0.0) ? gpu_s : (t1 - t0)) * 1000.0;
+                host_ms[i] = (t1 - t0) * 1000.0;
+                h_sum += host_ms[i];
+            }
+        }
+        double h_mean = h_sum / (double)n;
+        double h_var = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+            double d = host_ms[i] - h_mean;
+            h_var += d * d;
+        }
+        double h_cv = (h_mean > 0.0 && n > 1) ? (sqrt(h_var / (double)(n - 1)) / h_mean * 100.0) : 0.0;
+        qsort(dev_ms, (size_t)n, sizeof(double), mmg_cmp_double);
+        qsort(host_ms, (size_t)n, sizeof(double), mmg_cmp_double);
+        int32_t p95_idx = (int32_t)ceil(0.95 * (double)n) - 1;
+        if (p95_idx < 0) p95_idx = 0;
+        if (p95_idx >= n) p95_idx = n - 1;
+        double d_med = (n % 2 == 1) ? dev_ms[n / 2] : 0.5 * (dev_ms[n / 2 - 1] + dev_ms[n / 2]);
+        double h_med = (n % 2 == 1) ? host_ms[n / 2] : 0.5 * (host_ms[n / 2 - 1] + host_ms[n / 2]);
+        if (out_dev_med_ms) *out_dev_med_ms = d_med;
+        if (out_dev_min_ms) *out_dev_min_ms = dev_ms[0];
+        if (out_host_med_ms) *out_host_med_ms = h_med;
+        if (out_host_p95_ms) *out_host_p95_ms = host_ms[p95_idx];
+        if (out_host_cv_pct) *out_host_cv_pct = h_cv;
+        free(dev_ms);
+        free(host_ms);
+        id<MTLBuffer> bo = mmg_get_buf(g, d_out);
+        if (host_out && out_numel > 0 && bo) {
+            const uint8_t *src = (const uint8_t *)[bo contents] + mmg_buf_off(d_out);
+            memcpy(host_out, src, (size_t)(out_numel * sizeof(float)));
+        }
+        return 0;
+    }
+}
+
 // =========================================================================
 // Phase 10: Device-resident Metal Training Engine (marrow_metal_train_*)
 // =========================================================================

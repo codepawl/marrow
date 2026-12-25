@@ -1,0 +1,1689 @@
+"""Fair cross-framework benchmark suite comparing marrow against PyTorch, ONNX Runtime, MLX, and Candle.
+
+Implements all 8 rules in docs/benchmark-methodology.md across three tracks:
+  Track 1: Warm inference (dual timers: host_e2e_ms + device_kernel_ms, warmup=10, iters=30)
+  Track 2: Native GPU training (dual timers, exact saved .bin weights, fair PyTorch + MLX)
+  Track 3: Fair cold-start, peak RSS, and runtime disk footprint (5 fresh processes)
+
+Usage (Windows):
+  build\\bench_venv_cuda\\Scripts\\python.exe tools\\bench_competitors.py --track all
+Usage (macOS):
+  build/bench_venv_mac/bin/python tools/bench_competitors.py --track all
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+# Preload CUDA/cuDNN DLLs on Windows before any InferenceSession to avoid LoadLibrary error 126.
+if os.name == "nt":
+    _cuda_candidates = sorted(Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA").glob("v*/bin/x64"), reverse=True)
+    _torch_lib = Path(sys.executable).resolve().parent.parent / "Lib" / "site-packages" / "torch" / "lib"
+    _extra_dll_dirs = [str(path) for path in _cuda_candidates if path.exists()]
+    if _torch_lib.exists():
+        _extra_dll_dirs.append(str(_torch_lib))
+    for _dll_dir in _extra_dll_dirs:
+        os.environ["PATH"] = _dll_dir + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(_dll_dir)
+    try:
+        import onnxruntime as _ort_preload
+        if hasattr(_ort_preload, "preload_dlls") and _cuda_candidates:
+            _ort_preload.preload_dlls(directory=str(_cuda_candidates[0]))
+    except Exception:
+        pass
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REAL_DIR = REPO_ROOT / "build" / "real_models"
+COMP_DIR = REPO_ROOT / "build" / "competitor_models"
+P10_DIR = REPO_ROOT / "build" / "phase10_gate"
+RESULTS_DIR = REPO_ROOT / "results"
+
+
+def find_blood_bin() -> str:
+    env_bin = os.environ.get("BLOOD_BIN")
+    if env_bin and Path(env_bin).exists():
+        return env_bin
+    if os.name == "nt":
+        candidate = Path(r"D:\tools\blood-0.0.22\bin\blood.exe")
+        if candidate.exists():
+            return str(candidate)
+    else:
+        for candidate in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.22" / "blood"):
+            if candidate.exists():
+                return str(candidate)
+    found = shutil.which("blood")
+    if found:
+        return found
+    raise FileNotFoundError("Could not find blood compiler")
+
+
+def blood_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name == "nt":
+        llvm_bin = r"D:\tools\llvm-21.1.8\bin"
+        env["PATH"] = f"D:\\tools\\blood-0.0.22\\bin;{llvm_bin};{env.get('PATH', '')}"
+        env["BLOOD_CC"] = os.path.join(llvm_bin, "clang.exe")
+    else:
+        hb_bin = os.path.join(os.sep, "opt", "homebrew", "bin")
+        local_bin = str(Path.home() / ".local" / "bin")
+        env["PATH"] = f"{hb_bin}:{local_bin}:{env.get('PATH', '')}"
+    return env
+
+
+def cosine_sim(left: np.ndarray, right: np.ndarray) -> float:
+    flat_left = left.astype(np.float64).reshape(-1)
+    flat_right = right.astype(np.float64).reshape(-1)
+    denom = float(np.linalg.norm(flat_left) * np.linalg.norm(flat_right))
+    if denom == 0.0:
+        return 0.0
+    return float(np.dot(flat_left, flat_right) / denom)
+
+
+def summarize_times(host_samples: list[float], dev_samples: list[float] | None = None) -> dict:
+    host_arr = np.asarray(host_samples, dtype=np.float64)
+    mean_val = float(np.mean(host_arr))
+    std_val = float(np.std(host_arr, ddof=1)) if len(host_arr) > 1 else 0.0
+    entry = {
+        "host_med_ms": round(float(np.median(host_arr)), 4),
+        "host_min_ms": round(float(np.min(host_arr)), 4),
+        "host_p95_ms": round(float(np.percentile(host_arr, 95)), 4),
+        "host_cv_pct": round((std_val / mean_val * 100.0) if mean_val > 0.0 else 0.0, 2),
+    }
+    if dev_samples:
+        dev_arr = np.asarray(dev_samples, dtype=np.float64)
+        entry["dev_med_ms"] = round(float(np.median(dev_arr)), 4)
+        entry["dev_min_ms"] = round(float(np.min(dev_arr)), 4)
+    return entry
+
+
+def check_accuracy_gate(precision: str, cos_val: float) -> bool:
+    if precision == "f32":
+        return cos_val >= 0.9999
+    return cos_val >= 0.999
+
+
+def cooldown(seconds: float = 1.0) -> None:
+    if seconds > 0.0:
+        time.sleep(seconds)
+
+
+# ---------------------------------------------------------------------------
+# Dual-timed Blood runner builders (inference + training)
+# ---------------------------------------------------------------------------
+
+def build_marrow_inf_dual_runner() -> Path:
+    blood_exe = find_blood_bin()
+    is_win = os.name == "nt"
+    ws_dir = REPO_ROOT / "build" / ("p12_cg_dual_ws" if is_win else "p12_mg_dual_ws")
+    if ws_dir.exists():
+        shutil.rmtree(ws_dir)
+    (ws_dir / "pkg").mkdir(parents=True, exist_ok=True)
+    for pkg_name in ("marrow_core", "marrow_io"):
+        shutil.copytree(REPO_ROOT / "pkg" / pkg_name, ws_dir / "pkg" / pkg_name)
+    if is_win:
+        shutil.copytree(
+            REPO_ROOT / "pkg" / "marrow_cuda",
+            ws_dir / "pkg" / "marrow_cuda",
+            ignore=shutil.ignore_patterns("kernels", "workspace.blood"),
+        )
+    else:
+        shutil.copytree(
+            REPO_ROOT / "pkg" / "marrow_metal",
+            ws_dir / "pkg" / "marrow_metal",
+            ignore=shutil.ignore_patterns("workspace.blood", "*.metal", "nax_bench.m"),
+        )
+    if (REPO_ROOT / "package.lock").exists() and is_win:
+        shutil.copy2(REPO_ROOT / "package.lock", ws_dir / "package.lock")
+
+    dep_name = "marrow_cuda" if is_win else "marrow_metal"
+    app_dir = ws_dir / "app"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "package.blood").write_text(
+        '/// Dual-timed Phase 12 inference benchmark runner.\n'
+        'Package {\n'
+        '    name: "p12_inf"\n'
+        '    version: "0.1.0"\n'
+        '    entry: "p12_inf.main"\n'
+        '    caps: [.Fs, .Stdio, .Env]\n'
+        '    deps: [\n'
+        '        Dep { name: "marrow_core" }\n'
+        '        Dep { name: "marrow_io" }\n'
+        f'        Dep {{ name: "{dep_name}", allow_ffi: true }}\n'
+        '    ]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    if is_win:
+        call_block = (
+            '    let cubin_path = args[3u64].clone()\n'
+            '    let dtype_mode = parse_i32_arg(args[4u64].clone(), 0i32)\n'
+            '    let warmup = parse_i32_arg(args[5u64].clone(), 10i32)\n'
+            '    let iters = parse_i32_arg(args[6u64].clone(), 30i32)\n'
+            '    let result = provide { marrow_core.Backend.CpuSimd, marrow_cuda.CudaGraphSys } {\n'
+            '        marrow_cuda.run_pt2_cuda_graph_dual(prog, mut ctx, [inp], cubin_path, dtype_mode, warmup, iters) catch {\n'
+            '            err => { std.sys.Stdio.eprintln(std.text.show(err)); return 7u8 }\n'
+            '        }\n'
+            '    }\n'
+            '    let used_graph: i32 = if result.used_cuda_graph { 1i32 } else { 0i32 }\n'
+        )
+        min_args = "7u64"
+    else:
+        call_block = (
+            '    let dtype_mode = parse_i32_arg(args[3u64].clone(), 0i32)\n'
+            '    let warmup = parse_i32_arg(args[4u64].clone(), 10i32)\n'
+            '    let iters = parse_i32_arg(args[5u64].clone(), 30i32)\n'
+            '    let result = provide { marrow_core.Backend.CpuSimd, marrow_metal.MetalGraphSys } {\n'
+            '        marrow_metal.run_pt2_metal_graph_dual(prog, mut ctx, [inp], dtype_mode, warmup, iters) catch {\n'
+            '            err => { std.sys.Stdio.eprintln(std.text.show(err)); return 7u8 }\n'
+            '        }\n'
+            '    }\n'
+            '    let used_graph: i32 = 1i32\n'
+        )
+        min_args = "6u64"
+
+    (app_dir / "main.blood").write_text(
+        'namespace p12_inf\n\n'
+        'fn parse_i32_arg(text: str, fallback: i32) -> i32 {\n'
+        '    let bytes = std.bytes.of_str(text)\n'
+        '    if bytes.is_empty() { return fallback }\n'
+        '    let acc: i32 = 0i32\n'
+        '    for index in 0u64..bytes.len() {\n'
+        '        let ch = bytes[index]\n'
+        '        if ch < 48u8 || ch > 57u8 { return fallback }\n'
+        '        acc = acc * 10i32 + (ch - 48u8).to_i32()\n'
+        '    }\n'
+        '    acc\n'
+        '}\n\n'
+        'fn fmt_f(val: f64) -> str {\n'
+        '    let out = ""\n'
+        '    std.text.push_f64(mut out, val, 4u8)\n'
+        '    out\n'
+        '}\n\n'
+        'pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {\n'
+        '    let args = std.os.args()\n'
+        f'    if args.len() < {min_args} {{ return 2u8 }}\n'
+        '    let model_path = args[0u64].clone()\n'
+        '    let in_path = args[1u64].clone()\n'
+        '    let out_path = args[2u64].clone()\n'
+        '    let archive_bytes = std.sys.Fs.read(model_path) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 3u8 } }\n'
+        '    let in_bytes = std.sys.Fs.read(in_path) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 4u8 } }\n'
+        '    let ctx = marrow_core.Context.default(0u64)\n'
+        '    let prog = marrow_io.Pt2Program.load(mut ctx, archive_bytes.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 5u8 } }\n'
+        '    let inp = marrow_io.read_npy_tensor(mut ctx, in_bytes.view_of(), true) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 6u8 } }\n'
+        f'{call_block}'
+        '    let out_shape = [result.output.len()]\n'
+        '    let out_t = ctx.from_f32_slice(result.output.view_of(), out_shape, false) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 8u8 } }\n'
+        '    let npy_out = marrow_io.write_npy_tensor(ctx, out_t) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 9u8 } }\n'
+        '    std.sys.Fs.write_atomic(out_path, npy_out.view_of()) catch { err => { std.sys.Stdio.eprintln(std.text.show(err)); return 10u8 } }\n'
+        '    std.sys.Stdio.write_out("{\\"dev_med_ms\\":${fmt_f(result.dev_med_ms)},\\"dev_min_ms\\":${fmt_f(result.dev_min_ms)},\\"host_med_ms\\":${fmt_f(result.host_med_ms)},\\"host_p95_ms\\":${fmt_f(result.host_p95_ms)},\\"host_cv_pct\\":${fmt_f(result.host_cv_pct)},\\"used_cuda_graph\\":${used_graph},\\"arena_bytes\\":${result.arena_bytes}}\\n") catch { _ => {} }\n'
+        '    0u8\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (ws_dir / "workspace.blood").write_text(
+        'Workspace {\n'
+        '    members: [\n'
+        '        "pkg/marrow_core",\n'
+        '        "pkg/marrow_io",\n'
+        f'        "pkg/{dep_name}",\n'
+        '        "app",\n'
+        '    ]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    if not is_win:
+        lock_proc = subprocess.run([blood_exe, "pkg", "lock"], cwd=str(ws_dir), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if lock_proc.returncode != 0:
+            raise RuntimeError(f"pkg lock failed:\n{lock_proc.stdout}\n{lock_proc.stderr}")
+    suffix = ".exe" if is_win else ""
+    out_exe = ws_dir / f"p12_inf{suffix}"
+    proc = subprocess.run([blood_exe, "build", "p12_inf.main", "--release", "-o", str(out_exe)], cwd=str(ws_dir), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed building p12_inf:\n{proc.stdout}\n{proc.stderr}")
+    return out_exe
+
+
+def build_marrow_train_dual_runner() -> Path:
+    blood_exe = find_blood_bin()
+    is_win = os.name == "nt"
+    backend = "cuda" if is_win else "metal"
+    ws_dir = REPO_ROOT / "build" / f"p12_train_{backend}_ws"
+    if ws_dir.exists():
+        shutil.rmtree(ws_dir)
+    (ws_dir / "pkg").mkdir(parents=True, exist_ok=True)
+    for pkg_name in ("marrow_core", "marrow_io"):
+        shutil.copytree(REPO_ROOT / "pkg" / pkg_name, ws_dir / "pkg" / pkg_name)
+    if is_win:
+        shutil.copytree(REPO_ROOT / "pkg" / "marrow_cuda", ws_dir / "pkg" / "marrow_cuda", ignore=shutil.ignore_patterns("kernels", "workspace.blood"))
+    else:
+        shutil.copytree(REPO_ROOT / "pkg" / "marrow_metal", ws_dir / "pkg" / "marrow_metal", ignore=shutil.ignore_patterns("workspace.blood", "*.metal", "nax_bench.m"))
+    if (REPO_ROOT / "package.lock").exists() and is_win:
+        shutil.copy2(REPO_ROOT / "package.lock", ws_dir / "package.lock")
+
+    dep = "marrow_cuda" if is_win else "marrow_metal"
+    sys_mod = "marrow_cuda.CudaTrainSys" if is_win else "marrow_metal.MetalTrainSys"
+    xfer = "marrow_cuda.CudaTransfer" if is_win else "marrow_metal.MetalTransfer"
+    gp_fn = "marrow_cuda.gpu_param_from_f32" if is_win else "marrow_metal.mt_gpu_param_from_f32"
+    lcfg_ty = "marrow_cuda.LlamaTrainConfig" if is_win else "marrow_metal.MtLlamaTrainConfig"
+    llayer_ty = "marrow_cuda.LlamaLayerGpu" if is_win else "marrow_metal.MtLlamaLayerGpu"
+    lmodel_ty = "marrow_cuda.LlamaModelGpu" if is_win else "marrow_metal.MtLlamaModelGpu"
+    lstep_fn = "marrow_cuda.llama_gpu_train_step" if is_win else "marrow_metal.mt_llama_gpu_train_step"
+    rcfg_ty = "marrow_cuda.ResNetTrainConfig" if is_win else "marrow_metal.MtResNetTrainConfig"
+    rmodel_ty = "marrow_cuda.ResNetModelGpu" if is_win else "marrow_metal.MtResNetModelGpu"
+    rstep_fn = "marrow_cuda.resnet_gpu_train_step" if is_win else "marrow_metal.mt_resnet_gpu_train_step"
+    alloc_pin = "marrow_cuda.gpu_alloc_pinned_f32" if is_win else "marrow_metal.mt_alloc_pinned_f32"
+    gparam_ty = "marrow_cuda.GpuParam" if is_win else "marrow_metal.MtGpuParam"
+    init_block = (
+        '    marrow_cuda.cuda_train_init_path(cubin_path) catch { _ => return 10u8 }\n'
+        if is_win
+        else f'    if {sys_mod}.init() != 0i32 {{ return 10u8 }}\n'
+    )
+
+    app_dir = ws_dir / "app"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "package.blood").write_text(
+        f'/// Phase 12 dual-timed {backend} training benchmark driver.\n'
+        'Package {\n'
+        '    name: "p12_train"\n'
+        '    version: "0.1.0"\n'
+        '    entry: "p12_train.main"\n'
+        '    caps: [.Fs, .Stdio, .Env]\n'
+        '    deps: [\n'
+        '        Dep { name: "marrow_core" }\n'
+        '        Dep { name: "marrow_io" }\n'
+        f'        Dep {{ name: "{dep}", allow_ffi: true }}\n'
+        '    ]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (app_dir / "main.blood").write_text(
+        f'''namespace p12_train
+
+fn say(msg: str) needs {{ std.sys.Stdio }} {{
+    std.sys.Stdio.write_out("${{msg}}\\n") catch {{ _ => {{}} }}
+}}
+
+fn fmt_f(val: f64) -> str {{
+    let out = ""
+    std.text.push_f64(mut out, val, 6u8)
+    out
+}}
+
+fn read_f32_bin(path: str) -> Vec<f32> needs {{ std.sys.Fs }} fails {{ marrow_core.MarrowError }} {{
+    let raw = std.sys.Fs.read(path) catch {{ _ => fail marrow_core.MarrowError.Io {{ detail: "read failed" }} }}
+    let count = raw.len() / 4u64
+    let out = Vec.with_capacity<f32>(count)
+    for index in 0u64..count {{
+        let bits = std.bytes.load_u32_le(raw.view_of(), index * 4u64)
+        out.push(std.f32.from_bits(bits))
+    }}
+    out
+}}
+
+fn read_u32_bin(path: str) -> Vec<u32> needs {{ std.sys.Fs }} fails {{ marrow_core.MarrowError }} {{
+    let raw = std.sys.Fs.read(path) catch {{ _ => fail marrow_core.MarrowError.Io {{ detail: "read failed" }} }}
+    let count = raw.len() / 4u64
+    let out = Vec.with_capacity<u32>(count)
+    for index in 0u64..count {{
+        out.push(std.bytes.load_u32_le(raw.view_of(), index * 4u64))
+    }}
+    out
+}}
+
+fn load_param(dir: str, name: str) -> {gparam_ty} needs {{ std.sys.Fs, {sys_mod} }} fails {{ marrow_core.MarrowError }} {{
+    let data = read_f32_bin("${{dir}}/${{name}}.bin")?
+    {gp_fn}(data.view_of())?
+}}
+
+fn run_llama(mut ctx: marrow_core.Context, data_dir: str) -> u8 needs {{ std.sys.Fs, std.sys.Stdio, {sys_mod}, marrow_core.DeviceTransfer }} {{
+    let meta = read_f32_bin("${{data_dir}}/cfg.bin") catch {{ _ => return 20u8 }}
+    let cfg = {lcfg_ty} {{
+        n_layers: meta[0u64].to_u64(), batch: meta[1u64].to_u64(), seq_len: meta[2u64].to_u64(),
+        dim: meta[3u64].to_u64(), heads: meta[4u64].to_u64(), kv_heads: meta[5u64].to_u64(),
+        head_dim: meta[6u64].to_u64(), hidden_dim: meta[7u64].to_u64(), vocab: meta[8u64].to_u64(),
+        eps: meta[9u64], rope_theta: meta[10u64],
+    }}
+    let lr = meta[11u64]
+    let wd = meta[12u64]
+    let prec = meta[13u64].to_i32()
+    let warmup = meta[14u64].to_u64()
+    let iters = meta[15u64].to_u64()
+    let tok_emb = load_param(data_dir, "tok_emb") catch {{ _ => return 21u8 }}
+    let layers = Vec.new<{llayer_ty}>()
+    for li in 0u64..cfg.n_layers {{
+        let ly = {llayer_ty} {{
+            rms_att: load_param(data_dir, "l${{li}}_rms_att") catch {{ _ => return 21u8 }},
+            wq: load_param(data_dir, "l${{li}}_wq") catch {{ _ => return 21u8 }},
+            wk: load_param(data_dir, "l${{li}}_wk") catch {{ _ => return 21u8 }},
+            wv: load_param(data_dir, "l${{li}}_wv") catch {{ _ => return 21u8 }},
+            wo: load_param(data_dir, "l${{li}}_wo") catch {{ _ => return 21u8 }},
+            rms_ffn: load_param(data_dir, "l${{li}}_rms_ffn") catch {{ _ => return 21u8 }},
+            w_gate: load_param(data_dir, "l${{li}}_w_gate") catch {{ _ => return 21u8 }},
+            w_up: load_param(data_dir, "l${{li}}_w_up") catch {{ _ => return 21u8 }},
+            w_down: load_param(data_dir, "l${{li}}_w_down") catch {{ _ => return 21u8 }},
+        }}
+        layers.push(ly)
+    }}
+    let rms_final = load_param(data_dir, "rms_final") catch {{ _ => return 21u8 }}
+    let lm_head = load_param(data_dir, "lm_head") catch {{ _ => return 21u8 }}
+    let model = {lmodel_ty} {{ cfg: cfg, tok_emb: tok_emb, layers: move layers, rms_final: rms_final, lm_head: lm_head, step: 0u64 }}
+    let toks = read_u32_bin("${{data_dir}}/tokens.bin") catch {{ _ => return 22u8 }}
+    let tgts = read_u32_bin("${{data_dir}}/targets.bin") catch {{ _ => return 23u8 }}
+    let d_tok: u64 = 0u64
+    let d_tgt: u64 = 0u64
+    let _a1 = {sys_mod}.alloc(toks.len() * 4u64, mut d_tok)
+    let _a2 = {sys_mod}.alloc(tgts.len() * 4u64, mut d_tgt)
+    let _h1 = {sys_mod}.h2d_u32(d_tok, toks.view_of(), toks.len())
+    let _h2 = {sys_mod}.h2d_u32(d_tgt, tgts.view_of(), tgts.len())
+    let (loss0, _nm0, _inf0, _ms0) = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, false) catch {{ _ => return 24u8 }}
+    say("LOSS0=${{fmt_f(loss0.to_f64())}}")
+    for _warm in 0u64..warmup {{
+        let _r = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, true) catch {{ _ => return 30u8 }}
+    }}
+    for it in 0u64..iters {{
+        let t0 = std.perf.now_ns()
+        let (loss_val, _nm, _inf, dev_ms) = {lstep_fn}(mut ctx, mut model, d_tok, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, 1.0f32, false, true) catch {{ _ => return 31u8 }}
+        let t1 = std.perf.now_ns()
+        let host_ms = (t1 - t0).to_f64() * 1e-6
+        say("SAMPLE ${{fmt_f(host_ms)}} ${{fmt_f(dev_ms)}} ${{fmt_f(loss_val.to_f64())}}")
+    }}
+    model.free()
+    {sys_mod}.free(d_tok)
+    {sys_mod}.free(d_tgt)
+    0u8
+}}
+
+fn run_resnet(mut ctx: marrow_core.Context, data_dir: str) -> u8 needs {{ std.sys.Fs, std.sys.Stdio, {sys_mod}, marrow_core.DeviceTransfer }} {{
+    let meta = read_f32_bin("${{data_dir}}/cfg.bin") catch {{ _ => return 40u8 }}
+    let cfg = {rcfg_ty} {{
+        batch: meta[0u64].to_u64(), c_in: meta[1u64].to_u64(), c_hid: meta[2u64].to_u64(),
+        h: meta[3u64].to_u64(), w: meta[4u64].to_u64(), num_classes: meta[5u64].to_u64(),
+        eps: meta[6u64], momentum: meta[7u64],
+    }}
+    let lr = meta[8u64]
+    let wd = meta[9u64]
+    let prec = meta[10u64].to_i32()
+    let warmup = meta[11u64].to_u64()
+    let iters = meta[12u64].to_u64()
+    let ch = cfg.c_hid
+    let stem_rm = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let stem_rv = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b1_rm1 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b1_rv1 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b1_rm2 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b1_rv2 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b2_rm1 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b2_rv1 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b2_rm2 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let b2_rv2 = {alloc_pin}(ch) catch {{ _ => return 41u8 }}
+    let ones = Vec.with_capacity<f32>(ch)
+    for _idx in 0u64..ch {{ ones.push(1.0f32) }}
+    let _ = {sys_mod}.h2d_f32(stem_rv, ones.view_of(), ch)
+    let _ = {sys_mod}.h2d_f32(b1_rv1, ones.view_of(), ch)
+    let _ = {sys_mod}.h2d_f32(b1_rv2, ones.view_of(), ch)
+    let _ = {sys_mod}.h2d_f32(b2_rv1, ones.view_of(), ch)
+    let _ = {sys_mod}.h2d_f32(b2_rv2, ones.view_of(), ch)
+    let model = {rmodel_ty} {{
+        cfg: cfg,
+        stem_w: load_param(data_dir, "stem_w") catch {{ _ => return 41u8 }},
+        stem_bn_w: load_param(data_dir, "stem_bn_w") catch {{ _ => return 41u8 }},
+        stem_bn_b: load_param(data_dir, "stem_bn_b") catch {{ _ => return 41u8 }},
+        stem_rm: stem_rm, stem_rv: stem_rv,
+        b1_c1_w: load_param(data_dir, "b1_c1_w") catch {{ _ => return 41u8 }},
+        b1_bn1_w: load_param(data_dir, "b1_bn1_w") catch {{ _ => return 41u8 }},
+        b1_bn1_b: load_param(data_dir, "b1_bn1_b") catch {{ _ => return 41u8 }},
+        b1_rm1: b1_rm1, b1_rv1: b1_rv1,
+        b1_c2_w: load_param(data_dir, "b1_c2_w") catch {{ _ => return 41u8 }},
+        b1_bn2_w: load_param(data_dir, "b1_bn2_w") catch {{ _ => return 41u8 }},
+        b1_bn2_b: load_param(data_dir, "b1_bn2_b") catch {{ _ => return 41u8 }},
+        b1_rm2: b1_rm2, b1_rv2: b1_rv2,
+        b2_c1_w: load_param(data_dir, "b2_c1_w") catch {{ _ => return 41u8 }},
+        b2_bn1_w: load_param(data_dir, "b2_bn1_w") catch {{ _ => return 41u8 }},
+        b2_bn1_b: load_param(data_dir, "b2_bn1_b") catch {{ _ => return 41u8 }},
+        b2_rm1: b2_rm1, b2_rv1: b2_rv1,
+        b2_c2_w: load_param(data_dir, "b2_c2_w") catch {{ _ => return 41u8 }},
+        b2_bn2_w: load_param(data_dir, "b2_bn2_w") catch {{ _ => return 41u8 }},
+        b2_bn2_b: load_param(data_dir, "b2_bn2_b") catch {{ _ => return 41u8 }},
+        b2_rm2: b2_rm2, b2_rv2: b2_rv2,
+        fc_w: load_param(data_dir, "fc_w") catch {{ _ => return 41u8 }},
+        fc_b: load_param(data_dir, "fc_b") catch {{ _ => return 41u8 }},
+        step: 0u64,
+    }}
+    let x_host = read_f32_bin("${{data_dir}}/x.bin") catch {{ _ => return 42u8 }}
+    let tgts = read_u32_bin("${{data_dir}}/targets.bin") catch {{ _ => return 43u8 }}
+    let d_x: u64 = 0u64
+    let d_tgt: u64 = 0u64
+    let _a1 = {sys_mod}.alloc(x_host.len() * 4u64, mut d_x)
+    let _a2 = {sys_mod}.alloc(tgts.len() * 4u64, mut d_tgt)
+    let _h1 = {sys_mod}.h2d_f32(d_x, x_host.view_of(), x_host.len())
+    let _h2 = {sys_mod}.h2d_u32(d_tgt, tgts.view_of(), tgts.len())
+    let (loss0, _ms0) = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, false) catch {{ _ => return 44u8 }}
+    say("LOSS0=${{fmt_f(loss0.to_f64())}}")
+    for _warm in 0u64..warmup {{
+        let _r = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, true) catch {{ _ => return 48u8 }}
+    }}
+    for it in 0u64..iters {{
+        let t0 = std.perf.now_ns()
+        let (loss_val, dev_ms) = {rstep_fn}(mut ctx, mut model, d_x, d_tgt, prec, lr, 0.9f32, 0.999f32, 1e-8f32, wd, true) catch {{ _ => return 49u8 }}
+        let t1 = std.perf.now_ns()
+        let host_ms = (t1 - t0).to_f64() * 1e-6
+        say("SAMPLE ${{fmt_f(host_ms)}} ${{fmt_f(dev_ms)}} ${{fmt_f(loss_val.to_f64())}}")
+    }}
+    model.free()
+    {sys_mod}.free(d_x)
+    {sys_mod}.free(d_tgt)
+    0u8
+}}
+
+pub fn main() -> u8 needs {{ std.sys.Fs, std.sys.Stdio, std.sys.Env }} {{
+    let args = std.os.args()
+    if args.len() < 3u64 {{ return 2u8 }}
+    let mode = args[0u64].clone()
+    let cubin_path = args[1u64].clone()
+    let data_dir = args[2u64].clone()
+    let ctx = marrow_core.Context.default(42u64)
+    provide {{ {sys_mod}, {xfer} }} {{
+{init_block}
+        if mode == "llama" {{ return run_llama(mut ctx, data_dir) }}
+        if mode == "resnet" {{ return run_resnet(mut ctx, data_dir) }}
+    }}
+    3u8
+}}
+''',
+        encoding="utf-8",
+    )
+    (ws_dir / "workspace.blood").write_text(
+        'Workspace {\n'
+        '    members: [\n'
+        '        "pkg/marrow_core",\n'
+        '        "pkg/marrow_io",\n'
+        f'        "pkg/{dep}",\n'
+        '        "app",\n'
+        '    ]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    if not is_win:
+        lock_proc = subprocess.run([blood_exe, "pkg", "lock"], cwd=str(ws_dir), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if lock_proc.returncode != 0:
+            raise RuntimeError(f"pkg lock failed:\n{lock_proc.stdout}\n{lock_proc.stderr}")
+    suffix = ".exe" if is_win else ""
+    out_exe = ws_dir / f"p12_train{suffix}"
+    proc = subprocess.run([blood_exe, "build", "p12_train.main", "--release", "-o", str(out_exe)], cwd=str(ws_dir), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed building p12_train:\n{proc.stdout}\n{proc.stderr}")
+    return out_exe
+
+
+# ---------------------------------------------------------------------------
+# Track 1: Warm Inference
+# ---------------------------------------------------------------------------
+
+def sync_torch_device(torch_mod, device: str) -> None:
+    if device == "cuda":
+        torch_mod.cuda.synchronize()
+    elif device == "mps":
+        torch_mod.mps.synchronize()
+
+
+def bench_pytorch_inf(model_name: str, device: str, precision: str, warmup: int, iters: int, ref_out: np.ndarray) -> dict:
+    import torch
+    from safetensors.torch import load_file
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import bench_real_models as real_models
+
+    torch.backends.cuda.matmul.allow_tf32 = (precision == "tf32")
+    torch.backends.cudnn.allow_tf32 = (precision == "tf32")
+
+    if model_name == "bge_small_en_v1_5":
+        model = real_models.BgeSmallEncoder().eval()
+    elif model_name == "llama_85m_prefill":
+        model = real_models.LlamaPrefillModel().eval()
+    else:
+        model = real_models.ResNet18().eval()
+
+    state = load_file(str(COMP_DIR / f"{model_name}.safetensors"))
+    model.load_state_dict(state, strict=True)
+    dtype = torch.float16 if precision == "fp16" else torch.float32
+    model = model.to(device=device, dtype=dtype)
+    sample_np = np.load(COMP_DIR / f"{model_name}_input.npy")
+    sample = torch.from_numpy(sample_np).to(device=device)
+    if sample.is_floating_point():
+        sample = sample.to(dtype=dtype)
+
+    use_cuda_events = (device == "cuda")
+    host_samples: list[float] = []
+    dev_samples: list[float] = []
+    with torch.inference_mode():
+        for _ in range(warmup):
+            out = model(sample)
+        sync_torch_device(torch, device)
+        ev_start = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
+        ev_end = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            if use_cuda_events:
+                ev_start.record()
+            out = model(sample)
+            if use_cuda_events:
+                ev_end.record()
+            sync_torch_device(torch, device)
+            t1 = time.perf_counter()
+            host_samples.append((t1 - t0) * 1000.0)
+            if use_cuda_events:
+                dev_samples.append(float(ev_start.elapsed_time(ev_end)))
+        out_np = out.detach().float().cpu().numpy()
+    cos_val = cosine_sim(out_np, ref_out)
+    result = summarize_times(host_samples, dev_samples if use_cuda_events else None)
+    result.update({"tier": "eager", "precision": precision, "cosine_sim": round(cos_val, 7), "parity_pass": check_accuracy_gate(precision, cos_val)})
+    return result
+
+
+def bench_pytorch_cuda_graph(model_name: str, precision: str, warmup: int, iters: int, ref_out: np.ndarray) -> dict:
+    import torch
+    from safetensors.torch import load_file
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import bench_real_models as real_models
+
+    torch.backends.cuda.matmul.allow_tf32 = (precision == "tf32")
+    torch.backends.cudnn.allow_tf32 = (precision == "tf32")
+    if model_name == "bge_small_en_v1_5":
+        model = real_models.BgeSmallEncoder().eval()
+    elif model_name == "llama_85m_prefill":
+        model = real_models.LlamaPrefillModel().eval()
+    else:
+        model = real_models.ResNet18().eval()
+    state = load_file(str(COMP_DIR / f"{model_name}.safetensors"))
+    model.load_state_dict(state, strict=True)
+    dtype = torch.float16 if precision == "fp16" else torch.float32
+    model = model.to(device="cuda", dtype=dtype)
+    sample_np = np.load(COMP_DIR / f"{model_name}_input.npy")
+    static_in = torch.from_numpy(sample_np).to(device="cuda")
+    if static_in.is_floating_point():
+        static_in = static_in.to(dtype=dtype)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side), torch.inference_mode():
+        for _ in range(3):
+            static_out = model(static_in)
+    torch.cuda.current_stream().wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.inference_mode():
+        static_out = model(static_in)
+
+    for _ in range(warmup):
+        graph.replay()
+    torch.cuda.synchronize()
+    ev_start = torch.cuda.Event(enable_timing=True)
+    ev_end = torch.cuda.Event(enable_timing=True)
+    host_samples: list[float] = []
+    dev_samples: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        ev_start.record()
+        graph.replay()
+        ev_end.record()
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        host_samples.append((t1 - t0) * 1000.0)
+        dev_samples.append(float(ev_start.elapsed_time(ev_end)))
+    out_np = static_out.detach().float().cpu().numpy()
+    cos_val = cosine_sim(out_np, ref_out)
+    result = summarize_times(host_samples, dev_samples)
+    result.update({"tier": "static_graph", "precision": precision, "cosine_sim": round(cos_val, 7), "parity_pass": check_accuracy_gate(precision, cos_val)})
+    return result
+
+
+def bench_pytorch_cuda_compile(model_name: str, precision: str, warmup: int, iters: int, ref_out: np.ndarray) -> dict:
+    import torch
+    from safetensors.torch import load_file
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import bench_real_models as real_models
+
+    torch.backends.cuda.matmul.allow_tf32 = (precision == "tf32")
+    torch.backends.cudnn.allow_tf32 = (precision == "tf32")
+    if model_name == "bge_small_en_v1_5":
+        model = real_models.BgeSmallEncoder().eval()
+    elif model_name == "llama_85m_prefill":
+        model = real_models.LlamaPrefillModel().eval()
+    else:
+        model = real_models.ResNet18().eval()
+    state = load_file(str(COMP_DIR / f"{model_name}.safetensors"))
+    model.load_state_dict(state, strict=True)
+    dtype = torch.float16 if precision == "fp16" else torch.float32
+    model = model.to(device="cuda", dtype=dtype)
+    sample_np = np.load(COMP_DIR / f"{model_name}_input.npy")
+    sample = torch.from_numpy(sample_np).to(device="cuda")
+    if sample.is_floating_point():
+        sample = sample.to(dtype=dtype)
+    compiled = torch.compile(model, mode="reduce-overhead")
+    with torch.inference_mode():
+        for _ in range(warmup):
+            out = compiled(sample)
+        torch.cuda.synchronize()
+        ev_start = torch.cuda.Event(enable_timing=True)
+        ev_end = torch.cuda.Event(enable_timing=True)
+        host_samples: list[float] = []
+        dev_samples: list[float] = []
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            ev_start.record()
+            out = compiled(sample)
+            ev_end.record()
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            host_samples.append((t1 - t0) * 1000.0)
+            dev_samples.append(float(ev_start.elapsed_time(ev_end)))
+        out_np = out.detach().float().cpu().numpy()
+    cos_val = cosine_sim(out_np, ref_out)
+    result = summarize_times(host_samples, dev_samples)
+    result.update({"tier": "compiled", "precision": precision, "cosine_sim": round(cos_val, 7), "parity_pass": check_accuracy_gate(precision, cos_val)})
+    return result
+
+
+def bench_ort(model_name: str, provider_kind: str, precision: str, warmup: int, iters: int, ref_out: np.ndarray) -> dict:
+    import onnxruntime as ort
+
+    onnx_path = COMP_DIR / f"{model_name}_{precision}.onnx"
+    if not onnx_path.exists():
+        return {"error": f"missing {onnx_path.name}"}
+    sample_np = np.load(COMP_DIR / f"{model_name}_input.npy")
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if provider_kind == "cuda_graph":
+        providers = [("CUDAExecutionProvider", {"enable_cuda_graph": True, "cudnn_conv_algo_search": "EXHAUSTIVE"}), "CPUExecutionProvider"]
+    elif provider_kind == "coreml":
+        providers = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "ALL"}), "CPUExecutionProvider"]
+        opts.enable_profiling = True
+    else:
+        providers = ["CPUExecutionProvider"]
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+    active_providers = sess.get_providers()
+    out_meta = sess.get_outputs()[0]
+    out_name = out_meta.name
+
+    host_samples: list[float] = []
+    if provider_kind == "cuda_graph" and "CUDAExecutionProvider" in active_providers:
+        in_ort = ort.OrtValue.ortvalue_from_numpy(sample_np, "cuda", 0)
+        out_ort = ort.OrtValue.ortvalue_from_shape_and_type(list(ref_out.shape), np.float32, "cuda", 0)
+        binding = sess.io_binding()
+        binding.bind_ortvalue_input("input", in_ort)
+        binding.bind_ortvalue_output(out_name, out_ort)
+        for _ in range(warmup):
+            sess.run_with_iobinding(binding)
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            sess.run_with_iobinding(binding)
+            t1 = time.perf_counter()
+            host_samples.append((t1 - t0) * 1000.0)
+        out_np = out_ort.numpy()
+    else:
+        for _ in range(warmup):
+            out_np = sess.run([out_name], {"input": sample_np})[0]
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            out_np = sess.run([out_name], {"input": sample_np})[0]
+            t1 = time.perf_counter()
+            host_samples.append((t1 - t0) * 1000.0)
+
+    provider_node_counts: dict[str, int] = {}
+    if provider_kind == "coreml":
+        try:
+            prof_path = sess.end_profiling()
+            events = json.loads(Path(prof_path).read_text(encoding="utf-8"))
+            for evt in events:
+                prov = evt.get("args", {}).get("provider")
+                if prov:
+                    provider_node_counts[prov] = provider_node_counts.get(prov, 0) + 1
+            Path(prof_path).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    cos_val = cosine_sim(out_np, ref_out)
+    tier = "static_graph" if provider_kind == "cuda_graph" else "compiled"
+    result = summarize_times(host_samples, None)
+    result.update({
+        "tier": tier,
+        "precision": precision,
+        "active_providers": active_providers,
+        "cosine_sim": round(cos_val, 7),
+        "parity_pass": check_accuracy_gate(precision, cos_val),
+    })
+    if provider_node_counts:
+        result["provider_node_counts"] = provider_node_counts
+    return result
+
+
+def mlx_load_and_build(model_name: str, precision: str):
+    import mlx.core as mx
+    import mlx.nn as mlx_nn
+
+    raw_weights = mx.load(str(COMP_DIR / f"{model_name}.safetensors"))
+    target_dt = mx.float16 if precision == "fp16" else mx.float32
+    weights = {}
+    for key, array in raw_weights.items():
+        if array.dtype == mx.float32 or array.dtype == mx.float16 or array.dtype == mx.bfloat16:
+            weights[key] = array.astype(target_dt)
+        else:
+            weights[key] = array
+    sample_np = np.load(COMP_DIR / f"{model_name}_input.npy")
+    sample = mx.array(sample_np)
+    if sample_np.dtype == np.float32:
+        sample = sample.astype(target_dt)
+
+    if model_name == "bge_small_en_v1_5":
+        seq_len = int(sample_np.shape[1])
+        pos_ids = mx.arange(seq_len)[None, :]
+        type_ids = mx.zeros((1, seq_len), dtype=mx.int32)
+        scale = 1.0 / math.sqrt(32.0)
+
+        def forward_fn(input_ids):
+            hidden = weights["word_embeddings.weight"][input_ids] + weights["position_embeddings.weight"][pos_ids] + weights["token_type_embeddings.weight"][type_ids]
+            hidden = mx.fast.layer_norm(hidden, weights["embed_norm.weight"], weights["embed_norm.bias"], 1e-12)
+            for index in range(12):
+                pfx = f"layers.{index}"
+                queries = (hidden @ weights[f"{pfx}.attention.query.weight"].T + weights[f"{pfx}.attention.query.bias"]).reshape(1, seq_len, 12, 32).transpose(0, 2, 1, 3)
+                keys = (hidden @ weights[f"{pfx}.attention.key.weight"].T + weights[f"{pfx}.attention.key.bias"]).reshape(1, seq_len, 12, 32).transpose(0, 2, 1, 3)
+                values = (hidden @ weights[f"{pfx}.attention.value.weight"].T + weights[f"{pfx}.attention.value.bias"]).reshape(1, seq_len, 12, 32).transpose(0, 2, 1, 3)
+                attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale)
+                merged = attn.transpose(0, 2, 1, 3).reshape(1, seq_len, 384)
+                attn_out = mx.fast.layer_norm(hidden + merged @ weights[f"{pfx}.attention.dense.weight"].T + weights[f"{pfx}.attention.dense.bias"], weights[f"{pfx}.attention.layer_norm.weight"], weights[f"{pfx}.attention.layer_norm.bias"], 1e-12)
+                ffn_mid = mlx_nn.gelu(attn_out @ weights[f"{pfx}.ffn_in.weight"].T + weights[f"{pfx}.ffn_in.bias"])
+                ffn_out = ffn_mid @ weights[f"{pfx}.ffn_out.weight"].T + weights[f"{pfx}.ffn_out.bias"]
+                hidden = mx.fast.layer_norm(attn_out + ffn_out, weights[f"{pfx}.output_norm.weight"], weights[f"{pfx}.output_norm.bias"], 1e-12)
+            cls_vec = hidden[:, 0, :]
+            norm = mx.sqrt(mx.sum(cls_vec * cls_vec, axis=-1, keepdims=True) + 1e-12)
+            return (cls_vec / norm).astype(mx.float32)
+
+        return mx, forward_fn, sample
+
+    if model_name == "llama_85m_prefill":
+        seq_len = int(sample_np.shape[1])
+        cos = weights["rope_cos"]
+        sin = weights["rope_sin"]
+        scale = 1.0 / math.sqrt(64.0)
+
+        def forward_fn(input_ids):
+            hidden = weights["tok_emb.weight"][input_ids]
+            for index in range(12):
+                pfx = f"layers.{index}"
+                norm1 = mx.fast.rms_norm(hidden, weights[f"{pfx}.norm1.weight"], 1e-5)
+                queries = (norm1 @ weights[f"{pfx}.q_proj.weight"].T).reshape(1, seq_len, 12, 64).transpose(0, 2, 1, 3)
+                keys = (norm1 @ weights[f"{pfx}.k_proj.weight"].T).reshape(1, seq_len, 4, 64).transpose(0, 2, 1, 3)
+                values = (norm1 @ weights[f"{pfx}.v_proj.weight"].T).reshape(1, seq_len, 4, 64).transpose(0, 2, 1, 3)
+                q_first, q_second = queries[..., :32], queries[..., 32:]
+                k_first, k_second = keys[..., :32], keys[..., 32:]
+                queries = mx.concatenate([q_first * cos - q_second * sin, q_first * sin + q_second * cos], axis=-1)
+                keys = mx.concatenate([k_first * cos - k_second * sin, k_first * sin + k_second * cos], axis=-1)
+                attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale, mask="causal")
+                merged = attn.transpose(0, 2, 1, 3).reshape(1, seq_len, 768)
+                hidden = hidden + merged @ weights[f"{pfx}.o_proj.weight"].T
+                norm2 = mx.fast.rms_norm(hidden, weights[f"{pfx}.norm2.weight"], 1e-5)
+                gate = norm2 @ weights[f"{pfx}.gate_proj.weight"].T
+                up_val = norm2 @ weights[f"{pfx}.up_proj.weight"].T
+                swiglu = mlx_nn.silu(gate) * up_val
+                hidden = hidden + swiglu @ weights[f"{pfx}.down_proj.weight"].T
+            hidden = mx.fast.rms_norm(hidden, weights["norm.weight"], 1e-5)
+            return (hidden @ weights["lm_head.weight"].T).astype(mx.float32)
+
+        return mx, forward_fn, sample
+
+    # resnet18_224 (NHWC layout for MLX)
+    conv_w = {}
+    bn_ss = {}
+    for key, array in weights.items():
+        if key.endswith(".weight") and array.ndim == 4:
+            conv_w[key] = array.transpose(0, 2, 3, 1)
+    for pfx in ("bn1", "layer1.0.bn1", "layer1.0.bn2", "layer1.1.bn1", "layer1.1.bn2",
+                "layer2.0.bn1", "layer2.0.bn2", "layer2.0.downsample.1", "layer2.1.bn1", "layer2.1.bn2",
+                "layer3.0.bn1", "layer3.0.bn2", "layer3.0.downsample.1", "layer3.1.bn1", "layer3.1.bn2",
+                "layer4.0.bn1", "layer4.0.bn2", "layer4.0.downsample.1", "layer4.1.bn1", "layer4.1.bn2"):
+        gamma = weights[f"{pfx}.weight"]
+        beta = weights[f"{pfx}.bias"]
+        r_mean = weights[f"{pfx}.running_mean"]
+        r_var = weights[f"{pfx}.running_var"]
+        inv_std = mx.rsqrt(r_var + 1e-5)
+        bn_ss[pfx] = ((gamma * inv_std).reshape(1, 1, 1, -1), (beta - r_mean * gamma * inv_std).reshape(1, 1, 1, -1))
+    sample = sample.transpose(0, 2, 3, 1)
+
+    def apply_bn(tensor, pfx):
+        scale, shift = bn_ss[pfx]
+        return tensor * scale + shift
+
+    stages = [
+        ("layer1.0", 1, False), ("layer1.1", 1, False),
+        ("layer2.0", 2, True), ("layer2.1", 1, False),
+        ("layer3.0", 2, True), ("layer3.1", 1, False),
+        ("layer4.0", 2, True), ("layer4.1", 1, False),
+    ]
+    pool_fn = mlx_nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+    def forward_fn(img_nhwc):
+        current = mlx_nn.relu(apply_bn(mx.conv2d(img_nhwc, conv_w["conv1.weight"], stride=2, padding=3), "bn1"))
+        current = pool_fn(current)
+        for pfx, stride, has_down in stages:
+            identity = apply_bn(mx.conv2d(current, conv_w[f"{pfx}.downsample.0.weight"], stride=stride, padding=0), f"{pfx}.downsample.1") if has_down else current
+            hidden = mlx_nn.relu(apply_bn(mx.conv2d(current, conv_w[f"{pfx}.conv1.weight"], stride=stride, padding=1), f"{pfx}.bn1"))
+            out = apply_bn(mx.conv2d(hidden, conv_w[f"{pfx}.conv2.weight"], stride=1, padding=1), f"{pfx}.bn2")
+            current = mlx_nn.relu(out + identity)
+        gap = mx.mean(current, axis=(1, 2))
+        return (gap @ weights["fc.weight"].T + weights["fc.bias"]).astype(mx.float32)
+
+    return mx, forward_fn, sample
+
+
+def bench_mlx_inf(model_name: str, precision: str, compiled: bool, warmup: int, iters: int, ref_out: np.ndarray) -> dict:
+    mx, forward_fn, sample = mlx_load_and_build(model_name, precision)
+    runner = mx.compile(forward_fn) if compiled else forward_fn
+    for _ in range(warmup):
+        out = runner(sample)
+        mx.eval(out)
+    host_samples: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        out = runner(sample)
+        mx.eval(out)
+        t1 = time.perf_counter()
+        host_samples.append((t1 - t0) * 1000.0)
+    out_np = np.array(out, copy=False)
+    cos_val = cosine_sim(out_np, ref_out)
+    result = summarize_times(host_samples, None)
+    result.update({
+        "tier": "compiled" if compiled else "eager",
+        "precision": precision,
+        "cosine_sim": round(cos_val, 7),
+        "parity_pass": check_accuracy_gate(precision, cos_val),
+    })
+    return result
+
+
+def bench_candle_inf(model_name: str, device: str, precision: str, warmup: int, iters: int) -> dict:
+    candle_bin = REPO_ROOT / "tools" / "candle_bench" / "target" / "release" / "candle_bench"
+    if not candle_bin.exists():
+        return {"error": f"missing {candle_bin}"}
+    dtype_arg = "f16" if precision == "fp16" else "f32"
+    cmd = [
+        str(candle_bin),
+        model_name,
+        str(COMP_DIR / f"{model_name}.safetensors"),
+        str(COMP_DIR / f"{model_name}_input.npy"),
+        str(COMP_DIR / f"{model_name}_ref_out.npy"),
+        dtype_arg,
+        device,
+        str(warmup),
+        str(iters),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return {"error": proc.stderr.strip()[-400:]}
+    parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+    cos_val = float(parsed["cosine_sim"])
+    return {
+        "tier": "native_binary",
+        "precision": precision,
+        "host_med_ms": round(float(parsed["host_med_ms"]), 4),
+        "host_min_ms": round(float(parsed["host_min_ms"]), 4),
+        "host_p95_ms": round(float(parsed["host_p95_ms"]), 4),
+        "host_cv_pct": round(float(parsed["host_cv_pct"]), 2),
+        "cosine_sim": round(cos_val, 7),
+        "parity_pass": check_accuracy_gate(precision, cos_val),
+    }
+
+
+def bench_marrow_inf(runner_exe: Path, model_name: str, mode_id: int, precision: str, warmup: int, iters: int) -> dict:
+    is_win = os.name == "nt"
+    pt2_path = REAL_DIR / f"{model_name}.pt2"
+    in_name = {"bge_small_en_v1_5": "bge_input_ids.npy", "llama_85m_prefill": "llama_input_ids.npy", "resnet18_224": "resnet_input.npy"}[model_name]
+    ref_name = {"bge_small_en_v1_5": "bge_ref_out.npy", "llama_85m_prefill": "llama_ref_out.npy", "resnet18_224": "resnet_ref_out.npy"}[model_name]
+    with tempfile.TemporaryDirectory(prefix="marrow_p12_") as tmp_dir:
+        out_npy = Path(tmp_dir) / "out.npy"
+        if is_win:
+            cmd = [str(runner_exe), str(pt2_path), str(REAL_DIR / in_name), str(out_npy), str(REPO_ROOT / "build" / "marrow_cuda_graph_ops.cubin"), str(mode_id), str(warmup), str(iters)]
+        else:
+            cmd = [str(runner_exe), str(pt2_path), str(REAL_DIR / in_name), str(out_npy), str(mode_id), str(warmup), str(iters)]
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            return {"error": proc.stderr.strip()[-400:]}
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        out_arr = np.load(out_npy)
+        ref_arr = np.load(REAL_DIR / ref_name)
+    cos_val = cosine_sim(out_arr, ref_arr)
+    return {
+        "tier": "static_graph",
+        "precision": precision,
+        "host_med_ms": round(float(parsed["host_med_ms"]), 4),
+        "host_p95_ms": round(float(parsed["host_p95_ms"]), 4),
+        "host_cv_pct": round(float(parsed["host_cv_pct"]), 2),
+        "dev_med_ms": round(float(parsed["dev_med_ms"]), 4),
+        "dev_min_ms": round(float(parsed["dev_min_ms"]), 4),
+        "used_cuda_graph": bool(parsed["used_cuda_graph"]),
+        "arena_mb": round(float(parsed["arena_bytes"]) / (1024 * 1024), 2),
+        "cosine_sim": round(cos_val, 7),
+        "parity_pass": check_accuracy_gate(precision, cos_val),
+    }
+
+
+def run_track1(warmup: int, iters: int) -> dict:
+    is_win = os.name == "nt"
+    runner_exe = build_marrow_inf_dual_runner()
+    models = ["bge_small_en_v1_5", "llama_85m_prefill", "resnet18_224"]
+    results: dict[str, dict] = {}
+    for model_name in models:
+        print(f"\n=== Track 1: {model_name} (warmup={warmup}, iters={iters}) ===")
+        ref_out = np.load(COMP_DIR / f"{model_name}_ref_out.npy")
+        entry: dict = {}
+        if is_win:
+            for mode_id, prec in ((0, "f32"), (1, "tf32"), (2, "fp16")):
+                result = bench_marrow_inf(runner_exe, model_name, mode_id, prec, warmup, iters)
+                entry[f"marrow_cuda_graph_{prec}"] = result
+                print(f"  marrow_cuda_graph_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for prec in ("f32", "tf32", "fp16"):
+                try:
+                    result = bench_pytorch_inf(model_name, "cuda", prec, warmup, iters, ref_out)
+                except Exception as exc:
+                    result = {"error": str(exc)}
+                entry[f"pytorch_cuda_eager_{prec}"] = result
+                print(f"  pytorch_cuda_eager_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for prec in ("f32", "tf32", "fp16"):
+                try:
+                    result = bench_pytorch_cuda_graph(model_name, prec, warmup, iters, ref_out)
+                except Exception as exc:
+                    result = {"error": str(exc)}
+                entry[f"pytorch_cuda_graph_{prec}"] = result
+                print(f"  pytorch_cuda_graph_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for prec in ("tf32", "fp16"):
+                try:
+                    result = bench_pytorch_cuda_compile(model_name, prec, warmup, iters, ref_out)
+                except Exception as exc:
+                    result = {"error": str(exc)[:240]}
+                entry[f"pytorch_cuda_compile_{prec}"] = result
+                print(f"  pytorch_cuda_compile_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for prec in ("f32", "fp16"):
+                try:
+                    result = bench_ort(model_name, "cuda_graph", prec, warmup, iters, ref_out)
+                except Exception as exc:
+                    result = {"error": str(exc)[:240]}
+                entry[f"ort_cuda_graph_{prec}"] = result
+                print(f"  ort_cuda_graph_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for label, runner_fn in (
+                ("pytorch_cpu_f32", lambda: bench_pytorch_inf(model_name, "cpu", "f32", 3, 10, ref_out)),
+                ("ort_cpu_f32", lambda: bench_ort(model_name, "cpu", "f32", 3, 10, ref_out)),
+            ):
+                try:
+                    result = runner_fn()
+                except Exception as exc:
+                    result = {"error": str(exc)[:240]}
+                entry[label] = result
+                print(f"  {label:24s}: {json.dumps(result)}")
+        else:
+            for mode_id, prec in ((0, "f32"), (1, "fp16")):
+                result = bench_marrow_inf(runner_exe, model_name, mode_id, prec, warmup, iters)
+                entry[f"marrow_metal_graph_{prec}"] = result
+                print(f"  marrow_metal_graph_{prec:4s}: {json.dumps(result)}")
+                cooldown(1.0)
+            for prec in ("f32", "fp16"):
+                try:
+                    result = bench_pytorch_inf(model_name, "mps", prec, warmup, iters, ref_out)
+                except Exception as exc:
+                    result = {"error": str(exc)[:240]}
+                entry[f"pytorch_mps_eager_{prec}"] = result
+                print(f"  pytorch_mps_eager_{prec:4s}: {json.dumps(result)}")
+                cooldown(1.0)
+            for compiled, tag in ((False, "eager"), (True, "compile")):
+                for prec in ("f32", "fp16"):
+                    try:
+                        result = bench_mlx_inf(model_name, prec, compiled, warmup, iters, ref_out)
+                    except Exception as exc:
+                        result = {"error": str(exc)[:240]}
+                    entry[f"mlx_{tag}_{prec}"] = result
+                    print(f"  mlx_{tag}_{prec:4s}: {json.dumps(result)}")
+                    cooldown(0.8)
+            for prec in ("f32", "fp16"):
+                try:
+                    result = bench_ort(model_name, "coreml", prec, warmup, iters, ref_out)
+                except Exception as exc:
+                    result = {"error": str(exc)[:240]}
+                entry[f"ort_coreml_{prec}"] = result
+                print(f"  ort_coreml_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for prec in ("f32", "fp16"):
+                result = bench_candle_inf(model_name, "metal", prec, warmup, iters)
+                entry[f"candle_metal_{prec}"] = result
+                print(f"  candle_metal_{prec:4s}: {json.dumps(result)}")
+                cooldown(0.5)
+            for label, runner_fn in (
+                ("pytorch_cpu_f32", lambda: bench_pytorch_inf(model_name, "cpu", "f32", 3, 10, ref_out)),
+                ("ort_cpu_f32", lambda: bench_ort(model_name, "cpu", "f32", 3, 10, ref_out)),
+                ("candle_cpu_f32", lambda: bench_candle_inf(model_name, "cpu", "f32", 3, 10)),
+            ):
+                try:
+                    result = runner_fn()
+                except Exception as exc:
+                    result = {"error": str(exc)[:240]}
+                entry[label] = result
+                print(f"  {label:24s}: {json.dumps(result)}")
+        results[model_name] = entry
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Track 2: Fair Native GPU Training
+# ---------------------------------------------------------------------------
+
+def make_fair_torch_llama(config: dict, data_dir: Path, device: str):
+    import torch
+    import torch.nn.functional as F
+
+    class FairRefLlama(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            model_dim = config["dim"]
+            q_dim = config["heads"] * config["head_dim"]
+            kv_dim = config["kv_heads"] * config["head_dim"]
+            hidden_dim = config["hidden_dim"]
+            self.tok_emb = torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / "tok_emb.bin", dtype=np.float32).reshape(config["vocab"], model_dim).copy()))
+            self.layers = torch.nn.ModuleList()
+            for li in range(config["n_layers"]):
+                layer = torch.nn.ParameterDict({
+                    "rms_att": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_rms_att.bin", dtype=np.float32).copy())),
+                    "wq": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_wq.bin", dtype=np.float32).reshape(q_dim, model_dim).copy())),
+                    "wk": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_wk.bin", dtype=np.float32).reshape(kv_dim, model_dim).copy())),
+                    "wv": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_wv.bin", dtype=np.float32).reshape(kv_dim, model_dim).copy())),
+                    "wo": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_wo.bin", dtype=np.float32).reshape(model_dim, q_dim).copy())),
+                    "rms_ffn": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_rms_ffn.bin", dtype=np.float32).copy())),
+                    "w_gate": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_w_gate.bin", dtype=np.float32).reshape(hidden_dim, model_dim).copy())),
+                    "w_up": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_w_up.bin", dtype=np.float32).reshape(hidden_dim, model_dim).copy())),
+                    "w_down": torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / f"l{li}_w_down.bin", dtype=np.float32).reshape(model_dim, hidden_dim).copy())),
+                })
+                self.layers.append(layer)
+            self.rms_final = torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / "rms_final.bin", dtype=np.float32).copy()))
+            self.lm_head = torch.nn.Parameter(torch.from_numpy(np.fromfile(data_dir / "lm_head.bin", dtype=np.float32).reshape(config["vocab"], model_dim).copy()))
+            # Pre-allocate RoPE cos/sin once outside the timed step
+            seq_len = config["seq_len"]
+            head_dim = config["head_dim"]
+            half = head_dim // 2
+            pos = torch.arange(seq_len, dtype=torch.float32).unsqueeze(1)
+            dim_idx = torch.arange(half, dtype=torch.float32).unsqueeze(0)
+            freqs = pos * (config["rope_theta"] ** (-2.0 * dim_idx / float(head_dim)))
+            self.register_buffer("rope_cos", torch.cos(freqs).unsqueeze(0).unsqueeze(0))
+            self.register_buffer("rope_sin", torch.sin(freqs).unsqueeze(0).unsqueeze(0))
+
+        def _rmsnorm(self, tensor: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            variance = tensor.pow(2).mean(dim=-1, keepdim=True)
+            return tensor * torch.rsqrt(variance + config["eps"]) * weight
+
+        def _rope(self, tensor: torch.Tensor) -> torch.Tensor:
+            half = config["head_dim"] // 2
+            first, second = tensor[..., :half], tensor[..., half:]
+            return torch.cat([first * self.rope_cos - second * self.rope_sin, first * self.rope_sin + second * self.rope_cos], dim=-1)
+
+        def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+            batch, seq_len = tokens.shape
+            heads = config["heads"]
+            kv_heads = config["kv_heads"]
+            head_dim = config["head_dim"]
+            group = heads // kv_heads
+            hidden = F.embedding(tokens, self.tok_emb)
+            for layer in self.layers:
+                normed = self._rmsnorm(hidden, layer["rms_att"])
+                queries = F.linear(normed, layer["wq"]).view(batch, seq_len, heads, head_dim).transpose(1, 2)
+                keys = F.linear(normed, layer["wk"]).view(batch, seq_len, kv_heads, head_dim).transpose(1, 2)
+                values = F.linear(normed, layer["wv"]).view(batch, seq_len, kv_heads, head_dim).transpose(1, 2)
+                queries = self._rope(queries)
+                keys = self._rope(keys)
+                if group > 1:
+                    keys = keys.repeat_interleave(group, dim=1)
+                    values = values.repeat_interleave(group, dim=1)
+                attn = F.scaled_dot_product_attention(queries, keys, values, is_causal=True)
+                merged = attn.transpose(1, 2).contiguous().view(batch, seq_len, heads * head_dim)
+                mid = hidden + F.linear(merged, layer["wo"])
+                mid_norm = self._rmsnorm(mid, layer["rms_ffn"])
+                swiglu = F.silu(F.linear(mid_norm, layer["w_gate"])) * F.linear(mid_norm, layer["w_up"])
+                hidden = mid + F.linear(swiglu, layer["w_down"])
+            return F.linear(self._rmsnorm(hidden, self.rms_final), self.lm_head)
+
+    model = FairRefLlama().to(device)
+    tokens = torch.from_numpy(np.fromfile(data_dir / "tokens.bin", dtype=np.uint32).astype(np.int64).reshape(config["batch"], config["seq_len"])).to(device)
+    targets = torch.from_numpy(np.fromfile(data_dir / "targets.bin", dtype=np.uint32).astype(np.int64).reshape(config["batch"], config["seq_len"])).to(device)
+    return model, tokens, targets
+
+
+def make_fair_torch_resnet(config: dict, data_dir: Path, device: str):
+    import torch
+    import torch.nn.functional as F
+
+    class FairMiniResNet(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            c_in, c_hid, n_cls = config["c_in"], config["c_hid"], config["num_classes"]
+            eps, mom = config["eps"], config["momentum"]
+            self.stem_c = torch.nn.Conv2d(c_in, c_hid, 3, stride=1, padding=1, bias=False)
+            self.stem_bn = torch.nn.BatchNorm2d(c_hid, eps=eps, momentum=mom)
+            self.b1_c1 = torch.nn.Conv2d(c_hid, c_hid, 3, stride=1, padding=1, bias=False)
+            self.b1_bn1 = torch.nn.BatchNorm2d(c_hid, eps=eps, momentum=mom)
+            self.b1_c2 = torch.nn.Conv2d(c_hid, c_hid, 3, stride=1, padding=1, bias=False)
+            self.b1_bn2 = torch.nn.BatchNorm2d(c_hid, eps=eps, momentum=mom)
+            self.b2_c1 = torch.nn.Conv2d(c_hid, c_hid, 3, stride=1, padding=1, bias=False)
+            self.b2_bn1 = torch.nn.BatchNorm2d(c_hid, eps=eps, momentum=mom)
+            self.b2_c2 = torch.nn.Conv2d(c_hid, c_hid, 3, stride=1, padding=1, bias=False)
+            self.b2_bn2 = torch.nn.BatchNorm2d(c_hid, eps=eps, momentum=mom)
+            self.fc = torch.nn.Linear(c_hid, n_cls, bias=True)
+            mapping = [
+                ("stem_w", self.stem_c.weight), ("stem_bn_w", self.stem_bn.weight), ("stem_bn_b", self.stem_bn.bias),
+                ("b1_c1_w", self.b1_c1.weight), ("b1_bn1_w", self.b1_bn1.weight), ("b1_bn1_b", self.b1_bn1.bias),
+                ("b1_c2_w", self.b1_c2.weight), ("b1_bn2_w", self.b1_bn2.weight), ("b1_bn2_b", self.b1_bn2.bias),
+                ("b2_c1_w", self.b2_c1.weight), ("b2_bn1_w", self.b2_bn1.weight), ("b2_bn1_b", self.b2_bn1.bias),
+                ("b2_c2_w", self.b2_c2.weight), ("b2_bn2_w", self.b2_bn2.weight), ("b2_bn2_b", self.b2_bn2.bias),
+                ("fc_w", self.fc.weight), ("fc_b", self.fc.bias),
+            ]
+            with torch.no_grad():
+                for fname, param in mapping:
+                    array = np.fromfile(data_dir / f"{fname}.bin", dtype=np.float32).reshape(param.shape).copy()
+                    param.copy_(torch.from_numpy(array))
+
+        def forward(self, img: torch.Tensor) -> torch.Tensor:
+            stem = F.relu(self.stem_bn(self.stem_c(img)))
+            r1 = F.relu(self.b1_bn1(self.b1_c1(stem)))
+            b1 = F.relu(self.b1_bn2(self.b1_c2(r1)) + stem)
+            r2 = F.relu(self.b2_bn1(self.b2_c1(b1)))
+            b2 = F.relu(self.b2_bn2(self.b2_c2(r2)) + b1)
+            return self.fc(b2.mean(dim=(2, 3)))
+
+    model = FairMiniResNet().to(device)
+    img = torch.from_numpy(np.fromfile(data_dir / "x.bin", dtype=np.float32).reshape(config["batch"], config["c_in"], config["h"], config["w"]).copy()).to(device)
+    targets = torch.from_numpy(np.fromfile(data_dir / "targets.bin", dtype=np.uint32).astype(np.int64).copy()).to(device)
+    return model, img, targets
+
+
+def bench_torch_train(model_name: str, config: dict, data_dir: Path, device: str, precision: str, warmup: int, iters: int) -> dict:
+    import torch
+    import torch.nn.functional as F
+
+    torch.backends.cuda.matmul.allow_tf32 = (precision == "tf32")
+    torch.backends.cudnn.allow_tf32 = (precision == "tf32")
+    if model_name == "llama_4l":
+        model, inp, targets = make_fair_torch_llama(config, data_dir, device)
+    else:
+        model, inp, targets = make_fair_torch_resnet(config, data_dir, device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+    use_amp = (precision == "amp_fp16")
+    use_scaler = (use_amp and device == "cuda")
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+    use_events = (device == "cuda")
+
+    def compute_loss() -> torch.Tensor:
+        if use_amp:
+            with torch.amp.autocast(device_type=device, dtype=torch.float16):
+                logits = model(inp)
+                if model_name == "llama_4l":
+                    return F.cross_entropy(logits.view(-1, config["vocab"]), targets.view(-1))
+                return F.cross_entropy(logits, targets)
+        logits = model(inp)
+        if model_name == "llama_4l":
+            return F.cross_entropy(logits.view(-1, config["vocab"]), targets.view(-1))
+        return F.cross_entropy(logits, targets)
+
+    loss0 = float(compute_loss().item())
+    for _ in range(warmup):
+        optimizer.zero_grad(set_to_none=True)
+        loss = compute_loss()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
+    sync_torch_device(torch, device)
+
+    ev_start = torch.cuda.Event(enable_timing=True) if use_events else None
+    ev_end = torch.cuda.Event(enable_timing=True) if use_events else None
+    host_samples: list[float] = []
+    dev_samples: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        if use_events:
+            ev_start.record()
+        optimizer.zero_grad(set_to_none=True)
+        loss = compute_loss()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
+        if use_events:
+            ev_end.record()
+        sync_torch_device(torch, device)
+        t1 = time.perf_counter()
+        host_samples.append((t1 - t0) * 1000.0)
+        if use_events:
+            dev_samples.append(float(ev_start.elapsed_time(ev_end)))
+    result = summarize_times(host_samples, dev_samples if use_events else None)
+    result.update({"tier": "eager", "precision": precision, "loss0": round(loss0, 6)})
+    return result
+
+
+def bench_mlx_train_llama(config: dict, data_dir: Path, precision: str, warmup: int, iters: int) -> dict:
+    import mlx.core as mx
+    import mlx.nn as mlx_nn
+    import mlx.optimizers as mlx_opt
+
+    target_dt = mx.float16 if precision == "fp16" else mx.float32
+    model_dim = config["dim"]
+    q_dim = config["heads"] * config["head_dim"]
+    kv_dim = config["kv_heads"] * config["head_dim"]
+    hidden_dim = config["hidden_dim"]
+    params = {"tok_emb": mx.array(np.fromfile(data_dir / "tok_emb.bin", dtype=np.float32).reshape(config["vocab"], model_dim)).astype(target_dt)}
+    for li in range(config["n_layers"]):
+        params[f"l{li}_rms_att"] = mx.array(np.fromfile(data_dir / f"l{li}_rms_att.bin", dtype=np.float32)).astype(target_dt)
+        params[f"l{li}_wq"] = mx.array(np.fromfile(data_dir / f"l{li}_wq.bin", dtype=np.float32).reshape(q_dim, model_dim)).astype(target_dt)
+        params[f"l{li}_wk"] = mx.array(np.fromfile(data_dir / f"l{li}_wk.bin", dtype=np.float32).reshape(kv_dim, model_dim)).astype(target_dt)
+        params[f"l{li}_wv"] = mx.array(np.fromfile(data_dir / f"l{li}_wv.bin", dtype=np.float32).reshape(kv_dim, model_dim)).astype(target_dt)
+        params[f"l{li}_wo"] = mx.array(np.fromfile(data_dir / f"l{li}_wo.bin", dtype=np.float32).reshape(model_dim, q_dim)).astype(target_dt)
+        params[f"l{li}_rms_ffn"] = mx.array(np.fromfile(data_dir / f"l{li}_rms_ffn.bin", dtype=np.float32)).astype(target_dt)
+        params[f"l{li}_w_gate"] = mx.array(np.fromfile(data_dir / f"l{li}_w_gate.bin", dtype=np.float32).reshape(hidden_dim, model_dim)).astype(target_dt)
+        params[f"l{li}_w_up"] = mx.array(np.fromfile(data_dir / f"l{li}_w_up.bin", dtype=np.float32).reshape(hidden_dim, model_dim)).astype(target_dt)
+        params[f"l{li}_w_down"] = mx.array(np.fromfile(data_dir / f"l{li}_w_down.bin", dtype=np.float32).reshape(model_dim, hidden_dim)).astype(target_dt)
+    params["rms_final"] = mx.array(np.fromfile(data_dir / "rms_final.bin", dtype=np.float32)).astype(target_dt)
+    params["lm_head"] = mx.array(np.fromfile(data_dir / "lm_head.bin", dtype=np.float32).reshape(config["vocab"], model_dim)).astype(target_dt)
+
+    tokens = mx.array(np.fromfile(data_dir / "tokens.bin", dtype=np.uint32).astype(np.int32).reshape(config["batch"], config["seq_len"]))
+    targets = mx.array(np.fromfile(data_dir / "targets.bin", dtype=np.uint32).astype(np.int32).reshape(config["batch"], config["seq_len"]))
+    seq_len = config["seq_len"]
+    head_dim = config["head_dim"]
+    half = head_dim // 2
+    pos = np.arange(seq_len, dtype=np.float32)[:, None]
+    dim_idx = np.arange(half, dtype=np.float32)[None, :]
+    freqs = pos * (config["rope_theta"] ** (-2.0 * dim_idx / float(head_dim)))
+    cos = mx.array(np.cos(freqs)[None, None, :, :]).astype(target_dt)
+    sin = mx.array(np.sin(freqs)[None, None, :, :]).astype(target_dt)
+    scale = 1.0 / math.sqrt(float(head_dim))
+
+    def loss_fn(model_params):
+        hidden = model_params["tok_emb"][tokens]
+        batch = config["batch"]
+        for li in range(config["n_layers"]):
+            norm1 = mx.fast.rms_norm(hidden, model_params[f"l{li}_rms_att"], config["eps"])
+            queries = (norm1 @ model_params[f"l{li}_wq"].T).reshape(batch, seq_len, config["heads"], head_dim).transpose(0, 2, 1, 3)
+            keys = (norm1 @ model_params[f"l{li}_wk"].T).reshape(batch, seq_len, config["kv_heads"], head_dim).transpose(0, 2, 1, 3)
+            values = (norm1 @ model_params[f"l{li}_wv"].T).reshape(batch, seq_len, config["kv_heads"], head_dim).transpose(0, 2, 1, 3)
+            qf, qs = queries[..., :half], queries[..., half:]
+            kf, ks = keys[..., :half], keys[..., half:]
+            queries = mx.concatenate([qf * cos - qs * sin, qf * sin + qs * cos], axis=-1)
+            keys = mx.concatenate([kf * cos - ks * sin, kf * sin + ks * cos], axis=-1)
+            attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale, mask="causal")
+            merged = attn.transpose(0, 2, 1, 3).reshape(batch, seq_len, config["heads"] * head_dim)
+            mid = hidden + merged @ model_params[f"l{li}_wo"].T
+            norm2 = mx.fast.rms_norm(mid, model_params[f"l{li}_rms_ffn"], config["eps"])
+            swiglu = mlx_nn.silu(norm2 @ model_params[f"l{li}_w_gate"].T) * (norm2 @ model_params[f"l{li}_w_up"].T)
+            hidden = mid + swiglu @ model_params[f"l{li}_w_down"].T
+        logits = mx.fast.rms_norm(hidden, model_params["rms_final"], config["eps"]) @ model_params["lm_head"].T
+        return mx.mean(mlx_nn.losses.cross_entropy(logits.reshape(-1, config["vocab"]).astype(mx.float32), targets.reshape(-1)))
+
+    loss0 = float(loss_fn(params).item())
+    optimizer = mlx_opt.AdamW(learning_rate=1e-3, betas=[0.9, 0.999], eps=1e-8, weight_decay=0.01)
+    grad_fn = mx.value_and_grad(loss_fn)
+
+    @mx.compile
+    def train_step(cur_params, opt_state):
+        optimizer.state = opt_state
+        loss_val, grads = grad_fn(cur_params)
+        next_params = optimizer.apply_gradients(grads, cur_params)
+        return loss_val, next_params, optimizer.state
+
+    optimizer.init(params)
+    opt_state = optimizer.state
+    for _ in range(warmup):
+        loss_val, params, opt_state = train_step(params, opt_state)
+        mx.eval(loss_val, params, opt_state)
+    host_samples: list[float] = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        loss_val, params, opt_state = train_step(params, opt_state)
+        mx.eval(loss_val, params, opt_state)
+        t1 = time.perf_counter()
+        host_samples.append((t1 - t0) * 1000.0)
+    result = summarize_times(host_samples, None)
+    result.update({"tier": "compiled", "precision": precision, "loss0": round(loss0, 6)})
+    return result
+
+
+def bench_marrow_train(runner_exe: Path, model_tag: str, data_dir: Path, config_vals: list[float], prec_code: int, warmup: int, iters: int) -> dict:
+    is_win = os.name == "nt"
+    cfg_arr = np.array(config_vals + [1e-3, 0.01, prec_code, warmup, iters], dtype=np.float32)
+    cfg_arr.tofile(data_dir / "cfg.bin")
+    cubin_arg = str(REPO_ROOT / "build" / "marrow_cuda_train_ops.cubin") if is_win else "none"
+    proc = subprocess.run([str(runner_exe), model_tag, cubin_arg, str(data_dir)], cwd=str(REPO_ROOT), env=blood_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return {"error": f"rc={proc.returncode} {proc.stderr.strip()[-300:]}"}
+    loss0 = None
+    host_samples: list[float] = []
+    dev_samples: list[float] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("LOSS0="):
+            loss0 = float(line.split("=", 1)[1])
+        elif line.startswith("SAMPLE "):
+            parts = line.split()
+            host_samples.append(float(parts[1]))
+            dev_samples.append(float(parts[2]))
+    result = summarize_times(host_samples, dev_samples)
+    result.update({"tier": "native_binary", "loss0": round(loss0, 6) if loss0 is not None else None})
+    return result
+
+
+def run_track2(warmup: int, iters: int) -> dict:
+    is_win = os.name == "nt"
+    runner_exe = build_marrow_train_dual_runner()
+    lbcfg = {"n_layers": 4, "batch": 4, "seq_len": 64, "dim": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "hidden_dim": 688, "vocab": 1024, "eps": 1e-5, "rope_theta": 10000.0}
+    rbcfg = {"batch": 16, "c_in": 3, "c_hid": 32, "h": 32, "w": 32, "num_classes": 10, "eps": 1e-5, "momentum": 0.1}
+    lbdir = P10_DIR / "llama_bench_in"
+    rbdir = P10_DIR / "resnet_bench_in"
+    llama_meta = [lbcfg["n_layers"], lbcfg["batch"], lbcfg["seq_len"], lbcfg["dim"], lbcfg["heads"], lbcfg["kv_heads"], lbcfg["head_dim"], lbcfg["hidden_dim"], lbcfg["vocab"], lbcfg["eps"], lbcfg["rope_theta"]]
+    resnet_meta = [rbcfg["batch"], rbcfg["c_in"], rbcfg["c_hid"], rbcfg["h"], rbcfg["w"], rbcfg["num_classes"], rbcfg["eps"], rbcfg["momentum"]]
+
+    results: dict[str, dict] = {"llama_4l": {}, "resnet_mini": {}}
+    print(f"\n=== Track 2: Training (warmup={warmup}, iters={iters}) ===")
+    if is_win:
+        for prec_name, prec_code in (("f32", 0), ("tf32", 1), ("fp16", 2)):
+            result = bench_marrow_train(runner_exe, "llama", lbdir, llama_meta, prec_code, warmup, iters)
+            result["precision"] = prec_name
+            results["llama_4l"][f"marrow_cuda_train_{prec_name}"] = result
+            print(f"  llama marrow_cuda_{prec_name}: {json.dumps(result)}")
+            res_r = bench_marrow_train(runner_exe, "resnet", rbdir, resnet_meta, prec_code, warmup, iters)
+            res_r["precision"] = prec_name
+            results["resnet_mini"][f"marrow_cuda_train_{prec_name}"] = res_r
+            print(f"  resnet marrow_cuda_{prec_name}: {json.dumps(res_r)}")
+        for prec in ("f32", "tf32", "amp_fp16"):
+            result = bench_torch_train("llama_4l", lbcfg, lbdir, "cuda", prec, warmup, iters)
+            results["llama_4l"][f"pytorch_cuda_train_{prec}"] = result
+            print(f"  llama pytorch_cuda_{prec}: {json.dumps(result)}")
+            res_r = bench_torch_train("resnet_mini", rbcfg, rbdir, "cuda", prec, warmup, iters)
+            results["resnet_mini"][f"pytorch_cuda_train_{prec}"] = res_r
+            print(f"  resnet pytorch_cuda_{prec}: {json.dumps(res_r)}")
+    else:
+        for prec_name, prec_code in (("f32", 0), ("fp16", 2)):
+            result = bench_marrow_train(runner_exe, "llama", lbdir, llama_meta, prec_code, warmup, iters)
+            result["precision"] = prec_name
+            results["llama_4l"][f"marrow_metal_train_{prec_name}"] = result
+            print(f"  llama marrow_metal_{prec_name}: {json.dumps(result)}")
+            res_r = bench_marrow_train(runner_exe, "resnet", rbdir, resnet_meta, prec_code, warmup, iters)
+            res_r["precision"] = prec_name
+            results["resnet_mini"][f"marrow_metal_train_{prec_name}"] = res_r
+            print(f"  resnet marrow_metal_{prec_name}: {json.dumps(res_r)}")
+        for prec in ("f32", "amp_fp16"):
+            try:
+                result = bench_torch_train("llama_4l", lbcfg, lbdir, "mps", prec, warmup, iters)
+            except Exception as exc:
+                result = {"error": str(exc)[:240]}
+            results["llama_4l"][f"pytorch_mps_train_{prec}"] = result
+            print(f"  llama pytorch_mps_{prec}: {json.dumps(result)}")
+            try:
+                res_r = bench_torch_train("resnet_mini", rbcfg, rbdir, "mps", prec, warmup, iters)
+            except Exception as exc:
+                res_r = {"error": str(exc)[:240]}
+            results["resnet_mini"][f"pytorch_mps_train_{prec}"] = res_r
+            print(f"  resnet pytorch_mps_{prec}: {json.dumps(res_r)}")
+        for prec in ("f32", "fp16"):
+            try:
+                result = bench_mlx_train_llama(lbcfg, lbdir, prec, warmup, iters)
+            except Exception as exc:
+                result = {"error": str(exc)[:240]}
+            results["llama_4l"][f"mlx_metal_train_{prec}"] = result
+            print(f"  llama mlx_metal_{prec}: {json.dumps(result)}")
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Track 3: Fair Cold-Start, Peak RSS, and Disk Footprint
+# ---------------------------------------------------------------------------
+
+def measure_cmd_cold(cmd: list[str], is_python_win: bool = False) -> tuple[float, float]:
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        if is_python_win and len(cmd) >= 3 and cmd[1] == "-c":
+            wrapped = (
+                cmd[2]
+                + "\nimport ctypes, ctypes.wintypes as _wt\n"
+                "class _PMC(ctypes.Structure):\n"
+                "    _fields_=[('cb',_wt.DWORD),('pf',_wt.DWORD),('pws',ctypes.c_size_t),('ws',ctypes.c_size_t),"
+                "('qppp',ctypes.c_size_t),('qpp',ctypes.c_size_t),('qpnp',ctypes.c_size_t),('qnp',ctypes.c_size_t),"
+                "('pfu',ctypes.c_size_t),('ppfu',ctypes.c_size_t)]\n"
+                "_c=_PMC(); _c.cb=ctypes.sizeof(_c)\n"
+                "_k=ctypes.windll.kernel32; _k.GetCurrentProcess.restype=ctypes.c_void_p\n"
+                "_k.K32GetProcessMemoryInfo.argtypes=[ctypes.c_void_p,ctypes.c_void_p,_wt.DWORD]\n"
+                "_k.K32GetProcessMemoryInfo(_k.GetCurrentProcess(), ctypes.byref(_c), _c.cb)\n"
+                "print(f'__PEAK_RSS_BYTES__={_c.pws}')\n"
+            )
+            t0 = time.perf_counter()
+            proc = subprocess.run([cmd[0], "-c", wrapped], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if proc.returncode != 0:
+                raise RuntimeError(f"Cold python cmd failed rc={proc.returncode}: {proc.stderr[-300:]}")
+            peak_bytes = 0
+            for line in proc.stdout.splitlines():
+                if line.startswith("__PEAK_RSS_BYTES__="):
+                    peak_bytes = int(line.split("=", 1)[1].strip())
+            return elapsed_ms, peak_bytes / (1024.0 * 1024.0)
+
+        class ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        rc = proc.wait()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ok = ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(int(proc._handle)), ctypes.byref(counters), counters.cb)
+        if not ok:
+            ok = ctypes.windll.kernel32.K32GetProcessMemoryInfo(ctypes.c_void_p(int(proc._handle)), ctypes.byref(counters), counters.cb)
+        err_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        if rc != 0:
+            raise RuntimeError(f"Cold cmd failed rc={rc}: {err_text}")
+        return elapsed_ms, (int(counters.PeakWorkingSetSize) / (1024.0 * 1024.0)) if ok else 0.0
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        raise RuntimeError(f"Cold cmd failed rc={proc.returncode}: {proc.stderr[-300:]}")
+    peak_bytes = 0
+    for line in proc.stderr.splitlines():
+        if "maximum resident set size" in line:
+            parts = line.strip().split()
+            if parts and parts[0].isdigit():
+                peak_bytes = int(parts[0])
+                break
+    return elapsed_ms, peak_bytes / (1024.0 * 1024.0)
+
+
+def measure_dir_mb(path: Path) -> float:
+    if not path.exists():
+        return 0.0
+    if path.is_file():
+        return round(path.stat().st_size / (1024.0 * 1024.0), 2)
+    total = 0
+    for root_dir, _dirs, files in os.walk(path):
+        for fname in files:
+            try:
+                total += (Path(root_dir) / fname).stat().st_size
+            except OSError:
+                pass
+    return round(total / (1024.0 * 1024.0), 2)
+
+
+def run_track3(cold_runs: int) -> dict:
+    is_win = os.name == "nt"
+    marrow_exe = REPO_ROOT / "build" / ("marrow_run.exe" if is_win else "marrow_run")
+    py_exe = sys.executable
+    tmp_dir = Path(tempfile.mkdtemp(prefix="marrow_p12_cold_"))
+    print(f"\n=== Track 3: Fair Cold-Start, Peak RSS, Footprint (runs={cold_runs}) ===")
+    try:
+        footprint_mb = {"marrow_run": measure_dir_mb(marrow_exe)}
+        for mod_name in ("torch", "onnxruntime", "mlx"):
+            try:
+                mod = __import__(mod_name)
+                footprint_mb[mod_name] = measure_dir_mb(Path(mod.__file__).resolve().parent)
+            except Exception:
+                pass
+        candle_bin = REPO_ROOT / "tools" / "candle_bench" / "target" / "release" / "candle_bench"
+        if candle_bin.exists():
+            footprint_mb["candle_bench"] = measure_dir_mb(candle_bin)
+        print(f"  footprint_mb: {json.dumps(footprint_mb)}")
+
+        cases: dict[str, dict] = {}
+        for model_name in ("resnet18_224", "bge_small_en_v1_5"):
+            pt2_path = REAL_DIR / f"{model_name}.pt2"
+            in_path = COMP_DIR / f"{model_name}_input.npy"
+            onnx_path = COMP_DIR / f"{model_name}_f32.onnx"
+            st_path = COMP_DIR / f"{model_name}.safetensors"
+            ref_path = COMP_DIR / f"{model_name}_ref_out.npy"
+            out_path = tmp_dir / f"{model_name}_out.npy"
+            entry: dict = {}
+
+            commands: list[tuple[str, list[str]]] = [
+                ("marrow_run_cpu", [str(marrow_exe), str(pt2_path), "--in", str(in_path), "--out", str(out_path)]),
+                ("ort_cpu", [py_exe, "-c",
+                    f"import numpy as np, onnxruntime as ort; "
+                    f"s = ort.InferenceSession(r'{onnx_path}', providers=['CPUExecutionProvider']); "
+                    f"x = np.load(r'{in_path}'); "
+                    f"y = s.run([s.get_outputs()[0].name], {{'input': x}})[0]; "
+                    f"np.save(r'{out_path}', y)"]),
+                ("pytorch_cpu", [py_exe, "-c",
+                    f"import sys, numpy as np, torch; from safetensors.torch import load_file; "
+                    f"sys.path.insert(0, r'{REPO_ROOT / 'tools'}'); import bench_real_models as real_models; "
+                    f"m = real_models.{'ResNet18' if model_name == 'resnet18_224' else 'BgeSmallEncoder'}().eval(); "
+                    f"m.load_state_dict(load_file(r'{st_path}'), strict=True); "
+                    f"x = torch.from_numpy(np.load(r'{in_path}')); "
+                    f"y = m(x).detach().numpy() if hasattr(m, 'forward') else None; "
+                    f"np.save(r'{out_path}', y)"]),
+            ]
+            # Wrap PyTorch snippet with inference_mode cleanly
+            commands[2] = ("pytorch_cpu", [py_exe, "-c",
+                f"import sys, numpy as np, torch; from safetensors.torch import load_file; "
+                f"sys.path.insert(0, r'{REPO_ROOT / 'tools'}'); import bench_real_models as real_models; "
+                f"m = real_models.{'ResNet18' if model_name == 'resnet18_224' else 'BgeSmallEncoder'}().eval(); "
+                f"m.load_state_dict(load_file(r'{st_path}'), strict=True); "
+                f"x = torch.from_numpy(np.load(r'{in_path}')); "
+                f"with_ctx = torch.inference_mode(); with_ctx.__enter__(); y = m(x).detach().numpy(); with_ctx.__exit__(None,None,None); "
+                f"np.save(r'{out_path}', y)"])
+            if not is_win:
+                if candle_bin.exists():
+                    commands.append(("candle_metal", [str(candle_bin), model_name, str(st_path), str(in_path), str(ref_path), "f32", "metal", "0", "1", str(out_path)]))
+                    commands.append(("candle_cpu", [str(candle_bin), model_name, str(st_path), str(in_path), str(ref_path), "f32", "cpu", "0", "1", str(out_path)]))
+                commands.append(("mlx_metal", [py_exe, "-c",
+                    f"import sys, numpy as np; sys.path.insert(0, r'{REPO_ROOT / 'tools'}'); import bench_competitors as bc; "
+                    f"mx, bench_fn, x = bc.mlx_load_and_build('{model_name}', 'f32'); "
+                    f"y = bench_fn(x); mx.eval(y); np.save(r'{out_path}', np.array(y, copy=False))"]))
+
+            for label, cmd in commands:
+                ms_list: list[float] = []
+                rss_list: list[float] = []
+                try:
+                    is_py_cmd = (cmd[0] == py_exe)
+                    for _ in range(cold_runs):
+                        ms_val, rss_val = measure_cmd_cold(cmd, is_python_win=is_py_cmd)
+                        ms_list.append(ms_val)
+                        rss_list.append(rss_val)
+                    entry[label] = {
+                        "cold_med_ms": round(float(np.median(ms_list)), 2),
+                        "cold_min_ms": round(float(np.min(ms_list)), 2),
+                        "cold_p95_ms": round(float(np.percentile(ms_list, 95)), 2),
+                        "peak_rss_mb_med": round(float(np.median(rss_list)), 2),
+                    }
+                except Exception as exc:
+                    entry[label] = {"error": str(exc)[:240]}
+                print(f"  [{model_name}] {label:16s}: {json.dumps(entry[label])}")
+            cases[model_name] = entry
+        return {"footprint_mb": footprint_mb, "cases": cases}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--track", choices=["all", "1", "2", "3"], default="all")
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--iters", type=int, default=30)
+    parser.add_argument("--cold-runs", type=int, default=5)
+    parser.add_argument("--out", type=str, default="")
+    args = parser.parse_args()
+
+    os_tag = "pc" if os.name == "nt" else "macos"
+    out_path = Path(args.out) if args.out else (RESULTS_DIR / f"competitor-benchmarks-{os_tag}.json")
+    payload = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
+    payload["platform"] = platform.platform()
+    payload["machine"] = platform.machine()
+    payload["methodology"] = "docs/benchmark-methodology.md"
+    payload["warmup"] = args.warmup
+    payload["iters"] = args.iters
+    try:
+        import torch
+        payload["torch_version"] = torch.__version__
+        payload["cuda_device"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+        payload["mps_available"] = bool(torch.backends.mps.is_available())
+    except Exception:
+        pass
+    try:
+        import onnxruntime as ort
+        payload["ort_version"] = ort.__version__
+        payload["ort_providers"] = ort.get_available_providers()
+    except Exception:
+        pass
+    try:
+        import mlx.core as mx
+        payload["mlx_version"] = getattr(mx, "__version__", "installed")
+    except Exception:
+        pass
+
+    if args.track in ("all", "1"):
+        payload["track1_inference"] = run_track1(args.warmup, args.iters)
+    if args.track in ("all", "2"):
+        payload["track2_training"] = run_track2(args.warmup, args.iters)
+    if args.track in ("all", "3"):
+        payload["track3_cold_start"] = run_track3(args.cold_runs)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"\nSAVED -> {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
