@@ -49,6 +49,12 @@ pub extern service MetalTrainSys {
     fn grad_norm_sq_check(g: u64, norm_sq: u64, found_inf: u64, n: u64) = "marrow_metal_train_grad_norm_sq_check"
     fn grad_unscale_clip(g: u64, s: f32, n: u64) = "marrow_metal_train_grad_unscale_clip"
     fn adamw_step(p: u64, g: u64, m: u64, v: u64, n: u64, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32) = "marrow_metal_train_adamw_step"
+    fn adamw_step_cond(p: u64, g: u64, m: u64, v: u64, found_inf: u64, n: u64, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32) = "marrow_metal_train_adamw_step_cond"
+    fn conv2d_fwd(x: u64, w: u64, y: u64, b: u64, ci: u64, co: u64, hi: u64, wi: u64, kh: u64, kw: u64, sh: i32, sw: i32, ph: i32, pw: i32, prec: i32) -> i32 = "marrow_metal_train_conv2d_fwd"
+    fn conv2d_bwd(dy: u64, x: u64, w: u64, dx: u64, dw: u64, need_dx: i32, b: u64, ci: u64, co: u64, hi: u64, wi: u64, kh: u64, kw: u64, sh: i32, sw: i32, ph: i32, pw: i32, prec: i32) -> i32 = "marrow_metal_train_conv2d_bwd"
+    fn reset_prec_stats() = "marrow_metal_train_reset_prec_stats"
+    fn get_f16_hits() -> u64 = "marrow_metal_train_get_f16_hits"
+    fn get_f32_hits() -> u64 = "marrow_metal_train_get_f32_hits"
 }
 
 pub layer MetalTransfer: marrow_core.DeviceTransfer needs { MetalTrainSys } {
@@ -212,6 +218,25 @@ pub fn mt_llama_gpu_train_step(
     loss_scale: f32,
     inject_inf: bool,
     do_adamw: bool,
+) -> (f32, f32, bool, f64) needs { MetalTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
+    mt_llama_gpu_train_step_ex(mut ctx, mut model, d_tokens, d_targets, prec_mode, lr, beta1, beta2, eps, wd, loss_scale, inject_inf, do_adamw, true)?
+}
+
+pub fn mt_llama_gpu_train_step_ex(
+    mut ctx: marrow_core.Context,
+    mut model: MtLlamaModelGpu,
+    d_tokens: u64,
+    d_targets: u64,
+    prec_mode: i32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    loss_scale: f32,
+    inject_inf: bool,
+    do_adamw: bool,
+    check_inf_nan: bool,
 ) -> (f32, f32, bool, f64) needs { MetalTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
     let mark = ctx.begin_scope()
     let cfg = model.cfg
@@ -410,37 +435,53 @@ pub fn mt_llama_gpu_train_step(
         let _hi = MetalTrainSys.h2d_f32(model.lm_head.g, inf_host, 1u64)
     }
 
-    let d_norm_sq = mt_alloc_temp(mut ctx, 1u64)?
-    let d_found_inf = mt_alloc_temp(mut ctx, 1u64)?
-    MetalTrainSys.zero(d_norm_sq, 1u64)
-    MetalTrainSys.zero(d_found_inf, 1u64)
-    for i in 0u64..ps.len() {
-        if loss_scale != 1.0f32 {
-            MetalTrainSys.grad_unscale_clip(ps[i].g, inv_scale, ps[i].n)
-        }
-        MetalTrainSys.grad_norm_sq_check(ps[i].g, d_norm_sq, d_found_inf, ps[i].n)
-    }
-
     let loss_host = [0.0f32]
     let norm_host = [0.0f32]
     let inf_flag = [0u32]
-    let _l0 = MetalTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
-    let _n0 = MetalTrainSys.d2h_f32(mut norm_host, d_norm_sq, 1u64)
-    let _f0 = MetalTrainSys.d2h_u32(mut inf_flag, d_found_inf, 1u64)
-    let found_inf = inf_flag[0u64] != 0u32
-
-    if do_adamw && !found_inf {
-        model.step += 1u64
-        let t_f = model.step.to_f32()
-        let bc1 = 1.0f32 - std.f32.pow(beta1, t_f)
-        let bc2 = 1.0f32 - std.f32.pow(beta2, t_f)
-        for i in 0u64..ps.len() {
-            MetalTrainSys.adamw_step(ps[i].p, ps[i].g, ps[i].m, ps[i].v, ps[i].n, lr, beta1, beta2, eps, wd, bc1, bc2)
-        }
-    }
-
+    let found_inf = false
     let elapsed_ms: f64 = 0.0f64
-    let _es = MetalTrainSys.end_step(mut elapsed_ms)
+
+    if check_inf_nan || inject_inf || loss_scale != 1.0f32 {
+        let d_norm_sq = mt_alloc_temp(mut ctx, 1u64)?
+        let d_found_inf = mt_alloc_temp(mut ctx, 1u64)?
+        MetalTrainSys.zero(d_norm_sq, 1u64)
+        MetalTrainSys.zero(d_found_inf, 1u64)
+        for i in 0u64..ps.len() {
+            if loss_scale != 1.0f32 {
+                MetalTrainSys.grad_unscale_clip(ps[i].g, inv_scale, ps[i].n)
+            }
+            MetalTrainSys.grad_norm_sq_check(ps[i].g, d_norm_sq, d_found_inf, ps[i].n)
+        }
+        if do_adamw {
+            let next_step = model.step + 1u64
+            let t_f = next_step.to_f32()
+            let bc1 = 1.0f32 - std.f32.pow(beta1, t_f)
+            let bc2 = 1.0f32 - std.f32.pow(beta2, t_f)
+            for i in 0u64..ps.len() {
+                MetalTrainSys.adamw_step_cond(ps[i].p, ps[i].g, ps[i].m, ps[i].v, d_found_inf, ps[i].n, lr, beta1, beta2, eps, wd, bc1, bc2)
+            }
+        }
+        let _es = MetalTrainSys.end_step(mut elapsed_ms)
+        let _l0 = MetalTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
+        let _n0 = MetalTrainSys.d2h_f32(mut norm_host, d_norm_sq, 1u64)
+        let _f0 = MetalTrainSys.d2h_u32(mut inf_flag, d_found_inf, 1u64)
+        found_inf = inf_flag[0u64] != 0u32
+        if do_adamw && !found_inf {
+            model.step += 1u64
+        }
+    } else {
+        if do_adamw {
+            model.step += 1u64
+            let t_f = model.step.to_f32()
+            let bc1 = 1.0f32 - std.f32.pow(beta1, t_f)
+            let bc2 = 1.0f32 - std.f32.pow(beta2, t_f)
+            for i in 0u64..ps.len() {
+                MetalTrainSys.adamw_step(ps[i].p, ps[i].g, ps[i].m, ps[i].v, ps[i].n, lr, beta1, beta2, eps, wd, bc1, bc2)
+            }
+        }
+        let _es = MetalTrainSys.end_step(mut elapsed_ms)
+        let _l0 = MetalTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
+    }
 
     ctx.end_scope_device(mark)
     (loss_host[0u64], std.f32.sqrt(norm_host[0u64]), found_inf, elapsed_ms)
@@ -534,34 +575,21 @@ fn mt_conv3x3_s1_fwd(
     prec_mode: i32,
 ) -> (u64, u64) needs { MetalTrainSys } fails { marrow_core.MarrowError } {
     let hw = h * width
-    let m_dim = batch * hw
-    let k_dim = c_in * 9u64
-    let col = mt_alloc_temp(mut ctx, m_dim * k_dim)?
-    MetalTrainSys.im2col_nhwc(x, col, batch, c_in, h, width, 3u64, 3u64, h, width, 1i32, 1i32, 1i32, 1i32)
-    let y_nhwc = mt_alloc_temp(mut ctx, m_dim * c_out)?
-    let _g = MetalTrainSys.gemm_f32(0i32, 1i32, m_dim, c_out, k_dim, 1.0f32, col, w, 0.0f32, y_nhwc, prec_mode)
     let y = mt_alloc_temp(mut ctx, batch * c_out * hw)?
-    MetalTrainSys.nhwc_to_nchw_bias(y_nhwc, 0u64, 0i32, y, batch, c_out, hw)
-    (y, col)
+    let _rc = MetalTrainSys.conv2d_fwd(x, w, y, batch, c_in, c_out, h, width, 3u64, 3u64, 1i32, 1i32, 1i32, 1i32, prec_mode)
+    (y, x)
 }
 
 fn mt_conv3x3_s1_bwd(
     mut ctx: marrow_core.Context,
-    dy: u64, col: u64, w: u64, dw: u64,
+    dy: u64, x_saved: u64, w: u64, dw: u64,
     batch: u64, c_in: u64, c_out: u64, h: u64, width: u64,
     prec_mode: i32, need_dx: bool,
 ) -> u64 needs { MetalTrainSys } fails { marrow_core.MarrowError } {
     let hw = h * width
-    let m_dim = batch * hw
-    let k_dim = c_in * 9u64
-    let dy_nhwc = mt_alloc_temp(mut ctx, m_dim * c_out)?
-    MetalTrainSys.nchw_to_nhwc(dy, dy_nhwc, batch, c_out, hw)
-    let _gdw = MetalTrainSys.gemm_f32(1i32, 0i32, c_out, k_dim, m_dim, 1.0f32, dy_nhwc, col, 1.0f32, dw, prec_mode)
-    if !need_dx { return 0u64 }
-    let dcol = mt_alloc_temp(mut ctx, m_dim * k_dim)?
-    let _gdx = MetalTrainSys.gemm_f32(0i32, 0i32, m_dim, k_dim, c_out, 1.0f32, dy_nhwc, w, 0.0f32, dcol, prec_mode)
-    let dx = mt_alloc_temp(mut ctx, batch * c_in * hw)?
-    MetalTrainSys.col2im_nhwc(dcol, dx, batch, c_in, h, width, 3u64, 3u64, h, width, 1i32, 1i32, 1i32, 1i32)
+    let dx = if need_dx { mt_alloc_temp(mut ctx, batch * c_in * hw)? } else { 0u64 }
+    let ndx: i32 = if need_dx { 1i32 } else { 0i32 }
+    let _rc = MetalTrainSys.conv2d_bwd(dy, x_saved, w, dx, dw, ndx, batch, c_in, c_out, h, width, 3u64, 3u64, 1i32, 1i32, 1i32, 1i32, prec_mode)
     dx
 }
 

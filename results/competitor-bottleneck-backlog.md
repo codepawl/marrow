@@ -201,4 +201,14 @@ Values are `host_med_ms` (`dev_med_ms` in parentheses). Lower is better.
 - On Apple M5 inference, `ort_coreml` FP16 (`1.60 ms` on `bge`, `0.62 ms` on `resnet18`), `pytorch_mps_eager` FP16 (`3.58 ms`, `4.76 ms`, `2.31 ms`), and `mlx_compile` remain ahead. `marrow_metal_graph` beats `candle_metal` across all three models (`6.17` vs `8.53 ms`, `9.33` vs `23.18 ms`, `6.49` vs `12.32 ms`).
 - On `resnet_mini` training, `marrow` trails eager PyTorch F32 (`4.29` vs `1.94 ms` CUDA, `6.54` vs `2.35 ms` Metal).
 - On `marrow_run` Track 3 cold start, binary size is `1.34 MB` (PC) and `1.20 MB` (Mac). Peak RSS on `bge` stays `392 MB` (PC) and `469 MB` (Mac) because `Pt2Program.load` holds the archive and extracted tensors simultaneously. Streaming `.pt2` loading is deferred to `v0.3.0`.
+### Post-`v0.2.0` Fairness + Metal/CUDA Pass Update
+
+Resolved since Phase 13:
+
+- **Shared frozen weights export**: `tools/export_competitor_models.py` now exports `.pt2`, `.onnx`, `.safetensors`, `_input.npy`, and `_ref_out.npy` from one frozen model instance (`ref_cos = 1.0000000`).
+- **Benchmark fairness & honesty**: renamed `used_cuda_graph` to `used_static_graph`, added `run_with_cv_guard()`, added `bench_mlx_train_resnet()`, added `check_inf_nan` symmetry (`AMP FP16` vs `F32`/`TF32`/`FP16`), and added `effective_precision` (`f16_hits` / `f32_hits`).
+- **Metal M1/M2/M3**: added single-CB training, GPU-side AdamW, native `FP16` arenas, fused `bias+act`, and `SiLU*Mul`. Added cached `MPSGraphExecutable` Conv2D, roofline gating, and `commitAndContinue` wall-clock fallback (`resnet18_224` FP16 dropped `6.49 -> 3.63 ms`).
+- **CUDA NHWC training and graph fusions**: `llama_4l` TF32 dropped `5.77 -> 4.84 ms` and FP16 dropped `6.09 -> 5.09 ms`. `MiniResNet` dropped `4.29 -> 3.02 ms` F32 and `4.52 -> 2.81 ms` TF32 via Welford BN and gather `col2im`. `CUDAGraph` added fused `bias+act` and `SiLU*Mul` (`phase9` `17/17 PASS`, `graph=1`).
+- **Remaining gaps**: streaming `.pt2` loader for `marrow_run` RSS, multi-threaded Windows BLAS, and quantized `INT8`/`INT4` inference. Small convs still use `F32` training tensors.
+
 - Mac note: `~/.local/bin/python3.12` is a broken recursive stub on the Mac host. Benchmarks ran cleanly via `build/bench_venv_mac/bin/python`.

@@ -113,6 +113,42 @@ extern "C" __global__ void k_add_bias_f32(float* out, const float* bias, uint64_
     if (i < total) out[i] += bias[i % cols];
 }
 
+extern "C" __global__ void k_add_bias_relu_f32(float* out, const float* bias, uint64_t rows, uint64_t cols) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = rows * cols;
+    if (i < total) {
+        float v = out[i] + bias[i % cols];
+        out[i] = v > 0.0f ? v : 0.0f;
+    }
+}
+
+extern "C" __global__ void k_add_bias_gelu_erf_f32(float* out, const float* bias, uint64_t rows, uint64_t cols) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = rows * cols;
+    if (i < total) {
+        float v = out[i] + bias[i % cols];
+        out[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+    }
+}
+
+extern "C" __global__ void k_add_bias_gelu_tanh_f32(float* out, const float* bias, uint64_t rows, uint64_t cols) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = rows * cols;
+    if (i < total) {
+        float v = out[i] + bias[i % cols];
+        float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        out[i] = 0.5f * v * (1.0f + tanhf(inner));
+    }
+}
+
+extern "C" __global__ void k_silu_mul_f32(const float* gate, const float* up, float* out, uint64_t n) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
 extern "C" __global__ void k_add_row_bias_f32(float* out, const float* bias, uint64_t rows, uint64_t cols) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t total = rows * cols;

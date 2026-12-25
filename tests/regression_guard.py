@@ -6,6 +6,7 @@ macOS, and Windows CI catch recurring bug classes in under one second.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -193,6 +194,70 @@ def check_ci_blood_urls() -> list[str]:
     return errs
 
 
+def check_docs_and_benchmark_consistency() -> list[str]:
+    errs: list[str] = []
+    # 1. README.md ## Benchmarks tables must have a Precision column and never mix precision tags on one row.
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    bench_match = re.search(r"## Benchmarks\b(.*?)(?=\n## |\Z)", readme_text, re.S)
+    if not bench_match:
+        errs.append("README.md missing ## Benchmarks section")
+    else:
+        bench_section = bench_match.group(1)
+        prec_tag_pat = re.compile(r"\((?:TF32|F32|FP16|AMP(?:\s+FP16)?)\)")
+        lines = bench_section.splitlines()
+        in_table = False
+        header_cols: list[str] = []
+        for lno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("|") and stripped.endswith("|"):
+                cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+                if not in_table:
+                    in_table = True
+                    header_cols = [cell.lower() for cell in cells]
+                    if "precision" not in header_cols:
+                        errs.append(f"README.md ## Benchmarks table near +{lno} missing explicit Precision column")
+                elif all(set(cell) <= set("-: ") for cell in cells):
+                    continue
+                else:
+                    tags = set(prec_tag_pat.findall(stripped))
+                    if len(tags) > 1:
+                        errs.append(f"README.md ## Benchmarks row mixes precision annotations {sorted(tags)}: {stripped}")
+            else:
+                in_table = False
+                header_cols = []
+
+    # 2. README.md core test count must match actual #[test] count across root workspace.blood packages.
+    ws_text = (REPO_ROOT / "workspace.blood").read_text(encoding="utf-8")
+    ws_pkgs = re.findall(r'"(pkg/[^"]+)"', ws_text)
+    actual_tests = 0
+    for rel_pkg in ws_pkgs:
+        pkg_dir = REPO_ROOT / rel_pkg
+        for bfile in sorted(pkg_dir.glob("*.blood")):
+            actual_tests += len(re.findall(r"^\s*(?:#\[test\]|test\s+)", bfile.read_text(encoding="utf-8"), re.M))
+    rm_test_match = re.search(r"prints `(\d+)` passing tests", readme_text)
+    if not rm_test_match:
+        errs.append("README.md Quickstart missing passing test count (`prints `<N>` passing tests`)")
+    elif int(rm_test_match.group(1)) != actual_tests:
+        errs.append(f"README.md states {rm_test_match.group(1)} passing tests, actual workspace count is {actual_tests}")
+
+    # 3. docs/benchmarks.md must not carry stale CPU-only training caveat when PC JSON has pytorch_cuda_train_f32.
+    docs_bench = (REPO_ROOT / "docs" / "benchmarks.md").read_text(encoding="utf-8")
+    pc_json_path = REPO_ROOT / "results" / "competitor-benchmarks-pc.json"
+    if pc_json_path.is_file():
+        pc_txt = pc_json_path.read_text(encoding="utf-8")
+        if "pytorch_cuda_train_f32" in pc_txt and "compares RTX 3060 against CPU" in docs_bench:
+            errs.append("docs/benchmarks.md still contains stale 'compares RTX 3060 against CPU' caveat")
+
+    # 4. results/competitor-benchmarks-macos.json must not contain used_cuda_graph.
+    mac_json_path = REPO_ROOT / "results" / "competitor-benchmarks-macos.json"
+    if mac_json_path.is_file():
+        mac_data = json.loads(mac_json_path.read_text(encoding="utf-8"))
+        mac_txt = json.dumps(mac_data)
+        if '"used_cuda_graph"' in mac_txt:
+            errs.append("results/competitor-benchmarks-macos.json must use used_static_graph, not used_cuda_graph")
+    return errs
+
+
 def main() -> int:
     checks = [
         ("core_sandbox", check_core_sandbox),
@@ -202,6 +267,7 @@ def main() -> int:
         ("cuda_smem_barriers", check_cuda_smem_barriers),
         ("gpu_shim_guards", check_gpu_shim_guards),
         ("ci_blood_urls", check_ci_blood_urls),
+        ("docs_and_benchmark_consistency", check_docs_and_benchmark_consistency),
     ]
     failed = 0
     for name, check_function in checks:

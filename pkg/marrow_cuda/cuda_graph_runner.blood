@@ -12,6 +12,7 @@ pub extern service CudaGraphSys {
     fn update_f32(dptr: u64, @ptr src: [f32], numel: u64) -> i32 = "marrow_cg_update_f32"
     fn update_bytes(dptr: u64, @ptr src: [u8], bytes: u64) -> i32 = "marrow_cg_update_bytes"
     fn add_gemm(handle: u64, trans_a: i32, trans_b: i32, m: u64, n: u64, k: u64, d_a: u64, d_b: u64, d_c: u64, d_bias: u64, d_b16: u64, d_bias16: u64) -> i32 = "marrow_cg_add_gemm"
+    fn set_last_gemm_act(handle: u64, act_kind: i32) -> i32 = "marrow_cg_set_last_gemm_act"
     fn add_gemm_f16a(handle: u64, m: u64, n: u64, k: u64, d_a: u64, d_a16: u64, d_b: u64, d_c: u64, d_bias: u64) -> i32 = "marrow_cg_add_gemm_f16a"
     fn add_simple(handle: u64, kind: i32, p0: u64, p1: u64, p2: u64, p3: u64, u0: u64, u1: u64, u2: u64, u3: u64, u4: u64, f0: f32) -> i32 = "marrow_cg_add_simple"
     fn add_ext(handle: u64, kind: i32, p0: u64, p1: u64, p2: u64, u0: u64, u1: u64, u2: u64, u3: u64, u4: u64, u5: u64, u6: u64, u7: u64, u8_arg: u64, i0: i32, i1: i32, i2: i32, i3: i32, i4: i32, i5: i32) -> i32 = "marrow_cg_add_ext"
@@ -426,10 +427,57 @@ fn build_cuda_graph_handle(
         }
     }
 
+    let fused_lin_act = Vec.with_capacity<i32>(node_count)
+    for _i in 0u64..node_count {
+        fused_lin_act.push(0i32)
+    }
     for i in 0u64..node_count {
         if skip_node[i] { continue }
         if prog.compiled_nodes.get_view(i) is .Some(nd) {
-            let rc = emit_cuda_node(handle, prog, mut ctx, nd, shapes.view_of(), dev_ptrs.view_of(), dev_f16_ptrs.view_of(), fold_w_ptr[i], fold_w16_ptr[i], fold_b_ptr[i], fold_out_slot[i]) catch {
+            if nd.op_id == 1u8 && nd.in_slot2 != marrow_io.PT2_NO_SLOT && use_counts[nd.out_slot0] == 1u64 {
+                if (i + 1u64) < node_count {
+                    if prog.compiled_nodes.get_view(i + 1u64) is .Some(nx) {
+                        if !skip_node[i + 1u64] && nx.in_slot0 == nd.out_slot0 {
+                            if nx.op_id == 5u8 {
+                                fused_lin_act[i] = 1i32
+                                fold_out_slot[i] = nx.out_slot0
+                                skip_node[i + 1u64] = true
+                            } else if nx.op_id == 7u8 {
+                                fused_lin_act[i] = if nx.b_arg0 { 3i32 } else { 2i32 }
+                                fold_out_slot[i] = nx.out_slot0
+                                skip_node[i + 1u64] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..node_count {
+        if skip_node[i] { continue }
+        if prog.compiled_nodes.get_view(i) is .Some(nd) {
+            if nd.op_id == 6u8 && use_counts[nd.out_slot0] == 1u64 && (i + 1u64) < node_count && !skip_node[i + 1u64] {
+                if prog.compiled_nodes.get_view(i + 1u64) is .Some(nx) {
+                    if nx.op_id == 27u8 && !nx.has_scalar1 {
+                        let ash = shapes[nx.in_slot0]
+                        let bsh = shapes[nx.in_slot1]
+                        if ash.numel == bsh.numel && ash.rank == bsh.rank {
+                            let other_slot = if nx.in_slot0 == nd.out_slot0 { nx.in_slot1 } else if nx.in_slot1 == nd.out_slot0 { nx.in_slot0 } else { marrow_io.PT2_NO_SLOT }
+                            if other_slot != marrow_io.PT2_NO_SLOT {
+                                let src = CudaGraphSys.add_simple(handle, 43i32, dev_ptrs[nd.in_slot0], dev_ptrs[other_slot], dev_ptrs[nx.out_slot0], 0u64, shapes[nx.out_slot0].numel, 0u64, 0u64, 0u64, 0u64, 0.0f32)
+                                if src != 0i32 {
+                                    CudaGraphSys.destroy(handle)
+                                    fail marrow_core.MarrowError.UnsupportedOp { name: "cuda_graph silu_mul rc=${src}" }
+                                }
+                                skip_node[i + 1u64] = true
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            let rc = emit_cuda_node(handle, prog, mut ctx, nd, shapes.view_of(), dev_ptrs.view_of(), dev_f16_ptrs.view_of(), fold_w_ptr[i], fold_w16_ptr[i], fold_b_ptr[i], fold_out_slot[i], fused_lin_act[i]) catch {
                 err => {
                     CudaGraphSys.destroy(handle)
                     fail err
@@ -459,6 +507,7 @@ fn emit_cuda_node(
     fold_w16_ptr: u64,
     fold_b_ptr: u64,
     fold_out_slot: u64,
+    lin_act: i32,
 ) -> i32 needs { CudaGraphSys } fails { marrow_core.MarrowError } {
     let op = nd.op_id
     if op == 1u8 {
@@ -469,7 +518,12 @@ fn emit_cuda_node(
         let n = w_sh.shape[0u64]
         let d_b = if nd.in_slot2 != marrow_io.PT2_NO_SLOT { dev_ptrs[nd.in_slot2] } else { 0u64 }
         let d_b16 = if nd.in_slot2 != marrow_io.PT2_NO_SLOT { dev_f16_ptrs[nd.in_slot2] } else { 0u64 }
-        return CudaGraphSys.add_gemm(handle, 0i32, 1i32, m, n, k, dev_ptrs[nd.in_slot0], dev_ptrs[nd.in_slot1], dev_ptrs[nd.out_slot0], d_b, dev_f16_ptrs[nd.in_slot1], d_b16)
+        let out_slot = if fold_out_slot != marrow_io.PT2_NO_SLOT { fold_out_slot } else { nd.out_slot0 }
+        let grc = CudaGraphSys.add_gemm(handle, 0i32, 1i32, m, n, k, dev_ptrs[nd.in_slot0], dev_ptrs[nd.in_slot1], dev_ptrs[out_slot], d_b, dev_f16_ptrs[nd.in_slot1], d_b16)
+        if grc == 0i32 && lin_act != 0i32 {
+            let _ = CudaGraphSys.set_last_gemm_act(handle, lin_act)
+        }
+        return grc
     }
     if op == 2u8 {
         let a_sh = shapes[nd.in_slot0]

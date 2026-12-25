@@ -55,6 +55,16 @@ pub extern service CudaTrainSys {
     fn grad_norm_sq_check(g: u64, norm_sq: u64, found_inf: u64, n: u64) = "marrow_cuda_train_grad_norm_sq_check"
     fn grad_unscale_clip(g: u64, scale: f32, n: u64) = "marrow_cuda_train_grad_unscale_clip"
     fn adamw_step(p: u64, g: u64, m: u64, v: u64, n: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32) = "marrow_cuda_train_adamw_step"
+    fn adamw_step_cond(p: u64, g: u64, m: u64, v: u64, found_inf: u64, n: u64, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32) = "marrow_cuda_train_adamw_step_cond"
+    fn im2col_from_nhwc(inp: u64, col: u64, batch: u64, c_in: u64, h_in: u64, w_in: u64, kh: u64, kw: u64, h_out: u64, w_out: u64, sh: i32, sw: i32, ph: i32, pw: i32) = "marrow_cuda_train_im2col_from_nhwc"
+    fn col2im_to_nhwc(col: u64, dx: u64, batch: u64, c_in: u64, h_in: u64, w_in: u64, kh: u64, kw: u64, h_out: u64, w_out: u64, sh: i32, sw: i32, ph: i32, pw: i32) = "marrow_cuda_train_col2im_to_nhwc"
+    fn bn2d_nhwc_fwd(x: u64, w: u64, b: u64, rmean: u64, rvar: u64, y: u64, smean: u64, srstd: u64, batch: u64, ch: u64, hw: u64, eps: f32, momentum: f32, training: i32) = "marrow_cuda_train_bn2d_nhwc_fwd"
+    fn bn2d_nhwc_bwd(dy: u64, x: u64, w: u64, smean: u64, srstd: u64, dx: u64, dw: u64, db: u64, batch: u64, ch: u64, hw: u64) = "marrow_cuda_train_bn2d_nhwc_bwd"
+    fn gap_nhwc_fwd(x: u64, y: u64, batch: u64, ch: u64, hw: u64) = "marrow_cuda_train_gap_nhwc_fwd"
+    fn gap_nhwc_bwd(dy: u64, dx: u64, batch: u64, ch: u64, hw: u64) = "marrow_cuda_train_gap_nhwc_bwd"
+    fn reset_prec_stats() = "marrow_cuda_train_reset_prec_stats"
+    fn get_f16_hits() -> u64 = "marrow_cuda_train_get_f16_hits"
+    fn get_f32_hits() -> u64 = "marrow_cuda_train_get_f32_hits"
 }
 
 pub layer CudaTransfer: marrow_core.DeviceTransfer needs { CudaTrainSys } {
@@ -265,6 +275,25 @@ pub fn llama_gpu_train_step(
     inject_inf: bool,
     do_adamw: bool,
 ) -> (f32, f32, bool, f64) needs { CudaTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
+    llama_gpu_train_step_ex(mut ctx, mut model, d_tokens, d_targets, prec_mode, lr, beta1, beta2, eps, wd, loss_scale, inject_inf, do_adamw, true)?
+}
+
+pub fn llama_gpu_train_step_ex(
+    mut ctx: marrow_core.Context,
+    mut model: LlamaModelGpu,
+    d_tokens: u64,
+    d_targets: u64,
+    prec_mode: i32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    loss_scale: f32,
+    inject_inf: bool,
+    do_adamw: bool,
+    check_inf_nan: bool,
+) -> (f32, f32, bool, f64) needs { CudaTrainSys, marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
     let mark = ctx.begin_scope()
     let cfg = model.cfg
     let bsz = cfg.batch
@@ -467,38 +496,55 @@ pub fn llama_gpu_train_step(
         let _hi = CudaTrainSys.h2d_f32(model.lm_head.g, inf_host, 1u64)
     }
 
-    let d_norm_sq = gpu_alloc_temp(mut ctx, 1u64)?
-    let d_found_inf = gpu_alloc_temp(mut ctx, 1u64)?
-    CudaTrainSys.zero(d_norm_sq, 1u64)
-    CudaTrainSys.zero(d_found_inf, 1u64)
-    for i in 0u64..ps.len() {
-        if loss_scale != 1.0f32 {
-            CudaTrainSys.grad_unscale_clip(ps[i].g, inv_scale, ps[i].n)
-        }
-        CudaTrainSys.grad_norm_sq_check(ps[i].g, d_norm_sq, d_found_inf, ps[i].n)
-    }
-
     let loss_host = [0.0f32]
     let norm_host = [0.0f32]
     let inf_flag = [0u32]
-    let _l0 = CudaTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
-    let _n0 = CudaTrainSys.d2h_f32(mut norm_host, d_norm_sq, 1u64)
-    let _f0 = CudaTrainSys.d2h_u32(mut inf_flag, d_found_inf, 1u64)
-    let found_inf = inf_flag[0u64] != 0u32
-
-    if do_adamw && !found_inf {
-        model.step += 1u64
-        let t_f = model.step.to_f32()
-        let bc1 = 1.0f32 - std.f32.pow(beta1, t_f)
-        let bc2 = 1.0f32 - std.f32.pow(beta2, t_f)
-        for i in 0u64..ps.len() {
-            CudaTrainSys.adamw_step(ps[i].p, ps[i].g, ps[i].m, ps[i].v, ps[i].n, lr, beta1, beta2, eps, wd, bc1, bc2)
-        }
-    }
-
-    let _e1 = CudaTrainSys.event_ms(mut ev1)
+    let found_inf = false
     let elapsed_ms: f64 = 0.0f64
-    let _el = CudaTrainSys.event_elapsed(ev0, ev1, mut elapsed_ms)
+
+    if check_inf_nan || inject_inf || loss_scale != 1.0f32 {
+        let d_norm_sq = gpu_alloc_temp(mut ctx, 1u64)?
+        let d_found_inf = gpu_alloc_temp(mut ctx, 1u64)?
+        CudaTrainSys.zero(d_norm_sq, 1u64)
+        CudaTrainSys.zero(d_found_inf, 1u64)
+        for i in 0u64..ps.len() {
+            if loss_scale != 1.0f32 {
+                CudaTrainSys.grad_unscale_clip(ps[i].g, inv_scale, ps[i].n)
+            }
+            CudaTrainSys.grad_norm_sq_check(ps[i].g, d_norm_sq, d_found_inf, ps[i].n)
+        }
+        if do_adamw {
+            let next_step = model.step + 1u64
+            let t_f = next_step.to_f32()
+            let bc1 = 1.0f32 - std.f32.pow(beta1, t_f)
+            let bc2 = 1.0f32 - std.f32.pow(beta2, t_f)
+            for i in 0u64..ps.len() {
+                CudaTrainSys.adamw_step_cond(ps[i].p, ps[i].g, ps[i].m, ps[i].v, d_found_inf, ps[i].n, lr, beta1, beta2, eps, wd, bc1, bc2)
+            }
+        }
+        let _e1 = CudaTrainSys.event_ms(mut ev1)
+        let _el = CudaTrainSys.event_elapsed(ev0, ev1, mut elapsed_ms)
+        let _l0 = CudaTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
+        let _n0 = CudaTrainSys.d2h_f32(mut norm_host, d_norm_sq, 1u64)
+        let _f0 = CudaTrainSys.d2h_u32(mut inf_flag, d_found_inf, 1u64)
+        found_inf = inf_flag[0u64] != 0u32
+        if do_adamw && !found_inf {
+            model.step += 1u64
+        }
+    } else {
+        if do_adamw {
+            model.step += 1u64
+            let t_f = model.step.to_f32()
+            let bc1 = 1.0f32 - std.f32.pow(beta1, t_f)
+            let bc2 = 1.0f32 - std.f32.pow(beta2, t_f)
+            for i in 0u64..ps.len() {
+                CudaTrainSys.adamw_step(ps[i].p, ps[i].g, ps[i].m, ps[i].v, ps[i].n, lr, beta1, beta2, eps, wd, bc1, bc2)
+            }
+        }
+        let _e1 = CudaTrainSys.event_ms(mut ev1)
+        let _el = CudaTrainSys.event_elapsed(ev0, ev1, mut elapsed_ms)
+        let _l0 = CudaTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
+    }
 
     ctx.end_scope_device(mark)
     (loss_host[0u64], std.f32.sqrt(norm_host[0u64]), found_inf, elapsed_ms)
@@ -585,9 +631,9 @@ pub fn ResNetModelGpu.free(m: ResNetModelGpu) needs { CudaTrainSys } {
     CudaTrainSys.free(m.b2_rv2)
 }
 
-fn conv3x3_s1_fwd_gpu(
+fn conv3x3_s1_nhwc_fwd_gpu(
     mut ctx: marrow_core.Context,
-    x: u64, w: u64,
+    x_nhwc: u64, w: u64,
     batch: u64, c_in: u64, c_out: u64, h: u64, width: u64,
     prec_mode: i32,
 ) -> (u64, u64) needs { CudaTrainSys } fails { marrow_core.MarrowError } {
@@ -595,32 +641,28 @@ fn conv3x3_s1_fwd_gpu(
     let m_dim = batch * hw
     let k_dim = c_in * 9u64
     let col = gpu_alloc_temp(mut ctx, m_dim * k_dim)?
-    CudaTrainSys.im2col_nhwc(x, col, batch, c_in, h, width, 3u64, 3u64, h, width, 1i32, 1i32, 1i32, 1i32)
+    CudaTrainSys.im2col_from_nhwc(x_nhwc, col, batch, c_in, h, width, 3u64, 3u64, h, width, 1i32, 1i32, 1i32, 1i32)
     let y_nhwc = gpu_alloc_temp(mut ctx, m_dim * c_out)?
     let _g = CudaTrainSys.gemm_f32(0i32, 1i32, m_dim, c_out, k_dim, 1.0f32, col, w, 0.0f32, y_nhwc, prec_mode)
-    let y = gpu_alloc_temp(mut ctx, batch * c_out * hw)?
-    CudaTrainSys.nhwc_to_nchw_bias(y_nhwc, 0u64, 0i32, y, batch, c_out, hw)
-    (y, col)
+    (y_nhwc, col)
 }
 
-fn conv3x3_s1_bwd_gpu(
+fn conv3x3_s1_nhwc_bwd_gpu(
     mut ctx: marrow_core.Context,
-    dy: u64, col: u64, w: u64, dw: u64,
+    dy_nhwc: u64, col: u64, w: u64, dw: u64,
     batch: u64, c_in: u64, c_out: u64, h: u64, width: u64,
     prec_mode: i32, need_dx: bool,
 ) -> u64 needs { CudaTrainSys } fails { marrow_core.MarrowError } {
     let hw = h * width
     let m_dim = batch * hw
     let k_dim = c_in * 9u64
-    let dy_nhwc = gpu_alloc_temp(mut ctx, m_dim * c_out)?
-    CudaTrainSys.nchw_to_nhwc(dy, dy_nhwc, batch, c_out, hw)
     let _gdw = CudaTrainSys.gemm_f32(1i32, 0i32, c_out, k_dim, m_dim, 1.0f32, dy_nhwc, col, 1.0f32, dw, prec_mode)
     if !need_dx { return 0u64 }
     let dcol = gpu_alloc_temp(mut ctx, m_dim * k_dim)?
     let _gdx = CudaTrainSys.gemm_f32(0i32, 0i32, m_dim, k_dim, c_out, 1.0f32, dy_nhwc, w, 0.0f32, dcol, prec_mode)
-    let dx = gpu_alloc_temp(mut ctx, batch * c_in * hw)?
-    CudaTrainSys.col2im_nhwc(dcol, dx, batch, c_in, h, width, 3u64, 3u64, h, width, 1i32, 1i32, 1i32, 1i32)
-    dx
+    let dx_nhwc = gpu_alloc_temp(mut ctx, m_dim * c_in)?
+    CudaTrainSys.col2im_to_nhwc(dcol, dx_nhwc, batch, c_in, h, width, 3u64, 3u64, h, width, 1i32, 1i32, 1i32, 1i32)
+    dx_nhwc
 }
 
 pub fn resnet_gpu_train_step(
@@ -652,54 +694,58 @@ pub fn resnet_gpu_train_step(
     let ps = m.collect_params()
     for i in 0u64..ps.len() { CudaTrainSys.zero(ps[i].g, ps[i].n) }
 
-    // Stem: conv -> bn -> relu
-    let (s_c, s_col) = conv3x3_s1_fwd_gpu(mut ctx, d_x, m.stem_w.p, b, cfg.c_in, ch, h, w, prec_mode)?
+    // Convert input once to NHWC; entire ResNet trunk stays NHWC (zero per-conv transposes, gather col2im!).
+    let x_nhwc = gpu_alloc_temp(mut ctx, b * cfg.c_in * hw)?
+    CudaTrainSys.nchw_to_nhwc(d_x, x_nhwc, b, cfg.c_in, hw)
+
+    // Stem: conv -> bn -> relu (NHWC)
+    let (s_c, s_col) = conv3x3_s1_nhwc_fwd_gpu(mut ctx, x_nhwc, m.stem_w.p, b, cfg.c_in, ch, h, w, prec_mode)?
     let s_bn = gpu_alloc_temp(mut ctx, n_ch)?
     let s_sm = gpu_alloc_temp(mut ctx, ch)?
     let s_sr = gpu_alloc_temp(mut ctx, ch)?
-    CudaTrainSys.bn2d_fwd(s_c, m.stem_bn_w.p, m.stem_bn_b.p, m.stem_rm, m.stem_rv, s_bn, s_sm, s_sr, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
+    CudaTrainSys.bn2d_nhwc_fwd(s_c, m.stem_bn_w.p, m.stem_bn_b.p, m.stem_rm, m.stem_rv, s_bn, s_sm, s_sr, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
     let s_out = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_fwd(s_bn, s_out, n_ch)
 
-    // Block 1
-    let (b1_c1, b1_col1) = conv3x3_s1_fwd_gpu(mut ctx, s_out, m.b1_c1_w.p, b, ch, ch, h, w, prec_mode)?
+    // Block 1 (NHWC)
+    let (b1_c1, b1_col1) = conv3x3_s1_nhwc_fwd_gpu(mut ctx, s_out, m.b1_c1_w.p, b, ch, ch, h, w, prec_mode)?
     let b1_bn1 = gpu_alloc_temp(mut ctx, n_ch)?
     let b1_sm1 = gpu_alloc_temp(mut ctx, ch)?
     let b1_sr1 = gpu_alloc_temp(mut ctx, ch)?
-    CudaTrainSys.bn2d_fwd(b1_c1, m.b1_bn1_w.p, m.b1_bn1_b.p, m.b1_rm1, m.b1_rv1, b1_bn1, b1_sm1, b1_sr1, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
+    CudaTrainSys.bn2d_nhwc_fwd(b1_c1, m.b1_bn1_w.p, m.b1_bn1_b.p, m.b1_rm1, m.b1_rv1, b1_bn1, b1_sm1, b1_sr1, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
     let b1_r1 = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_fwd(b1_bn1, b1_r1, n_ch)
-    let (b1_c2, b1_col2) = conv3x3_s1_fwd_gpu(mut ctx, b1_r1, m.b1_c2_w.p, b, ch, ch, h, w, prec_mode)?
+    let (b1_c2, b1_col2) = conv3x3_s1_nhwc_fwd_gpu(mut ctx, b1_r1, m.b1_c2_w.p, b, ch, ch, h, w, prec_mode)?
     let b1_bn2 = gpu_alloc_temp(mut ctx, n_ch)?
     let b1_sm2 = gpu_alloc_temp(mut ctx, ch)?
     let b1_sr2 = gpu_alloc_temp(mut ctx, ch)?
-    CudaTrainSys.bn2d_fwd(b1_c2, m.b1_bn2_w.p, m.b1_bn2_b.p, m.b1_rm2, m.b1_rv2, b1_bn2, b1_sm2, b1_sr2, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
+    CudaTrainSys.bn2d_nhwc_fwd(b1_c2, m.b1_bn2_w.p, m.b1_bn2_b.p, m.b1_rm2, m.b1_rv2, b1_bn2, b1_sm2, b1_sr2, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
     let b1_sum = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.add(b1_bn2, s_out, b1_sum, n_ch)
     let b1_out = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_fwd(b1_sum, b1_out, n_ch)
 
-    // Block 2
-    let (b2_c1, b2_col1) = conv3x3_s1_fwd_gpu(mut ctx, b1_out, m.b2_c1_w.p, b, ch, ch, h, w, prec_mode)?
+    // Block 2 (NHWC)
+    let (b2_c1, b2_col1) = conv3x3_s1_nhwc_fwd_gpu(mut ctx, b1_out, m.b2_c1_w.p, b, ch, ch, h, w, prec_mode)?
     let b2_bn1 = gpu_alloc_temp(mut ctx, n_ch)?
     let b2_sm1 = gpu_alloc_temp(mut ctx, ch)?
     let b2_sr1 = gpu_alloc_temp(mut ctx, ch)?
-    CudaTrainSys.bn2d_fwd(b2_c1, m.b2_bn1_w.p, m.b2_bn1_b.p, m.b2_rm1, m.b2_rv1, b2_bn1, b2_sm1, b2_sr1, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
+    CudaTrainSys.bn2d_nhwc_fwd(b2_c1, m.b2_bn1_w.p, m.b2_bn1_b.p, m.b2_rm1, m.b2_rv1, b2_bn1, b2_sm1, b2_sr1, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
     let b2_r1 = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_fwd(b2_bn1, b2_r1, n_ch)
-    let (b2_c2, b2_col2) = conv3x3_s1_fwd_gpu(mut ctx, b2_r1, m.b2_c2_w.p, b, ch, ch, h, w, prec_mode)?
+    let (b2_c2, b2_col2) = conv3x3_s1_nhwc_fwd_gpu(mut ctx, b2_r1, m.b2_c2_w.p, b, ch, ch, h, w, prec_mode)?
     let b2_bn2 = gpu_alloc_temp(mut ctx, n_ch)?
     let b2_sm2 = gpu_alloc_temp(mut ctx, ch)?
     let b2_sr2 = gpu_alloc_temp(mut ctx, ch)?
-    CudaTrainSys.bn2d_fwd(b2_c2, m.b2_bn2_w.p, m.b2_bn2_b.p, m.b2_rm2, m.b2_rv2, b2_bn2, b2_sm2, b2_sr2, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
+    CudaTrainSys.bn2d_nhwc_fwd(b2_c2, m.b2_bn2_w.p, m.b2_bn2_b.p, m.b2_rm2, m.b2_rv2, b2_bn2, b2_sm2, b2_sr2, b, ch, hw, cfg.eps, cfg.momentum, 1i32)
     let b2_sum = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.add(b2_bn2, b1_out, b2_sum, n_ch)
     let b2_out = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_fwd(b2_sum, b2_out, n_ch)
 
-    // Head: global avg pool -> linear -> CE
+    // Head: NHWC global avg pool -> linear -> CE
     let gap = gpu_alloc_temp(mut ctx, b * ch)?
-    CudaTrainSys.gap_fwd(b2_out, gap, b, ch, hw)
+    CudaTrainSys.gap_nhwc_fwd(b2_out, gap, b, ch, hw)
     let logits = gpu_alloc_temp(mut ctx, b * cfg.num_classes)?
     let _f1 = CudaTrainSys.gemm_f32(0i32, 1i32, b, cfg.num_classes, ch, 1.0f32, gap, m.fc_w.p, 0.0f32, logits, prec_mode)
     CudaTrainSys.add_row_bias(logits, m.fc_b.p, b, cfg.num_classes)
@@ -714,43 +760,40 @@ pub fn resnet_gpu_train_step(
     let dgap = gpu_alloc_temp(mut ctx, b * ch)?
     let _dfc_x = CudaTrainSys.gemm_f32(0i32, 0i32, b, ch, cfg.num_classes, 1.0f32, dlogits, m.fc_w.p, 0.0f32, dgap, prec_mode)
     let db2_out = gpu_alloc_temp(mut ctx, n_ch)?
-    CudaTrainSys.gap_bwd(dgap, db2_out, b, ch, hw)
+    CudaTrainSys.gap_nhwc_bwd(dgap, db2_out, b, ch, hw)
 
-    // Block 2 backward
+    // Block 2 backward (NHWC)
     let db2_sum = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_bwd(db2_out, b2_sum, db2_sum, n_ch)
     let db2_c2 = gpu_alloc_temp(mut ctx, n_ch)?
-    CudaTrainSys.bn2d_bwd(db2_sum, b2_c2, m.b2_bn2_w.p, b2_sm2, b2_sr2, db2_c2, m.b2_bn2_w.g, m.b2_bn2_b.g, b, ch, hw)
-    let db2_r1 = conv3x3_s1_bwd_gpu(mut ctx, db2_c2, b2_col2, m.b2_c2_w.p, m.b2_c2_w.g, b, ch, ch, h, w, prec_mode, true)?
+    CudaTrainSys.bn2d_nhwc_bwd(db2_sum, b2_c2, m.b2_bn2_w.p, b2_sm2, b2_sr2, db2_c2, m.b2_bn2_w.g, m.b2_bn2_b.g, b, ch, hw)
+    let db2_r1 = conv3x3_s1_nhwc_bwd_gpu(mut ctx, db2_c2, b2_col2, m.b2_c2_w.p, m.b2_c2_w.g, b, ch, ch, h, w, prec_mode, true)?
     let db2_bn1 = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_bwd(db2_r1, b2_bn1, db2_bn1, n_ch)
     let db2_c1 = gpu_alloc_temp(mut ctx, n_ch)?
-    CudaTrainSys.bn2d_bwd(db2_bn1, b2_c1, m.b2_bn1_w.p, b2_sm1, b2_sr1, db2_c1, m.b2_bn1_w.g, m.b2_bn1_b.g, b, ch, hw)
-    let db1_out = conv3x3_s1_bwd_gpu(mut ctx, db2_c1, b2_col1, m.b2_c1_w.p, m.b2_c1_w.g, b, ch, ch, h, w, prec_mode, true)?
+    CudaTrainSys.bn2d_nhwc_bwd(db2_bn1, b2_c1, m.b2_bn1_w.p, b2_sm1, b2_sr1, db2_c1, m.b2_bn1_w.g, m.b2_bn1_b.g, b, ch, hw)
+    let db1_out = conv3x3_s1_nhwc_bwd_gpu(mut ctx, db2_c1, b2_col1, m.b2_c1_w.p, m.b2_c1_w.g, b, ch, ch, h, w, prec_mode, true)?
     CudaTrainSys.add_inplace(db1_out, db2_sum, n_ch)
 
-    // Block 1 backward
+    // Block 1 backward (NHWC)
     let db1_sum = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_bwd(db1_out, b1_sum, db1_sum, n_ch)
     let db1_c2 = gpu_alloc_temp(mut ctx, n_ch)?
-    CudaTrainSys.bn2d_bwd(db1_sum, b1_c2, m.b1_bn2_w.p, b1_sm2, b1_sr2, db1_c2, m.b1_bn2_w.g, m.b1_bn2_b.g, b, ch, hw)
-    let db1_r1 = conv3x3_s1_bwd_gpu(mut ctx, db1_c2, b1_col2, m.b1_c2_w.p, m.b1_c2_w.g, b, ch, ch, h, w, prec_mode, true)?
+    CudaTrainSys.bn2d_nhwc_bwd(db1_sum, b1_c2, m.b1_bn2_w.p, b1_sm2, b1_sr2, db1_c2, m.b1_bn2_w.g, m.b1_bn2_b.g, b, ch, hw)
+    let db1_r1 = conv3x3_s1_nhwc_bwd_gpu(mut ctx, db1_c2, b1_col2, m.b1_c2_w.p, m.b1_c2_w.g, b, ch, ch, h, w, prec_mode, true)?
     let db1_bn1 = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_bwd(db1_r1, b1_bn1, db1_bn1, n_ch)
     let db1_c1 = gpu_alloc_temp(mut ctx, n_ch)?
-    CudaTrainSys.bn2d_bwd(db1_bn1, b1_c1, m.b1_bn1_w.p, b1_sm1, b1_sr1, db1_c1, m.b1_bn1_w.g, m.b1_bn1_b.g, b, ch, hw)
-    let ds_out = conv3x3_s1_bwd_gpu(mut ctx, db1_c1, b1_col1, m.b1_c1_w.p, m.b1_c1_w.g, b, ch, ch, h, w, prec_mode, true)?
+    CudaTrainSys.bn2d_nhwc_bwd(db1_bn1, b1_c1, m.b1_bn1_w.p, b1_sm1, b1_sr1, db1_c1, m.b1_bn1_w.g, m.b1_bn1_b.g, b, ch, hw)
+    let ds_out = conv3x3_s1_nhwc_bwd_gpu(mut ctx, db1_c1, b1_col1, m.b1_c1_w.p, m.b1_c1_w.g, b, ch, ch, h, w, prec_mode, true)?
     CudaTrainSys.add_inplace(ds_out, db1_sum, n_ch)
 
-    // Stem backward
+    // Stem backward (NHWC)
     let ds_bn = gpu_alloc_temp(mut ctx, n_ch)?
     CudaTrainSys.relu_bwd(ds_out, s_bn, ds_bn, n_ch)
     let ds_c = gpu_alloc_temp(mut ctx, n_ch)?
-    CudaTrainSys.bn2d_bwd(ds_bn, s_c, m.stem_bn_w.p, s_sm, s_sr, ds_c, m.stem_bn_w.g, m.stem_bn_b.g, b, ch, hw)
-    let _ds_x = conv3x3_s1_bwd_gpu(mut ctx, ds_c, s_col, m.stem_w.p, m.stem_w.g, b, cfg.c_in, ch, h, w, prec_mode, false)?
-
-    let loss_host = [0.0f32]
-    let _lh = CudaTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
+    CudaTrainSys.bn2d_nhwc_bwd(ds_bn, s_c, m.stem_bn_w.p, s_sm, s_sr, ds_c, m.stem_bn_w.g, m.stem_bn_b.g, b, ch, hw)
+    let _ds_x = conv3x3_s1_nhwc_bwd_gpu(mut ctx, ds_c, s_col, m.stem_w.p, m.stem_w.g, b, cfg.c_in, ch, h, w, prec_mode, false)?
 
     if do_adamw {
         m.step += 1u64
@@ -765,6 +808,9 @@ pub fn resnet_gpu_train_step(
     let _e1 = CudaTrainSys.event_ms(mut ev1)
     let elapsed_ms: f64 = 0.0f64
     let _el = CudaTrainSys.event_elapsed(ev0, ev1, mut elapsed_ms)
+
+    let loss_host = [0.0f32]
+    let _lh = CudaTrainSys.d2h_f32(mut loss_host, d_loss, 1u64)
 
     ctx.end_scope_device(mark)
     (loss_host[0u64], elapsed_ms)

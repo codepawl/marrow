@@ -27,13 +27,14 @@ All planned milestones from Phase 0 through Phase 15 are implemented and verifie
 
 - **Phase 7**: fixed pinned-grad and tape-gen bugs, added analytic backwards, and added `linalg`, `fft`, `special`, and `marrow_distributions` (`15/15` vs PyTorch `float64`).
 - **Phase 8**: added containers, vision, recurrent, transformer, `KVCache`, `MoELayer`, `EMA`, and `einops` (`22/22` parity across six architectures).
-- **Phase 9**: wired all `197/197` `.pt2` ops, fixed grouped Conv+BN folding, and added persistent GPU graph sessions (`15/15` PASS cross-OS).
-- **Phase 10**: wired `DeviceTransfer` and `StorageBuf.External` reclamation. Built native CUDA and Metal training engines with AMP FP16 (`67/67` tests PASS cross-OS).
+- **Phase 9**: wired all `197/197` `.pt2` ops, fixed grouped Conv+BN folding, and added persistent GPU graph sessions (`17/17` PASS cross-OS after Phase 15).
+- **Phase 10**: wired `DeviceTransfer` and `StorageBuf.External` reclamation. Built native CUDA and Metal training engines with AMP FP16 (`73/73` core tests PASS cross-OS after Phase 15).
 - **Phase 11**: bumped manifests to `0.2.0`, added four runnable examples, rewrote docs, and added CI and release workflows.
 - **Phase 12**: locked fair methodology in `docs/benchmark-methodology.md` and recorded baselines vs PyTorch, ONNX Runtime, MLX, and Candle (`c4614b4`).
 - **Phase 13**: fixed the CUDA shared-memory race and accelerated CUDA and Metal graphs and training (`453fcfe`).
 - **Phase 14**: updated `README.md`, `docs/benchmarks.md`, `CHANGELOG.md`, and `ROADMAP.md` with Phase 13 results (`8e65234`).
-- **Phase 15**: added `tests/regression_guard.py`, new unit and GPU tests, `marrow_run` flags, CI fixes, and `v0.2.0`.
+- **Phase 15**: added `tests/regression_guard.py`, new unit and GPU tests (`73/73` core, `17/17` Phase 9), `marrow_run` flags, CI fixes, and `v0.2.0`.
+- **Fairness and Metal/CUDA follow-up (post-`v0.2.0`)**: exported frozen competitor weights and added `effective_precision`, `used_static_graph`, CV guard, and MLX `MiniResNet` training. Added native `FP16` Metal arenas, `MPSGraphExecutable` Conv2D, and `commitAndContinue` wall-clock fallback. Added CUDA NHWC ResNet training, fused `bias+act` and `SiLU*Mul` graph kernels, `nax_bench` reconciliation, and docs/JSON consistency checks.
 
 ## Long-term upgrade triggers
 

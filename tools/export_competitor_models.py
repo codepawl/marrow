@@ -16,6 +16,7 @@ from safetensors.torch import save_file
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 import bench_real_models as brm  # noqa: E402
+from marrow_export import export_module_to_pt2  # noqa: E402
 
 OUT_DIR = REPO_ROOT / "build" / "competitor_models"
 REAL_DIR = REPO_ROOT / "build" / "real_models"
@@ -57,17 +58,22 @@ def replace_rmsnorm_for_onnx(module: torch.nn.Module) -> torch.nn.Module:
     return cloned
 
 
-def export_one(name: str, model: torch.nn.Module, sample_input: torch.Tensor, ref_out: np.ndarray) -> dict:
+def export_one(name: str, model: torch.nn.Module, sample_input: torch.Tensor) -> dict:
     model.eval()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    pt2_path = OUT_DIR / f"{name}.pt2"
     onnx_f32_path = OUT_DIR / f"{name}_f32.onnx"
     onnx_fp16_path = OUT_DIR / f"{name}_fp16.onnx"
     safetensors_path = OUT_DIR / f"{name}.safetensors"
     input_path = OUT_DIR / f"{name}_input.npy"
     ref_path = OUT_DIR / f"{name}_ref_out.npy"
 
+    # Compute canonical F32 reference directly from the frozen model instance.
+    with torch.no_grad():
+        ref_out = model(sample_input).detach().cpu().numpy().astype(np.float32)
+
     np.save(input_path, sample_input.detach().cpu().numpy())
-    np.save(ref_path, ref_out.astype(np.float32))
+    np.save(ref_path, ref_out)
 
     # Save exact state_dict (including buffers) as float32 safetensors
     tensors = {}
@@ -77,6 +83,10 @@ def export_one(name: str, model: torch.nn.Module, sample_input: torch.Tensor, re
         else:
             tensors[key] = tensor.detach().cpu().contiguous()
     save_file(tensors, str(safetensors_path))
+
+    # Export canonical .pt2 from the exact same frozen model and input.
+    pt2_ops = export_module_to_pt2(model, (sample_input,), pt2_path)
+    pt2_mb = round(pt2_path.stat().st_size / (1024 * 1024), 2)
 
     # Export ONNX F32 (legacy tracer with opset-17 friendly RMSNorm for broad ORT CUDA/CoreML compatibility)
     onnx_model = replace_rmsnorm_for_onnx(model)
@@ -143,6 +153,7 @@ def export_one(name: str, model: torch.nn.Module, sample_input: torch.Tensor, re
 
     print(
         f"[{name:18s}] ref_cos={ref_cos:.7f} diff={max_diff:.2e} | "
+        f"pt2={pt2_mb:.2f}MB ({len(pt2_ops)} ops) | "
         f"onnx_f32_cos={onnx_cos:.7f} diff={onnx_diff:.2e} | "
         f"onnx_fp16={fp16_exported} cos={fp16_cos}"
     )
@@ -152,6 +163,8 @@ def export_one(name: str, model: torch.nn.Module, sample_input: torch.Tensor, re
         "input_shape": list(sample_input.shape),
         "input_dtype": str(sample_input.dtype),
         "ref_shape": list(ref_out.shape),
+        "pt2_mb": pt2_mb,
+        "pt2_op_count": len(pt2_ops),
         "safetensors_mb": round(safetensors_path.stat().st_size / (1024 * 1024), 2),
         "onnx_f32_mb": round(onnx_f32_path.stat().st_size / (1024 * 1024), 2),
         "onnx_fp16_mb": round(onnx_fp16_path.stat().st_size / (1024 * 1024), 2) if fp16_exported else None,
@@ -166,42 +179,30 @@ def main() -> None:
     torch.manual_seed(2026)
     meta = []
 
-    # 1. BGE-small-en-v1.5 (real HF weights)
+    # 1. BGE-small-en-v1.5 (real HF weights shared identically across .pt2, .safetensors, .onnx)
     bge = brm.BgeSmallEncoder().eval()
     bge_src = brm.try_load_hf_bge_weights(bge)
-    bge_input = torch.from_numpy(np.load(REAL_DIR / "bge_input_ids.npy"))
-    bge_ref = np.load(REAL_DIR / "bge_ref_out.npy")
-    info_bge = export_one("bge_small_en_v1_5", bge, bge_input, bge_ref)
+    bge_input_path = REAL_DIR / "bge_input_ids.npy"
+    bge_input = torch.from_numpy(np.load(bge_input_path)) if bge_input_path.exists() else torch.randint(0, 30522, (1, 128), dtype=torch.int64)
+    info_bge = export_one("bge_small_en_v1_5", bge, bge_input)
     info_bge["weights_source"] = bge_src
     meta.append(info_bge)
 
-    # 2. Llama 124.7M prefill (deterministic seed=2026 matching bench_real_models.py)
+    # 2. Llama 124.7M prefill (single frozen instance shared identically across all formats)
     torch.manual_seed(2026)
     llama = brm.LlamaPrefillModel().eval()
-    llama_input = torch.from_numpy(np.load(REAL_DIR / "llama_input_ids.npy"))
-    llama_ref = np.load(REAL_DIR / "llama_ref_out.npy")
-    # Save exact state_dict matching the .pt2 export; check ref cosine first
-    with torch.no_grad():
-        llama_fresh = llama(llama_input).numpy()
-    if cosine_sim(llama_fresh, llama_ref) < 0.9999:
-        print(f"[note] llama seed regenerated ref cos={cosine_sim(llama_fresh, llama_ref):.6f}; using fresh ref from pt2-free seed")
-        # Try extracting exact state_dict from bench_real_models export order? Save fresh ref alongside meta!
-        llama_ref = llama_fresh.astype(np.float32)
-    info_llama = export_one("llama_85m_prefill", llama, llama_input, llama_ref)
+    llama_input_path = REAL_DIR / "llama_input_ids.npy"
+    llama_input = torch.from_numpy(np.load(llama_input_path)) if llama_input_path.exists() else torch.randint(0, 32000, (1, 128), dtype=torch.int64)
+    info_llama = export_one("llama_85m_prefill", llama, llama_input)
     info_llama["weights_source"] = "seeded_synthetic:2026"
     meta.append(info_llama)
 
-    # 3. ResNet-18 (224x224)
+    # 3. ResNet-18 (224x224, single frozen instance shared identically across all formats)
     torch.manual_seed(2026)
     resnet = brm.ResNet18().eval()
-    resnet_input = torch.from_numpy(np.load(REAL_DIR / "resnet_input.npy"))
-    resnet_ref = np.load(REAL_DIR / "resnet_ref_out.npy")
-    with torch.no_grad():
-        resnet_fresh = resnet(resnet_input).numpy()
-    if cosine_sim(resnet_fresh, resnet_ref) < 0.9999:
-        print(f"[note] resnet seed regenerated ref cos={cosine_sim(resnet_fresh, resnet_ref):.6f}; using fresh ref")
-        resnet_ref = resnet_fresh.astype(np.float32)
-    info_res = export_one("resnet18_224", resnet, resnet_input, resnet_ref)
+    resnet_input_path = REAL_DIR / "resnet_input.npy"
+    resnet_input = torch.from_numpy(np.load(resnet_input_path)) if resnet_input_path.exists() else torch.randn(1, 3, 224, 224, dtype=torch.float32)
+    info_res = export_one("resnet18_224", resnet, resnet_input)
     info_res["weights_source"] = "seeded_synthetic:2026"
     meta.append(info_res)
 

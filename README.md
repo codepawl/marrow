@@ -43,7 +43,7 @@ blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_t
 
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `67` passing tests.
+1. Run the test suite in the repository root. It prints `73` passing tests.
 
 ```bash
 blood test
@@ -69,27 +69,43 @@ All numbers come from committed JSON receipts under [results/](results/) using t
 
 ### Inference (warm latency, `host_med_ms`)
 
-| Hardware | Model | `marrow` FP16 | PyTorch | ORT | MLX / Candle |
-| --- | --- | ---: | ---: | ---: | ---: |
-| RTX 3060 12 GB | `bge_small_en_v1_5` (`33.2M`) | `1.29 ms` | `3.74 ms` eager (`0.77 ms` graph) | `1.11 ms` graph | n/a |
-| RTX 3060 12 GB | `llama_85m_prefill` (`124.7M`) | `3.57 ms` | `7.49 ms` eager (`2.43 ms` graph) | `2.93 ms` graph | n/a |
-| RTX 3060 12 GB | `resnet18_224` (`11.7M`) | `1.23 ms` (TF32) | `2.57 ms` eager (`1.03 ms` graph) | `0.97 ms` graph | n/a |
-| Apple M5 | `bge_small_en_v1_5` (`33.2M`) | `6.17 ms` | `3.58 ms` MPS | `1.60 ms` CoreML | `7.00 ms` MLX / `8.53 ms` Candle |
-| Apple M5 | `llama_85m_prefill` (`124.7M`) | `9.33 ms` | `4.76 ms` MPS | `11.01 ms` CoreML | `10.39 ms` MLX / `23.18 ms` Candle |
-| Apple M5 | `resnet18_224` (`11.7M`) | `6.49 ms` | `2.31 ms` MPS | `0.62 ms` CoreML | `8.13 ms` MLX / `12.32 ms` Candle |
+| Hardware | Model | Precision | `marrow` | PyTorch | ORT | MLX / Candle |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| RTX 3060 12 GB | `bge_small_en_v1_5` (`33.2M`) | F32 | `2.48 ms` | `2.16 ms` graph | `1.91 ms` graph | n/a |
+| RTX 3060 12 GB | `bge_small_en_v1_5` (`33.2M`) | TF32 | `1.76 ms` | `1.52 ms` graph | n/a | n/a |
+| RTX 3060 12 GB | `bge_small_en_v1_5` (`33.2M`) | FP16 | `1.26 ms` | `0.75 ms` graph | `1.17 ms` graph | n/a |
+| RTX 3060 12 GB | `llama_85m_prefill` (`124.7M`) | F32 | `7.00 ms` | `5.92 ms` graph | `4.71 ms` graph | n/a |
+| RTX 3060 12 GB | `llama_85m_prefill` (`124.7M`) | TF32 | `5.12 ms` | `4.45 ms` graph | n/a | n/a |
+| RTX 3060 12 GB | `llama_85m_prefill` (`124.7M`) | FP16 | `3.53 ms` | `2.41 ms` graph | `2.90 ms` graph | n/a |
+| RTX 3060 12 GB | `resnet18_224` (`11.7M`) | F32 | `1.62 ms` | `1.59 ms` graph | `7.50 ms` (`1.20` min) | n/a |
+| RTX 3060 12 GB | `resnet18_224` (`11.7M`) | TF32 | `1.22 ms` | `1.24 ms` graph | n/a | n/a |
+| RTX 3060 12 GB | `resnet18_224` (`11.7M`) | FP16 | `1.34 ms` | `1.03 ms` graph | `0.94 ms` graph | n/a |
+| Apple M5 | `bge_small_en_v1_5` (`33.2M`) | F32 | `7.30 ms` | `3.06 ms` MPS | `6.74 ms` CoreML | `6.45 ms` MLX / `10.54 ms` Candle |
+| Apple M5 | `bge_small_en_v1_5` (`33.2M`) | FP16 | `5.99 ms` | `2.31 ms` MPS | `1.26 ms` CoreML | `7.95 ms` MLX / `11.04 ms` Candle |
+| Apple M5 | `llama_85m_prefill` (`124.7M`) | F32 | `20.65 ms` | `14.58 ms` MPS | `22.75 ms` CoreML | `8.57 ms` MLX / `51.64 ms` Candle |
+| Apple M5 | `llama_85m_prefill` (`124.7M`) | FP16 | `9.88 ms` | `5.06 ms` MPS | `12.99 ms` CoreML | `11.07 ms` MLX / `39.52 ms` Candle |
+| Apple M5 | `resnet18_224` (`11.7M`) | F32 | `4.75 ms` | `2.39 ms` MPS | `3.87 ms` CoreML | `6.93 ms` MLX / `18.58 ms` Candle |
+| Apple M5 | `resnet18_224` (`11.7M`) | FP16 | `3.63 ms` | `2.75 ms` MPS | `0.59 ms` CoreML | `6.70 ms` MLX / `25.21 ms` Candle |
 
 ### Device-resident GPU training (`ms/step`, forward + backward + AdamW)
 
-| Hardware | Model | `marrow` GPU | PyTorch Eager | MLX Compiled | Max Grad Diff (F32) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| RTX 3060 12 GB | `llama_4l` (`B=4, S=64, D=256`) | `5.77 ms` (TF32) | `11.06 ms` (TF32) | n/a | `1.04e-07` |
-| RTX 3060 12 GB | `MiniResNet` (`N=16, C=32, 32x32`) | `4.16 ms` (FP16) | `1.94 ms` (F32) | n/a | `8.20e-08` |
-| Apple M5 | `llama_4l` (`B=4, S=64, D=256`) | `8.55 ms` (FP16) | `5.16 ms` (AMP) | `2.33 ms` (FP16) | `1.19e-07` |
-| Apple M5 | `MiniResNet` (`N=16, C=32, 32x32`) | `6.50 ms` (FP16) | `2.35 ms` (F32) | n/a | `7.45e-08` |
+| Hardware | Model | Precision | `marrow` GPU | PyTorch Eager | MLX Compiled | Effective Precision |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| RTX 3060 12 GB | `llama_4l` (`B=4, S=64, D=256`) | F32 | `5.97 ms` | `10.18 ms` | n/a | `f32` |
+| RTX 3060 12 GB | `llama_4l` (`B=4, S=64, D=256`) | TF32 | `4.84 ms` | `9.34 ms` | n/a | `tf32` |
+| RTX 3060 12 GB | `llama_4l` (`B=4, S=64, D=256`) | AMP FP16 | `6.05 ms` | `11.47 ms` | n/a | `fp16` |
+| RTX 3060 12 GB | `MiniResNet` (`N=16, C=32, 32x32`) | F32 | `3.02 ms` | `1.94 ms` | n/a | `f32` |
+| RTX 3060 12 GB | `MiniResNet` (`N=16, C=32, 32x32`) | TF32 | `2.81 ms` | `1.84 ms` | n/a | `tf32` |
+| RTX 3060 12 GB | `MiniResNet` (`N=16, C=32, 32x32`) | FP16 | `2.79 ms` | `2.39 ms` | n/a | `f32_routed` |
+| Apple M5 | `llama_4l` (`B=4, S=64, D=256`) | F32 | `9.34 ms` | `6.75 ms` | `4.40 ms` | `f32` |
+| Apple M5 | `llama_4l` (`B=4, S=64, D=256`) | FP16 | `11.20 ms` | n/a | `2.74 ms` | `fp16` |
+| Apple M5 | `llama_4l` (`B=4, S=64, D=256`) | AMP FP16 | `13.07 ms` | `9.29 ms` | n/a | `fp16` |
+| Apple M5 | `MiniResNet` (`N=16, C=32, 32x32`) | F32 | `8.13 ms` | `2.83 ms` | `5.91 ms` | `f32` |
+| Apple M5 | `MiniResNet` (`N=16, C=32, 32x32`) | FP16 | `9.16 ms` | `2.96 ms` | `5.16 ms` | `f32_routed` |
 
-On RTX 3060, `marrow_run` is `1.34 MB` on disk (`1.20 MB` on macOS). On `bge_small_en_v1_5` cold start, `marrow_run` finishes in `521 ms` on Windows (`3.2x` faster than PyTorch CPU) and `439 ms` on macOS (`1.3x` faster than PyTorch CPU).
+On cold start for `bge_small_en_v1_5` (CPU-only `marrow_run`, `1.34 MB` on Windows and `1.20 MB` on macOS), `marrow_run` finishes in `497 ms` on Windows (`ort_cpu` `322 ms`, `pytorch_cpu` `1,450 ms`) and `615 ms` on macOS (`candle_metal` `85 ms`, `ort_cpu` `164 ms`, `pytorch_cpu` `828 ms`).
 
-PyTorch CUDA Graph, ONNX Runtime, and compiled MLX remain faster on several workloads. See [docs/benchmarks.md](docs/benchmarks.md) for every gap and reproduction command.
+PyTorch CUDA Graph, ONNX Runtime, and compiled MLX remain faster on several workloads. On Apple M5, `marrow_metal_graph` device-min latency hits `2.66 ms` on `bge_small_en_v1_5` FP16 and `2.65 ms` on `resnet18_224` FP16. See [docs/benchmarks.md](docs/benchmarks.md) for every gap and reproduction command.
 
 ## Coverage
 

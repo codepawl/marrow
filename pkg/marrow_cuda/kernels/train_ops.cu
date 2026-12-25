@@ -940,4 +940,490 @@ __global__ void t_adamw_step_f32(
     p[i] = pv - lr * (mv / bc1) / (sqrtf(vv / bc2) + eps);
 }
 
+__global__ void t_adamw_step_cond_f32(
+    float* p, const float* g, float* m, float* v,
+    const uint32_t* found_inf,
+    uint64_t n, float lr, float beta1, float beta2, float eps,
+    float wd, float bc1, float bc2
+) {
+    if (found_inf[0] != 0u) return;
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float pv = p[i] * (1.0f - lr * wd);
+    float gv = g[i];
+    float mv = beta1 * m[i] + (1.0f - beta1) * gv;
+    float vv = beta2 * v[i] + (1.0f - beta2) * gv * gv;
+    m[i] = mv;
+    v[i] = vv;
+    p[i] = pv - lr * (mv / bc1) / (sqrtf(vv / bc2) + eps);
+}
+
+__global__ void t_im2col_from_nhwc_f32(
+    const float* inp, float* col,
+    uint64_t batch, uint64_t c_in, uint64_t h_in, uint64_t w_in,
+    uint64_t kh, uint64_t kw, uint64_t h_out, uint64_t w_out,
+    int32_t stride_h, int32_t stride_w, int32_t pad_h, int32_t pad_w
+) {
+    // inp: [batch, h_in, w_in, c_in]; col: [batch * h_out * w_out, c_in * kh * kw]
+    uint32_t k_dim = (uint32_t)(c_in * kh * kw);
+    uint32_t m_dim = (uint32_t)(batch * h_out * w_out);
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = m_dim * k_dim;
+    if (idx >= total) return;
+    uint32_t col_k = idx % k_dim;
+    uint32_t col_m = idx / k_dim;
+    uint32_t h_u = (uint32_t)h_in;
+    uint32_t w_u = (uint32_t)w_in;
+    uint32_t ci_u = (uint32_t)c_in;
+    if (kh == 3u && kw == 3u && stride_h == 1 && stride_w == 1 && pad_h == 1 && pad_w == 1) {
+        uint32_t ci = col_k / 9u;
+        uint32_t tap = col_k - ci * 9u;
+        uint32_t kh_i = tap / 3u;
+        uint32_t kw_i = tap - kh_i * 3u;
+        uint32_t wo = col_m % w_u;
+        uint32_t tm = col_m / w_u;
+        uint32_t ho = tm % h_u;
+        uint32_t n = tm / h_u;
+        int32_t hi = (int32_t)ho - 1 + (int32_t)kh_i;
+        int32_t wi = (int32_t)wo - 1 + (int32_t)kw_i;
+        float val = 0.0f;
+        if ((uint32_t)hi < h_u && (uint32_t)wi < w_u) {
+            val = inp[((n * h_u + (uint32_t)hi) * w_u + (uint32_t)wi) * ci_u + ci];
+        }
+        col[idx] = val;
+        return;
+    }
+    uint32_t kw_u = (uint32_t)kw;
+    uint32_t kh_u = (uint32_t)kh;
+    uint32_t ho_u = (uint32_t)h_out;
+    uint32_t wo_u = (uint32_t)w_out;
+    uint32_t kw_i = col_k % kw_u;
+    uint32_t tk = col_k / kw_u;
+    uint32_t kh_i = tk % kh_u;
+    uint32_t ci = tk / kh_u;
+    uint32_t wo = col_m % wo_u;
+    uint32_t tm = col_m / wo_u;
+    uint32_t ho = tm % ho_u;
+    uint32_t n = tm / ho_u;
+    int32_t hi = (int32_t)ho * stride_h - pad_h + (int32_t)kh_i;
+    int32_t wi = (int32_t)wo * stride_w - pad_w + (int32_t)kw_i;
+    float val = 0.0f;
+    if ((uint32_t)hi < h_u && (uint32_t)wi < w_u) {
+        val = inp[((n * h_u + (uint32_t)hi) * w_u + (uint32_t)wi) * ci_u + ci];
+    }
+    col[idx] = val;
+}
+
+__global__ void t_col2im_to_nhwc_f32(
+    const float* col, float* dx,
+    uint64_t batch, uint64_t c_in, uint64_t h_in, uint64_t w_in,
+    uint64_t kh, uint64_t kw, uint64_t h_out, uint64_t w_out,
+    int32_t stride_h, int32_t stride_w, int32_t pad_h, int32_t pad_w
+) {
+    // Deterministic gather col2im: zero atomicAdd, zero pre-zeroing!
+    uint32_t ci_u = (uint32_t)c_in;
+    uint32_t h_u = (uint32_t)h_in;
+    uint32_t w_u = (uint32_t)w_in;
+    uint32_t total = (uint32_t)batch * h_u * w_u * ci_u;
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    uint32_t ci = idx % ci_u;
+    uint32_t tmp = idx / ci_u;
+    uint32_t wi = tmp % w_u;
+    tmp /= w_u;
+    uint32_t hi = tmp % h_u;
+    uint32_t n = tmp / h_u;
+    if (kh == 3u && kw == 3u && stride_h == 1 && stride_w == 1 && pad_h == 1 && pad_w == 1) {
+        uint32_t k_dim = ci_u * 9u;
+        uint32_t n_base = n * h_u * w_u;
+        uint32_t c_base = ci * 9u;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int32_t kh_i = 0; kh_i < 3; ++kh_i) {
+            int32_t ho = (int32_t)hi + 1 - kh_i;
+            if ((uint32_t)ho < h_u) {
+                uint32_t row_base = (n_base + (uint32_t)ho * w_u) * k_dim + c_base + (uint32_t)kh_i * 3u;
+                #pragma unroll
+                for (int32_t kw_i = 0; kw_i < 3; ++kw_i) {
+                    int32_t wo = (int32_t)wi + 1 - kw_i;
+                    if ((uint32_t)wo < w_u) {
+                        acc += col[row_base + (uint32_t)wo * k_dim + (uint32_t)kw_i];
+                    }
+                }
+            }
+        }
+        dx[idx] = acc;
+        return;
+    }
+    uint32_t kh_u = (uint32_t)kh;
+    uint32_t kw_u = (uint32_t)kw;
+    uint32_t ho_u = (uint32_t)h_out;
+    uint32_t wo_u = (uint32_t)w_out;
+    uint32_t k_dim = ci_u * kh_u * kw_u;
+    uint32_t hw_out = ho_u * wo_u;
+    uint32_t c_base = ci * kh_u * kw_u;
+    float acc = 0.0f;
+    for (uint32_t kh_i = 0u; kh_i < kh_u; ++kh_i) {
+        int32_t num_h = (int32_t)hi + pad_h - (int32_t)kh_i;
+        if (num_h < 0 || (num_h % stride_h) != 0) continue;
+        int32_t ho = num_h / stride_h;
+        if ((uint32_t)ho >= ho_u) continue;
+        for (uint32_t kw_i = 0u; kw_i < kw_u; ++kw_i) {
+            int32_t num_w = (int32_t)wi + pad_w - (int32_t)kw_i;
+            if (num_w < 0 || (num_w % stride_w) != 0) continue;
+            int32_t wo = num_w / stride_w;
+            if ((uint32_t)wo >= wo_u) continue;
+            uint32_t col_m = n * hw_out + (uint32_t)ho * wo_u + (uint32_t)wo;
+            uint32_t col_k = c_base + kh_i * kw_u + kw_i;
+            acc += col[(uint64_t)col_m * (uint64_t)k_dim + (uint64_t)col_k];
+        }
+    }
+    dx[idx] = acc;
+}
+
+__device__ __forceinline__ void welford_combine(
+    float mean_a, float m2_a, float cnt_a,
+    float mean_b, float m2_b, float cnt_b,
+    float* out_mean, float* out_m2, float* out_cnt
+) {
+    float tot = cnt_a + cnt_b;
+    if (tot <= 0.0f) {
+        *out_mean = 0.0f; *out_m2 = 0.0f; *out_cnt = 0.0f;
+        return;
+    }
+    float delta = mean_b - mean_a;
+    *out_mean = mean_a + delta * (cnt_b / tot);
+    *out_m2 = m2_a + m2_b + delta * delta * (cnt_a * cnt_b / tot);
+    *out_cnt = tot;
+}
+
+__global__ void t_bn_nhwc_fwd_stats(
+    const float* x,
+    float* part_mean, float* part_m2, float* part_cnt,
+    uint64_t m_total, uint64_t ch, uint32_t splits
+) {
+    // Grid: (ceil(ch / 32), splits), Block: 256 (32 ch lanes x 8 row lanes). Coalesced, all SMs active.
+    uint32_t c_lane = threadIdx.x & 31u;
+    uint32_t r_lane = threadIdx.x >> 5;
+    uint32_t c_tile = blockIdx.x;
+    uint32_t sp = blockIdx.y;
+    uint64_t c = (uint64_t)c_tile * 32u + (uint64_t)c_lane;
+    bool active = (c < ch);
+    __shared__ float sm_mean[8][32];
+    __shared__ float sm_m2[8][32];
+    __shared__ float sm_cnt[8][32];
+    float mean = 0.0f, m2 = 0.0f, cnt = 0.0f;
+    if (active) {
+        uint64_t chunk = (m_total + (uint64_t)splits - 1u) / (uint64_t)splits;
+        uint64_t m0 = (uint64_t)sp * chunk;
+        uint64_t m1 = m0 + chunk;
+        if (m1 > m_total) m1 = m_total;
+        for (uint64_t m = m0 + r_lane; m < m1; m += 8u) {
+            float v = x[m * ch + c];
+            cnt += 1.0f;
+            float d = v - mean;
+            mean += d / cnt;
+            float d2 = v - mean;
+            m2 += d * d2;
+        }
+    }
+    sm_mean[r_lane][c_lane] = mean;
+    sm_m2[r_lane][c_lane] = m2;
+    sm_cnt[r_lane][c_lane] = cnt;
+    __syncthreads();
+    if (r_lane == 0u && active) {
+        float bm = sm_mean[0][c_lane];
+        float bm2 = sm_m2[0][c_lane];
+        float bc = sm_cnt[0][c_lane];
+        #pragma unroll
+        for (int r = 1; r < 8; ++r) {
+            welford_combine(bm, bm2, bc, sm_mean[r][c_lane], sm_m2[r][c_lane], sm_cnt[r][c_lane], &bm, &bm2, &bc);
+        }
+        uint64_t slot = ((uint64_t)c_tile * (uint64_t)splits + (uint64_t)sp) * 32u + (uint64_t)c_lane;
+        part_mean[slot] = bm;
+        part_m2[slot] = bm2;
+        part_cnt[slot] = bc;
+    }
+}
+
+__global__ void t_bn_nhwc_fwd_finalize(
+    const float* part_mean, const float* part_m2, const float* part_cnt,
+    float* running_mean, float* running_var,
+    float* save_mean, float* save_rstd,
+    const float* w, const float* b, float* scale_out, float* shift_out,
+    uint64_t m_total, uint64_t ch, uint32_t splits, float eps, float momentum, int32_t training
+) {
+    uint64_t c = (uint64_t)blockIdx.x * 32u + (uint64_t)threadIdx.x;
+    if (c >= ch) return;
+    uint32_t c_tile = blockIdx.x;
+    uint32_t c_lane = threadIdx.x;
+    float mean = running_mean[c];
+    float inv = 1.0f;
+    if (training != 0) {
+        uint64_t base = (uint64_t)c_tile * (uint64_t)splits * 32u + (uint64_t)c_lane;
+        float bm = part_mean[base];
+        float bm2 = part_m2[base];
+        float bc = part_cnt[base];
+        for (uint32_t sp = 1u; sp < splits; ++sp) {
+            uint64_t slot = base + (uint64_t)sp * 32u;
+            welford_combine(bm, bm2, bc, part_mean[slot], part_m2[slot], part_cnt[slot], &bm, &bm2, &bc);
+        }
+        mean = bm;
+        float var = (bc > 0.0f) ? (bm2 / bc) : 0.0f;
+        inv = rsqrtf(var + eps);
+        save_mean[c] = mean;
+        save_rstd[c] = inv;
+        float var_unbiased = (m_total > 1u) ? (var * ((float)m_total / (float)(m_total - 1u))) : var;
+        running_mean[c] = (1.0f - momentum) * running_mean[c] + momentum * mean;
+        running_var[c] = (1.0f - momentum) * running_var[c] + momentum * var_unbiased;
+    } else {
+        inv = rsqrtf(running_var[c] + eps);
+        save_mean[c] = mean;
+        save_rstd[c] = inv;
+    }
+    float sc = w[c] * inv;
+    scale_out[c] = sc;
+    shift_out[c] = b[c] - mean * sc;
+}
+
+__global__ void t_bn_nhwc_fwd_apply(
+    const float* x, const float* scale_in, const float* shift_in, float* y,
+    uint64_t total, uint32_t ch
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (uint32_t)total) return;
+    uint32_t c = idx % ch;
+    y[idx] = x[idx] * scale_in[c] + shift_in[c];
+}
+
+__global__ void t_bn_nhwc_bwd_stats(
+    const float* dy, const float* x, const float* save_mean, const float* save_rstd,
+    float* part_s1, float* part_s2,
+    uint64_t m_total, uint64_t ch, uint32_t splits
+) {
+    uint32_t c_lane = threadIdx.x & 31u;
+    uint32_t r_lane = threadIdx.x >> 5;
+    uint32_t c_tile = blockIdx.x;
+    uint32_t sp = blockIdx.y;
+    uint64_t c = (uint64_t)c_tile * 32u + (uint64_t)c_lane;
+    bool active = (c < ch);
+    __shared__ float sb1[8][32];
+    __shared__ float sb2[8][32];
+    float s1 = 0.0f, s2 = 0.0f;
+    if (active) {
+        float mean = save_mean[c];
+        float inv = save_rstd[c];
+        uint64_t chunk = (m_total + (uint64_t)splits - 1u) / (uint64_t)splits;
+        uint64_t m0 = (uint64_t)sp * chunk;
+        uint64_t m1 = m0 + chunk;
+        if (m1 > m_total) m1 = m_total;
+        for (uint64_t m = m0 + r_lane; m < m1; m += 8u) {
+            uint64_t off = m * ch + c;
+            float g = dy[off];
+            float xhat = (x[off] - mean) * inv;
+            s1 += g;
+            s2 += g * xhat;
+        }
+    }
+    sb1[r_lane][c_lane] = s1;
+    sb2[r_lane][c_lane] = s2;
+    __syncthreads();
+    if (r_lane == 0u && active) {
+        float t1 = 0.0f, t2 = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            t1 += sb1[r][c_lane];
+            t2 += sb2[r][c_lane];
+        }
+        uint64_t slot = ((uint64_t)c_tile * (uint64_t)splits + (uint64_t)sp) * 32u + (uint64_t)c_lane;
+        part_s1[slot] = t1;
+        part_s2[slot] = t2;
+    }
+}
+
+__global__ void t_bn_nhwc_bwd_finalize(
+    const float* part_s1, const float* part_s2,
+    float* dw, float* db, float* sum1_out, float* sum2_out,
+    uint64_t ch, uint32_t splits
+) {
+    uint64_t c = (uint64_t)blockIdx.x * 32u + (uint64_t)threadIdx.x;
+    if (c >= ch) return;
+    uint32_t c_tile = blockIdx.x;
+    uint32_t c_lane = threadIdx.x;
+    uint64_t base = (uint64_t)c_tile * (uint64_t)splits * 32u + (uint64_t)c_lane;
+    float t1 = 0.0f, t2 = 0.0f;
+    for (uint32_t sp = 0u; sp < splits; ++sp) {
+        uint64_t slot = base + (uint64_t)sp * 32u;
+        t1 += part_s1[slot];
+        t2 += part_s2[slot];
+    }
+    db[c] += t1;
+    dw[c] += t2;
+    sum1_out[c] = t1;
+    sum2_out[c] = t2;
+}
+
+__global__ void t_bn_nhwc_bwd_apply(
+    const float* dy, const float* x, const float* w,
+    const float* save_mean, const float* save_rstd,
+    const float* sum1_in, const float* sum2_in,
+    float* dx, uint64_t total, uint32_t ch, float inv_m
+) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (uint32_t)total) return;
+    uint32_t c = idx % ch;
+    float inv = save_rstd[c];
+    float xhat = (x[idx] - save_mean[c]) * inv;
+    dx[idx] = w[c] * inv * (dy[idx] - (sum1_in[c] + xhat * sum2_in[c]) * inv_m);
+}
+
+__global__ void t_batchnorm2d_nhwc_fwd(
+    const float* x, const float* w, const float* b,
+    float* running_mean, float* running_var,
+    float* y, float* save_mean, float* save_rstd,
+    uint64_t batch, uint64_t ch, uint64_t hw,
+    float eps, float momentum, int32_t training
+) {
+    // Legacy single-block fallback kept for symbol compatibility.
+    uint32_t c_lane = threadIdx.x & 31u;
+    uint32_t r_lane = threadIdx.x >> 5;
+    uint64_t c = (uint64_t)blockIdx.x * 32u + (uint64_t)c_lane;
+    bool active = (c < ch && hw > 0u);
+    __shared__ float sm_buf[8][32];
+    uint64_t m_total = batch * hw;
+    float mean = active ? running_mean[c] : 0.0f;
+    float inv = 1.0f;
+    if (training != 0) {
+        float s_val = 0.0f;
+        if (active) {
+            for (uint64_t m = r_lane; m < m_total; m += 8u) s_val += x[m * ch + c];
+        }
+        sm_buf[r_lane][c_lane] = s_val;
+        __syncthreads();
+        if (r_lane == 0u && active) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) total += sm_buf[r][c_lane];
+            sm_buf[0][c_lane] = total / (float)m_total;
+        }
+        __syncthreads();
+        if (active) mean = sm_buf[0][c_lane];
+        __syncthreads();
+        float v_val = 0.0f;
+        if (active) {
+            for (uint64_t m = r_lane; m < m_total; m += 8u) {
+                float d = x[m * ch + c] - mean;
+                v_val += d * d;
+            }
+        }
+        sm_buf[r_lane][c_lane] = v_val;
+        __syncthreads();
+        if (r_lane == 0u && active) {
+            float total_v = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) total_v += sm_buf[r][c_lane];
+            float var = total_v / (float)m_total;
+            float inv_local = rsqrtf(var + eps);
+            sm_buf[0][c_lane] = inv_local;
+            save_mean[c] = mean;
+            save_rstd[c] = inv_local;
+            float var_unbiased = (m_total > 1) ? (var * ((float)m_total / (float)(m_total - 1))) : var;
+            running_mean[c] = (1.0f - momentum) * running_mean[c] + momentum * mean;
+            running_var[c] = (1.0f - momentum) * running_var[c] + momentum * var_unbiased;
+        }
+        __syncthreads();
+        if (active) inv = sm_buf[0][c_lane];
+    } else if (active) {
+        inv = rsqrtf(running_var[c] + eps);
+        if (r_lane == 0u) {
+            save_mean[c] = mean;
+            save_rstd[c] = inv;
+        }
+    }
+    if (active) {
+        float scale_v = w[c] * inv;
+        float shift_v = b[c] - mean * scale_v;
+        for (uint64_t m = r_lane; m < m_total; m += 8u) {
+            uint64_t off = m * ch + c;
+            y[off] = x[off] * scale_v + shift_v;
+        }
+    }
+}
+
+__global__ void t_batchnorm2d_nhwc_bwd(
+    const float* dy, const float* x, const float* w,
+    const float* save_mean, const float* save_rstd,
+    float* dx, float* dw, float* db,
+    uint64_t batch, uint64_t ch, uint64_t hw
+) {
+    uint32_t c_lane = threadIdx.x & 31u;
+    uint32_t r_lane = threadIdx.x >> 5;
+    uint64_t c = (uint64_t)blockIdx.x * 32u + (uint64_t)c_lane;
+    bool active = (c < ch && hw > 0u);
+    __shared__ float sb1[8][32];
+    __shared__ float sb2[8][32];
+    uint64_t m_total = batch * hw;
+    float mean = active ? save_mean[c] : 0.0f;
+    float inv = active ? save_rstd[c] : 1.0f;
+    float s_dy = 0.0f;
+    float s_dy_xh = 0.0f;
+    if (active) {
+        for (uint64_t m = r_lane; m < m_total; m += 8u) {
+            uint64_t off = m * ch + c;
+            float g = dy[off];
+            float xhat = (x[off] - mean) * inv;
+            s_dy += g;
+            s_dy_xh += g * xhat;
+        }
+    }
+    sb1[r_lane][c_lane] = s_dy;
+    sb2[r_lane][c_lane] = s_dy_xh;
+    __syncthreads();
+    if (r_lane == 0u && active) {
+        float t1 = 0.0f;
+        float t2 = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            t1 += sb1[r][c_lane];
+            t2 += sb2[r][c_lane];
+        }
+        sb1[0][c_lane] = t1;
+        sb2[0][c_lane] = t2;
+        dw[c] += t2;
+        db[c] += t1;
+    }
+    __syncthreads();
+    if (active) {
+        float total_dy = sb1[0][c_lane];
+        float total_dy_xh = sb2[0][c_lane];
+        float inv_m = 1.0f / (float)m_total;
+        float scale_w = w[c] * inv;
+        for (uint64_t m = r_lane; m < m_total; m += 8u) {
+            uint64_t off = m * ch + c;
+            float xhat = (x[off] - mean) * inv;
+            dx[off] = scale_w * (dy[off] - (total_dy + xhat * total_dy_xh) * inv_m);
+        }
+    }
+}
+
+__global__ void t_gap_nhwc_fwd(const float* x, float* y, uint64_t batch, uint64_t ch, uint64_t hw) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= batch * ch || hw == 0) return;
+    uint64_t c = idx % ch;
+    uint64_t n = idx / ch;
+    uint64_t base = n * hw * ch + c;
+    float acc = 0.0f;
+    for (uint64_t j = 0; j < hw; ++j) acc += x[base + j * ch];
+    y[idx] = acc / (float)hw;
+}
+
+__global__ void t_gap_nhwc_bwd(const float* dy, float* dx, uint64_t batch, uint64_t ch, uint64_t hw) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = batch * hw * ch;
+    if (idx >= total || hw == 0) return;
+    uint64_t c = idx % ch;
+    uint64_t n = idx / (hw * ch);
+    dx[idx] = dy[n * ch + c] / (float)hw;
+}
+
 } // extern "C"

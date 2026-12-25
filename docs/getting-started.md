@@ -68,7 +68,7 @@ The script prints `PASS` for `quickstart`, `cnn_resnet`, `rnn_sequence`, `transf
 ## `marrow_run` CLI reference
 
 ```text
-marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench]
+marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]
 ```
 
 | Flag | Purpose |
@@ -79,3 +79,5 @@ marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.jso
 | `--warmup <N>` | Run `N` unmeasured warmup passes before timing |
 | `--iters <M>` | Run `M` timed inference passes |
 | `--bench` | Print median and minimum latency in milliseconds |
+| `--version`, `-V` | Print the `marrow_run` version and exit |
+| `--help`, `-h` | Print CLI usage text and exit |
