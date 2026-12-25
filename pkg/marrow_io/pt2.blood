@@ -300,9 +300,15 @@ fn load_weights_config_into(
 }
 
 pub fn Pt2Program.load(mut ctx: marrow_core.Context, archive_bytes: [u8], pinned: bool) -> Pt2Program fails { marrow_core.MarrowError } {
-    let opts = zip.Options.default()
+    let opts = zip.Options {
+        max_entries: 65_536u64,
+        max_archive_bytes: 4_294_967_295u64,
+        max_entry_bytes: 1_073_741_824u64,
+        max_inflated_bytes: 4_294_967_295u64,
+        max_inflate_bytes: 1_073_741_824u64,
+    }
     let archive = zip.Archive.from_bytes_with(archive_bytes, opts) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to open pt2 zip archive" }
+        err => fail marrow_core.MarrowError.InvalidArchive { detail: "failed to open pt2 zip archive: ${std.text.show(err)}" }
     }
     let model_json_path = ""
     let weights_cfg_path = ""
@@ -686,24 +692,41 @@ fn dispatch_pt2_node(mut ctx: marrow_core.Context, node: Pt2Node, mut env: Map<s
         set_out(mut env, node, 0u64, ctx.hardtanh(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "min_val", -1.0f64).to_f32(), opt_f64(node, "max_val", 1.0f64).to_f32())?)
     } else if op == "add.Tensor" || op == "add" {
         let lhs = req_tensor(node, env, "self", 0u64)?
-        let rhs = req_tensor(node, env, "other", 1u64)?
         let alpha = opt_f64(node, "alpha", 1.0f64).to_f32()
-        let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
-        set_out(mut env, node, 0u64, ctx.add(lhs, scaled)?)
+        if opt_tensor(node, env, "other")? is .Some(rhs) {
+            let scaled = if alpha == 1.0f32 { rhs } else { ctx.mul_scalar(rhs, alpha)? }
+            set_out(mut env, node, 0u64, ctx.add(lhs, scaled)?)
+        } else {
+            let scalar = opt_f64(node, "other", 0.0f64).to_f32() * alpha
+            set_out(mut env, node, 0u64, ctx.add_scalar(lhs, scalar)?)
+        }
     } else if op == "add.Scalar" {
         set_out(mut env, node, 0u64, ctx.add_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 0.0f64).to_f32())?)
     } else if op == "sub.Tensor" || op == "sub" {
         let lhs = req_tensor(node, env, "self", 0u64)?
-        let rhs = req_tensor(node, env, "other", 1u64)?
-        set_out(mut env, node, 0u64, ctx.sub(lhs, rhs)?)
+        if opt_tensor(node, env, "other")? is .Some(rhs) {
+            set_out(mut env, node, 0u64, ctx.sub(lhs, rhs)?)
+        } else {
+            set_out(mut env, node, 0u64, ctx.sub_scalar(lhs, opt_f64(node, "other", 0.0f64).to_f32())?)
+        }
     } else if op == "sub.Scalar" {
         set_out(mut env, node, 0u64, ctx.sub_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 0.0f64).to_f32())?)
     } else if op == "mul.Tensor" || op == "mul" {
-        set_out(mut env, node, 0u64, ctx.mul(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "other", 1u64)?)?)
+        let lhs = req_tensor(node, env, "self", 0u64)?
+        if opt_tensor(node, env, "other")? is .Some(rhs) {
+            set_out(mut env, node, 0u64, ctx.mul(lhs, rhs)?)
+        } else {
+            set_out(mut env, node, 0u64, ctx.mul_scalar(lhs, opt_f64(node, "other", 1.0f64).to_f32())?)
+        }
     } else if op == "mul.Scalar" {
         set_out(mut env, node, 0u64, ctx.mul_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 1.0f64).to_f32())?)
     } else if op == "div.Tensor" || op == "div" {
-        set_out(mut env, node, 0u64, ctx.div(req_tensor(node, env, "self", 0u64)?, req_tensor(node, env, "other", 1u64)?)?)
+        let lhs = req_tensor(node, env, "self", 0u64)?
+        if opt_tensor(node, env, "other")? is .Some(rhs) {
+            set_out(mut env, node, 0u64, ctx.div(lhs, rhs)?)
+        } else {
+            set_out(mut env, node, 0u64, ctx.div_scalar(lhs, opt_f64(node, "other", 1.0f64).to_f32())?)
+        }
     } else if op == "div.Scalar" {
         set_out(mut env, node, 0u64, ctx.div_scalar(req_tensor(node, env, "self", 0u64)?, opt_f64(node, "other", 1.0f64).to_f32())?)
     } else if op == "pow.Tensor_Scalar" {

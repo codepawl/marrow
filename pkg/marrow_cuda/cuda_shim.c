@@ -452,6 +452,28 @@ static int32_t run_cublaslt_gemm_dev(
     return st;
 }
 
+static CUdeviceptr g_gemm_da = 0;
+static CUdeviceptr g_gemm_db = 0;
+static CUdeviceptr g_gemm_dc = 0;
+static CUdeviceptr g_gemm_ws = 0;
+static size_t g_gemm_cap_a = 0;
+static size_t g_gemm_cap_b = 0;
+static size_t g_gemm_cap_c = 0;
+static size_t g_gemm_cap_ws = 0;
+
+static int32_t ensure_dev_buf(CUdeviceptr* ptr, size_t* cap, size_t need) {
+    if (need <= *cap && *ptr != 0) return 0;
+    if (*ptr != 0) {
+        p_cuMemFree_v2(*ptr);
+        *ptr = 0;
+        *cap = 0;
+    }
+    size_t alloc_sz = (need < 65536u) ? 65536u : need;
+    if (p_cuMemAlloc_v2(ptr, alloc_sz) != 0) return -1;
+    *cap = alloc_sz;
+    return 0;
+}
+
 MARROW_API int32_t marrow_cuda_gemm_f32(
     int32_t trans_a, int32_t trans_b,
     int64_t m, int64_t n, int64_t k,
@@ -466,18 +488,16 @@ MARROW_API int32_t marrow_cuda_gemm_f32(
     size_t a_bytes = (size_t)((trans_a ? k : m) * lda) * sizeof(float);
     size_t b_bytes = (size_t)((trans_b ? n : k) * ldb) * sizeof(float);
     size_t c_bytes = (size_t)(m * ldc) * sizeof(float);
-    CUdeviceptr d_a = 0, d_b = 0, d_c = 0;
-    if (p_cuMemAlloc_v2(&d_a, a_bytes) != 0) return 20;
-    if (p_cuMemAlloc_v2(&d_b, b_bytes) != 0) { p_cuMemFree_v2(d_a); return 21; }
-    if (p_cuMemAlloc_v2(&d_c, c_bytes) != 0) { p_cuMemFree_v2(d_a); p_cuMemFree_v2(d_b); return 22; }
-    p_cuMemcpyHtoD_v2(d_a, a, a_bytes);
-    p_cuMemcpyHtoD_v2(d_b, b, b_bytes);
-    p_cuMemcpyHtoD_v2(d_c, c, c_bytes);
-    rc = run_cublaslt_gemm_dev(CUDA_R_32F, trans_a, trans_b, m, n, k, alpha, d_a, lda, d_b, ldb, beta, d_c, ldc, NULL, NULL, 0);
-    if (rc == 0) p_cuMemcpyDtoH_v2(c, d_c, c_bytes);
-    p_cuMemFree_v2(d_c);
-    p_cuMemFree_v2(d_b);
-    p_cuMemFree_v2(d_a);
+    size_t ws_bytes = 4u * 1024u * 1024u;
+    if (ensure_dev_buf(&g_gemm_da, &g_gemm_cap_a, a_bytes) != 0) return 20;
+    if (ensure_dev_buf(&g_gemm_db, &g_gemm_cap_b, b_bytes) != 0) return 21;
+    if (ensure_dev_buf(&g_gemm_dc, &g_gemm_cap_c, c_bytes) != 0) return 22;
+    if (ensure_dev_buf(&g_gemm_ws, &g_gemm_cap_ws, ws_bytes) != 0) return 23;
+    p_cuMemcpyHtoD_v2(g_gemm_da, a, a_bytes);
+    p_cuMemcpyHtoD_v2(g_gemm_db, b, b_bytes);
+    if (beta != 0.0f) p_cuMemcpyHtoD_v2(g_gemm_dc, c, c_bytes);
+    rc = run_cublaslt_gemm_dev(CUDA_R_32F, trans_a, trans_b, m, n, k, alpha, g_gemm_da, lda, g_gemm_db, ldb, beta, g_gemm_dc, ldc, NULL, (void*)(uintptr_t)g_gemm_ws, g_gemm_cap_ws);
+    if (rc == 0) p_cuMemcpyDtoH_v2(c, g_gemm_dc, c_bytes);
     return rc;
 }
 

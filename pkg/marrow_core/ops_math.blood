@@ -388,7 +388,91 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                     } else {
                         empty_f
                     }
-                    Backend.conv2d_f32(x_data[x_off..x_data.len()], w_data[w_off..w_data.len()], b_slice, cfg, mut out_data)
+                    if groups == 1i64 {
+                        let hw_in = h_in * w_in
+                        let hw_out = h_out * w_out
+                        let k_dim = c_in * kh * kw
+                        let is_1x1 = kh == 1u64 && kw == 1u64 && stride_h == 1i64 && stride_w == 1i64 && pad_h == 0i64 && pad_w == 0i64
+                        let w_slice = w_data[w_off..(w_off + c_out * k_dim)]
+                        if is_1x1 {
+                            for bi in 0u64..n {
+                                let xb = x_off + bi * c_in * hw_in
+                                let ob = bi * c_out * hw_out
+                                Backend.gemm_f32(
+                                    false, false,
+                                    c_out, hw_out, c_in,
+                                    1.0f32, w_slice, c_in,
+                                    x_data[xb..(xb + c_in * hw_in)], hw_out,
+                                    0.0f32, mut out_data[ob..(ob + c_out * hw_out)], hw_out,
+                                )
+                                if has_b {
+                                    for oc in 0u64..c_out {
+                                        let bv = b_slice[oc]
+                                        let rbase = ob + oc * hw_out
+                                        for p in 0u64..hw_out {
+                                            out_data[rbase + p] = out_data[rbase + p] + bv
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let col = Vec.with_capacity<f32>(k_dim * hw_out)
+                            for _i in 0u64..(k_dim * hw_out) { col.push(0.0f32) }
+                            for bi in 0u64..n {
+                                let xb = x_off + bi * c_in * hw_in
+                                let ob = bi * c_out * hw_out
+                                let col_row: u64 = 0u64
+                                for ic in 0u64..c_in {
+                                    let x_c_base = xb + ic * hw_in
+                                    for ky in 0u64..kh {
+                                        let ky_off = ky.to_i64() * dil_h - pad_h
+                                        for kx in 0u64..kw {
+                                            let kx_off = kx.to_i64() * dil_w - pad_w
+                                            let dst_base = col_row * hw_out
+                                            for oh in 0u64..h_out {
+                                                let ih = oh.to_i64() * stride_h + ky_off
+                                                let out_h_base = dst_base + oh * w_out
+                                                if ih >= 0i64 && ih < h_in.to_i64() {
+                                                    let ih_base = x_c_base + ih.to_u64() * w_in
+                                                    for ow in 0u64..w_out {
+                                                        let iw = ow.to_i64() * stride_w + kx_off
+                                                        col[out_h_base + ow] = if iw >= 0i64 && iw < w_in.to_i64() {
+                                                            x_data[ih_base + iw.to_u64()]
+                                                        } else {
+                                                            0.0f32
+                                                        }
+                                                    }
+                                                } else {
+                                                    for ow in 0u64..w_out {
+                                                        col[out_h_base + ow] = 0.0f32
+                                                    }
+                                                }
+                                            }
+                                            col_row += 1u64
+                                        }
+                                    }
+                                }
+                                Backend.gemm_f32(
+                                    false, false,
+                                    c_out, hw_out, k_dim,
+                                    1.0f32, w_slice, k_dim,
+                                    col.view_of(), hw_out,
+                                    0.0f32, mut out_data[ob..(ob + c_out * hw_out)], hw_out,
+                                )
+                                if has_b {
+                                    for oc in 0u64..c_out {
+                                        let bv = b_slice[oc]
+                                        let rbase = ob + oc * hw_out
+                                        for p in 0u64..hw_out {
+                                            out_data[rbase + p] = out_data[rbase + p] + bv
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Backend.conv2d_f32(x_data[x_off..x_data.len()], w_data[w_off..w_data.len()], b_slice, cfg, mut out_data)
+                    }
                 }
                 _ => {}
             }

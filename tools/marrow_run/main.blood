@@ -1,5 +1,30 @@
-/// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json]`.
+/// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench]`.
 namespace marrow_run
+
+fn parse_u64_arg(text: str, fallback: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() { return fallback }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let ch = bytes[i]
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    }
+    acc
+}
+
+fn sort_f64(mut vals: Vec<f64>) {
+    let n = vals.len()
+    for i in 1u64..n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+}
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
@@ -7,6 +32,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let input_paths = Vec.new<str>()
     let output_paths = Vec.new<str>()
     let trace_path = ""
+    let warmup: u64 = 0u64
+    let iters: u64 = 1u64
+    let bench_mode = false
     let idx: u64 = 0u64
     while idx < args.len() {
         let arg = args[idx].clone()
@@ -19,13 +47,23 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         } else if arg == "--trace" && idx + 1u64 < args.len() {
             trace_path = args[idx + 1u64].clone()
             idx += 2u64
+        } else if arg == "--warmup" && idx + 1u64 < args.len() {
+            warmup = parse_u64_arg(args[idx + 1u64].clone(), 0u64)
+            idx += 2u64
+        } else if arg == "--iters" && idx + 1u64 < args.len() {
+            let parsed = parse_u64_arg(args[idx + 1u64].clone(), 1u64)
+            iters = if parsed == 0u64 { 1u64 } else { parsed }
+            idx += 2u64
+        } else if arg == "--bench" {
+            bench_mode = true
+            idx += 1u64
         } else {
             model_path = arg
             idx += 1u64
         }
     }
     if model_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json]")
+        std.sys.Stdio.eprintln("usage: marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench]")
         return 2u8
     }
 
@@ -62,26 +100,56 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                     return 6u8
                 }
             }
+            ctx.pin(tensor) catch {
+                err => {
+                    std.sys.Stdio.eprintln("failed to pin input tensor: ${std.text.show(err)}")
+                    return 6u8
+                }
+            }
             user_inputs.push(tensor)
         }
     }
 
+    let times_ms = Vec.with_capacity<f64>(iters)
+    let last_outputs = Vec.new<marrow_core.Tensor>()
     let t2 = std.perf.now_ns()
-    let outputs = provide { marrow_core.Backend.CpuSimd } {
-        program.run(mut ctx, user_inputs.view_of()) catch {
-            err => {
-                std.sys.Stdio.eprintln("pt2 execution failed: ${std.text.show(err)}")
-                return 7u8
+    provide { marrow_core.Backend.CpuSimd } {
+        for _w in 0u64..warmup {
+            let mark = ctx.begin_scope()
+            let _out = program.run(mut ctx, user_inputs.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("pt2 warmup failed: ${std.text.show(err)}")
+                    return 7u8
+                }
+            }
+            ctx.end_scope(mark)
+        }
+        for it in 0u64..iters {
+            let is_last = (it + 1u64) == iters
+            let mark = ctx.begin_scope()
+            let s0 = std.perf.now_ns()
+            let out = program.run(mut ctx, user_inputs.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("pt2 execution failed: ${std.text.show(err)}")
+                    return 7u8
+                }
+            }
+            let s1 = std.perf.now_ns()
+            times_ms.push((s1 - s0).to_f64() / 1.0e6f64)
+            if is_last {
+                last_outputs = out
+            } else {
+                ctx.end_scope(mark)
             }
         }
     }
     let t3 = std.perf.now_ns()
     recorder.record("pt2.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${program.nodes.len()}")
 
-    let write_count = if output_paths.len() < outputs.len() { output_paths.len() } else { outputs.len() }
+    let write_count = if output_paths.len() < last_outputs.len() { output_paths.len() } else { last_outputs.len() }
     for i in 0u64..write_count {
         if output_paths.get_view(i) is .Some(out_path) {
-            let npy_out = marrow_io.write_npy_tensor(ctx, outputs[i]) catch {
+            let npy_out = marrow_io.write_npy_tensor(ctx, last_outputs[i]) catch {
                 err => {
                     std.sys.Stdio.eprintln("failed to encode output npy: ${std.text.show(err)}")
                     return 8u8
@@ -102,6 +170,30 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             err => {
                 std.sys.Stdio.eprintln("failed to write trace json: ${std.text.show(err)}")
                 return 10u8
+            }
+        }
+    }
+
+    if bench_mode {
+        let sum_ms: f64 = 0.0f64
+        for i in 0u64..times_ms.len() { sum_ms += times_ms[i] }
+        let mean_ms = sum_ms / times_ms.len().to_f64()
+        sort_f64(mut times_ms)
+        let median_ms = times_ms[times_ms.len() / 2u64]
+        let min_ms = times_ms[0u64]
+        let load_ms = (t1 - t0).to_f64() / 1.0e6f64
+        let load_s = ""
+        let med_s = ""
+        let mean_s = ""
+        let min_s = ""
+        std.text.push_f64(mut load_s, load_ms, 3u8)
+        std.text.push_f64(mut med_s, median_ms, 3u8)
+        std.text.push_f64(mut mean_s, mean_ms, 3u8)
+        std.text.push_f64(mut min_s, min_ms, 3u8)
+        std.sys.Stdio.write_out("{\"load_ms\":${load_s},\"warmup\":${warmup},\"iters\":${iters},\"median_ms\":${med_s},\"mean_ms\":${mean_s},\"min_ms\":${min_s},\"nodes\":${program.nodes.len()}}\n") catch {
+            err => {
+                std.sys.Stdio.eprintln("failed to write bench json: ${std.text.show(err)}")
+                return 11u8
             }
         }
     }

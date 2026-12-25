@@ -301,6 +301,27 @@ int32_t marrow_metal_device_name(uint8_t *out_buf, uint64_t cap, uint64_t *out_l
     }
 }
 
+static id<MTLBuffer> g_gemm_buf_a = nil;
+static id<MTLBuffer> g_gemm_buf_b = nil;
+static id<MTLBuffer> g_gemm_buf_c = nil;
+static NSUInteger g_gemm_cap_a = 0;
+static NSUInteger g_gemm_cap_b = 0;
+static NSUInteger g_gemm_cap_c = 0;
+
+static id<MTLBuffer> ensure_metal_buf(__strong id<MTLBuffer> *slot, NSUInteger *cap, NSUInteger need) {
+    if (*slot && need <= *cap) {
+        return *slot;
+    }
+    NSUInteger alloc_sz = (need < 65536) ? 65536 : need;
+    id<MTLBuffer> buf = [g_device newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+    if (!buf) {
+        return nil;
+    }
+    *slot = buf;
+    *cap = alloc_sz;
+    return buf;
+}
+
 int32_t marrow_metal_gemm_f32(
     int32_t trans_a, int32_t trans_b,
     int64_t m, int64_t n, int64_t k,
@@ -325,14 +346,20 @@ int32_t marrow_metal_gemm_f32(
         NSUInteger a_rb = (NSUInteger)lda * sizeof(float);
         NSUInteger b_rb = (NSUInteger)ldb * sizeof(float);
         NSUInteger c_rb = (NSUInteger)ldc * sizeof(float);
+        NSUInteger a_bytes = a_rows * a_rb;
+        NSUInteger b_bytes = b_rows * b_rb;
+        NSUInteger c_bytes = (NSUInteger)m * c_rb;
 
-        id<MTLBuffer> buf_a = [g_device newBufferWithBytes:a length:a_rows * a_rb options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_b = [g_device newBufferWithBytes:b length:b_rows * b_rb options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_c = (beta != 0.0f)
-            ? [g_device newBufferWithBytes:c length:(NSUInteger)m * c_rb options:MTLResourceStorageModeShared]
-            : [g_device newBufferWithLength:(NSUInteger)m * c_rb options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_a = ensure_metal_buf(&g_gemm_buf_a, &g_gemm_cap_a, a_bytes);
+        id<MTLBuffer> buf_b = ensure_metal_buf(&g_gemm_buf_b, &g_gemm_cap_b, b_bytes);
+        id<MTLBuffer> buf_c = ensure_metal_buf(&g_gemm_buf_c, &g_gemm_cap_c, c_bytes);
         if (!buf_a || !buf_b || !buf_c) {
             return -5;
+        }
+        memcpy([buf_a contents], a, (size_t)a_bytes);
+        memcpy([buf_b contents], b, (size_t)b_bytes);
+        if (beta != 0.0f) {
+            memcpy([buf_c contents], c, (size_t)c_bytes);
         }
 
         MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:a_rows columns:a_cols rowBytes:a_rb dataType:MPSDataTypeFloat32];
