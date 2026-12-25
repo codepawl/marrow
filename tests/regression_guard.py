@@ -188,6 +188,8 @@ def check_ci_blood_urls() -> list[str]:
             errs.append(f"{wf} missing valid blood-<ver>- release asset prefix")
         if "regression_guard.py" not in txt:
             errs.append(f"{wf} must run tests/regression_guard.py")
+        if "blood pkg fetch" not in txt:
+            errs.append(f"{wf} must run blood pkg fetch before blood check on fresh machines")
     return errs
 
 

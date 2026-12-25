@@ -74,6 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           blood check | tee ci-check.log
           blood test | tee ci-test.log
 

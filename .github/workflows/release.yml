@@ -84,6 +84,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist

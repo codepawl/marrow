@@ -19,7 +19,8 @@ fi
 echo "==> Blood version:"
 blood --version || true
 
-echo "==> Checking and testing core workspace..."
+echo "==> Fetching dependencies, checking, and testing core workspace..."
+blood pkg fetch
 blood check
 blood test
 

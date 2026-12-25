@@ -25,7 +25,9 @@ if (-not $env:BLOOD_CC) {
     $env:BLOOD_CC = $ClangCmd.Source
 }
 
-Write-Host "==> Checking and testing core workspace..."
+Write-Host "==> Fetching dependencies, checking, and testing core workspace..."
+& $BloodCmd.Source pkg fetch
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $BloodCmd.Source check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $BloodCmd.Source test
