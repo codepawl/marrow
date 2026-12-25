@@ -1,0 +1,84 @@
+/// `MetalSys` FFI service and `Metal` layer implementing `marrow_core.Backend` over MPS + MSL.
+namespace marrow_metal
+
+pub extern service MetalSys {
+    fn init() -> i32 = "marrow_metal_init"
+    fn device_info(mut out_max_mem_mb: u64, mut out_unified: i32) -> i32 = "marrow_metal_device_info"
+    fn device_name(@ptr mut out_buf: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_metal_device_name"
+    fn gemm_f32(
+        trans_a: i32, trans_b: i32,
+        m: i64, n: i64, k: i64,
+        alpha: f32,
+        @ptr a: [f32], lda: i64,
+        @ptr b: [f32], ldb: i64,
+        beta: f32,
+        @ptr mut c: [f32], ldc: i64,
+    ) -> i32 = "marrow_metal_gemm_f32"
+    fn gemm_lowp(
+        dtype_code: i32, trans_a: i32, trans_b: i32,
+        m: i64, n: i64, k: i64,
+        @ptr a: [f32], @ptr b: [f32], @ptr mut c: [f32],
+    ) -> i32 = "marrow_metal_gemm_lowp"
+    fn bench_gemm(dtype_code: i32, m: i64, n: i64, k: i64, iters: i32, mut out_ms: f64) -> i32 = "marrow_metal_bench_gemm"
+    fn add_f32(@ptr a: [f32], @ptr b: [f32], @ptr mut out: [f32], n: u64) -> i32 = "marrow_metal_add_f32"
+    fn rmsnorm_f32(@ptr inp: [f32], @ptr w: [f32], @ptr mut out: [f32], rows: u64, cols: u64, eps: f32) -> i32 = "marrow_metal_rmsnorm_f32"
+    fn softmax_f32(@ptr inp: [f32], @ptr mut out: [f32], rows: u64, cols: u64) -> i32 = "marrow_metal_softmax_f32"
+    fn rope_f32(@ptr inp: [f32], @ptr mut out: [f32], total_rows: u64, seq_len: u64, head_dim: u64, theta: f32) -> i32 = "marrow_metal_rope_f32"
+    fn flash_attn_f32(
+        @ptr q: [f32], @ptr k: [f32], @ptr v: [f32], @ptr mask: [u32], @ptr mut out: [f32],
+        heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64,
+        is_causal: u32, use_block_mask: u32, block_size: u64, scale: f32,
+    ) -> i32 = "marrow_metal_flash_attn_f32"
+}
+
+pub layer Metal: marrow_core.Backend needs { MetalSys } {
+    fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) {
+        let rc = MetalSys.add_f32(lhs, rhs, mut out, out.len())
+        if rc != 0i32 {
+            provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.add_f32(lhs, rhs, mut out) }
+        }
+    }
+    fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+        let rc = MetalSys.rmsnorm_f32(input, weight, mut out, 1u64, input.len(), eps)
+        if rc != 0i32 {
+            provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.rmsnorm_f32(input, weight, eps, mut out) }
+        }
+    }
+    fn layernorm_f32(input: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32], mut mean_out: [f32], mut rstd_out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.layernorm_f32(input, weight, bias, eps, mut out, mut mean_out, mut rstd_out) }
+    }
+    fn softmax_f32(input: [f32], rows: u64, cols: u64, mut out: [f32]) {
+        let rc = MetalSys.softmax_f32(input, mut out, rows, cols)
+        if rc != 0i32 {
+            provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.softmax_f32(input, rows, cols, mut out) }
+        }
+    }
+    fn gemm_f32(
+        trans_a: bool, trans_b: bool,
+        m: u64, n: u64, k: u64,
+        alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64,
+        beta: f32, mut c: [f32], ldc: u64,
+    ) {
+        let ta: i32 = if trans_a { 1i32 } else { 0i32 }
+        let tb: i32 = if trans_b { 1i32 } else { 0i32 }
+        let rc = MetalSys.gemm_f32(ta, tb, m.to_i64(), n.to_i64(), k.to_i64(), alpha, a, lda.to_i64(), b, ldb.to_i64(), beta, mut c, ldc.to_i64())
+        if rc != 0i32 {
+            provide { marrow_core.Backend.CpuSimd } {
+                marrow_core.Backend.gemm_f32(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+            }
+        }
+    }
+    fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]) {
+        let causal_flag: u32 = if is_causal { 1u32 } else { 0u32 }
+        let dummy_mask = [1u32]
+        let rc = MetalSys.flash_attn_f32(q, k, v, dummy_mask, mut out, heads, kv_heads, seq_q, seq_k, head_dim, causal_flag, 0u32, 1u64, scale)
+        if rc != 0i32 {
+            provide { marrow_core.Backend.CpuSimd } {
+                marrow_core.Backend.sdpa_f32(q, k, v, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, scale, mut out)
+            }
+        }
+    }
+    fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.conv2d_f32(input, weight, bias, cfg_ints, mut out) }
+    }
+}
