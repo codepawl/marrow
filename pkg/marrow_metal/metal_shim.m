@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -403,6 +404,37 @@ int32_t marrow_metal_gemm_lowp(
             for (NSUInteger i = 0; i < b_elems; ++i) pb[i] = f32_to_f16(b[i]);
         }
 
+        if (dtype_code == 1) {
+            // MPSMatrixMultiplication asserts on MPSDataTypeBFloat16; route BF16 through MPSGraph.
+            MPSGraph *graph = [[MPSGraph alloc] init];
+            MPSGraphTensor *ta = [graph placeholderWithShape:@[@(a_rows), @(a_cols)] dataType:MPSDataTypeBFloat16 name:@"a"];
+            MPSGraphTensor *tb = [graph placeholderWithShape:@[@(b_rows), @(b_cols)] dataType:MPSDataTypeBFloat16 name:@"b"];
+            MPSGraphTensor *left = trans_a ? [graph transposeTensor:ta dimension:-2 withDimension:-1 name:@"ta"] : ta;
+            MPSGraphTensor *right = trans_b ? [graph transposeTensor:tb dimension:-2 withDimension:-1 name:@"tb"] : tb;
+            MPSGraphTensor *tc = [graph matrixMultiplicationWithPrimaryTensor:left secondaryTensor:right name:@"c"];
+            id<MTLBuffer> buf_cl = [g_device newBufferWithLength:c_elems * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            if (!buf_cl) {
+                return -7;
+            }
+            MPSGraphTensorData *da = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf_a shape:@[@(a_rows), @(a_cols)] dataType:MPSDataTypeBFloat16];
+            MPSGraphTensorData *db = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf_b shape:@[@(b_rows), @(b_cols)] dataType:MPSDataTypeBFloat16];
+            MPSGraphTensorData *dc = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf_cl shape:@[@((NSUInteger)m), @((NSUInteger)n)] dataType:MPSDataTypeBFloat16];
+            MPSCommandBuffer *mcb = [MPSCommandBuffer commandBufferFromCommandQueue:g_queue];
+            [graph encodeToCommandBuffer:mcb
+                                   feeds:@{ ta: da, tb: db }
+                        targetOperations:nil
+                       resultsDictionary:@{ tc: dc }
+                     executionDescriptor:nil];
+            [mcb commit];
+            [mcb waitUntilCompleted];
+            if ([mcb status] != MTLCommandBufferStatusCompleted) {
+                return -8;
+            }
+            const uint16_t *pc = (const uint16_t *)[buf_cl contents];
+            for (NSUInteger i = 0; i < c_elems; ++i) c[i] = bf16_to_f32(pc[i]);
+            return 0;
+        }
+
         MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:a_rows columns:a_cols rowBytes:a_cols * sizeof(uint16_t) dataType:dt];
         MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:b_rows columns:b_cols rowBytes:b_cols * sizeof(uint16_t) dataType:dt];
         MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * sizeof(float) dataType:MPSDataTypeFloat32];
@@ -503,6 +535,50 @@ int32_t marrow_metal_bench_gemm(int32_t dtype_code, int64_t m, int64_t n, int64_
             uint16_t *pb = (uint16_t *)[buf_b contents];
             for (NSUInteger i = 0; i < a_elems; ++i) pa[i] = f32_to_f16(((float)(i % 13) - 6.0f) * 0.05f);
             for (NSUInteger i = 0; i < b_elems; ++i) pb[i] = f32_to_f16(((float)(i % 11) - 5.0f) * 0.05f);
+        }
+
+        if (dtype_code == 1) {
+            MPSGraph *graph = [[MPSGraph alloc] init];
+            MPSGraphTensor *ta = [graph placeholderWithShape:@[@((NSUInteger)m), @((NSUInteger)k)] dataType:MPSDataTypeBFloat16 name:@"a"];
+            MPSGraphTensor *tb = [graph placeholderWithShape:@[@((NSUInteger)k), @((NSUInteger)n)] dataType:MPSDataTypeBFloat16 name:@"b"];
+            MPSGraphTensor *tc = [graph matrixMultiplicationWithPrimaryTensor:ta secondaryTensor:tb name:@"c"];
+            MPSGraphTensorData *da = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf_a shape:@[@((NSUInteger)m), @((NSUInteger)k)] dataType:MPSDataTypeBFloat16];
+            MPSGraphTensorData *db = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf_b shape:@[@((NSUInteger)k), @((NSUInteger)n)] dataType:MPSDataTypeBFloat16];
+            MPSGraphTensorData *dc = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf_c shape:@[@((NSUInteger)m), @((NSUInteger)n)] dataType:MPSDataTypeBFloat16];
+            for (int32_t w = 0; w < 5; ++w) {
+                MPSCommandBuffer *mcb = [MPSCommandBuffer commandBufferFromCommandQueue:g_queue];
+                [graph encodeToCommandBuffer:mcb
+                                       feeds:@{ ta: da, tb: db }
+                            targetOperations:nil
+                           resultsDictionary:@{ tc: dc }
+                         executionDescriptor:nil];
+                [mcb commit];
+                [mcb waitUntilCompleted];
+                if ([mcb status] != MTLCommandBufferStatusCompleted) {
+                    return -7;
+                }
+            }
+            MPSCommandBuffer *mcb = [MPSCommandBuffer commandBufferFromCommandQueue:g_queue];
+            for (int32_t it = 0; it < iters; ++it) {
+                [graph encodeToCommandBuffer:mcb
+                                       feeds:@{ ta: da, tb: db }
+                            targetOperations:nil
+                           resultsDictionary:@{ tc: dc }
+                         executionDescriptor:nil];
+            }
+            double t0 = CFAbsoluteTimeGetCurrent();
+            [mcb commit];
+            [mcb waitUntilCompleted];
+            double t1 = CFAbsoluteTimeGetCurrent();
+            if ([mcb status] != MTLCommandBufferStatusCompleted) {
+                return -8;
+            }
+            double gpu_s = [mcb.commandBuffer GPUEndTime] - [mcb.commandBuffer GPUStartTime];
+            double elapsed_s = (gpu_s > 0.0) ? gpu_s : (t1 - t0);
+            if (out_ms) {
+                *out_ms = (elapsed_s * 1000.0) / (double)iters;
+            }
+            return 0;
         }
 
         MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)k rowBytes:(NSUInteger)k * elem_in dataType:dt_in];

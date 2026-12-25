@@ -11,7 +11,7 @@ Package {
         macos: Link {
             c_sources: ["metal_shim.m"]
             c_flags: ["-fobjc-arc", "-O2"]
-            frameworks: ["Foundation", "Metal", "MetalPerformanceShaders"]
+            frameworks: ["Foundation", "Metal", "MetalPerformanceShaders", "MetalPerformanceShadersGraph"]
         }
     }
 }
