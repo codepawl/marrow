@@ -2878,3 +2878,932 @@ int32_t marrow_mg_run_once(
         return 0;
     }
 }
+
+// =========================================================================
+// Phase 10: Device-resident Metal Training Engine (marrow_metal_train_*)
+// =========================================================================
+
+static NSString *const kMarrowTrainMslSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"\n"
+"inline void mt_atomic_add_f32(device atomic_uint* addr, float val) {\n"
+"    uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n"
+"    while (!atomic_compare_exchange_weak_explicit(\n"
+"        addr, &expected, as_type<uint>(as_type<float>(expected) + val),\n"
+"        memory_order_relaxed, memory_order_relaxed)) {}\n"
+"}\n"
+"\n"
+"kernel void mt_zero_f32(device float* out [[buffer(0)]], constant ulong& n [[buffer(1)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) out[gid] = 0.0f;\n"
+"}\n"
+"kernel void mt_add_f32(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) out[gid] = a[gid] + b[gid];\n"
+"}\n"
+"kernel void mt_add_inplace_f32(device float* dst [[buffer(0)]], device const float* src [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) dst[gid] += src[gid];\n"
+"}\n"
+"kernel void mt_scale_f32(device const float* inp [[buffer(0)]], device float* out [[buffer(1)]], constant float& s [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) out[gid] = inp[gid] * s;\n"
+"}\n"
+"kernel void mt_add_row_bias_f32(device float* out [[buffer(0)]], device const float* bias [[buffer(1)]], constant ulong& rows [[buffer(2)]], constant ulong& cols [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong n = rows * cols;\n"
+"    if (ulong(gid) < n) out[gid] += bias[ulong(gid) % cols];\n"
+"}\n"
+"kernel void mt_sum_rows_f32(device const float* inp [[buffer(0)]], device float* out [[buffer(1)]], constant ulong& rows [[buffer(2)]], constant ulong& cols [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) >= cols) return;\n"
+"    float acc = 0.0f;\n"
+"    for (ulong r = 0; r < rows; ++r) acc += inp[r * cols + ulong(gid)];\n"
+"    out[gid] = acc;\n"
+"}\n"
+"kernel void mt_f32_to_f16(device const float* inp [[buffer(0)]], device half* out [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) out[gid] = half(inp[gid]);\n"
+"}\n"
+"kernel void mt_f16_to_f32(device const half* inp [[buffer(0)]], device float* out [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) out[gid] = float(inp[gid]);\n"
+"}\n"
+"kernel void mt_relu_fwd(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) { float v = x[gid]; y[gid] = v > 0.0f ? v : 0.0f; }\n"
+"}\n"
+"kernel void mt_relu_bwd(device const float* dy [[buffer(0)]], device const float* x [[buffer(1)]], device float* dx [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) dx[gid] = x[gid] > 0.0f ? dy[gid] : 0.0f;\n"
+"}\n"
+"kernel void mt_silu_fwd(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) { float v = x[gid]; y[gid] = v / (1.0f + exp(-v)); }\n"
+"}\n"
+"kernel void mt_silu_bwd(device const float* dy [[buffer(0)]], device const float* x [[buffer(1)]], device float* dx [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) { float v = x[gid]; float s = 1.0f / (1.0f + exp(-v)); dx[gid] = dy[gid] * s * (1.0f + v * (1.0f - s)); }\n"
+"}\n"
+"kernel void mt_swiglu_fwd(device const float* gate [[buffer(0)]], device const float* up [[buffer(1)]], device float* out [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) { float g = gate[gid]; out[gid] = (g / (1.0f + exp(-g))) * up[gid]; }\n"
+"}\n"
+"kernel void mt_swiglu_bwd(device const float* dout [[buffer(0)]], device const float* gate [[buffer(1)]], device const float* up [[buffer(2)]], device float* dg [[buffer(3)]], device float* du [[buffer(4)]], constant ulong& n [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) {\n"
+"        float g = gate[gid]; float u = up[gid]; float dy = dout[gid];\n"
+"        float s = 1.0f / (1.0f + exp(-g));\n"
+"        du[gid] = dy * (g * s);\n"
+"        dg[gid] = dy * u * s * (1.0f + g * (1.0f - s));\n"
+"    }\n"
+"}\n"
+"struct MtNormP { ulong rows; ulong cols; float eps; };\n"
+"kernel void mt_rmsnorm_fwd(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]], device float* rstd [[buffer(3)]], constant MtNormP& p [[buffer(4)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float smem[256];\n"
+"    ulong r = ulong(bid); if (r >= p.rows || p.cols == 0) return;\n"
+"    ulong base = r * p.cols;\n"
+"    float acc = 0.0f;\n"
+"    for (ulong c = ulong(tid); c < p.cols; c += 256) { float v = x[base + c]; acc += v * v; }\n"
+"    smem[tid] = acc; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"    float inv = rsqrt(smem[0] / float(p.cols) + p.eps);\n"
+"    if (tid == 0) rstd[r] = inv;\n"
+"    for (ulong c = ulong(tid); c < p.cols; c += 256) y[base + c] = x[base + c] * inv * w[c];\n"
+"}\n"
+"kernel void mt_rmsnorm_bwd_dx(device const float* dy [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]], device const float* rstd [[buffer(3)]], device float* dx [[buffer(4)]], constant MtNormP& p [[buffer(5)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float smem[256];\n"
+"    ulong r = ulong(bid); if (r >= p.rows || p.cols == 0) return;\n"
+"    ulong base = r * p.cols; float inv = rstd[r];\n"
+"    float dot = 0.0f;\n"
+"    for (ulong c = ulong(tid); c < p.cols; c += 256) dot += dy[base + c] * w[c] * x[base + c];\n"
+"    smem[tid] = dot; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"    float coeff = smem[0] * (inv * inv) / float(p.cols);\n"
+"    for (ulong c = ulong(tid); c < p.cols; c += 256) dx[base + c] = inv * (dy[base + c] * w[c] - x[base + c] * coeff);\n"
+"}\n"
+"kernel void mt_rmsnorm_bwd_dw(device const float* dy [[buffer(0)]], device const float* x [[buffer(1)]], device const float* rstd [[buffer(2)]], device float* dw [[buffer(3)]], constant MtNormP& p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong c = ulong(gid); if (c >= p.cols) return;\n"
+"    float acc = 0.0f;\n"
+"    for (ulong r = 0; r < p.rows; ++r) { ulong idx = r * p.cols + c; acc += dy[idx] * x[idx] * rstd[r]; }\n"
+"    dw[c] += acc;\n"
+"}\n"
+"struct MtBnP { ulong batch; ulong ch; ulong hw; float eps; float momentum; int training; };\n"
+"kernel void mt_bn2d_fwd(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* b [[buffer(2)]], device float* rmean [[buffer(3)]], device float* rvar [[buffer(4)]], device float* y [[buffer(5)]], device float* smean [[buffer(6)]], device float* srstd [[buffer(7)]], constant MtBnP& p [[buffer(8)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float smem[256];\n"
+"    ulong c = ulong(bid); if (c >= p.ch || p.hw == 0) return;\n"
+"    ulong m_total = p.batch * p.hw; float mean = rmean[c]; float inv = 1.0f;\n"
+"    if (p.training != 0) {\n"
+"        float sv = 0.0f;\n"
+"        for (ulong i = ulong(tid); i < m_total; i += 256) sv += x[((i / p.hw) * p.ch + c) * p.hw + (i % p.hw)];\n"
+"        smem[tid] = sv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 128; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"        mean = smem[0] / float(m_total);\n"
+"        float vv = 0.0f;\n"
+"        for (ulong i = ulong(tid); i < m_total; i += 256) { float d = x[((i / p.hw) * p.ch + c) * p.hw + (i % p.hw)] - mean; vv += d * d; }\n"
+"        smem[tid] = vv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 128; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"        float var = smem[0] / float(m_total); inv = rsqrt(var + p.eps);\n"
+"        if (tid == 0) {\n"
+"            smean[c] = mean; srstd[c] = inv;\n"
+"            float var_u = (m_total > 1) ? (var * (float(m_total) / float(m_total - 1))) : var;\n"
+"            rmean[c] = (1.0f - p.momentum) * rmean[c] + p.momentum * mean;\n"
+"            rvar[c] = (1.0f - p.momentum) * rvar[c] + p.momentum * var_u;\n"
+"        }\n"
+"    } else {\n"
+"        inv = rsqrt(rvar[c] + p.eps);\n"
+"        if (tid == 0) { smean[c] = mean; srstd[c] = inv; }\n"
+"    }\n"
+"    float wc = w[c]; float bc = b[c];\n"
+"    for (ulong i = ulong(tid); i < m_total; i += 256) {\n"
+"        ulong off = ((i / p.hw) * p.ch + c) * p.hw + (i % p.hw);\n"
+"        y[off] = (x[off] - mean) * inv * wc + bc;\n"
+"    }\n"
+"}\n"
+"kernel void mt_bn2d_bwd(device const float* dy [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]], device const float* smean [[buffer(3)]], device const float* srstd [[buffer(4)]], device float* dx [[buffer(5)]], device float* dw [[buffer(6)]], device float* db [[buffer(7)]], constant MtBnP& p [[buffer(8)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float sm1[256]; threadgroup float sm2[256];\n"
+"    ulong c = ulong(bid); if (c >= p.ch || p.hw == 0) return;\n"
+"    ulong m_total = p.batch * p.hw; float mean = smean[c]; float inv = srstd[c];\n"
+"    float s1 = 0.0f; float s2 = 0.0f;\n"
+"    for (ulong i = ulong(tid); i < m_total; i += 256) {\n"
+"        ulong off = ((i / p.hw) * p.ch + c) * p.hw + (i % p.hw);\n"
+"        float g = dy[off]; float xh = (x[off] - mean) * inv;\n"
+"        s1 += g; s2 += g * xh;\n"
+"    }\n"
+"    sm1[tid] = s1; sm2[tid] = s2; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) { sm1[tid] += sm1[tid + s]; sm2[tid] += sm2[tid + s]; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"    float td = sm1[0]; float tdx = sm2[0];\n"
+"    if (tid == 0) { dw[c] += tdx; db[c] += td; }\n"
+"    float inv_m = 1.0f / float(m_total); float sw = w[c] * inv;\n"
+"    for (ulong i = ulong(tid); i < m_total; i += 256) {\n"
+"        ulong off = ((i / p.hw) * p.ch + c) * p.hw + (i % p.hw);\n"
+"        float xh = (x[off] - mean) * inv;\n"
+"        dx[off] = sw * (dy[off] - (td + xh * tdx) * inv_m);\n"
+"    }\n"
+"}\n"
+"struct MtRopeP { ulong total_rows; ulong seq_len; ulong head_dim; float theta; };\n"
+"kernel void mt_rope_fwd(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant MtRopeP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong row = ulong(gid); if (row >= p.total_rows || p.seq_len == 0 || p.head_dim < 2) return;\n"
+"    ulong pos = row % p.seq_len; ulong half_d = p.head_dim / 2; ulong base = row * p.head_dim;\n"
+"    for (ulong d = 0; d < half_d; ++d) {\n"
+"        float angle = float(pos) * pow(p.theta, -2.0f * float(d) / float(p.head_dim));\n"
+"        float c = cos(angle); float s = sin(angle);\n"
+"        float x0 = x[base + d]; float x1 = x[base + d + half_d];\n"
+"        y[base + d] = x0 * c - x1 * s; y[base + d + half_d] = x0 * s + x1 * c;\n"
+"    }\n"
+"}\n"
+"kernel void mt_rope_bwd(device const float* dy [[buffer(0)]], device float* dx [[buffer(1)]], constant MtRopeP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong row = ulong(gid); if (row >= p.total_rows || p.seq_len == 0 || p.head_dim < 2) return;\n"
+"    ulong pos = row % p.seq_len; ulong half_d = p.head_dim / 2; ulong base = row * p.head_dim;\n"
+"    for (ulong d = 0; d < half_d; ++d) {\n"
+"        float angle = float(pos) * pow(p.theta, -2.0f * float(d) / float(p.head_dim));\n"
+"        float c = cos(angle); float s = sin(angle);\n"
+"        float g0 = dy[base + d]; float g1 = dy[base + d + half_d];\n"
+"        dx[base + d] = g0 * c + g1 * s; dx[base + d + half_d] = -g0 * s + g1 * c;\n"
+"    }\n"
+"}\n"
+"struct MtSdpaP { ulong batch; ulong heads; ulong kv_heads; ulong seq_q; ulong seq_k; ulong head_dim; int is_causal; float scale; };\n"
+"kernel void mt_sdpa_fwd(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], device float* out [[buffer(3)]], device float* lse [[buffer(4)]], constant MtSdpaP& p [[buffer(5)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float smem[64];\n"
+"    ulong idx = ulong(bid); ulong total = p.batch * p.heads * p.seq_q;\n"
+"    if (idx >= total || p.kv_heads == 0 || p.head_dim == 0) return;\n"
+"    ulong sq = idx % p.seq_q; ulong bh = idx / p.seq_q; ulong h = bh % p.heads; ulong b = bh / p.heads;\n"
+"    ulong group = p.heads / p.kv_heads; ulong kv_h = h / group;\n"
+"    ulong q_base = idx * p.head_dim; ulong kv_base = (b * p.kv_heads + kv_h) * p.seq_k * p.head_dim;\n"
+"    ulong max_sk = (p.is_causal != 0 && (sq + 1) < p.seq_k) ? (sq + 1) : p.seq_k;\n"
+"    bool fast_d128 = (p.head_dim <= 128);\n"
+"    float q0 = (ulong(tid) < p.head_dim) ? q[q_base + tid] : 0.0f;\n"
+"    float q1 = (ulong(tid + 64) < p.head_dim) ? q[q_base + tid + 64] : 0.0f;\n"
+"    float o0 = 0.0f; float o1 = 0.0f;\n"
+"    if (!fast_d128) { for (ulong d = ulong(tid); d < p.head_dim; d += 64) out[q_base + d] = 0.0f; }\n"
+"    float row_max = -3.4028235e38f; float denom = 0.0f;\n"
+"    for (ulong sk = 0; sk < max_sk; ++sk) {\n"
+"        ulong kr = kv_base + sk * p.head_dim; float dot = 0.0f;\n"
+"        if (fast_d128) {\n"
+"            if (ulong(tid) < p.head_dim) dot += q0 * k[kr + tid];\n"
+"            if (ulong(tid + 64) < p.head_dim) dot += q1 * k[kr + tid + 64];\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) dot += q[q_base + d] * k[kr + d]; }\n"
+"        smem[tid] = dot; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 32; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"        float sc = smem[0] * p.scale; float nmax = sc > row_max ? sc : row_max;\n"
+"        float corr = exp(row_max - nmax); float pr = exp(sc - nmax);\n"
+"        denom = denom * corr + pr;\n"
+"        if (fast_d128) {\n"
+"            if (ulong(tid) < p.head_dim) o0 = o0 * corr + pr * v[kr + tid];\n"
+"            if (ulong(tid + 64) < p.head_dim) o1 = o1 * corr + pr * v[kr + tid + 64];\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) out[q_base + d] = out[q_base + d] * corr + pr * v[kr + d]; }\n"
+"        row_max = nmax;\n"
+"    }\n"
+"    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;\n"
+"    if (fast_d128) {\n"
+"        if (ulong(tid) < p.head_dim) out[q_base + tid] = o0 * inv;\n"
+"        if (ulong(tid + 64) < p.head_dim) out[q_base + tid + 64] = o1 * inv;\n"
+"    } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) out[q_base + d] *= inv; }\n"
+"    if (tid == 0) lse[idx] = row_max + log(denom > 0.0f ? denom : 1.0f);\n"
+"}\n"
+"kernel void mt_sdpa_bwd_delta(device const float* dout [[buffer(0)]], device const float* out [[buffer(1)]], device float* delta [[buffer(2)]], constant MtSdpaP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong idx = ulong(gid); if (idx >= p.batch * p.heads * p.seq_q) return;\n"
+"    ulong base = idx * p.head_dim; float acc = 0.0f;\n"
+"    for (ulong d = 0; d < p.head_dim; ++d) acc += dout[base + d] * out[base + d];\n"
+"    delta[idx] = acc;\n"
+"}\n"
+"kernel void mt_sdpa_bwd_dq(device const float* dout [[buffer(0)]], device const float* q [[buffer(1)]], device const float* k [[buffer(2)]], device const float* v [[buffer(3)]], device const float* lse [[buffer(4)]], device const float* delta [[buffer(5)]], device float* dq [[buffer(6)]], constant MtSdpaP& p [[buffer(7)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float sm_qk[64]; threadgroup float sm_dv[64];\n"
+"    ulong idx = ulong(bid); if (idx >= p.batch * p.heads * p.seq_q || p.kv_heads == 0 || p.head_dim == 0) return;\n"
+"    ulong sq = idx % p.seq_q; ulong bh = idx / p.seq_q; ulong h = bh % p.heads; ulong b = bh / p.heads;\n"
+"    ulong group = p.heads / p.kv_heads; ulong kv_h = h / group;\n"
+"    ulong q_base = idx * p.head_dim; ulong kv_base = (b * p.kv_heads + kv_h) * p.seq_k * p.head_dim;\n"
+"    ulong max_sk = (p.is_causal != 0 && (sq + 1) < p.seq_k) ? (sq + 1) : p.seq_k;\n"
+"    float rl = lse[idx]; float rd = delta[idx];\n"
+"    bool fast_d128 = (p.head_dim <= 128);\n"
+"    float q0 = (ulong(tid) < p.head_dim) ? q[q_base + tid] : 0.0f;\n"
+"    float do0 = (ulong(tid) < p.head_dim) ? dout[q_base + tid] : 0.0f;\n"
+"    float dq0 = 0.0f;\n"
+"    float q1 = (ulong(tid + 64) < p.head_dim) ? q[q_base + tid + 64] : 0.0f;\n"
+"    float do1 = (ulong(tid + 64) < p.head_dim) ? dout[q_base + tid + 64] : 0.0f;\n"
+"    float dq1 = 0.0f;\n"
+"    if (!fast_d128) { for (ulong d = ulong(tid); d < p.head_dim; d += 64) dq[q_base + d] = 0.0f; }\n"
+"    for (ulong sk = 0; sk < max_sk; ++sk) {\n"
+"        ulong kr = kv_base + sk * p.head_dim; float dqk = 0.0f; float ddv = 0.0f;\n"
+"        if (fast_d128) {\n"
+"            if (ulong(tid) < p.head_dim) { dqk += q0 * k[kr + tid]; ddv += do0 * v[kr + tid]; }\n"
+"            if (ulong(tid + 64) < p.head_dim) { dqk += q1 * k[kr + tid + 64]; ddv += do1 * v[kr + tid + 64]; }\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dqk += q[q_base + d] * k[kr + d]; ddv += dout[q_base + d] * v[kr + d]; } }\n"
+"        sm_qk[tid] = dqk; sm_dv[tid] = ddv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 32; s > 0; s >>= 1) { if (tid < s) { sm_qk[tid] += sm_qk[tid + s]; sm_dv[tid] += sm_dv[tid + s]; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"        float pr = exp(sm_qk[0] * p.scale - rl); float ds = pr * (sm_dv[0] - rd) * p.scale;\n"
+"        if (fast_d128) {\n"
+"            if (ulong(tid) < p.head_dim) dq0 += ds * k[kr + tid];\n"
+"            if (ulong(tid + 64) < p.head_dim) dq1 += ds * k[kr + tid + 64];\n"
+"        } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) dq[q_base + d] += ds * k[kr + d]; }\n"
+"    }\n"
+"    if (fast_d128) {\n"
+"        if (ulong(tid) < p.head_dim) dq[q_base + tid] = dq0;\n"
+"        if (ulong(tid + 64) < p.head_dim) dq[q_base + tid + 64] = dq1;\n"
+"    }\n"
+"}\n"
+"kernel void mt_sdpa_bwd_dkv(device const float* dout [[buffer(0)]], device const float* q [[buffer(1)]], device const float* k [[buffer(2)]], device const float* v [[buffer(3)]], device const float* lse [[buffer(4)]], device const float* delta [[buffer(5)]], device float* dk [[buffer(6)]], device float* dv [[buffer(7)]], constant MtSdpaP& p [[buffer(8)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float sm_qk[64]; threadgroup float sm_dv[64];\n"
+"    ulong idx = ulong(bid); if (idx >= p.batch * p.kv_heads * p.seq_k || p.kv_heads == 0 || p.head_dim == 0) return;\n"
+"    ulong sk = idx % p.seq_k; ulong bkv = idx / p.seq_k; ulong kv_h = bkv % p.kv_heads; ulong b = bkv / p.kv_heads;\n"
+"    ulong group = p.heads / p.kv_heads; ulong kv_row = idx * p.head_dim;\n"
+"    ulong min_sq = (p.is_causal != 0) ? sk : 0;\n"
+"    bool fast_d128 = (p.head_dim <= 128);\n"
+"    float k0 = (ulong(tid) < p.head_dim) ? k[kv_row + tid] : 0.0f;\n"
+"    float v0 = (ulong(tid) < p.head_dim) ? v[kv_row + tid] : 0.0f;\n"
+"    float dk0 = 0.0f; float dv0 = 0.0f;\n"
+"    float k1 = (ulong(tid + 64) < p.head_dim) ? k[kv_row + tid + 64] : 0.0f;\n"
+"    float v1 = (ulong(tid + 64) < p.head_dim) ? v[kv_row + tid + 64] : 0.0f;\n"
+"    float dk1 = 0.0f; float dv1 = 0.0f;\n"
+"    if (!fast_d128) { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dk[kv_row + d] = 0.0f; dv[kv_row + d] = 0.0f; } }\n"
+"    for (ulong g = 0; g < group; ++g) {\n"
+"        ulong h = kv_h * group + g; ulong q_head = (b * p.heads + h) * p.seq_q;\n"
+"        for (ulong sq = min_sq; sq < p.seq_q; ++sq) {\n"
+"            ulong q_gid = q_head + sq; ulong qr = q_gid * p.head_dim; float dqk = 0.0f; float ddv = 0.0f;\n"
+"            if (fast_d128) {\n"
+"                if (ulong(tid) < p.head_dim) { dqk += q[qr + tid] * k0; ddv += dout[qr + tid] * v0; }\n"
+"                if (ulong(tid + 64) < p.head_dim) { dqk += q[qr + tid + 64] * k1; ddv += dout[qr + tid + 64] * v1; }\n"
+"            } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dqk += q[qr + d] * k[kv_row + d]; ddv += dout[qr + d] * v[kv_row + d]; } }\n"
+"            sm_qk[tid] = dqk; sm_dv[tid] = ddv; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"            for (uint s = 32; s > 0; s >>= 1) { if (tid < s) { sm_qk[tid] += sm_qk[tid + s]; sm_dv[tid] += sm_dv[tid + s]; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"            float pr = exp(sm_qk[0] * p.scale - lse[q_gid]); float ds = pr * (sm_dv[0] - delta[q_gid]) * p.scale;\n"
+"            if (fast_d128) {\n"
+"                if (ulong(tid) < p.head_dim) { dv0 += pr * dout[qr + tid]; dk0 += ds * q[qr + tid]; }\n"
+"                if (ulong(tid + 64) < p.head_dim) { dv1 += pr * dout[qr + tid + 64]; dk1 += ds * q[qr + tid + 64]; }\n"
+"            } else { for (ulong d = ulong(tid); d < p.head_dim; d += 64) { dv[kv_row + d] += pr * dout[qr + d]; dk[kv_row + d] += ds * q[qr + d]; } }\n"
+"        }\n"
+"    }\n"
+"    if (fast_d128) {\n"
+"        if (ulong(tid) < p.head_dim) { dk[kv_row + tid] = dk0; dv[kv_row + tid] = dv0; }\n"
+"        if (ulong(tid + 64) < p.head_dim) { dk[kv_row + tid + 64] = dk1; dv[kv_row + tid + 64] = dv1; }\n"
+"    }\n"
+"}\n"
+"struct MtQkvP { ulong batch; ulong seq_len; ulong heads; ulong head_dim; };\n"
+"kernel void mt_qkv_split_f32(device const float* inp [[buffer(0)]], device float* out [[buffer(1)]], constant MtQkvP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.batch * p.seq_len * p.heads * p.head_dim) return;\n"
+"    ulong d = i % p.head_dim; ulong t = i / p.head_dim; ulong s = t % p.seq_len; t /= p.seq_len; ulong h = t % p.heads; ulong b = t / p.heads;\n"
+"    out[i] = inp[((b * p.seq_len + s) * p.heads + h) * p.head_dim + d];\n"
+"}\n"
+"kernel void mt_qkv_merge_f32(device const float* inp [[buffer(0)]], device float* out [[buffer(1)]], constant MtQkvP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.batch * p.seq_len * p.heads * p.head_dim) return;\n"
+"    ulong d = i % p.head_dim; ulong t = i / p.head_dim; ulong h = t % p.heads; t /= p.heads; ulong s = t % p.seq_len; ulong b = t / p.seq_len;\n"
+"    out[i] = inp[((b * p.heads + h) * p.seq_len + s) * p.head_dim + d];\n"
+"}\n"
+"struct MtIm2ColP { ulong batch; ulong c_in; ulong h_in; ulong w_in; ulong kh; ulong kw; ulong h_out; ulong w_out; int sh; int sw; int ph; int pw; };\n"
+"kernel void mt_im2col_nhwc_f32(device const float* inp [[buffer(0)]], device float* col [[buffer(1)]], constant MtIm2ColP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong k_dim = p.c_in * p.kh * p.kw; ulong m_dim = p.batch * p.h_out * p.w_out;\n"
+"    ulong idx = ulong(gid); if (idx >= m_dim * k_dim) return;\n"
+"    ulong ck = idx % k_dim; ulong cm = idx / k_dim;\n"
+"    ulong kwi = ck % p.kw; ulong tk = ck / p.kw; ulong khi = tk % p.kh; ulong ci = tk / p.kh;\n"
+"    ulong wo = cm % p.w_out; ulong tm = cm / p.w_out; ulong ho = tm % p.h_out; ulong n = tm / p.h_out;\n"
+"    long hi = long(ho) * long(p.sh) - long(p.ph) + long(khi);\n"
+"    long wi = long(wo) * long(p.sw) - long(p.pw) + long(kwi);\n"
+"    float v = 0.0f;\n"
+"    if (hi >= 0 && hi < long(p.h_in) && wi >= 0 && wi < long(p.w_in)) v = inp[((n * p.c_in + ci) * p.h_in + ulong(hi)) * p.w_in + ulong(wi)];\n"
+"    col[idx] = v;\n"
+"}\n"
+"kernel void mt_col2im_nhwc_f32(device const float* col [[buffer(0)]], device atomic_uint* dx [[buffer(1)]], constant MtIm2ColP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong k_dim = p.c_in * p.kh * p.kw; ulong m_dim = p.batch * p.h_out * p.w_out;\n"
+"    ulong idx = ulong(gid); if (idx >= m_dim * k_dim) return;\n"
+"    ulong ck = idx % k_dim; ulong cm = idx / k_dim;\n"
+"    ulong kwi = ck % p.kw; ulong tk = ck / p.kw; ulong khi = tk % p.kh; ulong ci = tk / p.kh;\n"
+"    ulong wo = cm % p.w_out; ulong tm = cm / p.w_out; ulong ho = tm % p.h_out; ulong n = tm / p.h_out;\n"
+"    long hi = long(ho) * long(p.sh) - long(p.ph) + long(khi);\n"
+"    long wi = long(wo) * long(p.sw) - long(p.pw) + long(kwi);\n"
+"    if (hi >= 0 && hi < long(p.h_in) && wi >= 0 && wi < long(p.w_in)) {\n"
+"        ulong off = ((n * p.c_in + ci) * p.h_in + ulong(hi)) * p.w_in + ulong(wi);\n"
+"        mt_atomic_add_f32(&dx[off], col[idx]);\n"
+"    }\n"
+"}\n"
+"struct MtLayP { ulong batch; ulong ch; ulong hw; int has_bias; };\n"
+"kernel void mt_nhwc_to_nchw_bias_f32(device const float* inp [[buffer(0)]], device const float* bias [[buffer(1)]], device float* out [[buffer(2)]], constant MtLayP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.batch * p.ch * p.hw) return;\n"
+"    ulong j = i % p.hw; ulong t = i / p.hw; ulong c = t % p.ch; ulong n = t / p.ch;\n"
+"    float v = inp[(n * p.hw + j) * p.ch + c]; if (p.has_bias != 0) v += bias[c]; out[i] = v;\n"
+"}\n"
+"kernel void mt_nchw_to_nhwc_f32(device const float* inp [[buffer(0)]], device float* out [[buffer(1)]], constant MtLayP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.batch * p.ch * p.hw) return;\n"
+"    ulong c = i % p.ch; ulong t = i / p.ch; ulong j = t % p.hw; ulong n = t / p.hw;\n"
+"    out[i] = inp[(n * p.ch + c) * p.hw + j];\n"
+"}\n"
+"kernel void mt_gap_fwd(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], constant MtLayP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.batch * p.ch || p.hw == 0) return;\n"
+"    ulong base = i * p.hw; float acc = 0.0f;\n"
+"    for (ulong j = 0; j < p.hw; ++j) acc += x[base + j];\n"
+"    y[i] = acc / float(p.hw);\n"
+"}\n"
+"kernel void mt_gap_bwd(device const float* dy [[buffer(0)]], device float* dx [[buffer(1)]], constant MtLayP& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.batch * p.ch * p.hw || p.hw == 0) return;\n"
+"    dx[i] = dy[i / p.hw] / float(p.hw);\n"
+"}\n"
+"struct MtEmbP { ulong n_ids; ulong dim; };\n"
+"kernel void mt_emb_fwd(device const float* w [[buffer(0)]], device const uint* ids [[buffer(1)]], device float* out [[buffer(2)]], constant MtEmbP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.n_ids * p.dim) return;\n"
+"    out[i] = w[ulong(ids[i / p.dim]) * p.dim + (i % p.dim)];\n"
+"}\n"
+"kernel void mt_emb_bwd(device const float* dout [[buffer(0)]], device const uint* ids [[buffer(1)]], device atomic_uint* dw [[buffer(2)]], constant MtEmbP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= p.n_ids * p.dim) return;\n"
+"    mt_atomic_add_f32(&dw[ulong(ids[i / p.dim]) * p.dim + (i % p.dim)], dout[i]);\n"
+"}\n"
+"struct MtCeP { ulong rows; ulong vocab; float loss_scale; };\n"
+"kernel void mt_ce_fwd_bwd(device const float* logits [[buffer(0)]], device const uint* targets [[buffer(1)]], device float* dlogits [[buffer(2)]], device atomic_uint* loss_out [[buffer(3)]], constant MtCeP& p [[buffer(4)]], uint bid [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {\n"
+"    threadgroup float smem[256];\n"
+"    ulong r = ulong(bid); if (r >= p.rows || p.vocab == 0) return;\n"
+"    ulong base = r * p.vocab; float lmax = -3.4028235e38f;\n"
+"    for (ulong v = ulong(tid); v < p.vocab; v += 256) { float val = logits[base + v]; if (val > lmax) lmax = val; }\n"
+"    smem[tid] = lmax; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128; s > 0; s >>= 1) { if (tid < s && smem[tid + s] > smem[tid]) smem[tid] = smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"    float rmax = smem[0]; float lsum = 0.0f;\n"
+"    for (ulong v = ulong(tid); v < p.vocab; v += 256) lsum += exp(logits[base + v] - rmax);\n"
+"    smem[tid] = lsum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) smem[tid] += smem[tid + s]; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"    float denom = smem[0]; uint tgt = targets[r];\n"
+"    if (tid == 0) mt_atomic_add_f32(&loss_out[0], (-(logits[base + ulong(tgt)] - rmax - log(denom))) / float(p.rows));\n"
+"    float inv_d = 1.0f / denom; float coeff = p.loss_scale / float(p.rows);\n"
+"    for (ulong v = ulong(tid); v < p.vocab; v += 256) { float pr = exp(logits[base + v] - rmax) * inv_d; if (v == ulong(tgt)) pr -= 1.0f; dlogits[base + v] = pr * coeff; }\n"
+"}\n"
+"kernel void mt_grad_norm_sq_check_f32(device const float* g [[buffer(0)]], device atomic_uint* norm_sq [[buffer(1)]], device atomic_uint* found_inf [[buffer(2)]], constant ulong& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= n) return;\n"
+"    float v = g[i];\n"
+"    if (!isfinite(v)) { atomic_exchange_explicit(&found_inf[0], 1u, memory_order_relaxed); return; }\n"
+"    mt_atomic_add_f32(&norm_sq[0], v * v);\n"
+"}\n"
+"kernel void mt_grad_unscale_clip_f32(device float* g [[buffer(0)]], constant float& scale [[buffer(1)]], constant ulong& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"    if (ulong(gid) < n) g[gid] *= scale;\n"
+"}\n"
+"struct MtAdamP { ulong n; float lr; float beta1; float beta2; float eps; float wd; float bc1; float bc2; };\n"
+"kernel void mt_adamw_step_f32(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]], constant MtAdamP& a [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
+"    ulong i = ulong(gid); if (i >= a.n) return;\n"
+"    float pv = p[i] * (1.0f - a.lr * a.wd); float gv = g[i];\n"
+"    float mv = a.beta1 * m[i] + (1.0f - a.beta1) * gv;\n"
+"    float vv = a.beta2 * v[i] + (1.0f - a.beta2) * gv * gv;\n"
+"    m[i] = mv; v[i] = vv;\n"
+"    p[i] = pv - a.lr * (mv / a.bc1) / (sqrt(vv / a.bc2) + a.eps);\n"
+"}\n";
+
+#define MT_POOL_MAX 4096
+typedef struct MtSlot {
+    void *buf; // bridged retained id<MTLBuffer>
+    uint64_t bytes;
+    int32_t in_use;
+} MtSlot;
+
+static int g_mt_ready = 0;
+static id<MTLLibrary> g_mt_lib = nil;
+static id<MTLCommandBuffer> g_mt_cb = nil;
+static id<MTLComputeCommandEncoder> g_mt_enc = nil;
+static double g_mt_accum_ms = 0.0;
+static MtSlot g_mt_slots[MT_POOL_MAX];
+static int32_t g_mt_slot_len = 0;
+static uint64_t g_mt_live_allocs = 0;
+static id<MTLBuffer> g_mt_a16 = nil;
+static id<MTLBuffer> g_mt_b16 = nil;
+static id<MTLBuffer> g_mt_c16 = nil;
+
+static id<MTLComputePipelineState> g_mt_zero, g_mt_add, g_mt_add_ip, g_mt_scale, g_mt_add_rb, g_mt_sum_r;
+static id<MTLComputePipelineState> g_mt_f32_to_f16, g_mt_f16_to_f32;
+static id<MTLComputePipelineState> g_mt_relu_f, g_mt_relu_b, g_mt_silu_f, g_mt_silu_b, g_mt_swi_f, g_mt_swi_b;
+static id<MTLComputePipelineState> g_mt_rms_f, g_mt_rms_bdx, g_mt_rms_bdw;
+static id<MTLComputePipelineState> g_mt_bn_f, g_mt_bn_b;
+static id<MTLComputePipelineState> g_mt_rope_f, g_mt_rope_b;
+static id<MTLComputePipelineState> g_mt_sdpa_f, g_mt_sdpa_d, g_mt_sdpa_dq, g_mt_sdpa_dkv;
+static id<MTLComputePipelineState> g_mt_qkv_sp, g_mt_qkv_mg;
+static id<MTLComputePipelineState> g_mt_im2col, g_mt_col2im, g_mt_nhwc2nchw, g_mt_nchw2nhwc;
+static id<MTLComputePipelineState> g_mt_gap_f, g_mt_gap_b, g_mt_emb_f, g_mt_emb_b, g_mt_ce_fb;
+static id<MTLComputePipelineState> g_mt_gnorm, g_mt_gunscale, g_mt_adamw;
+
+static id<MTLComputePipelineState> mt_build_pso(NSString *name) {
+    NSError *err = nil;
+    id<MTLFunction> fn = [g_mt_lib newFunctionWithName:name];
+    if (!fn) {
+        fprintf(stderr, "marrow_mt: missing MSL fn %s\n", [name UTF8String]);
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [g_device newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "marrow_mt: pso fail %s: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        return nil;
+    }
+    return pso;
+}
+
+static id<MTLBuffer> mt_buf(uint64_t handle) {
+    if (handle == 0 || handle > (uint64_t)g_mt_slot_len) return nil;
+    return (__bridge id<MTLBuffer>)g_mt_slots[handle - 1u].buf;
+}
+
+static id<MTLComputeCommandEncoder> mt_enc(void) {
+    if (!g_mt_cb) g_mt_cb = [g_queue commandBuffer];
+    if (!g_mt_enc) g_mt_enc = [g_mt_cb computeCommandEncoder];
+    return g_mt_enc;
+}
+
+static void mt_end_enc(void) {
+    if (g_mt_enc) {
+        [g_mt_enc endEncoding];
+        g_mt_enc = nil;
+    }
+}
+
+static void mt_disp_1d(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> pso, uint64_t n) {
+    if (n == 0) return;
+    [e setComputePipelineState:pso];
+    NSUInteger tg = 256;
+    if (tg > pso.maxTotalThreadsPerThreadgroup) tg = pso.maxTotalThreadsPerThreadgroup;
+    MTLSize grid = MTLSizeMake((NSUInteger)n, 1, 1);
+    MTLSize group = MTLSizeMake(tg, 1, 1);
+    [e dispatchThreads:grid threadsPerThreadgroup:group];
+}
+
+static void mt_disp_groups(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> pso, uint64_t groups) {
+    if (groups == 0) return;
+    [e setComputePipelineState:pso];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+int32_t marrow_metal_train_init(void) {
+    @autoreleasepool {
+        if (g_mt_ready) return 0;
+        int32_t rc = marrow_metal_init();
+        if (rc != 0) return rc;
+        NSError *err = nil;
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        g_mt_lib = [g_device newLibraryWithSource:kMarrowTrainMslSource options:opts error:&err];
+        if (!g_mt_lib) {
+            fprintf(stderr, "marrow_mt: MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            return -10;
+        }
+        g_mt_zero = mt_build_pso(@"mt_zero_f32");
+        g_mt_add = mt_build_pso(@"mt_add_f32");
+        g_mt_add_ip = mt_build_pso(@"mt_add_inplace_f32");
+        g_mt_scale = mt_build_pso(@"mt_scale_f32");
+        g_mt_add_rb = mt_build_pso(@"mt_add_row_bias_f32");
+        g_mt_sum_r = mt_build_pso(@"mt_sum_rows_f32");
+        g_mt_f32_to_f16 = mt_build_pso(@"mt_f32_to_f16");
+        g_mt_f16_to_f32 = mt_build_pso(@"mt_f16_to_f32");
+        g_mt_relu_f = mt_build_pso(@"mt_relu_fwd");
+        g_mt_relu_b = mt_build_pso(@"mt_relu_bwd");
+        g_mt_silu_f = mt_build_pso(@"mt_silu_fwd");
+        g_mt_silu_b = mt_build_pso(@"mt_silu_bwd");
+        g_mt_swi_f = mt_build_pso(@"mt_swiglu_fwd");
+        g_mt_swi_b = mt_build_pso(@"mt_swiglu_bwd");
+        g_mt_rms_f = mt_build_pso(@"mt_rmsnorm_fwd");
+        g_mt_rms_bdx = mt_build_pso(@"mt_rmsnorm_bwd_dx");
+        g_mt_rms_bdw = mt_build_pso(@"mt_rmsnorm_bwd_dw");
+        g_mt_bn_f = mt_build_pso(@"mt_bn2d_fwd");
+        g_mt_bn_b = mt_build_pso(@"mt_bn2d_bwd");
+        g_mt_rope_f = mt_build_pso(@"mt_rope_fwd");
+        g_mt_rope_b = mt_build_pso(@"mt_rope_bwd");
+        g_mt_sdpa_f = mt_build_pso(@"mt_sdpa_fwd");
+        g_mt_sdpa_d = mt_build_pso(@"mt_sdpa_bwd_delta");
+        g_mt_sdpa_dq = mt_build_pso(@"mt_sdpa_bwd_dq");
+        g_mt_sdpa_dkv = mt_build_pso(@"mt_sdpa_bwd_dkv");
+        g_mt_qkv_sp = mt_build_pso(@"mt_qkv_split_f32");
+        g_mt_qkv_mg = mt_build_pso(@"mt_qkv_merge_f32");
+        g_mt_im2col = mt_build_pso(@"mt_im2col_nhwc_f32");
+        g_mt_col2im = mt_build_pso(@"mt_col2im_nhwc_f32");
+        g_mt_nhwc2nchw = mt_build_pso(@"mt_nhwc_to_nchw_bias_f32");
+        g_mt_nchw2nhwc = mt_build_pso(@"mt_nchw_to_nhwc_f32");
+        g_mt_gap_f = mt_build_pso(@"mt_gap_fwd");
+        g_mt_gap_b = mt_build_pso(@"mt_gap_bwd");
+        g_mt_emb_f = mt_build_pso(@"mt_emb_fwd");
+        g_mt_emb_b = mt_build_pso(@"mt_emb_bwd");
+        g_mt_ce_fb = mt_build_pso(@"mt_ce_fwd_bwd");
+        g_mt_gnorm = mt_build_pso(@"mt_grad_norm_sq_check_f32");
+        g_mt_gunscale = mt_build_pso(@"mt_grad_unscale_clip_f32");
+        g_mt_adamw = mt_build_pso(@"mt_adamw_step_f32");
+        if (!g_mt_zero || !g_mt_sdpa_dkv || !g_mt_adamw || !g_mt_bn_b || !g_mt_ce_fb) return -11;
+        g_mt_ready = 1;
+        return 0;
+    }
+}
+
+int32_t marrow_metal_train_alloc(uint64_t bytes, uint64_t *out_ptr) {
+    if (!g_mt_ready) { int32_t rc = marrow_metal_train_init(); if (rc != 0) return rc; }
+    uint64_t need = (bytes == 0u) ? 256u : ((bytes + 255u) & ~((uint64_t)255u));
+    int32_t best = -1;
+    uint64_t best_sz = UINT64_MAX;
+    for (int32_t i = 0; i < g_mt_slot_len; ++i) {
+        if (!g_mt_slots[i].in_use && g_mt_slots[i].bytes >= need && g_mt_slots[i].bytes < best_sz) {
+            best = i; best_sz = g_mt_slots[i].bytes; if (best_sz == need) break;
+        }
+    }
+    if (best >= 0) {
+        g_mt_slots[best].in_use = 1;
+        g_mt_live_allocs += 1u;
+        *out_ptr = (uint64_t)(best + 1);
+        return 0;
+    }
+    if (g_mt_slot_len >= MT_POOL_MAX) return -1;
+    id<MTLBuffer> buf = [g_device newBufferWithLength:(NSUInteger)need options:MTLResourceStorageModeShared];
+    if (!buf) return -2;
+    g_mt_slots[g_mt_slot_len].buf = (__bridge_retained void *)buf;
+    g_mt_slots[g_mt_slot_len].bytes = need;
+    g_mt_slots[g_mt_slot_len].in_use = 1;
+    g_mt_slot_len += 1;
+    g_mt_live_allocs += 1u;
+    *out_ptr = (uint64_t)g_mt_slot_len;
+    return 0;
+}
+
+void marrow_metal_train_free(uint64_t ptr) {
+    if (ptr == 0 || ptr > (uint64_t)g_mt_slot_len) return;
+    if (g_mt_slots[ptr - 1u].in_use) {
+        g_mt_slots[ptr - 1u].in_use = 0;
+        if (g_mt_live_allocs > 0) g_mt_live_allocs -= 1u;
+    }
+}
+
+uint64_t marrow_metal_train_live_allocs(void) { return g_mt_live_allocs; }
+
+static void mt_flush_cb(void) {
+    if (!g_mt_cb) return;
+    mt_end_enc();
+    double t0 = CFAbsoluteTimeGetCurrent();
+    [g_mt_cb commit];
+    [g_mt_cb waitUntilCompleted];
+    double t1 = CFAbsoluteTimeGetCurrent();
+    double gs = [g_mt_cb GPUEndTime] - [g_mt_cb GPUStartTime];
+    g_mt_accum_ms += ((gs > 0.0) ? gs : (t1 - t0)) * 1000.0;
+    g_mt_cb = nil;
+}
+
+int32_t marrow_metal_train_begin_step(void) {
+    if (g_mt_cb) mt_flush_cb();
+    g_mt_accum_ms = 0.0;
+    g_mt_cb = [g_queue commandBuffer];
+    g_mt_enc = nil;
+    return 0;
+}
+
+int32_t marrow_metal_train_end_step(double *out_ms) {
+    mt_flush_cb();
+    if (out_ms) *out_ms = g_mt_accum_ms;
+    return 0;
+}
+
+int32_t marrow_metal_train_sync(void) {
+    mt_flush_cb();
+    return 0;
+}
+
+int32_t marrow_metal_train_h2d_f32(uint64_t dst, const float *src, uint64_t numel) {
+    if (numel == 0 || !src) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> b = mt_buf(dst); if (!b) return -1;
+    memcpy([b contents], src, (size_t)numel * 4u);
+    return 0;
+}
+
+int32_t marrow_metal_train_h2d_u32(uint64_t dst, const uint32_t *src, uint64_t numel) {
+    if (numel == 0 || !src) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> b = mt_buf(dst); if (!b) return -1;
+    memcpy([b contents], src, (size_t)numel * 4u);
+    return 0;
+}
+
+int32_t marrow_metal_train_d2h_f32(float *dst, uint64_t src, uint64_t numel) {
+    if (numel == 0 || !dst) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> b = mt_buf(src); if (!b) return -1;
+    memcpy(dst, [b contents], (size_t)numel * 4u);
+    return 0;
+}
+
+int32_t marrow_metal_train_d2h_u32(uint32_t *dst, uint64_t src, uint64_t numel) {
+    if (numel == 0 || !dst) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> b = mt_buf(src); if (!b) return -1;
+    memcpy(dst, [b contents], (size_t)numel * 4u);
+    return 0;
+}
+
+int32_t marrow_metal_train_d2d(uint64_t dst, uint64_t src, uint64_t bytes) {
+    if (bytes == 0 || dst == src) return 0;
+    mt_flush_cb();
+    id<MTLBuffer> bd = mt_buf(dst), bs = mt_buf(src); if (!bd || !bs) return -1;
+    memcpy([bd contents], [bs contents], (size_t)bytes);
+    return 0;
+}
+
+static id<MTLBuffer> mt_ensure_f16(id<MTLBuffer> __strong *slot, size_t need) {
+    if (*slot && [*slot length] >= need) return *slot;
+    size_t cap = (need + 4095u) & ~((size_t)4095u);
+    *slot = [g_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+    return *slot;
+}
+
+int32_t marrow_metal_train_gemm_f32(int32_t ta, int32_t tb, uint64_t m, uint64_t n, uint64_t k, float alpha, uint64_t a_h, uint64_t b_h, float beta, uint64_t c_h, int32_t prec) {
+    @autoreleasepool {
+        id<MTLBuffer> ba = mt_buf(a_h), bb = mt_buf(b_h), bc = mt_buf(c_h);
+        if (!ba || !bb || !bc) return -1;
+        if (!g_mt_cb) g_mt_cb = [g_queue commandBuffer];
+        NSUInteger ar = ta ? (NSUInteger)k : (NSUInteger)m;
+        NSUInteger ac = ta ? (NSUInteger)m : (NSUInteger)k;
+        NSUInteger br = tb ? (NSUInteger)n : (NSUInteger)k;
+        NSUInteger bc_cols = tb ? (NSUInteger)k : (NSUInteger)n;
+        if (prec == 2 && beta == 0.0f) {
+            uint64_t na = m * k, nb = k * n, nc = m * n;
+            id<MTLBuffer> a16 = mt_ensure_f16(&g_mt_a16, (size_t)na * 2u);
+            id<MTLBuffer> b16 = mt_ensure_f16(&g_mt_b16, (size_t)nb * 2u);
+            id<MTLBuffer> c16 = mt_ensure_f16(&g_mt_c16, (size_t)nc * 2u);
+            id<MTLComputeCommandEncoder> e = mt_enc();
+            [e setBuffer:ba offset:0 atIndex:0]; [e setBuffer:a16 offset:0 atIndex:1]; [e setBytes:&na length:8 atIndex:2];
+            mt_disp_1d(e, g_mt_f32_to_f16, na);
+            [e setBuffer:bb offset:0 atIndex:0]; [e setBuffer:b16 offset:0 atIndex:1]; [e setBytes:&nb length:8 atIndex:2];
+            mt_disp_1d(e, g_mt_f32_to_f16, nb);
+            mt_end_enc();
+            MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac rowBytes:ac * 2u dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc_cols rowBytes:bc_cols * 2u dataType:MPSDataTypeFloat16];
+            MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * 2u dataType:MPSDataTypeFloat16];
+            MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:a16 descriptor:da];
+            MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:b16 descriptor:db];
+            MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:c16 descriptor:dc];
+            MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_device transposeLeft:(ta != 0) transposeRight:(tb != 0) resultRows:(NSUInteger)m resultColumns:(NSUInteger)n interiorColumns:(NSUInteger)k alpha:alpha beta:beta];
+            [mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+            id<MTLComputeCommandEncoder> e2 = mt_enc();
+            [e2 setBuffer:c16 offset:0 atIndex:0]; [e2 setBuffer:bc offset:0 atIndex:1]; [e2 setBytes:&nc length:8 atIndex:2];
+            mt_disp_1d(e2, g_mt_f16_to_f32, nc);
+            return 0;
+        }
+        mt_end_enc();
+        MPSMatrixDescriptor *da = [MPSMatrixDescriptor matrixDescriptorWithRows:ar columns:ac rowBytes:ac * 4u dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *db = [MPSMatrixDescriptor matrixDescriptorWithRows:br columns:bc_cols rowBytes:bc_cols * 4u dataType:MPSDataTypeFloat32];
+        MPSMatrixDescriptor *dc = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)m columns:(NSUInteger)n rowBytes:(NSUInteger)n * 4u dataType:MPSDataTypeFloat32];
+        MPSMatrix *ma = [[MPSMatrix alloc] initWithBuffer:ba descriptor:da];
+        MPSMatrix *mb = [[MPSMatrix alloc] initWithBuffer:bb descriptor:db];
+        MPSMatrix *mc = [[MPSMatrix alloc] initWithBuffer:bc descriptor:dc];
+        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:g_device transposeLeft:(ta != 0) transposeRight:(tb != 0) resultRows:(NSUInteger)m resultColumns:(NSUInteger)n interiorColumns:(NSUInteger)k alpha:alpha beta:beta];
+        [mm encodeToCommandBuffer:g_mt_cb leftMatrix:ma rightMatrix:mb resultMatrix:mc];
+        return 0;
+    }
+}
+
+void marrow_metal_train_zero(uint64_t out, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(out) offset:0 atIndex:0]; [e setBytes:&n length:8 atIndex:1];
+    mt_disp_1d(e, g_mt_zero, n);
+}
+void marrow_metal_train_add(uint64_t a, uint64_t b, uint64_t out, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(a) offset:0 atIndex:0]; [e setBuffer:mt_buf(b) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(out) offset:0 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_add, n);
+}
+void marrow_metal_train_add_inplace(uint64_t dst, uint64_t src, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dst) offset:0 atIndex:0]; [e setBuffer:mt_buf(src) offset:0 atIndex:1]; [e setBytes:&n length:8 atIndex:2];
+    mt_disp_1d(e, g_mt_add_ip, n);
+}
+void marrow_metal_train_scale(uint64_t inp, uint64_t out, float s, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:mt_buf(out) offset:0 atIndex:1];
+    [e setBytes:&s length:4 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_scale, n);
+}
+void marrow_metal_train_add_row_bias(uint64_t out, uint64_t bias, uint64_t rows, uint64_t cols) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(out) offset:0 atIndex:0]; [e setBuffer:mt_buf(bias) offset:0 atIndex:1];
+    [e setBytes:&rows length:8 atIndex:2]; [e setBytes:&cols length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_add_rb, rows * cols);
+}
+void marrow_metal_train_sum_rows(uint64_t inp, uint64_t out, uint64_t rows, uint64_t cols) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:mt_buf(out) offset:0 atIndex:1];
+    [e setBytes:&rows length:8 atIndex:2]; [e setBytes:&cols length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_sum_r, cols);
+}
+void marrow_metal_train_relu_fwd(uint64_t x, uint64_t y, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(x) offset:0 atIndex:0]; [e setBuffer:mt_buf(y) offset:0 atIndex:1]; [e setBytes:&n length:8 atIndex:2];
+    mt_disp_1d(e, g_mt_relu_f, n);
+}
+void marrow_metal_train_relu_bwd(uint64_t dy, uint64_t x, uint64_t dx, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(x) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(dx) offset:0 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_relu_b, n);
+}
+void marrow_metal_train_silu_fwd(uint64_t x, uint64_t y, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(x) offset:0 atIndex:0]; [e setBuffer:mt_buf(y) offset:0 atIndex:1]; [e setBytes:&n length:8 atIndex:2];
+    mt_disp_1d(e, g_mt_silu_f, n);
+}
+void marrow_metal_train_silu_bwd(uint64_t dy, uint64_t x, uint64_t dx, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(x) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(dx) offset:0 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_silu_b, n);
+}
+void marrow_metal_train_swiglu_fwd(uint64_t gate, uint64_t up, uint64_t out, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(gate) offset:0 atIndex:0]; [e setBuffer:mt_buf(up) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(out) offset:0 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_swi_f, n);
+}
+void marrow_metal_train_swiglu_bwd(uint64_t dout, uint64_t gate, uint64_t up, uint64_t dg, uint64_t du, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dout) offset:0 atIndex:0]; [e setBuffer:mt_buf(gate) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(up) offset:0 atIndex:2]; [e setBuffer:mt_buf(dg) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(du) offset:0 atIndex:4]; [e setBytes:&n length:8 atIndex:5];
+    mt_disp_1d(e, g_mt_swi_b, n);
+}
+void marrow_metal_train_rmsnorm_fwd(uint64_t x, uint64_t w, uint64_t y, uint64_t rstd, uint64_t rows, uint64_t cols, float eps) {
+    struct { uint64_t rows, cols; float eps; } p = { rows, cols, eps };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(x) offset:0 atIndex:0]; [e setBuffer:mt_buf(w) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(y) offset:0 atIndex:2]; [e setBuffer:mt_buf(rstd) offset:0 atIndex:3];
+    [e setBytes:&p length:sizeof(p) atIndex:4];
+    mt_disp_groups(e, g_mt_rms_f, rows);
+}
+void marrow_metal_train_rmsnorm_bwd(uint64_t dy, uint64_t x, uint64_t w, uint64_t rstd, uint64_t dx, uint64_t dw, uint64_t rows, uint64_t cols) {
+    struct { uint64_t rows, cols; float eps; } p = { rows, cols, 0.0f };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(x) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(w) offset:0 atIndex:2]; [e setBuffer:mt_buf(rstd) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(dx) offset:0 atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
+    mt_disp_groups(e, g_mt_rms_bdx, rows);
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(x) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(rstd) offset:0 atIndex:2]; [e setBuffer:mt_buf(dw) offset:0 atIndex:3];
+    [e setBytes:&p length:sizeof(p) atIndex:4];
+    mt_disp_1d(e, g_mt_rms_bdw, cols);
+}
+void marrow_metal_train_bn2d_fwd(uint64_t x, uint64_t w, uint64_t b, uint64_t rm, uint64_t rv, uint64_t y, uint64_t sm, uint64_t sr, uint64_t batch, uint64_t ch, uint64_t hw, float eps, float mom, int32_t tr) {
+    struct { uint64_t batch, ch, hw; float eps, momentum; int32_t training; } p = { batch, ch, hw, eps, mom, tr };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(x) offset:0 atIndex:0]; [e setBuffer:mt_buf(w) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(b) offset:0 atIndex:2]; [e setBuffer:mt_buf(rm) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(rv) offset:0 atIndex:4]; [e setBuffer:mt_buf(y) offset:0 atIndex:5];
+    [e setBuffer:mt_buf(sm) offset:0 atIndex:6]; [e setBuffer:mt_buf(sr) offset:0 atIndex:7];
+    [e setBytes:&p length:sizeof(p) atIndex:8];
+    mt_disp_groups(e, g_mt_bn_f, ch);
+}
+void marrow_metal_train_bn2d_bwd(uint64_t dy, uint64_t x, uint64_t w, uint64_t sm, uint64_t sr, uint64_t dx, uint64_t dw, uint64_t db, uint64_t batch, uint64_t ch, uint64_t hw) {
+    struct { uint64_t batch, ch, hw; float eps, momentum; int32_t training; } p = { batch, ch, hw, 0.0f, 0.0f, 1 };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(x) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(w) offset:0 atIndex:2]; [e setBuffer:mt_buf(sm) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(sr) offset:0 atIndex:4]; [e setBuffer:mt_buf(dx) offset:0 atIndex:5];
+    [e setBuffer:mt_buf(dw) offset:0 atIndex:6]; [e setBuffer:mt_buf(db) offset:0 atIndex:7];
+    [e setBytes:&p length:sizeof(p) atIndex:8];
+    mt_disp_groups(e, g_mt_bn_b, ch);
+}
+void marrow_metal_train_rope_fwd(uint64_t x, uint64_t y, uint64_t tr, uint64_t sl, uint64_t hd, float th) {
+    struct { uint64_t total_rows, seq_len, head_dim; float theta; } p = { tr, sl, hd, th };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(x) offset:0 atIndex:0]; [e setBuffer:mt_buf(y) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_rope_f, tr);
+}
+void marrow_metal_train_rope_bwd(uint64_t dy, uint64_t dx, uint64_t tr, uint64_t sl, uint64_t hd, float th) {
+    struct { uint64_t total_rows, seq_len, head_dim; float theta; } p = { tr, sl, hd, th };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(dx) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_rope_b, tr);
+}
+void marrow_metal_train_sdpa_fwd(uint64_t q, uint64_t k, uint64_t v, uint64_t out, uint64_t lse, uint64_t batch, uint64_t heads, uint64_t kvh, uint64_t sq, uint64_t sk, uint64_t hd, int32_t ic, float sc) {
+    struct { uint64_t batch, heads, kv_heads, seq_q, seq_k, head_dim; int32_t is_causal; float scale; } p = { batch, heads, kvh, sq, sk, hd, ic, sc };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(q) offset:0 atIndex:0]; [e setBuffer:mt_buf(k) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(v) offset:0 atIndex:2]; [e setBuffer:mt_buf(out) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(lse) offset:0 atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
+    [e setComputePipelineState:g_mt_sdpa_f];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * heads * sq), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+void marrow_metal_train_sdpa_bwd(uint64_t dout, uint64_t out, uint64_t q, uint64_t k, uint64_t v, uint64_t lse, uint64_t delta, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t batch, uint64_t heads, uint64_t kvh, uint64_t sq, uint64_t sk, uint64_t hd, int32_t ic, float sc) {
+    struct { uint64_t batch, heads, kv_heads, seq_q, seq_k, head_dim; int32_t is_causal; float scale; } p = { batch, heads, kvh, sq, sk, hd, ic, sc };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dout) offset:0 atIndex:0]; [e setBuffer:mt_buf(out) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(delta) offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+    mt_disp_1d(e, g_mt_sdpa_d, batch * heads * sq);
+    [e setBuffer:mt_buf(dout) offset:0 atIndex:0]; [e setBuffer:mt_buf(q) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(k) offset:0 atIndex:2]; [e setBuffer:mt_buf(v) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(lse) offset:0 atIndex:4]; [e setBuffer:mt_buf(delta) offset:0 atIndex:5];
+    [e setBuffer:mt_buf(dq) offset:0 atIndex:6]; [e setBytes:&p length:sizeof(p) atIndex:7];
+    [e setComputePipelineState:g_mt_sdpa_dq];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * heads * sq), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e setBuffer:mt_buf(dout) offset:0 atIndex:0]; [e setBuffer:mt_buf(q) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(k) offset:0 atIndex:2]; [e setBuffer:mt_buf(v) offset:0 atIndex:3];
+    [e setBuffer:mt_buf(lse) offset:0 atIndex:4]; [e setBuffer:mt_buf(delta) offset:0 atIndex:5];
+    [e setBuffer:mt_buf(dk) offset:0 atIndex:6]; [e setBuffer:mt_buf(dv) offset:0 atIndex:7];
+    [e setBytes:&p length:sizeof(p) atIndex:8];
+    [e setComputePipelineState:g_mt_sdpa_dkv];
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(batch * kvh * sk), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+void marrow_metal_train_qkv_split(uint64_t inp, uint64_t out, uint64_t b, uint64_t sl, uint64_t h, uint64_t hd) {
+    struct { uint64_t b, s, h, d; } p = { b, sl, h, hd };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:mt_buf(out) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_qkv_sp, b * sl * h * hd);
+}
+void marrow_metal_train_qkv_merge(uint64_t inp, uint64_t out, uint64_t b, uint64_t sl, uint64_t h, uint64_t hd) {
+    struct { uint64_t b, s, h, d; } p = { b, sl, h, hd };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:mt_buf(out) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_qkv_mg, b * sl * h * hd);
+}
+void marrow_metal_train_im2col_nhwc(uint64_t inp, uint64_t col, uint64_t b, uint64_t ci, uint64_t hi, uint64_t wi, uint64_t kh, uint64_t kw, uint64_t ho, uint64_t wo, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
+    struct { uint64_t b, ci, hi, wi, kh, kw, ho, wo; int32_t sh, sw, ph, pw; } p = { b, ci, hi, wi, kh, kw, ho, wo, sh, sw, ph, pw };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:mt_buf(col) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_im2col, b * ho * wo * ci * kh * kw);
+}
+void marrow_metal_train_col2im_nhwc(uint64_t col, uint64_t dx, uint64_t b, uint64_t ci, uint64_t hi, uint64_t wi, uint64_t kh, uint64_t kw, uint64_t ho, uint64_t wo, int32_t sh, int32_t sw, int32_t ph, int32_t pw) {
+    marrow_metal_train_zero(dx, b * ci * hi * wi);
+    struct { uint64_t b, ci, hi, wi, kh, kw, ho, wo; int32_t sh, sw, ph, pw; } p = { b, ci, hi, wi, kh, kw, ho, wo, sh, sw, ph, pw };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(col) offset:0 atIndex:0]; [e setBuffer:mt_buf(dx) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_col2im, b * ho * wo * ci * kh * kw);
+}
+void marrow_metal_train_nhwc_to_nchw_bias(uint64_t inp, uint64_t bias, int32_t hb, uint64_t out, uint64_t b, uint64_t ch, uint64_t hw) {
+    struct { uint64_t b, ch, hw; int32_t hb; } p = { b, ch, hw, hb };
+    id<MTLBuffer> bb = (hb != 0 && bias != 0) ? mt_buf(bias) : mt_buf(inp);
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:bb offset:0 atIndex:1]; [e setBuffer:mt_buf(out) offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+    mt_disp_1d(e, g_mt_nhwc2nchw, b * ch * hw);
+}
+void marrow_metal_train_nchw_to_nhwc(uint64_t inp, uint64_t out, uint64_t b, uint64_t ch, uint64_t hw) {
+    struct { uint64_t b, ch, hw; int32_t hb; } p = { b, ch, hw, 0 };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(inp) offset:0 atIndex:0]; [e setBuffer:mt_buf(out) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_nchw2nhwc, b * ch * hw);
+}
+void marrow_metal_train_gap_fwd(uint64_t x, uint64_t y, uint64_t b, uint64_t ch, uint64_t hw) {
+    struct { uint64_t b, ch, hw; int32_t hb; } p = { b, ch, hw, 0 };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(x) offset:0 atIndex:0]; [e setBuffer:mt_buf(y) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_gap_f, b * ch);
+}
+void marrow_metal_train_gap_bwd(uint64_t dy, uint64_t dx, uint64_t b, uint64_t ch, uint64_t hw) {
+    struct { uint64_t b, ch, hw; int32_t hb; } p = { b, ch, hw, 0 };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dy) offset:0 atIndex:0]; [e setBuffer:mt_buf(dx) offset:0 atIndex:1]; [e setBytes:&p length:sizeof(p) atIndex:2];
+    mt_disp_1d(e, g_mt_gap_b, b * ch * hw);
+}
+void marrow_metal_train_emb_fwd(uint64_t w, uint64_t ids, uint64_t out, uint64_t n_ids, uint64_t dim) {
+    struct { uint64_t n_ids, dim; } p = { n_ids, dim };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(w) offset:0 atIndex:0]; [e setBuffer:mt_buf(ids) offset:0 atIndex:1]; [e setBuffer:mt_buf(out) offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+    mt_disp_1d(e, g_mt_emb_f, n_ids * dim);
+}
+void marrow_metal_train_emb_bwd(uint64_t dout, uint64_t ids, uint64_t dw, uint64_t n_ids, uint64_t dim) {
+    struct { uint64_t n_ids, dim; } p = { n_ids, dim };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(dout) offset:0 atIndex:0]; [e setBuffer:mt_buf(ids) offset:0 atIndex:1]; [e setBuffer:mt_buf(dw) offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+    mt_disp_1d(e, g_mt_emb_b, n_ids * dim);
+}
+void marrow_metal_train_ce_fwd_bwd(uint64_t logits, uint64_t targets, uint64_t dlogits, uint64_t loss_out, uint64_t rows, uint64_t vocab, float ls) {
+    marrow_metal_train_zero(loss_out, 1u);
+    struct { uint64_t rows, vocab; float ls; } p = { rows, vocab, ls };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(logits) offset:0 atIndex:0]; [e setBuffer:mt_buf(targets) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(dlogits) offset:0 atIndex:2]; [e setBuffer:mt_buf(loss_out) offset:0 atIndex:3];
+    [e setBytes:&p length:sizeof(p) atIndex:4];
+    mt_disp_groups(e, g_mt_ce_fb, rows);
+}
+void marrow_metal_train_grad_norm_sq_check(uint64_t g, uint64_t norm_sq, uint64_t found_inf, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(g) offset:0 atIndex:0]; [e setBuffer:mt_buf(norm_sq) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(found_inf) offset:0 atIndex:2]; [e setBytes:&n length:8 atIndex:3];
+    mt_disp_1d(e, g_mt_gnorm, n);
+}
+void marrow_metal_train_grad_unscale_clip(uint64_t g, float s, uint64_t n) {
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(g) offset:0 atIndex:0]; [e setBytes:&s length:4 atIndex:1]; [e setBytes:&n length:8 atIndex:2];
+    mt_disp_1d(e, g_mt_gunscale, n);
+}
+void marrow_metal_train_adamw_step(uint64_t p, uint64_t g, uint64_t m, uint64_t v, uint64_t n, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2) {
+    struct { uint64_t n; float lr, b1, b2, eps, wd, bc1, bc2; } a = { n, lr, b1, b2, eps, wd, bc1, bc2 };
+    id<MTLComputeCommandEncoder> e = mt_enc();
+    [e setBuffer:mt_buf(p) offset:0 atIndex:0]; [e setBuffer:mt_buf(g) offset:0 atIndex:1];
+    [e setBuffer:mt_buf(m) offset:0 atIndex:2]; [e setBuffer:mt_buf(v) offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof(a) atIndex:4];
+    mt_disp_1d(e, g_mt_adamw, n);
+}

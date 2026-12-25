@@ -60,7 +60,16 @@ pub struct Context {
     pub free_byte_buckets: Vec<Vec<Vec<u8>>>
     pub scope_storage_keys: Vec<u64>
     pub scope_meta_keys: Vec<u64>
+    pub pending_external_frees: Vec<(u64, u64, Device)>
     pub rng: PhiloxState
+}
+
+pub service DeviceTransfer {
+    fn alloc_device(device: Device, byte_len: u64) -> Result<u64, MarrowError>;
+    fn free_device(device: Device, ptr_raw: u64, byte_len: u64);
+    fn h2d_f32(device: Device, dst_ptr: u64, src: [f32]) -> Result<(), MarrowError>;
+    fn d2h_f32(device: Device, src_ptr: u64, mut dst: [f32]) -> Result<(), MarrowError>;
+    fn d2d_copy(device: Device, dst_ptr: u64, src_ptr: u64, byte_len: u64) -> Result<(), MarrowError>;
 }
 
 pub fn bucket_for_bytes(byte_len: u64) -> Option<u64> {
@@ -102,8 +111,149 @@ pub fn Context.new(seed: u64, meta_cap: u64, storage_cap: u64, tape_cap: u64) ->
         free_byte_buckets: byte_buckets,
         scope_storage_keys: Vec.with_capacity<u64>(storage_cap),
         scope_meta_keys: Vec.with_capacity<u64>(meta_cap),
+        pending_external_frees: Vec.new<(u64, u64, Device)>(),
         rng: PhiloxState { seed: seed, offset: 0u64 },
     }
+}
+
+pub fn Context.register_external_tensor(
+    mut ctx: Context,
+    ptr_raw: u64,
+    byte_len: u64,
+    shape: [u64; 8],
+    rank: u8,
+    dtype: DType,
+    device: Device,
+    deleter_id: u32,
+    pinned: bool,
+) -> Tensor {
+    let storage = Storage {
+        buf: StorageBuf.External {
+            ptr_raw: ptr_raw,
+            byte_len: byte_len,
+            device: device,
+            deleter_id: deleter_id,
+        },
+        byte_len: byte_len,
+        bucket: NUM_BUCKETS,
+        device: device,
+        pinned: pinned,
+        version: 0u32,
+        ref_count: 1u32,
+    }
+    ctx.register_tensor(move storage, shape, rank, dtype, pinned)
+}
+
+pub fn Context.is_external(ctx: Context, t: Tensor) -> bool fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let s_idx = ctx.storage_index(meta.storage_key_raw)?
+    let sv = ctx.storages.values_view()
+    match sv[s_idx].buf {
+        StorageBuf.External { .. } => true
+        _ => false
+    }
+}
+
+pub fn Context.external_info(ctx: Context, t: Tensor) -> (u64, u64, Device) fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let s_idx = ctx.storage_index(meta.storage_key_raw)?
+    let sv = ctx.storages.values_view()
+    match sv[s_idx].buf {
+        StorageBuf.External { ptr_raw, byte_len, device, deleter_id: _d } => (ptr_raw, byte_len, device)
+        _ => fail MarrowError.DeviceMismatch { expected: Device.Cuda { index: 0u8 }, got: meta.device }
+    }
+}
+
+pub fn Context.drain_external_frees(mut ctx: Context) needs { DeviceTransfer } {
+    let count = ctx.pending_external_frees.len()
+    for i in 0u64..count {
+        let (ptr_raw, byte_len, dev) = ctx.pending_external_frees[i]
+        DeviceTransfer.free_device(dev, ptr_raw, byte_len)
+    }
+    if count > 0u64 {
+        ctx.pending_external_frees.clear()
+    }
+}
+
+pub fn Context.end_scope_device(mut ctx: Context, mark: ScopeMark) needs { DeviceTransfer } {
+    ctx.end_scope(mark)
+    ctx.drain_external_frees()
+}
+
+pub fn Context.to_device(mut ctx: Context, t: Tensor, target: Device) -> Tensor needs { DeviceTransfer } fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.device == target {
+        return t
+    }
+    let numel = compute_numel(meta.shape, meta.rank)
+    let byte_len = numel * 4u64
+    if target == Device.Cpu {
+        return ctx.to_cpu(t)?
+    }
+    if meta.device == Device.Cpu {
+        let vals = ctx.to_f32_vec(t)?
+        let alloc_res = DeviceTransfer.alloc_device(target, byte_len)
+        let dptr = match alloc_res {
+            .Ok(p) => p
+            .Err(err) => fail err
+        }
+        let h2d_res = DeviceTransfer.h2d_f32(target, dptr, vals.view_of())
+        match h2d_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                DeviceTransfer.free_device(target, dptr, byte_len)
+                fail err
+            }
+        }
+        let out = ctx.register_external_tensor(dptr, byte_len, meta.shape, meta.rank, DType.F32, target, 0u32, meta.pinned)
+        ctx.set_requires_grad(out, meta.requires_grad)?
+        ctx.drain_external_frees()
+        return out
+    }
+    let (src_ptr, src_bytes, src_dev) = ctx.external_info(t)?
+    let same_family = match (src_dev, target) {
+        (Device.Cuda { .. }, Device.Cuda { .. }) => true
+        (Device.Metal { .. }, Device.Metal { .. }) => true
+        _ => false
+    }
+    if !same_family {
+        let cpu_t = ctx.to_cpu(t)?
+        return ctx.to_device(cpu_t, target)?
+    }
+    let alloc_res = DeviceTransfer.alloc_device(target, src_bytes)
+    let dst_ptr = match alloc_res {
+        .Ok(p) => p
+        .Err(err) => fail err
+    }
+    let cp_res = DeviceTransfer.d2d_copy(target, dst_ptr, src_ptr, src_bytes)
+    match cp_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            DeviceTransfer.free_device(target, dst_ptr, src_bytes)
+            fail err
+        }
+    }
+    let out = ctx.register_external_tensor(dst_ptr, src_bytes, meta.shape, meta.rank, meta.dtype, target, 0u32, meta.pinned)
+    ctx.set_requires_grad(out, meta.requires_grad)?
+    out
+}
+
+pub fn Context.to_cpu(mut ctx: Context, t: Tensor) -> Tensor needs { DeviceTransfer } fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.device == Device.Cpu {
+        return t
+    }
+    let (src_ptr, _src_bytes, src_dev) = ctx.external_info(t)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let (data, bucket) = ctx.pop_f32_buf(numel)
+    let d2h_res = DeviceTransfer.d2h_f32(src_dev, src_ptr, mut data.view_of_mut())
+    match d2h_res {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+    let out = ctx.register_f32_tensor(move data, bucket, meta.shape, meta.rank, meta.pinned)
+    ctx.set_requires_grad(out, meta.requires_grad)?
+    out
 }
 
 pub fn Context.default(seed: u64) -> Context {
@@ -697,14 +847,24 @@ fn key_in_keep(key_raw: u64, keep: [Tensor]) -> bool {
 }
 
 pub fn recycle_storage(mut ctx: Context, move storage: Storage) {
-    if storage.pinned || storage.bucket >= NUM_BUCKETS {
+    if storage.pinned {
         return ()
     }
     let b = storage.bucket
     match move storage.buf {
-        StorageBuf.CpuF32 { data } => ctx.free_f32_buckets[b].push(move data)
-        StorageBuf.CpuBytes { data } => ctx.free_byte_buckets[b].push(move data)
-        StorageBuf.External { .. } => {}
+        StorageBuf.CpuF32 { data } => {
+            if b < NUM_BUCKETS {
+                ctx.free_f32_buckets[b].push(move data)
+            }
+        }
+        StorageBuf.CpuBytes { data } => {
+            if b < NUM_BUCKETS {
+                ctx.free_byte_buckets[b].push(move data)
+            }
+        }
+        StorageBuf.External { ptr_raw, byte_len, device, deleter_id: _d } => {
+            ctx.pending_external_frees.push((ptr_raw, byte_len, device))
+        }
     }
 }
 

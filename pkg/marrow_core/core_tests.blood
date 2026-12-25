@@ -165,3 +165,55 @@ test "tier0 arithmetic broadcast gemm norms softmax and embedding" {
         assert(emb_v[0u64] == 5.0f32 && emb_v[1u64] == 6.0f32 && emb_v[2u64] == 1.0f32 && emb_v[3u64] == 2.0f32)
     }
 }
+
+layer MockDeviceTransfer: DeviceTransfer {
+    fn alloc_device(_device: Device, byte_len: u64) -> Result<u64, MarrowError> {
+        .Ok(0x1000_0000u64 + byte_len)
+    }
+    fn free_device(_device: Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn h2d_f32(_device: Device, _dst_ptr: u64, _src: [f32]) -> Result<(), MarrowError> {
+        .Ok(())
+    }
+    fn d2h_f32(_device: Device, _src_ptr: u64, mut dst: [f32]) -> Result<(), MarrowError> {
+        for i in 0u64..dst.len() {
+            dst[i] = i.to_f32() + 1.0f32
+        }
+        .Ok(())
+    }
+    fn d2d_copy(_device: Device, _dst_ptr: u64, _src_ptr: u64, _byte_len: u64) -> Result<(), MarrowError> {
+        .Ok(())
+    }
+}
+
+test "External storage deleter queueing and DeviceTransfer round-trip" {
+    provide { MockDeviceTransfer } {
+        let ctx = Context.default(7u64)
+
+        let shape = [2u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let mark = ctx.begin_scope()
+        let unpinned_a = ctx.register_external_tensor(0xBEEFu64, 16u64, shape, 2u8, DType.F32, Device.Cuda { index: 0u8 }, 0u32, false)
+        let unpinned_b = ctx.register_external_tensor(0xCAFEu64, 16u64, shape, 2u8, DType.F32, Device.Cuda { index: 0u8 }, 1u32, false)
+        let pinned_ext = ctx.register_external_tensor(0xDEADu64, 16u64, shape, 2u8, DType.F32, Device.Cuda { index: 0u8 }, 0u32, true)
+        assert((ctx.is_external(unpinned_a) catch { _ => false }))
+        assert((ctx.is_external(unpinned_b) catch { _ => false }))
+        assert((ctx.is_external(pinned_ext) catch { _ => false }))
+        let (p_val, p_bytes, p_dev) = ctx.external_info(pinned_ext) catch { _ => { assert(false); return } }
+        assert(p_val == 0xDEADu64 && p_bytes == 16u64 && p_dev == Device.Cuda { index: 0u8 })
+
+        ctx.end_scope(mark)
+        assert(ctx.pending_external_frees.len() == 2u64)
+        assert(ctx.pending_external_frees[0u64].0 == 0xBEEFu64)
+        assert(ctx.pending_external_frees[1u64].0 == 0xCAFEu64)
+        ctx.drain_external_frees()
+        assert(ctx.pending_external_frees.len() == 0u64)
+
+        let cpu_src = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(cpu_src, true) catch { _ => { assert(false); return } }
+        let gpu_t = ctx.to_device(cpu_src, Device.Cuda { index: 0u8 }) catch { _ => { assert(false); return } }
+        let gm = ctx.resolve_meta(gpu_t) catch { _ => { assert(false); return } }
+        assert(gm.device == Device.Cuda { index: 0u8 } && gm.requires_grad)
+        let cpu_back = ctx.to_cpu(gpu_t) catch { _ => { assert(false); return } }
+        let bv = ctx.to_f32_vec(cpu_back) catch { _ => { assert(false); return } }
+        assert(bv[0u64] == 1.0f32 && bv[3u64] == 4.0f32)
+    }
+}

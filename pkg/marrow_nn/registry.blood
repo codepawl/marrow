@@ -277,3 +277,50 @@ pub fn ModuleRegistry.train(mut reg: ModuleRegistry, root_id: u32) {
 pub fn ModuleRegistry.eval(mut reg: ModuleRegistry, root_id: u32) {
     reg.set_training(root_id, false)
 }
+
+pub fn ModuleRegistry.to_device(
+    mut reg: ModuleRegistry,
+    mut ctx: marrow_core.Context,
+    root_id: u32,
+    target: marrow_core.Device,
+) needs { marrow_core.DeviceTransfer } fails { marrow_core.MarrowError } {
+    let idx = root_id.to_u64()
+    let param_tensors = Vec.new<marrow_core.Tensor>()
+    let buffer_tensors = Vec.new<marrow_core.Tensor>()
+    let child_ids = Vec.new<u32>()
+    if reg.modules.get_view(idx) is .Some(m) {
+        for i in 0u64..m.params.len() {
+            if m.params.get_view(i) is .Some(p) {
+                param_tensors.push(p.tensor)
+            }
+        }
+        for i in 0u64..m.buffers.len() {
+            if m.buffers.get_view(i) is .Some(b) {
+                buffer_tensors.push(b.tensor)
+            }
+        }
+        for i in 0u64..m.children.len() {
+            if m.children.get_view(i) is .Some(ch) {
+                child_ids.push(ch.1)
+            }
+        }
+    }
+    let moved_params = Vec.with_capacity<marrow_core.Tensor>(param_tensors.len())
+    for i in 0u64..param_tensors.len() {
+        moved_params.push(ctx.to_device(param_tensors[i], target)?)
+    }
+    let moved_buffers = Vec.with_capacity<marrow_core.Tensor>(buffer_tensors.len())
+    for i in 0u64..buffer_tensors.len() {
+        moved_buffers.push(ctx.to_device(buffer_tensors[i], target)?)
+    }
+    let m_arr = reg.modules.view_of_mut()
+    for i in 0u64..moved_params.len() {
+        m_arr[idx].params[i].tensor = moved_params[i]
+    }
+    for i in 0u64..moved_buffers.len() {
+        m_arr[idx].buffers[i].tensor = moved_buffers[i]
+    }
+    for i in 0u64..child_ids.len() {
+        reg.to_device(mut ctx, child_ids[i], target)?
+    }
+}

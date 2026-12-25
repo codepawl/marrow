@@ -1,0 +1,34 @@
+{
+  "backend": "cuda",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "part_a_leak": "LEAK_OK base=0 after=1",
+  "part_b_llama_parity": {
+    "loss0_diff": 7.159374999510248e-07,
+    "max_grad_diff": 1.043081283569336e-07,
+    "worst_grad": "tok_emb",
+    "max_w3_diff": 3.0919909477233887e-07,
+    "worst_w3": "l3_w_gate",
+    "amp_ok": true
+  },
+  "part_c_resnet_parity": {
+    "loss0_diff": 3.600463927000419e-09,
+    "max_grad_diff": 8.195638656616211e-08,
+    "worst_grad": "fc_w",
+    "max_buf_diff": 4.6566128730773926e-09,
+    "worst_buf": "b2_rm2",
+    "max_w3_diff": 1.1920928955078125e-07,
+    "worst_w3": "b1_bn1_w"
+  },
+  "bench_llama_4l_ms": {
+    "f32": 6.195647955,
+    "tf32": 6.148015975,
+    "fp16": 7.496191980000001,
+    "torch_cpu": 70.15230000251904
+  },
+  "bench_resnet_ms": {
+    "f32": 5.021072145,
+    "tf32": 4.27156806,
+    "fp16": 5.324959995,
+    "torch_cpu": 23.496200010413304
+  }
+}

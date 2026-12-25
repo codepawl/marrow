@@ -266,3 +266,38 @@ test "Sequential, fusion, LSTM, GRU, MoELayer, EMA, and einops run end-to-end" {
         assert(r2m.rank == 2u8 && r2m.shape[0u64] == 2u64 && r2m.shape[1u64] == 4u64)
     }
 }
+
+layer MockNnDeviceTransfer: marrow_core.DeviceTransfer {
+    fn alloc_device(_device: marrow_core.Device, byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
+        .Ok(0x2000_0000u64 + byte_len)
+    }
+    fn free_device(_device: marrow_core.Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn h2d_f32(_device: marrow_core.Device, _dst_ptr: u64, _src: [f32]) -> Result<(), marrow_core.MarrowError> {
+        .Ok(())
+    }
+    fn d2h_f32(_device: marrow_core.Device, _src_ptr: u64, mut dst: [f32]) -> Result<(), marrow_core.MarrowError> {
+        for i in 0u64..dst.len() { dst[i] = 0.0f32 }
+        .Ok(())
+    }
+    fn d2d_copy(_device: marrow_core.Device, _dst_ptr: u64, _src_ptr: u64, _byte_len: u64) -> Result<(), marrow_core.MarrowError> {
+        .Ok(())
+    }
+}
+
+test "ModuleRegistry to_device moves params and buffers and preserves pinned" {
+    provide { MockNnDeviceTransfer } {
+        let ctx = marrow_core.Context.default(19u64)
+        let reg = ModuleRegistry.new()
+        let lin = Linear.new(mut ctx, mut reg, "fc", 3u64, 2u64, true) catch { _ => { assert(false); return } }
+        let buf = ctx.zeros([2u64], marrow_core.DType.F32, true) catch { _ => { assert(false); return } }
+        reg.register_buffer(mut ctx, lin.mod_id, "running", buf) catch { _ => { assert(false); return } }
+        reg.to_device(mut ctx, lin.mod_id, marrow_core.Device.Metal { index: 0u8 }) catch { _ => { assert(false); return } }
+        let sd = reg.state_dict(lin.mod_id)
+        let wt = sd.get("weight") catch { _ => { assert(false); return } }
+        let bt = sd.get("running") catch { _ => { assert(false); return } }
+        let wm = ctx.resolve_meta(wt) catch { _ => { assert(false); return } }
+        let bm = ctx.resolve_meta(bt) catch { _ => { assert(false); return } }
+        assert(wm.device == marrow_core.Device.Metal { index: 0u8 } && wm.pinned && wm.requires_grad)
+        assert(bm.device == marrow_core.Device.Metal { index: 0u8 } && bm.pinned && !bm.requires_grad)
+    }
+}
