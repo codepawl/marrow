@@ -1,0 +1,1087 @@
+/// Tier-0 operators on Context (Spec 02): elementwise, GEMM, norms, softmax, views, and embedding.
+namespace marrow_core
+
+fn check_cpu_f32(meta: TensorMeta) fails { MarrowError } {
+    if meta.device != Device.Cpu {
+        fail MarrowError.DeviceMismatch { expected: Device.Cpu, got: meta.device }
+    }
+    if meta.dtype != DType.F32 {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+}
+
+fn copy_storage_to_f32_slice(storage: Storage, meta: TensorMeta, mut dst: [f32]) fails { MarrowError } {
+    let numel = compute_numel(meta.shape, meta.rank)
+    match storage.buf {
+        StorageBuf.CpuF32 { data } => {
+            if is_contiguous(meta.shape, meta.strides, meta.rank) {
+                let base = meta.storage_offset.to_u64()
+                for idx in 0u64..numel {
+                    dst[idx] = data[base + idx]
+                }
+            } else {
+                for linear in 0u64..numel {
+                    let off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+                    dst[linear] = data[off]
+                }
+            }
+        }
+        _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+}
+
+/// Zero-copy view helpers sharing the backing Storage (`ref_count += 1`).
+pub fn Context.view(mut ctx: Context, t: Tensor, dims: [u64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if !is_contiguous(meta.shape, meta.strides, meta.rank) {
+        fail MarrowError.InvalidStride { detail: "view requires a contiguous tensor" }
+    }
+    let (new_shape, new_rank) = shape_from_slice(dims)?
+    let old_numel = compute_numel(meta.shape, meta.rank)
+    let new_numel = compute_numel(new_shape, new_rank)
+    if old_numel != new_numel {
+        fail MarrowError.ShapeMismatch { detail: "view numel mismatch" }
+    }
+    let new_strides = contiguous_strides(new_shape, new_rank)
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, new_rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.view_i64(mut ctx: Context, t: Tensor, dims: [i64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if dims.len() > MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "view_i64 rank exceeds MAX_RANK" }
+    }
+    let old_numel = compute_numel(meta.shape, meta.rank)
+    let infer_idx: i64 = -1i64
+    let known_prod: u64 = 1u64
+    let out_shape = zero_shape()
+    for idx in 0u64..dims.len() {
+        let d = dims[idx]
+        if d == -1i64 {
+            if infer_idx >= 0i64 {
+                fail MarrowError.ShapeMismatch { detail: "only one dimension can be inferred (-1)" }
+            }
+            infer_idx = idx.to_i64()
+        } else if d < -1i64 {
+            fail MarrowError.ShapeMismatch { detail: "negative dimension in view_i64" }
+        } else {
+            out_shape[idx] = d.to_u64()
+            known_prod = known_prod * d.to_u64()
+        }
+    }
+    if infer_idx >= 0i64 {
+        if known_prod == 0u64 || old_numel % known_prod != 0u64 {
+            fail MarrowError.ShapeMismatch { detail: "cannot infer dimension in view_i64" }
+        }
+        out_shape[infer_idx.to_u64()] = old_numel / known_prod
+    }
+    let new_rank = dims.len().to_u8()
+    if !is_contiguous(meta.shape, meta.strides, meta.rank) {
+        fail MarrowError.InvalidStride { detail: "view_i64 requires a contiguous tensor" }
+    }
+    if compute_numel(out_shape, new_rank) != old_numel {
+        fail MarrowError.ShapeMismatch { detail: "view_i64 numel mismatch" }
+    }
+    let new_strides = contiguous_strides(out_shape, new_rank)
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, out_shape, new_strides, new_rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.as_strided(mut ctx: Context, t: Tensor, dims: [u64], strides: [i64], storage_offset: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if dims.len() != strides.len() {
+        fail MarrowError.InvalidStride { detail: "dims and strides length mismatch" }
+    }
+    let (new_shape, new_rank) = shape_from_slice(dims)?
+    let new_strides = zero_strides()
+    for idx in 0u64..strides.len() {
+        new_strides[idx] = strides[idx]
+    }
+    let total_elems = ctx.storage_total_elems(meta.storage_key_raw, meta.dtype)?
+    validate_bounds(storage_offset, new_shape, new_strides, new_rank, total_elems)?
+    ctx.register_view(meta.storage_key_raw, storage_offset, new_shape, new_strides, new_rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.permute(mut ctx: Context, t: Tensor, order: [i64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if order.len() != meta.rank.to_u64() {
+        fail MarrowError.ShapeMismatch { detail: "permute order length mismatch" }
+    }
+    let seen = [false, false, false, false, false, false, false, false]
+    let new_shape = zero_shape()
+    let new_strides = zero_strides()
+    for dst in 0u64..order.len() {
+        let src = normalize_dim(order[dst], meta.rank)?
+        if seen[src] {
+            fail MarrowError.ShapeMismatch { detail: "duplicate axis in permute" }
+        }
+        seen[src] = true
+        new_shape[dst] = meta.shape[src]
+        new_strides[dst] = meta.strides[src]
+    }
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, meta.rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.transpose(mut ctx: Context, t: Tensor, dim0: i64, dim1: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let d0 = normalize_dim(dim0, meta.rank)?
+    let d1 = normalize_dim(dim1, meta.rank)?
+    let new_shape = meta.shape
+    let new_strides = meta.strides
+    let tmp_sh = new_shape[d0]
+    new_shape[d0] = new_shape[d1]
+    new_shape[d1] = tmp_sh
+    let tmp_st = new_strides[d0]
+    new_strides[d0] = new_strides[d1]
+    new_strides[d1] = tmp_st
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, meta.rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.expand(mut ctx: Context, t: Tensor, dims: [u64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let (target_shape, target_rank) = shape_from_slice(dims)?
+    if target_rank < meta.rank {
+        fail MarrowError.ShapeMismatch { detail: "expand cannot shrink rank" }
+    }
+    let out_strides = zero_strides()
+    let sr = meta.rank.to_u64()
+    let tr = target_rank.to_u64()
+    for step in 0u64..tr {
+        let dst = tr - 1u64 - step
+        if step < sr {
+            let src_i = sr - 1u64 - step
+            let s_dim = meta.shape[src_i]
+            let t_dim = target_shape[dst]
+            if s_dim == t_dim {
+                out_strides[dst] = meta.strides[src_i]
+            } else if s_dim == 1u64 {
+                out_strides[dst] = 0i64
+            } else {
+                fail MarrowError.ShapeMismatch { detail: "expand incompatible dimension" }
+            }
+        } else {
+            out_strides[dst] = 0i64
+        }
+    }
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, target_shape, out_strides, target_rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.squeeze(mut ctx: Context, t: Tensor, dim: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let d = normalize_dim(dim, meta.rank)?
+    if meta.shape[d] != 1u64 {
+        return ctx.register_view(meta.storage_key_raw, meta.storage_offset, meta.shape, meta.strides, meta.rank, meta.dtype, meta.device, false)?
+    }
+    let new_shape = zero_shape()
+    let new_strides = zero_strides()
+    let dst: u64 = 0u64
+    for src in 0u64..meta.rank.to_u64() {
+        if src != d {
+            new_shape[dst] = meta.shape[src]
+            new_strides[dst] = meta.strides[src]
+            dst += 1u64
+        }
+    }
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, (meta.rank.to_u64() - 1u64).to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.unsqueeze(mut ctx: Context, t: Tensor, dim: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let r = meta.rank.to_u64()
+    if r >= MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "unsqueeze exceeds MAX_RANK" }
+    }
+    let adj = if dim < 0i64 { dim + r.to_i64() + 1i64 } else { dim }
+    if adj < 0i64 || adj > r.to_i64() {
+        fail MarrowError.OutOfBounds { index: dim, size: r + 1u64 }
+    }
+    let target = adj.to_u64()
+    let new_shape = zero_shape()
+    let new_strides = zero_strides()
+    let src: u64 = 0u64
+    for dst in 0u64..(r + 1u64) {
+        if dst == target {
+            new_shape[dst] = 1u64
+            new_strides[dst] = if dst < r { meta.strides[dst] * meta.shape[dst].to_i64() } else { 1i64 }
+        } else {
+            new_shape[dst] = meta.shape[src]
+            new_strides[dst] = meta.strides[src]
+            src += 1u64
+        }
+    }
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, (r + 1u64).to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.select(mut ctx: Context, t: Tensor, dim: i64, index: i64) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let d = normalize_dim(dim, meta.rank)?
+    let dim_size = meta.shape[d].to_i64()
+    let adj = if index < 0i64 { index + dim_size } else { index }
+    if adj < 0i64 || adj >= dim_size {
+        fail MarrowError.OutOfBounds { index: index, size: meta.shape[d] }
+    }
+    let new_offset = meta.storage_offset + adj * meta.strides[d]
+    let new_shape = zero_shape()
+    let new_strides = zero_strides()
+    let dst: u64 = 0u64
+    for src in 0u64..meta.rank.to_u64() {
+        if src != d {
+            new_shape[dst] = meta.shape[src]
+            new_strides[dst] = meta.strides[src]
+            dst += 1u64
+        }
+    }
+    ctx.register_view(meta.storage_key_raw, new_offset, new_shape, new_strides, (meta.rank.to_u64() - 1u64).to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.slice_dim(mut ctx: Context, t: Tensor, dim: i64, start: i64, stop: i64, step: i64) -> Tensor fails { MarrowError } {
+    if step == 0i64 {
+        fail MarrowError.InvalidStride { detail: "slice step cannot be zero" }
+    }
+    let meta = ctx.resolve_meta(t)?
+    let d = normalize_dim(dim, meta.rank)?
+    let dim_size = meta.shape[d].to_i64()
+    let new_shape = meta.shape
+    let new_strides = meta.strides
+    let new_offset = meta.storage_offset
+    if step > 0i64 {
+        let s = normalize_slice_bound(start, dim_size)
+        let e = normalize_slice_bound(stop, dim_size)
+        let out_len = if e > s { (e - s + step - 1i64) / step } else { 0i64 }
+        new_offset += s * meta.strides[d]
+        new_shape[d] = out_len.to_u64()
+        new_strides[d] = meta.strides[d] * step
+    } else {
+        let abs_step = -step
+        let s = if start < 0i64 { start + dim_size } else { start }
+        if s >= dim_size { s = dim_size - 1i64 }
+        let e = if stop < 0i64 { stop + dim_size } else { stop }
+        if e < -1i64 { e = -1i64 }
+        let out_len = if s > e && s >= 0i64 { (s - e + abs_step - 1i64) / abs_step } else { 0i64 }
+        if out_len > 0i64 {
+            new_offset += s * meta.strides[d]
+        }
+        new_shape[d] = out_len.to_u64()
+        new_strides[d] = meta.strides[d] * step
+    }
+    let total_elems = ctx.storage_total_elems(meta.storage_key_raw, meta.dtype)?
+    validate_bounds(new_offset, new_shape, new_strides, meta.rank, total_elems)?
+    ctx.register_view(meta.storage_key_raw, new_offset, new_shape, new_strides, meta.rank, meta.dtype, meta.device, false)?
+}
+
+pub fn Context.slice(mut ctx: Context, t: Tensor, args: [SliceArg]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let consumed: u64 = 0u64
+    let ellipsis_count: u64 = 0u64
+    for idx in 0u64..args.len() {
+        match args[idx] {
+            SliceArg.NewAxis => {}
+            SliceArg.Ellipsis => ellipsis_count += 1u64
+            _ => consumed += 1u64
+        }
+    }
+    if ellipsis_count > 1u64 {
+        fail MarrowError.InvalidStride { detail: "multiple Ellipsis in slice" }
+    }
+    if consumed > meta.rank.to_u64() {
+        fail MarrowError.ShapeMismatch { detail: "too many indices for tensor" }
+    }
+    let expand_ellipsis = meta.rank.to_u64() - consumed
+    let new_shape = zero_shape()
+    let new_strides = zero_strides()
+    let new_offset = meta.storage_offset
+    let src_dim: u64 = 0u64
+    let dst_dim: u64 = 0u64
+    for idx in 0u64..args.len() {
+        match args[idx] {
+            SliceArg.All => {
+                if dst_dim >= MAX_RANK { fail MarrowError.ShapeMismatch { detail: "slice exceeds MAX_RANK" } }
+                new_shape[dst_dim] = meta.shape[src_dim]
+                new_strides[dst_dim] = meta.strides[src_dim]
+                src_dim += 1u64
+                dst_dim += 1u64
+            }
+            SliceArg.NewAxis => {
+                if dst_dim >= MAX_RANK { fail MarrowError.ShapeMismatch { detail: "slice exceeds MAX_RANK" } }
+                new_shape[dst_dim] = 1u64
+                new_strides[dst_dim] = 0i64
+                dst_dim += 1u64
+            }
+            SliceArg.Ellipsis => {
+                for _e in 0u64..expand_ellipsis {
+                    if dst_dim >= MAX_RANK { fail MarrowError.ShapeMismatch { detail: "slice exceeds MAX_RANK" } }
+                    new_shape[dst_dim] = meta.shape[src_dim]
+                    new_strides[dst_dim] = meta.strides[src_dim]
+                    src_dim += 1u64
+                    dst_dim += 1u64
+                }
+            }
+            SliceArg.Index { at } => {
+                let dim_size = meta.shape[src_dim].to_i64()
+                let adj = if at < 0i64 { at + dim_size } else { at }
+                if adj < 0i64 || adj >= dim_size {
+                    fail MarrowError.OutOfBounds { index: at, size: meta.shape[src_dim] }
+                }
+                new_offset += adj * meta.strides[src_dim]
+                src_dim += 1u64
+            }
+            SliceArg.Range { start, stop, step } => {
+                if step == 0i64 {
+                    fail MarrowError.InvalidStride { detail: "slice Range step cannot be zero" }
+                }
+                if dst_dim >= MAX_RANK { fail MarrowError.ShapeMismatch { detail: "slice exceeds MAX_RANK" } }
+                let dim_size = meta.shape[src_dim].to_i64()
+                if step > 0i64 {
+                    let s = normalize_slice_bound(start, dim_size)
+                    let e = normalize_slice_bound(stop, dim_size)
+                    let out_len = if e > s { (e - s + step - 1i64) / step } else { 0i64 }
+                    new_offset += s * meta.strides[src_dim]
+                    new_shape[dst_dim] = out_len.to_u64()
+                    new_strides[dst_dim] = meta.strides[src_dim] * step
+                } else {
+                    let abs_step = -step
+                    let s = if start < 0i64 { start + dim_size } else { start }
+                    if s >= dim_size { s = dim_size - 1i64 }
+                    let e = if stop < 0i64 { stop + dim_size } else { stop }
+                    if e < -1i64 { e = -1i64 }
+                    let out_len = if s > e && s >= 0i64 { (s - e + abs_step - 1i64) / abs_step } else { 0i64 }
+                    if out_len > 0i64 {
+                        new_offset += s * meta.strides[src_dim]
+                    }
+                    new_shape[dst_dim] = out_len.to_u64()
+                    new_strides[dst_dim] = meta.strides[src_dim] * step
+                }
+                src_dim += 1u64
+                dst_dim += 1u64
+            }
+        }
+    }
+    while src_dim < meta.rank.to_u64() {
+        if dst_dim >= MAX_RANK { fail MarrowError.ShapeMismatch { detail: "slice exceeds MAX_RANK" } }
+        new_shape[dst_dim] = meta.shape[src_dim]
+        new_strides[dst_dim] = meta.strides[src_dim]
+        src_dim += 1u64
+        dst_dim += 1u64
+    }
+    let total_elems = ctx.storage_total_elems(meta.storage_key_raw, meta.dtype)?
+    validate_bounds(new_offset, new_shape, new_strides, dst_dim.to_u8(), total_elems)?
+    ctx.register_view(meta.storage_key_raw, new_offset, new_shape, new_strides, dst_dim.to_u8(), meta.dtype, meta.device, false)?
+}
+
+pub fn Context.clone_tensor(mut ctx: Context, t: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let src_idx = ctx.storage_index(meta.storage_key_raw)?
+    if meta.dtype == DType.F32 {
+        let (out_data, bucket) = ctx.pop_f32_buf(numel)
+        let storages_view = ctx.storages.values_view()
+        copy_storage_to_f32_slice(storages_view[src_idx], meta, mut out_data)?
+        return ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+    }
+    let elem_sz = meta.dtype.byte_size()
+    let (out_data, bucket) = ctx.pop_byte_buf(numel * elem_sz)
+    let storages_view = ctx.storages.values_view()
+    match storages_view[src_idx].buf {
+        StorageBuf.CpuBytes { data } => {
+            for linear in 0u64..numel {
+                let off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+                let s_base = off * elem_sz
+                let d_base = linear * elem_sz
+                for b in 0u64..elem_sz {
+                    out_data[d_base + b] = data[s_base + b]
+                }
+            }
+        }
+        _ => fail MarrowError.DeviceMismatch { expected: Device.Cpu, got: meta.device }
+    }
+    ctx.register_byte_tensor(move out_data, bucket, meta.shape, meta.rank, meta.dtype, false)
+}
+
+pub fn Context.contiguous(mut ctx: Context, t: Tensor) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if is_contiguous(meta.shape, meta.strides, meta.rank) {
+        return t
+    }
+    ctx.clone_tensor(t)?
+}
+
+/// Elementwise binary ops (`add`, `sub`, `mul`, `div`) with broadcasting and F32 fast paths.
+fn binary_f32_op(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor needs { Backend } fails { MarrowError } {
+    let a_meta = ctx.resolve_meta(a)?
+    let b_meta = ctx.resolve_meta(b)?
+    check_cpu_f32(a_meta)?
+    check_cpu_f32(b_meta)?
+    let (out_shape, out_rank) = broadcast_shapes(a_meta.shape, a_meta.rank, b_meta.shape, b_meta.rank)?
+    let numel = compute_numel(out_shape, out_rank)
+    let a_idx = ctx.storage_index(a_meta.storage_key_raw)?
+    let b_idx = ctx.storage_index(b_meta.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+
+    let same_contig = shape_eq(a_meta.shape, a_meta.rank, b_meta.shape, b_meta.rank)
+        && is_contiguous(a_meta.shape, a_meta.strides, a_meta.rank)
+        && is_contiguous(b_meta.shape, b_meta.strides, b_meta.rank)
+        && a_meta.storage_offset == 0i64
+        && b_meta.storage_offset == 0i64
+
+    let storages_view = ctx.storages.values_view()
+    match storages_view[a_idx].buf {
+        StorageBuf.CpuF32 { data: a_data } => {
+            match storages_view[b_idx].buf {
+                StorageBuf.CpuF32 { data: b_data } => {
+                    if same_contig {
+                        if op_kind == 0u8 {
+                            Backend.add_f32(a_data[0u64..numel], b_data[0u64..numel], mut out_data)
+                        } else if op_kind == 1u8 {
+                            let idx: u64 = 0u64
+                            while idx + 8u64 <= numel {
+                                let av = std.simd.f32x8.load_slice(a_data, idx)
+                                let bv = std.simd.f32x8.load_slice(b_data, idx)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.sub(av, bv), mut out_data, idx)
+                                idx += 8u64
+                            }
+                            while idx < numel { out_data[idx] = a_data[idx] - b_data[idx]; idx += 1u64 }
+                        } else if op_kind == 2u8 {
+                            let idx: u64 = 0u64
+                            while idx + 8u64 <= numel {
+                                let av = std.simd.f32x8.load_slice(a_data, idx)
+                                let bv = std.simd.f32x8.load_slice(b_data, idx)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.mul(av, bv), mut out_data, idx)
+                                idx += 8u64
+                            }
+                            while idx < numel { out_data[idx] = a_data[idx] * b_data[idx]; idx += 1u64 }
+                        } else {
+                            let idx: u64 = 0u64
+                            while idx + 8u64 <= numel {
+                                let av = std.simd.f32x8.load_slice(a_data, idx)
+                                let bv = std.simd.f32x8.load_slice(b_data, idx)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.div(av, bv), mut out_data, idx)
+                                idx += 8u64
+                            }
+                            while idx < numel { out_data[idx] = a_data[idx] / b_data[idx]; idx += 1u64 }
+                        }
+                    } else {
+                        let a_bst = broadcast_strides(a_meta.shape, a_meta.strides, a_meta.rank, out_shape, out_rank)
+                        let b_bst = broadcast_strides(b_meta.shape, b_meta.strides, b_meta.rank, out_shape, out_rank)
+                        for linear in 0u64..numel {
+                            let ai = flat_index(a_meta.storage_offset, out_shape, a_bst, out_rank, linear)
+                            let bi = flat_index(b_meta.storage_offset, out_shape, b_bst, out_rank, linear)
+                            if op_kind == 0u8 {
+                                out_data[linear] = a_data[ai] + b_data[bi]
+                            } else if op_kind == 1u8 {
+                                out_data[linear] = a_data[ai] - b_data[bi]
+                            } else if op_kind == 2u8 {
+                                out_data[linear] = a_data[ai] * b_data[bi]
+                            } else {
+                                out_data[linear] = a_data[ai] / b_data[bi]
+                            }
+                        }
+                    }
+                }
+                _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: b_meta.dtype }
+            }
+        }
+        _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: a_meta.dtype }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}
+
+pub fn Context.add(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    binary_f32_op(mut ctx, a, b, 0u8)?
+}
+
+pub fn Context.sub(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    binary_f32_op(mut ctx, a, b, 1u8)?
+}
+
+pub fn Context.mul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    binary_f32_op(mut ctx, a, b, 2u8)?
+}
+
+pub fn Context.div(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    binary_f32_op(mut ctx, a, b, 3u8)?
+}
+
+fn scalar_f32_op(mut ctx: Context, a: Tensor, s: f32, op_kind: u8) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(a)?
+    check_cpu_f32(meta)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let a_idx = ctx.storage_index(meta.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let storages_view = ctx.storages.values_view()
+    match storages_view[a_idx].buf {
+        StorageBuf.CpuF32 { data: a_data } => {
+            for linear in 0u64..numel {
+                let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+                let v = a_data[ai]
+                if op_kind == 0u8 { out_data[linear] = v + s }
+                else if op_kind == 1u8 { out_data[linear] = v - s }
+                else if op_kind == 2u8 { out_data[linear] = v * s }
+                else if op_kind == 3u8 { out_data[linear] = v / s }
+                else if op_kind == 4u8 { out_data[linear] = if v > 0.0f32 { v } else { 0.0f32 } }
+                else { out_data[linear] = v / (1.0f32 + std.f32.exp(-v)) }
+            }
+        }
+        _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
+}
+
+pub fn Context.add_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } {
+    scalar_f32_op(mut ctx, a, s, 0u8)?
+}
+
+pub fn Context.sub_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } {
+    scalar_f32_op(mut ctx, a, s, 1u8)?
+}
+
+pub fn Context.mul_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } {
+    scalar_f32_op(mut ctx, a, s, 2u8)?
+}
+
+pub fn Context.div_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor fails { MarrowError } {
+    scalar_f32_op(mut ctx, a, s, 3u8)?
+}
+
+pub fn Context.relu(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    scalar_f32_op(mut ctx, a, 0.0f32, 4u8)?
+}
+
+pub fn Context.silu(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } {
+    scalar_f32_op(mut ctx, a, 0.0f32, 5u8)?
+}
+
+/// Checks if a 2D tensor is either row-major contiguous or transposed row-major contiguous.
+fn detect_2d_gemm_layout(meta: TensorMeta) -> Option<(bool, u64)> {
+    let rows = meta.shape[0u64]
+    let cols = meta.shape[1u64]
+    if meta.strides[1u64] == 1i64 && meta.strides[0u64] >= cols.to_i64() {
+        return .Some((false, meta.strides[0u64].to_u64()))
+    }
+    if meta.strides[0u64] == 1i64 && meta.strides[1u64] >= rows.to_i64() {
+        return .Some((true, meta.strides[1u64].to_u64()))
+    }
+    .None
+}
+
+pub fn Context.mm(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    let a_meta = ctx.resolve_meta(a)?
+    let b_meta = ctx.resolve_meta(b)?
+    check_cpu_f32(a_meta)?
+    check_cpu_f32(b_meta)?
+    if a_meta.rank != 2u8 || b_meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "mm expects 2D matrices" }
+    }
+    let m = a_meta.shape[0u64]
+    let k = a_meta.shape[1u64]
+    if b_meta.shape[0u64] != k {
+        fail MarrowError.ShapeMismatch { detail: "mm inner dimensions mismatch" }
+    }
+    let n = b_meta.shape[1u64]
+
+    let a_t = a
+    let b_t = b
+    let (trans_a, lda) = match detect_2d_gemm_layout(a_meta) {
+        .Some(pair) => pair
+        .None => { a_t = ctx.clone_tensor(a)?; (false, k) }
+    }
+    let (trans_b, ldb) = match detect_2d_gemm_layout(b_meta) {
+        .Some(pair) => pair
+        .None => { b_t = ctx.clone_tensor(b)?; (false, n) }
+    }
+    let a_m2 = ctx.resolve_meta(a_t)?
+    let b_m2 = ctx.resolve_meta(b_t)?
+    let a_idx = ctx.storage_index(a_m2.storage_key_raw)?
+    let b_idx = ctx.storage_index(b_m2.storage_key_raw)?
+    let out_shape = [m, n, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let (out_data, bucket) = ctx.pop_f32_buf(m * n)
+    let a_off = a_m2.storage_offset.to_u64()
+    let b_off = b_m2.storage_offset.to_u64()
+    let storages_view = ctx.storages.values_view()
+    match storages_view[a_idx].buf {
+        StorageBuf.CpuF32 { data: a_data } => {
+            match storages_view[b_idx].buf {
+                StorageBuf.CpuF32 { data: b_data } => {
+                    Backend.gemm_f32(
+                        trans_a,
+                        trans_b,
+                        m,
+                        n,
+                        k,
+                        1.0f32,
+                        a_data[a_off..a_data.len()],
+                        lda,
+                        b_data[b_off..b_data.len()],
+                        ldb,
+                        0.0f32,
+                        mut out_data,
+                        n,
+                    )
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, 2u8, false)
+}
+
+pub fn Context.addmm(mut ctx: Context, bias: Tensor, mat1: Tensor, mat2: Tensor, beta: f32, alpha: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    let bias_meta = ctx.resolve_meta(bias)?
+    let m1_meta = ctx.resolve_meta(mat1)?
+    let m2_meta = ctx.resolve_meta(mat2)?
+    check_cpu_f32(bias_meta)?
+    check_cpu_f32(m1_meta)?
+    check_cpu_f32(m2_meta)?
+    if m1_meta.rank != 2u8 || m2_meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "addmm expects 2D matrices" }
+    }
+    let m = m1_meta.shape[0u64]
+    let k = m1_meta.shape[1u64]
+    if m2_meta.shape[0u64] != k {
+        fail MarrowError.ShapeMismatch { detail: "addmm inner dimensions mismatch" }
+    }
+    let n = m2_meta.shape[1u64]
+    let out_shape = [m, n, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let _b_compat = broadcast_shapes(bias_meta.shape, bias_meta.rank, out_shape, 2u8)?
+
+    let a_t = mat1
+    let b_t = mat2
+    let (trans_a, lda) = match detect_2d_gemm_layout(m1_meta) {
+        .Some(pair) => pair
+        .None => { a_t = ctx.clone_tensor(mat1)?; (false, k) }
+    }
+    let (trans_b, ldb) = match detect_2d_gemm_layout(m2_meta) {
+        .Some(pair) => pair
+        .None => { b_t = ctx.clone_tensor(mat2)?; (false, n) }
+    }
+    let a_m2 = ctx.resolve_meta(a_t)?
+    let b_m2 = ctx.resolve_meta(b_t)?
+    let bias_idx = ctx.storage_index(bias_meta.storage_key_raw)?
+    let a_idx = ctx.storage_index(a_m2.storage_key_raw)?
+    let b_idx = ctx.storage_index(b_m2.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(m * n)
+    let bias_bst = broadcast_strides(bias_meta.shape, bias_meta.strides, bias_meta.rank, out_shape, 2u8)
+    let a_off = a_m2.storage_offset.to_u64()
+    let b_off = b_m2.storage_offset.to_u64()
+
+    let storages_view = ctx.storages.values_view()
+    match storages_view[bias_idx].buf {
+        StorageBuf.CpuF32 { data: bias_data } => {
+            for linear in 0u64..(m * n) {
+                let bi = flat_index(bias_meta.storage_offset, out_shape, bias_bst, 2u8, linear)
+                out_data[linear] = bias_data[bi]
+            }
+        }
+        _ => {}
+    }
+    match storages_view[a_idx].buf {
+        StorageBuf.CpuF32 { data: a_data } => {
+            match storages_view[b_idx].buf {
+                StorageBuf.CpuF32 { data: b_data } => {
+                    Backend.gemm_f32(
+                        trans_a,
+                        trans_b,
+                        m,
+                        n,
+                        k,
+                        alpha,
+                        a_data[a_off..a_data.len()],
+                        lda,
+                        b_data[b_off..b_data.len()],
+                        ldb,
+                        beta,
+                        mut out_data,
+                        n,
+                    )
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, 2u8, false)
+}
+
+pub fn Context.bmm(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    let a_c = ctx.contiguous(a)?
+    let b_c = ctx.contiguous(b)?
+    let a_meta = ctx.resolve_meta(a_c)?
+    let b_meta = ctx.resolve_meta(b_c)?
+    check_cpu_f32(a_meta)?
+    check_cpu_f32(b_meta)?
+    if a_meta.rank != 3u8 || b_meta.rank != 3u8 {
+        fail MarrowError.ShapeMismatch { detail: "bmm expects 3D tensors" }
+    }
+    let batch = a_meta.shape[0u64]
+    let m = a_meta.shape[1u64]
+    let k = a_meta.shape[2u64]
+    if b_meta.shape[0u64] != batch || b_meta.shape[1u64] != k {
+        fail MarrowError.ShapeMismatch { detail: "bmm shape mismatch" }
+    }
+    let n = b_meta.shape[2u64]
+    let out_shape = [batch, m, n, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let a_idx = ctx.storage_index(a_meta.storage_key_raw)?
+    let b_idx = ctx.storage_index(b_meta.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * m * n)
+    let a_stride = m * k
+    let b_stride = k * n
+    let c_stride = m * n
+    let a_off = a_meta.storage_offset.to_u64()
+    let b_off = b_meta.storage_offset.to_u64()
+    let storages_view = ctx.storages.values_view()
+    match storages_view[a_idx].buf {
+        StorageBuf.CpuF32 { data: a_data } => {
+            match storages_view[b_idx].buf {
+                StorageBuf.CpuF32 { data: b_data } => {
+                    for b_i in 0u64..batch {
+                        let a_start = a_off + b_i * a_stride
+                        let b_start = b_off + b_i * b_stride
+                        let c_start = b_i * c_stride
+                        Backend.gemm_f32(
+                            false,
+                            false,
+                            m,
+                            n,
+                            k,
+                            1.0f32,
+                            a_data[a_start..(a_start + a_stride)],
+                            k,
+                            b_data[b_start..(b_start + b_stride)],
+                            n,
+                            0.0f32,
+                            mut out_data[c_start..(c_start + c_stride)],
+                            n,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, 3u8, false)
+}
+
+pub fn Context.linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>) -> Tensor needs { Backend } fails { MarrowError } {
+    let in_c = ctx.contiguous(input)?
+    let w_c = ctx.contiguous(weight)?
+    let in_meta = ctx.resolve_meta(in_c)?
+    let w_meta = ctx.resolve_meta(w_c)?
+    check_cpu_f32(in_meta)?
+    check_cpu_f32(w_meta)?
+    if in_meta.rank < 1u8 || w_meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "linear expects input rank >= 1 and 2D weight" }
+    }
+    let in_dim = in_meta.shape[in_meta.rank.to_u64() - 1u64]
+    let out_dim = w_meta.shape[0u64]
+    if w_meta.shape[1u64] != in_dim {
+        fail MarrowError.ShapeMismatch { detail: "linear in_features mismatch" }
+    }
+    let numel_in = compute_numel(in_meta.shape, in_meta.rank)
+    let rows = if in_dim == 0u64 { 0u64 } else { numel_in / in_dim }
+    let out_shape = in_meta.shape
+    out_shape[in_meta.rank.to_u64() - 1u64] = out_dim
+    let in_idx = ctx.storage_index(in_meta.storage_key_raw)?
+    let w_idx = ctx.storage_index(w_meta.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(rows * out_dim)
+    let in_off = in_meta.storage_offset.to_u64()
+    let w_off = w_meta.storage_offset.to_u64()
+
+    let storages_view = ctx.storages.values_view()
+    match storages_view[in_idx].buf {
+        StorageBuf.CpuF32 { data: in_data } => {
+            match storages_view[w_idx].buf {
+                StorageBuf.CpuF32 { data: w_data } => {
+                    Backend.gemm_f32(
+                        false,
+                        true,
+                        rows,
+                        out_dim,
+                        in_dim,
+                        1.0f32,
+                        in_data[in_off..in_data.len()],
+                        in_dim,
+                        w_data[w_off..w_data.len()],
+                        in_dim,
+                        0.0f32,
+                        mut out_data,
+                        out_dim,
+                    )
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if bias is .Some(b_tensor) {
+        let b_meta = ctx.resolve_meta(b_tensor)?
+        check_cpu_f32(b_meta)?
+        if b_meta.rank != 1u8 || b_meta.shape[0u64] != out_dim {
+            fail MarrowError.ShapeMismatch { detail: "linear bias shape mismatch" }
+        }
+        let b_idx = ctx.storage_index(b_meta.storage_key_raw)?
+        match storages_view[b_idx].buf {
+            StorageBuf.CpuF32 { data: b_data } => {
+                for r in 0u64..rows {
+                    let r_off = r * out_dim
+                    for c in 0u64..out_dim {
+                        let bi = b_meta.storage_offset.to_u64() + c * b_meta.strides[0u64].to_u64()
+                        out_data[r_off + c] = out_data[r_off + c] + b_data[bi]
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, in_meta.rank, false)
+}
+
+pub fn Context.rms_norm(mut ctx: Context, input: Tensor, weight: Option<Tensor>, eps: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    let x_c = ctx.contiguous(input)?
+    let x_meta = ctx.resolve_meta(x_c)?
+    check_cpu_f32(x_meta)?
+    if x_meta.rank == 0u8 {
+        fail MarrowError.ShapeMismatch { detail: "rms_norm expects rank >= 1" }
+    }
+    let cols = x_meta.shape[x_meta.rank.to_u64() - 1u64]
+    let numel = compute_numel(x_meta.shape, x_meta.rank)
+    let rows = if cols == 0u64 { 0u64 } else { numel / cols }
+    let x_idx = ctx.storage_index(x_meta.storage_key_raw)?
+    let x_off = x_meta.storage_offset.to_u64()
+    let has_weight = weight.is_some()
+    let w_idx: u64 = 0u64
+    let w_off: u64 = 0u64
+    if weight is .Some(w_t) {
+        let w_c = ctx.contiguous(w_t)?
+        let w_meta = ctx.resolve_meta(w_c)?
+        check_cpu_f32(w_meta)?
+        if compute_numel(w_meta.shape, w_meta.rank) != cols {
+            fail MarrowError.ShapeMismatch { detail: "rms_norm weight size mismatch" }
+        }
+        w_idx = ctx.storage_index(w_meta.storage_key_raw)?
+        w_off = w_meta.storage_offset.to_u64()
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let empty_w: [f32; 0] = []
+    let storages_view = ctx.storages.values_view()
+    match storages_view[x_idx].buf {
+        StorageBuf.CpuF32 { data: x_data } => {
+            if has_weight {
+                match storages_view[w_idx].buf {
+                    StorageBuf.CpuF32 { data: w_data } => {
+                        for r in 0u64..rows {
+                            let row_s = x_off + r * cols
+                            let out_s = r * cols
+                            Backend.rmsnorm_f32(
+                                x_data[row_s..(row_s + cols)],
+                                w_data[w_off..(w_off + cols)],
+                                eps,
+                                mut out_data[out_s..(out_s + cols)],
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                for r in 0u64..rows {
+                    let row_s = x_off + r * cols
+                    let out_s = r * cols
+                    Backend.rmsnorm_f32(
+                        x_data[row_s..(row_s + cols)],
+                        empty_w,
+                        eps,
+                        mut out_data[out_s..(out_s + cols)],
+                    )
+                }
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, x_meta.shape, x_meta.rank, false)
+}
+
+pub fn Context.layer_norm(mut ctx: Context, input: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, eps: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    let x_c = ctx.contiguous(input)?
+    let x_meta = ctx.resolve_meta(x_c)?
+    check_cpu_f32(x_meta)?
+    if x_meta.rank == 0u8 {
+        fail MarrowError.ShapeMismatch { detail: "layer_norm expects rank >= 1" }
+    }
+    let cols = x_meta.shape[x_meta.rank.to_u64() - 1u64]
+    let numel = compute_numel(x_meta.shape, x_meta.rank)
+    let rows = if cols == 0u64 { 0u64 } else { numel / cols }
+    let x_idx = ctx.storage_index(x_meta.storage_key_raw)?
+    let x_off = x_meta.storage_offset.to_u64()
+    let has_w = weight.is_some()
+    let w_idx: u64 = 0u64
+    let w_off: u64 = 0u64
+    if weight is .Some(w_t) {
+        let w_c = ctx.contiguous(w_t)?
+        let w_meta = ctx.resolve_meta(w_c)?
+        check_cpu_f32(w_meta)?
+        if compute_numel(w_meta.shape, w_meta.rank) != cols {
+            fail MarrowError.ShapeMismatch { detail: "layer_norm weight size mismatch" }
+        }
+        w_idx = ctx.storage_index(w_meta.storage_key_raw)?
+        w_off = w_meta.storage_offset.to_u64()
+    }
+    let has_b = bias.is_some()
+    let b_idx: u64 = 0u64
+    let b_off: u64 = 0u64
+    if bias is .Some(b_t) {
+        let b_c = ctx.contiguous(b_t)?
+        let b_meta = ctx.resolve_meta(b_c)?
+        check_cpu_f32(b_meta)?
+        if compute_numel(b_meta.shape, b_meta.rank) != cols {
+            fail MarrowError.ShapeMismatch { detail: "layer_norm bias size mismatch" }
+        }
+        b_idx = ctx.storage_index(b_meta.storage_key_raw)?
+        b_off = b_meta.storage_offset.to_u64()
+    }
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let empty_f: [f32] = []
+    let mean_buf = [0.0f32]
+    let rstd_buf = [0.0f32]
+    let storages_view = ctx.storages.values_view()
+    match storages_view[x_idx].buf {
+        StorageBuf.CpuF32 { data: x_data } => {
+            for r in 0u64..rows {
+                let row_s = x_off + r * cols
+                let out_s = r * cols
+                let w_slice: [f32] = if has_w {
+                    match storages_view[w_idx].buf {
+                        StorageBuf.CpuF32 { data: wd } => wd[w_off..(w_off + cols)]
+                        _ => empty_f
+                    }
+                } else {
+                    empty_f
+                }
+                let b_slice: [f32] = if has_b {
+                    match storages_view[b_idx].buf {
+                        StorageBuf.CpuF32 { data: bd } => bd[b_off..(b_off + cols)]
+                        _ => empty_f
+                    }
+                } else {
+                    empty_f
+                }
+                Backend.layernorm_f32(
+                    x_data[row_s..(row_s + cols)],
+                    w_slice,
+                    b_slice,
+                    eps,
+                    mut out_data[out_s..(out_s + cols)],
+                    mut mean_buf,
+                    mut rstd_buf,
+                )
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, x_meta.shape, x_meta.rank, false)
+}
+
+pub fn Context.softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    let x_c = ctx.contiguous(input)?
+    let x_meta = ctx.resolve_meta(x_c)?
+    check_cpu_f32(x_meta)?
+    let d = normalize_dim(dim, x_meta.rank)?
+    let numel = compute_numel(x_meta.shape, x_meta.rank)
+    let x_idx = ctx.storage_index(x_meta.storage_key_raw)?
+    let x_off = x_meta.storage_offset.to_u64()
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let storages_view = ctx.storages.values_view()
+    match storages_view[x_idx].buf {
+        StorageBuf.CpuF32 { data: x_data } => {
+            if d == x_meta.rank.to_u64() - 1u64 {
+                let cols = x_meta.shape[d]
+                let rows = if cols == 0u64 { 0u64 } else { numel / cols }
+                Backend.softmax_f32(x_data[x_off..(x_off + numel)], rows, cols, mut out_data)
+            } else {
+                let inner: u64 = 1u64
+                for ax in (d + 1u64)..x_meta.rank.to_u64() {
+                    inner = inner * x_meta.shape[ax]
+                }
+                let axis_len = x_meta.shape[d]
+                let outer = numel / (axis_len * inner)
+                for o in 0u64..outer {
+                    for inn in 0u64..inner {
+                        let base = o * axis_len * inner + inn
+                        let max_v = x_data[x_off + base]
+                        for k in 1u64..axis_len {
+                            let val = x_data[x_off + base + k * inner]
+                            if val > max_v { max_v = val }
+                        }
+                        let sum: f32 = 0.0f32
+                        for k in 0u64..axis_len {
+                            let e = std.f32.exp(x_data[x_off + base + k * inner] - max_v)
+                            out_data[base + k * inner] = e
+                            sum += e
+                        }
+                        let inv_s = 1.0f32 / sum
+                        for k in 0u64..axis_len {
+                            out_data[base + k * inner] = out_data[base + k * inner] * inv_s
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, x_meta.shape, x_meta.rank, false)
+}
+
+pub fn Context.embedding(mut ctx: Context, weight: Tensor, indices: Tensor) -> Tensor fails { MarrowError } {
+    let w_meta = ctx.resolve_meta(weight)?
+    let idx_meta = ctx.resolve_meta(indices)?
+    check_cpu_f32(w_meta)?
+    if w_meta.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "embedding weight must be 2D" }
+    }
+    if idx_meta.dtype != DType.I64 && idx_meta.dtype != DType.I32 {
+        fail MarrowError.DTypeMismatch { expected: DType.I64, got: idx_meta.dtype }
+    }
+    if idx_meta.rank.to_u64() + 1u64 > MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "embedding output rank exceeds MAX_RANK" }
+    }
+    let vocab = w_meta.shape[0u64]
+    let dim = w_meta.shape[1u64]
+    let num_idx = compute_numel(idx_meta.shape, idx_meta.rank)
+    let out_shape = zero_shape()
+    for d in 0u64..idx_meta.rank.to_u64() {
+        out_shape[d] = idx_meta.shape[d]
+    }
+    out_shape[idx_meta.rank.to_u64()] = dim
+    let out_rank = (idx_meta.rank.to_u64() + 1u64).to_u8()
+
+    let w_idx = ctx.storage_index(w_meta.storage_key_raw)?
+    let i_idx = ctx.storage_index(idx_meta.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(num_idx * dim)
+    let storages_view = ctx.storages.values_view()
+    match storages_view[w_idx].buf {
+        StorageBuf.CpuF32 { data: w_data } => {
+            match storages_view[i_idx].buf {
+                StorageBuf.CpuBytes { data: i_data } => {
+                    for linear in 0u64..num_idx {
+                        let i_off = flat_index(idx_meta.storage_offset, idx_meta.shape, idx_meta.strides, idx_meta.rank, linear)
+                        let token_id = if idx_meta.dtype == DType.I64 {
+                            std.bytes.load_i64_le(i_data, i_off * 8u64)
+                        } else {
+                            std.bytes.load_i32_le(i_data, i_off * 4u64).to_i64()
+                        }
+                        if token_id < 0i64 || token_id.to_u64() >= vocab {
+                            fail MarrowError.OutOfBounds { index: token_id, size: vocab }
+                        }
+                        let src_row = w_meta.storage_offset + token_id * w_meta.strides[0u64]
+                        let dst_row = linear * dim
+                        for c in 0u64..dim {
+                            let s_off = (src_row + c.to_i64() * w_meta.strides[1u64]).to_u64()
+                            out_data[dst_row + c] = w_data[s_off]
+                        }
+                    }
+                }
+                _ => fail MarrowError.DTypeMismatch { expected: DType.I64, got: idx_meta.dtype }
+            }
+        }
+        _ => {}
+    }
+    ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
+}

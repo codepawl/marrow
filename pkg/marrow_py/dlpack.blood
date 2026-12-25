@@ -1,0 +1,88 @@
+/// Zero-unsafe DLPack C ABI structs matching Spec 04 §3.
+namespace marrow_py
+
+pub const K_DL_CPU: i32 = 1i32
+pub const K_DL_CUDA: i32 = 2i32
+pub const K_DL_METAL: i32 = 8i32
+
+pub const K_DL_INT: u8 = 0u8
+pub const K_DL_UINT: u8 = 1u8
+pub const K_DL_FLOAT: u8 = 2u8
+pub const K_DL_BFLOAT: u8 = 4u8
+pub const K_DL_COMPLEX: u8 = 5u8
+pub const K_DL_BOOL: u8 = 6u8
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct DLDevice {
+    pub device_type: i32
+    pub device_id: i32
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct DLDataType {
+    pub code: u8
+    pub bits: u8
+    pub lanes: u16
+}
+
+@derive(Copy)
+@repr(C)
+pub struct DLTensor {
+    pub data: u64
+    pub device: DLDevice
+    pub ndim: i32
+    pub dtype: DLDataType
+    pub shape: u64
+    pub strides: u64
+    pub byte_offset: u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct DLManagedTensor {
+    pub dl_tensor: DLTensor
+    pub manager_ctx: u64
+    pub deleter: u64
+}
+
+pub fn dtype_to_dlpack(dt: marrow_core.DType) -> DLDataType {
+    match dt {
+        marrow_core.DType.F32 => DLDataType { code: K_DL_FLOAT, bits: 32u8, lanes: 1u16 }
+        marrow_core.DType.F64 => DLDataType { code: K_DL_FLOAT, bits: 64u8, lanes: 1u16 }
+        marrow_core.DType.F16 => DLDataType { code: K_DL_FLOAT, bits: 16u8, lanes: 1u16 }
+        marrow_core.DType.Bf16 => DLDataType { code: K_DL_BFLOAT, bits: 16u8, lanes: 1u16 }
+        marrow_core.DType.I64 => DLDataType { code: K_DL_INT, bits: 64u8, lanes: 1u16 }
+        marrow_core.DType.I32 => DLDataType { code: K_DL_INT, bits: 32u8, lanes: 1u16 }
+        marrow_core.DType.I16 => DLDataType { code: K_DL_INT, bits: 16u8, lanes: 1u16 }
+        marrow_core.DType.I8 => DLDataType { code: K_DL_INT, bits: 8u8, lanes: 1u16 }
+        marrow_core.DType.U8 => DLDataType { code: K_DL_UINT, bits: 8u8, lanes: 1u16 }
+        marrow_core.DType.U16 => DLDataType { code: K_DL_UINT, bits: 16u8, lanes: 1u16 }
+        marrow_core.DType.U32 => DLDataType { code: K_DL_UINT, bits: 32u8, lanes: 1u16 }
+        marrow_core.DType.U64 => DLDataType { code: K_DL_UINT, bits: 64u8, lanes: 1u16 }
+        marrow_core.DType.Bool => DLDataType { code: K_DL_BOOL, bits: 8u8, lanes: 1u16 }
+        marrow_core.DType.C64 => DLDataType { code: K_DL_COMPLEX, bits: 64u8, lanes: 1u16 }
+    }
+}
+
+pub fn dlpack_to_dtype(dl: DLDataType) -> Option<marrow_core.DType> {
+    if dl.lanes != 1u16 {
+        return .None
+    }
+    if dl.code == K_DL_FLOAT && dl.bits == 32u8 { return .Some(marrow_core.DType.F32) }
+    if dl.code == K_DL_FLOAT && dl.bits == 64u8 { return .Some(marrow_core.DType.F64) }
+    if dl.code == K_DL_FLOAT && dl.bits == 16u8 { return .Some(marrow_core.DType.F16) }
+    if dl.code == K_DL_BFLOAT && dl.bits == 16u8 { return .Some(marrow_core.DType.Bf16) }
+    if dl.code == K_DL_INT && dl.bits == 64u8 { return .Some(marrow_core.DType.I64) }
+    if dl.code == K_DL_INT && dl.bits == 32u8 { return .Some(marrow_core.DType.I32) }
+    if dl.code == K_DL_INT && dl.bits == 16u8 { return .Some(marrow_core.DType.I16) }
+    if dl.code == K_DL_INT && dl.bits == 8u8 { return .Some(marrow_core.DType.I8) }
+    if dl.code == K_DL_UINT && dl.bits == 8u8 { return .Some(marrow_core.DType.U8) }
+    if dl.code == K_DL_UINT && dl.bits == 16u8 { return .Some(marrow_core.DType.U16) }
+    if dl.code == K_DL_UINT && dl.bits == 32u8 { return .Some(marrow_core.DType.U32) }
+    if dl.code == K_DL_UINT && dl.bits == 64u8 { return .Some(marrow_core.DType.U64) }
+    if dl.code == K_DL_BOOL && dl.bits == 8u8 { return .Some(marrow_core.DType.Bool) }
+    if dl.code == K_DL_COMPLEX && dl.bits == 64u8 { return .Some(marrow_core.DType.C64) }
+    .None
+}

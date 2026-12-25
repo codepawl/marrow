@@ -1,0 +1,10 @@
+/// Pure-Blood serialization adapters for safetensors and GGUF (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_io"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

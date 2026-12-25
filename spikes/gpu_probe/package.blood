@@ -1,0 +1,7 @@
+Package {
+    name: "gpu_probe"
+    caps: []
+    ffi: Ffi {
+        symbols: ["__blood_gpu_*"]
+    }
+}

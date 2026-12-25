@@ -1,0 +1,107 @@
+{
+  "verified_date": "2026-12-25",
+  "host": "an-2 (Windows 11 x86_64, RTX 3060 12 GB)",
+  "toolchain": {
+    "blood_version": "0.0.22 (#bf91a928, store vintage #97d9c993)",
+    "blood_path": "D:\\tools\\blood-0.0.22\\bin\\blood.exe",
+    "blood_zip_sha256": "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff",
+    "llvm_path": "D:\\tools\\llvm-21.1.8\\bin",
+    "clang_version": "21.1.8",
+    "cuda_version": "13.5",
+    "ptxas_version": "V13.5.37",
+    "cublaslt_dll": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.5\\bin\\x64\\cublasLt64_13.dll",
+    "cublaslt_version": 131000,
+    "cublaslt_create_status": 0,
+    "torch_version": "2.16.0+cpu",
+    "mac_blood_installed": false
+  },
+  "spikes": {
+    "spike_a_pytorch_export": {
+      "status": "PASS",
+      "script": "spikes/pytorch_export_probe.py",
+      "models_checked": ["TinyMLP", "MiniTransformer", "MiniResNet", "NestedPyTree", "TrainLossStep"],
+      "default_decompositions_size_eval_vs_train": [950, 962],
+      "preserved_fused_ops": [
+        "linear.default",
+        "rms_norm.default",
+        "scaled_dot_product_attention.default",
+        "silu.default"
+      ],
+      "all_outside_197_ops": [],
+      "train_loss_outside_197": [],
+      "tiny_mlp_pt2_bytes": 15358,
+      "tiny_mlp_archive_prefix": "tiny_mlp",
+      "tiny_mlp_model_json_bytes": 9781,
+      "pytree_protocol": 1,
+      "pytree_children_key": "children_spec",
+      "pytree_context_encoding": "json_string",
+      "joint_training_api": "torch.func.grad_and_value",
+      "aot_export_joint_available": true,
+      "dtype_precisions": {
+        "torch.float16": [0.001, 1e-05],
+        "torch.bfloat16": [0.016, 1e-05],
+        "torch.float32": [1.3e-06, 1e-05],
+        "torch.float64": [1e-07, 1e-07],
+        "torch.complex32": [0.001, 1e-05],
+        "torch.complex64": [1.3e-06, 1e-05],
+        "torch.complex128": [1e-07, 1e-07]
+      },
+      "gradcheck_defaults": {
+        "eps": 1e-06,
+        "atol": 1e-05,
+        "rtol": 0.001,
+        "nondet_tol": 0.0
+      }
+    },
+    "spike_b_blood_core": {
+      "status": "PASS",
+      "workspace": "spikes/blood_core_probe",
+      "pkg_lock_verified_deps": 1,
+      "blood_test_passed": 5,
+      "blood_test_failed": 0,
+      "steady_state_steps_tested": 1000,
+      "budget_max_heap_allocs_0": "PASS",
+      "pt2_runner_build": "PASS",
+      "pt2_prefix_detected": "tiny_mlp",
+      "pt2_format": "pt2",
+      "pt2_node_count": 5,
+      "pt2_first_dtype_enum": 7,
+      "pt2_max_abs_diff_vs_torch": 8.333129886128887e-08
+    },
+    "spike_c_cdylib_pytorch": {
+      "status": "PASS",
+      "dir": "spikes/cdylib_probe",
+      "emit_modes": ["cdylib", "emit-header"],
+      "unsafe_count": 0,
+      "generated_c_signature": "extern int32_t marrow_rmsnorm_f32(const float *input_ptr, size_t input_len, const float *weight_ptr, size_t weight_len, float *output_ptr, size_t output_len, float eps);",
+      "tensor_numel": 1024,
+      "return_code": 0,
+      "max_abs_diff_vs_torch": 0.0
+    },
+    "spike_d_nvptx_cublaslt": {
+      "status": "PASS",
+      "dir": "spikes/gpu_probe",
+      "emit_ir_shards": 31,
+      "kernel_shard": "0022-shard_0.ll",
+      "entry": "k_vec_add_f32",
+      "ptx_bytes": 2374,
+      "cubin_bytes": 3880,
+      "ptxas_target": "sm_86",
+      "cublaslt_create_status": 0
+    }
+  },
+  "empirical_corrections": [
+    "pt2 ZIP root prefix is dynamic <archive_stem>/ (tiny_mlp/models/model.json), not hardcoded archive/",
+    "PyTree protocol 1 JSON uses singular key children_spec and JSON-encoded string context",
+    "Blood v0.0.22 has no inherent impl blocks; write standalone fn Type.method(...) functions",
+    "Blood v0.0.22 type aliases require a refinement where clause; wrap fn pointers in structs",
+    "Blood v0.0.22 fails { E } requires an enum or struct error type, not bare str",
+    "std.SlotMap.Key<T> is not @derive(Copy); store std.SlotMap.Key.raw(k) as u64 inside Copy Tensor handles",
+    "std.json.DocElems.next(n) and DocFields.next(n) borrow the parent DocNode explicitly per step",
+    "Blood v0.0.22 float list literals require a suffix on the first element (1.0f32)",
+    "std.text.from_utf8 takes a view borrow, not move",
+    "Context must pre-reserve SlotMap and Vec pools before @budget(max_heap_allocs: 0) steady-state steps",
+    "Blood cdylib uses ffi: Ffi { symbols: [...] } rather than Package.allow_ffi",
+    "Blood extern service is wired with bare provide { pkg.Service } in main(), not a mock layer"
+  ]
+}

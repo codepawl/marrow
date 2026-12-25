@@ -1,0 +1,7 @@
+Package {
+    name: "core"
+    caps: []
+    deps: [
+        Dep { name: "zip", source: .Blood }
+    ]
+}

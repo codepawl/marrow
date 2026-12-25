@@ -1,0 +1,231 @@
+{
+  "schema": "marrow-phase1-oracle-parity/v1",
+  "torch_version": "2.16.0+cpu",
+  "dll_path": "build/marrow_py.dll",
+  "total_cases": 26,
+  "all_pass": true,
+  "cases": [
+    {
+      "case": "add_f32_7",
+      "shape": [
+        7
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "sub_f32_7",
+      "shape": [
+        7
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "mul_f32_7",
+      "shape": [
+        7
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "div_f32_7",
+      "shape": [
+        7
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "add_f32_16",
+      "shape": [
+        16
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "sub_f32_16",
+      "shape": [
+        16
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "mul_f32_16",
+      "shape": [
+        16
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "div_f32_16",
+      "shape": [
+        16
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "add_f32_1025",
+      "shape": [
+        1025
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "sub_f32_1025",
+      "shape": [
+        1025
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "mul_f32_1025",
+      "shape": [
+        1025
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "div_f32_1025",
+      "shape": [
+        1025
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "mm_f32_17x31x23",
+      "shape": [
+        17,
+        23
+      ],
+      "max_abs_diff": 1.9073486328125e-06,
+      "pass": true
+    },
+    {
+      "case": "mm_f32_64x128x48",
+      "shape": [
+        64,
+        48
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "bmm_f32_5x19x29x13",
+      "shape": [
+        5,
+        19,
+        13
+      ],
+      "max_abs_diff": 2.2975727915763855e-06,
+      "pass": true
+    },
+    {
+      "case": "addmm_f32_32x24x48",
+      "shape": [
+        32,
+        48
+      ],
+      "max_abs_diff": 7.62939453125e-06,
+      "pass": true
+    },
+    {
+      "case": "rmsnorm_f32_7x13",
+      "shape": [
+        7,
+        13
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "rmsnorm_f32_16x768",
+      "shape": [
+        16,
+        768
+      ],
+      "max_abs_diff": 1.9073486328125e-06,
+      "pass": true
+    },
+    {
+      "case": "layernorm_f32_7x13",
+      "shape": [
+        7,
+        13
+      ],
+      "max_abs_diff": 4.76837158203125e-07,
+      "pass": true
+    },
+    {
+      "case": "layernorm_f32_16x768",
+      "shape": [
+        16,
+        768
+      ],
+      "max_abs_diff": 9.5367431640625e-07,
+      "pass": true
+    },
+    {
+      "case": "softmax_f32_7x13",
+      "shape": [
+        7,
+        13
+      ],
+      "max_abs_diff": 2.9802322387695312e-08,
+      "pass": true
+    },
+    {
+      "case": "softmax_f32_16x512",
+      "shape": [
+        16,
+        512
+      ],
+      "max_abs_diff": 5.960464477539063e-08,
+      "pass": true
+    },
+    {
+      "case": "softmax_f32_extreme",
+      "shape": [
+        2,
+        3
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "embedding_f32_64x19_15",
+      "shape": [
+        15,
+        19
+      ],
+      "max_abs_diff": 0.0,
+      "pass": true
+    },
+    {
+      "case": "bf16_rne_bit_exact",
+      "count": 272,
+      "non_nan_mismatches": 0,
+      "nan_count": 2,
+      "nan_canonical_hex": "0x7fc0",
+      "torch_nan_hex": [
+        "0xffff",
+        "0xffff"
+      ],
+      "pass": true
+    },
+    {
+      "case": "dlpack_validate",
+      "subcases": 7,
+      "pass": true
+    }
+  ]
+}

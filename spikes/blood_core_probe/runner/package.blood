@@ -1,0 +1,8 @@
+Package {
+    name: "runner"
+    entry: "runner.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "core" }
+    ]
+}

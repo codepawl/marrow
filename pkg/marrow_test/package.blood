@@ -1,0 +1,9 @@
+/// Numeric comparison helpers matching PyTorch default dtype tolerances (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_test"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+    ]
+}

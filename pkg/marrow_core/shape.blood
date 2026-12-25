@@ -1,0 +1,198 @@
+/// Fixed-rank shape, stride, broadcasting, and bounds-check helpers (`MAX_RANK = 8`).
+namespace marrow_core
+
+pub const MAX_RANK: u64 = 8u64
+
+pub fn zero_shape() -> [u64; 8] {
+    [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+}
+
+pub fn zero_strides() -> [i64; 8] {
+    [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+}
+
+pub fn shape_from_slice(dims: [u64]) -> ([u64; 8], u8) fails { MarrowError } {
+    if dims.len() > MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "rank exceeds MAX_RANK (8)" }
+    }
+    let out = zero_shape()
+    for idx in 0u64..dims.len() {
+        out[idx] = dims[idx]
+    }
+    (out, dims.len().to_u8())
+}
+
+pub fn shape_eq(a_shape: [u64; 8], a_rank: u8, b_shape: [u64; 8], b_rank: u8) -> bool {
+    if a_rank != b_rank {
+        return false
+    }
+    for idx in 0u64..a_rank.to_u64() {
+        if a_shape[idx] != b_shape[idx] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn compute_numel(shape: [u64; 8], rank: u8) -> u64 {
+    if rank == 0u8 {
+        return 1u64
+    }
+    let total: u64 = 1u64
+    for idx in 0u64..rank.to_u64() {
+        total = total * shape[idx]
+    }
+    total
+}
+
+pub fn contiguous_strides(shape: [u64; 8], rank: u8) -> [i64; 8] {
+    let strides = zero_strides()
+    if rank == 0u8 {
+        return strides
+    }
+    let acc: i64 = 1i64
+    let r = rank.to_u64()
+    for step in 0u64..r {
+        let dim = r - 1u64 - step
+        strides[dim] = acc
+        if shape[dim] > 0u64 {
+            acc = acc * shape[dim].to_i64()
+        }
+    }
+    strides
+}
+
+pub fn is_contiguous(shape: [u64; 8], strides: [i64; 8], rank: u8) -> bool {
+    let expected: i64 = 1i64
+    let r = rank.to_u64()
+    for step in 0u64..r {
+        let dim = r - 1u64 - step
+        let size = shape[dim]
+        if size == 0u64 {
+            return true
+        }
+        if size > 1u64 {
+            if strides[dim] != expected {
+                return false
+            }
+            expected = expected * size.to_i64()
+        }
+    }
+    true
+}
+
+pub fn has_zero_stride(shape: [u64; 8], strides: [i64; 8], rank: u8) -> bool {
+    for dim in 0u64..rank.to_u64() {
+        if shape[dim] > 1u64 && strides[dim] == 0i64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_bounds(offset: i64, shape: [u64; 8], strides: [i64; 8], rank: u8, total_elems: u64) fails { MarrowError } {
+    let numel = compute_numel(shape, rank)
+    if numel == 0u64 {
+        if offset < 0i64 || offset.to_u64() > total_elems {
+            fail MarrowError.OutOfBounds { index: offset, size: total_elems }
+        }
+        return ()
+    }
+    let min_off = offset
+    let max_off = offset
+    for dim in 0u64..rank.to_u64() {
+        let size = shape[dim]
+        if size > 1u64 {
+            let span = (size - 1u64).to_i64() * strides[dim]
+            if span >= 0i64 {
+                max_off += span
+            } else {
+                min_off += span
+            }
+        }
+    }
+    if min_off < 0i64 {
+        fail MarrowError.OutOfBounds { index: min_off, size: total_elems }
+    }
+    if max_off < 0i64 || max_off.to_u64() >= total_elems {
+        fail MarrowError.OutOfBounds { index: max_off, size: total_elems }
+    }
+}
+
+pub fn normalize_dim(dim: i64, rank: u8) -> u64 fails { MarrowError } {
+    let r = rank.to_i64()
+    if r == 0i64 {
+        fail MarrowError.OutOfBounds { index: dim, size: 0u64 }
+    }
+    let resolved = if dim < 0i64 { dim + r } else { dim }
+    if resolved < 0i64 || resolved >= r {
+        fail MarrowError.OutOfBounds { index: dim, size: rank.to_u64() }
+    }
+    resolved.to_u64()
+}
+
+pub fn broadcast_shapes(a_shape: [u64; 8], a_rank: u8, b_shape: [u64; 8], b_rank: u8) -> ([u64; 8], u8) fails { MarrowError } {
+    let ar = a_rank.to_u64()
+    let br = b_rank.to_u64()
+    let out_r = if ar >= br { ar } else { br }
+    if out_r > MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "broadcast rank exceeds MAX_RANK" }
+    }
+    let out = zero_shape()
+    for step in 0u64..out_r {
+        let dst = out_r - 1u64 - step
+        let a_dim = if step < ar { a_shape[ar - 1u64 - step] } else { 1u64 }
+        let b_dim = if step < br { b_shape[br - 1u64 - step] } else { 1u64 }
+        if a_dim == b_dim {
+            out[dst] = a_dim
+        } else if a_dim == 1u64 {
+            out[dst] = b_dim
+        } else if b_dim == 1u64 {
+            out[dst] = a_dim
+        } else {
+            fail MarrowError.ShapeMismatch { detail: "shapes are not broadcast compatible" }
+        }
+    }
+    (out, out_r.to_u8())
+}
+
+pub fn broadcast_strides(src_shape: [u64; 8], src_strides: [i64; 8], src_rank: u8, out_shape: [u64; 8], out_rank: u8) -> [i64; 8] {
+    let out = zero_strides()
+    let sr = src_rank.to_u64()
+    let or = out_rank.to_u64()
+    for step in 0u64..sr {
+        let dst = or - 1u64 - step
+        let src_i = sr - 1u64 - step
+        if src_shape[src_i] == 1u64 && out_shape[dst] != 1u64 {
+            out[dst] = 0i64
+        } else {
+            out[dst] = src_strides[src_i]
+        }
+    }
+    out
+}
+
+pub fn flat_index(offset: i64, shape: [u64; 8], strides: [i64; 8], rank: u8, linear_idx: u64) -> u64 {
+    let rem = linear_idx
+    let off = offset
+    let r = rank.to_u64()
+    for step in 0u64..r {
+        let dim = r - 1u64 - step
+        let size = shape[dim]
+        let coord = rem % size
+        rem = rem / size
+        off += coord.to_i64() * strides[dim]
+    }
+    off.to_u64()
+}
+
+pub fn normalize_slice_bound(raw: i64, dim_size: i64) -> i64 {
+    let adj = if raw < 0i64 { raw + dim_size } else { raw }
+    if adj < 0i64 {
+        0i64
+    } else if adj > dim_size {
+        dim_size
+    } else {
+        adj
+    }
+}

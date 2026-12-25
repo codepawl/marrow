@@ -1,0 +1,241 @@
+/// Zero-copy, zero-unsafe `@export("marrow_*")` C ABI entrypoints callable from PyTorch/ctypes.
+namespace marrow_py
+
+@export("marrow_add_f32")
+pub fn marrow_add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) -> i32 {
+    if lhs.len() != rhs.len() || out.len() < lhs.len() {
+        return 1i32
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.add_f32(lhs, rhs, mut out)
+    }
+    0i32
+}
+
+@export("marrow_sub_f32")
+@overflow(wrap)
+pub fn marrow_sub_f32(lhs: [f32], rhs: [f32], mut out: [f32]) -> i32 {
+    if lhs.len() != rhs.len() || out.len() < lhs.len() {
+        return 1i32
+    }
+    let length = lhs.len()
+    let idx: u64 = 0u64
+    while idx + 8u64 <= length {
+        let av = std.simd.f32x8.load_slice(lhs, idx)
+        let bv = std.simd.f32x8.load_slice(rhs, idx)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(av, bv), mut out, idx)
+        idx += 8u64
+    }
+    while idx < length {
+        out[idx] = lhs[idx] - rhs[idx]
+        idx += 1u64
+    }
+    0i32
+}
+
+@export("marrow_mul_f32")
+@overflow(wrap)
+pub fn marrow_mul_f32(lhs: [f32], rhs: [f32], mut out: [f32]) -> i32 {
+    if lhs.len() != rhs.len() || out.len() < lhs.len() {
+        return 1i32
+    }
+    let length = lhs.len()
+    let idx: u64 = 0u64
+    while idx + 8u64 <= length {
+        let av = std.simd.f32x8.load_slice(lhs, idx)
+        let bv = std.simd.f32x8.load_slice(rhs, idx)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(av, bv), mut out, idx)
+        idx += 8u64
+    }
+    while idx < length {
+        out[idx] = lhs[idx] * rhs[idx]
+        idx += 1u64
+    }
+    0i32
+}
+
+@export("marrow_div_f32")
+@overflow(wrap)
+pub fn marrow_div_f32(lhs: [f32], rhs: [f32], mut out: [f32]) -> i32 {
+    if lhs.len() != rhs.len() || out.len() < lhs.len() {
+        return 1i32
+    }
+    let length = lhs.len()
+    let idx: u64 = 0u64
+    while idx + 8u64 <= length {
+        let av = std.simd.f32x8.load_slice(lhs, idx)
+        let bv = std.simd.f32x8.load_slice(rhs, idx)
+        std.simd.f32x8.store_slice(std.simd.f32x8.div(av, bv), mut out, idx)
+        idx += 8u64
+    }
+    while idx < length {
+        out[idx] = lhs[idx] / rhs[idx]
+        idx += 1u64
+    }
+    0i32
+}
+
+@export("marrow_mm_f32")
+@overflow(wrap)
+pub fn marrow_mm_f32(a: [f32], b: [f32], mut out: [f32], m: u64, n: u64, k: u64) -> i32 {
+    if a.len() < m * k || b.len() < k * n || out.len() < m * n {
+        return 1i32
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, false, m, n, k, 1.0f32, a, k, b, n, 0.0f32, mut out, n)
+    }
+    0i32
+}
+
+@export("marrow_bmm_f32")
+@overflow(wrap)
+pub fn marrow_bmm_f32(a: [f32], b: [f32], mut out: [f32], batch: u64, m: u64, n: u64, k: u64) -> i32 {
+    let a_stride = m * k
+    let b_stride = k * n
+    let c_stride = m * n
+    if a.len() < batch * a_stride || b.len() < batch * b_stride || out.len() < batch * c_stride {
+        return 1i32
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        for bi in 0u64..batch {
+            let as_off = bi * a_stride
+            let bs_off = bi * b_stride
+            let cs_off = bi * c_stride
+            marrow_core.Backend.gemm_f32(
+                false,
+                false,
+                m,
+                n,
+                k,
+                1.0f32,
+                a[as_off..(as_off + a_stride)],
+                k,
+                b[bs_off..(bs_off + b_stride)],
+                n,
+                0.0f32,
+                mut out[cs_off..(cs_off + c_stride)],
+                n,
+            )
+        }
+    }
+    0i32
+}
+
+@export("marrow_addmm_f32")
+@overflow(wrap)
+pub fn marrow_addmm_f32(bias: [f32], a: [f32], b: [f32], mut out: [f32], m: u64, n: u64, k: u64, beta: f32, alpha: f32) -> i32 {
+    if a.len() < m * k || b.len() < k * n || out.len() < m * n || bias.len() < m * n {
+        return 1i32
+    }
+    for i in 0u64..(m * n) {
+        out[i] = bias[i]
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, false, m, n, k, alpha, a, k, b, n, beta, mut out, n)
+    }
+    0i32
+}
+
+@export("marrow_rmsnorm_f32")
+@overflow(wrap)
+pub fn marrow_rmsnorm_f32(input: [f32], weight: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) -> i32 {
+    if rows == 0u64 || cols == 0u64 || input.len() < rows * cols || out.len() < rows * cols {
+        return 1i32
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        for r in 0u64..rows {
+            let off = r * cols
+            marrow_core.Backend.rmsnorm_f32(
+                input[off..(off + cols)],
+                weight,
+                eps,
+                mut out[off..(off + cols)],
+            )
+        }
+    }
+    0i32
+}
+
+@export("marrow_layernorm_f32")
+@overflow(wrap)
+pub fn marrow_layernorm_f32(input: [f32], weight: [f32], bias: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) -> i32 {
+    if rows == 0u64 || cols == 0u64 || input.len() < rows * cols || out.len() < rows * cols {
+        return 1i32
+    }
+    let mean_buf = [0.0f32]
+    let rstd_buf = [0.0f32]
+    provide { marrow_core.Backend.CpuSimd } {
+        for r in 0u64..rows {
+            let off = r * cols
+            marrow_core.Backend.layernorm_f32(
+                input[off..(off + cols)],
+                weight,
+                bias,
+                eps,
+                mut out[off..(off + cols)],
+                mut mean_buf,
+                mut rstd_buf,
+            )
+        }
+    }
+    0i32
+}
+
+@export("marrow_softmax_f32")
+@overflow(wrap)
+pub fn marrow_softmax_f32(input: [f32], mut out: [f32], rows: u64, cols: u64) -> i32 {
+    if rows == 0u64 || cols == 0u64 || input.len() < rows * cols || out.len() < rows * cols {
+        return 1i32
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.softmax_f32(input, rows, cols, mut out)
+    }
+    0i32
+}
+
+@export("marrow_embedding_f32")
+@overflow(wrap)
+pub fn marrow_embedding_f32(weight: [f32], indices: [i64], mut out: [f32], vocab: u64, dim: u64) -> i32 {
+    let n = indices.len()
+    if weight.len() < vocab * dim || out.len() < n * dim {
+        return 1i32
+    }
+    for i in 0u64..n {
+        let tid = indices[i]
+        if tid < 0i64 || tid.to_u64() >= vocab {
+            return 2i32
+        }
+        let src_row = tid.to_u64() * dim
+        let dst_row = i * dim
+        for c in 0u64..dim {
+            out[dst_row + c] = weight[src_row + c]
+        }
+    }
+    0i32
+}
+
+@export("marrow_bf16_roundtrip")
+@overflow(wrap)
+pub fn marrow_bf16_roundtrip(input: [f32], mut out_bits: [u16]) -> i32 {
+    if out_bits.len() < input.len() {
+        return 1i32
+    }
+    for i in 0u64..input.len() {
+        out_bits[i] = marrow_core.Bf16.from_f32_rne(input[i]).bits
+    }
+    0i32
+}
+
+@export("marrow_dlpack_validate")
+pub fn marrow_dlpack_validate(device: DLDevice, dtype: DLDataType, ndim: i32) -> i32 {
+    if device.device_type != K_DL_CPU && device.device_type != K_DL_CUDA && device.device_type != K_DL_METAL {
+        return 1i32
+    }
+    if ndim < 0i32 || ndim > 8i32 {
+        return 2i32
+    }
+    if dlpack_to_dtype(dtype).is_none() {
+        return 3i32
+    }
+    0i32
+}

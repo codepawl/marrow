@@ -1,0 +1,7 @@
+Package {
+    name: "cdylib_probe"
+    caps: []
+    ffi: Ffi {
+        symbols: ["marrow_rmsnorm_f32"]
+    }
+}

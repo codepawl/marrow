@@ -1,0 +1,167 @@
+/// Comprehensive unit tests for marrow_core (Spec 01 and Spec 02 Tier-0).
+namespace marrow_core
+
+@budget(max_heap_allocs: 0)
+fn steady_tier0_step(mut ctx: Context, mark: ScopeMark, w: Tensor, x: Tensor, norm_w: Tensor) -> u64 needs { Backend } fails { MarrowError } {
+    let h = ctx.mm(x, w)?
+    let h2 = ctx.add(h, h)?
+    let _y = ctx.rms_norm(h2, .Some(norm_w), 1e-5f32)?
+    ctx.end_scope(mark)
+    ctx.metas.len()
+}
+
+test "bf16 RNE round-trip and NaN flushing" {
+    let values = [0.0f32, -0.0, 1.0, -1.5, 3.125, 42.0]
+    for val in values {
+        let enc = Bf16.from_f32_rne(val)
+        let dec = enc.to_f32()
+        assert(std.f32.abs(dec - val) <= 0.02f32)
+    }
+    let nan_val = std.f32.from_bits(0x7FC0_1234u32)
+    let nan_bf16 = Bf16.from_f32_rne(nan_val)
+    assert(nan_bf16.bits == 0x7FC0u16)
+    let tie_even_down = std.f32.from_bits(0x3F80_8000u32)
+    assert(Bf16.from_f32_rne(tie_even_down).bits == 0x3F80u16)
+    let tie_even_up = std.f32.from_bits(0x3F81_8000u32)
+    assert(Bf16.from_f32_rne(tie_even_up).bits == 0x3F82u16)
+}
+
+test "complex64 basic arithmetic" {
+    let a = Complex64 { re: 3.0f32, im: 4.0f32 }
+    let b = Complex64 { re: 1.0f32, im: -2.0f32 }
+    let sum = Complex64.add(a, b)
+    assert(sum.re == 4.0f32 && sum.im == 2.0f32)
+    let prod = Complex64.mul(a, b)
+    assert(prod.re == 11.0f32 && prod.im == -2.0f32)
+    assert(std.f32.abs(Complex64.abs(a) - 5.0f32) < 1e-5f32)
+}
+
+test "philox4x32-10 replay and fork_rng" {
+    let ctx = Context.new(20261225u64, 64u64, 64u64, 64u64)
+    let saved = ctx.get_rng_state()
+    let r1 = ctx.rand_f32([8u64], false) catch { _ => { assert(false); return } }
+    let n1 = ctx.randn_f32([8u64], false) catch { _ => { assert(false); return } }
+    let r1_v = ctx.to_f32_vec(r1) catch { _ => { assert(false); return } }
+    let n1_v = ctx.to_f32_vec(n1) catch { _ => { assert(false); return } }
+    ctx.set_rng_state(saved)
+    let r2 = ctx.rand_f32([8u64], false) catch { _ => { assert(false); return } }
+    let n2 = ctx.randn_f32([8u64], false) catch { _ => { assert(false); return } }
+    let r2_v = ctx.to_f32_vec(r2) catch { _ => { assert(false); return } }
+    let n2_v = ctx.to_f32_vec(n2) catch { _ => { assert(false); return } }
+    for idx in 0u64..8u64 {
+        assert(r1_v[idx] == r2_v[idx])
+        assert(n1_v[idx] == n2_v[idx])
+        assert(r1_v[idx] >= 0.0f32 && r1_v[idx] < 1.0f32)
+    }
+    let forked = ctx.fork_rng(999u64)
+    assert(forked.seed == 999u64)
+}
+
+test "shape strides bounds and SliceArg invariants" {
+    let (sh, rk) = shape_from_slice([2u64, 3u64, 4u64]) catch { _ => { assert(false); return } }
+    let st = contiguous_strides(sh, rk)
+    assert(is_contiguous(sh, st, rk))
+    assert(!has_zero_stride(sh, st, rk))
+    assert(compute_numel(sh, rk) == 24u64)
+
+    let ctx = Context.default(1u64)
+    let data = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]
+    let t = ctx.from_f32_slice(data, [2u64, 3u64], false) catch { _ => { assert(false); return } }
+
+    // Negative-stride flip via slice Range with step = -1
+    let rev = ctx.slice(t, [SliceArg.Ellipsis, SliceArg.Range { start: 2i64, stop: -4i64, step: -1i64 }]) catch { _ => { assert(false); return } }
+    let rev_v = ctx.to_f32_vec(rev) catch { _ => { assert(false); return } }
+    assert(rev_v.len() == 6u64)
+    assert(rev_v[0u64] == 2.0f32 && rev_v[1u64] == 1.0f32 && rev_v[2u64] == 0.0f32)
+    assert(rev_v[3u64] == 5.0f32 && rev_v[4u64] == 4.0f32 && rev_v[5u64] == 3.0f32)
+
+    // Out-of-bounds as_strided rejected
+    let bad_err = try { let _t = ctx.as_strided(t, [2u64, 5u64], [3i64, 1i64], 0i64)?; false } catch {
+        MarrowError.OutOfBounds { .. } => true
+        other => {
+            std.r#test.fail_msg("expected OutOfBounds, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(bad_err)
+}
+
+test "scope end_step_keep pin and stale handle detection" {
+    let ctx = Context.default(42u64)
+    let mark = ctx.begin_scope()
+    let temp = ctx.full_f32([4u64], 2.0f32, false) catch { _ => { assert(false); return } }
+    let kept = ctx.full_f32([4u64], 7.0f32, false) catch { _ => { assert(false); return } }
+    ctx.end_step_keep(mark, [kept])
+    let (s_cnt, m_cnt) = ctx.live_counts()
+    assert(s_cnt == 1u64 && m_cnt == 1u64)
+    let stale_err = try { let _m = ctx.resolve_meta(temp)?; false } catch {
+        MarrowError.StaleHandle { .. } => true
+        other => {
+            std.r#test.fail_msg("expected StaleHandle, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(stale_err)
+    let kept_v = ctx.to_f32_vec(kept) catch { _ => { assert(false); return } }
+    assert(kept_v[0u64] == 7.0f32)
+    ctx.pin(kept) catch { _ => { assert(false); return } }
+    ctx.end_scope(mark)
+    let (s_after, m_after) = ctx.live_counts()
+    assert(s_after == 1u64 && m_after == 1u64)
+}
+
+test "tier0 steady-state loop passes zero steady heap allocs over 1000 steps" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.new(123u64, 64u64, 64u64, 64u64)
+        let x = ctx.randn_f32([4u64, 16u64], true) catch { _ => { assert(false); return } }
+        let w = ctx.randn_f32([16u64, 16u64], true) catch { _ => { assert(false); return } }
+        let norm_w = ctx.ones_f32([16u64], true) catch { _ => { assert(false); return } }
+        let (pin_s, pin_m) = ctx.live_counts()
+
+        // Warm up pool once before enforcing @budget(max_heap_allocs: 0).
+        let warm = ctx.begin_scope()
+        let wh = ctx.mm(x, w) catch { _ => { assert(false); return } }
+        let wh2 = ctx.add(wh, wh) catch { _ => { assert(false); return } }
+        let _wy = ctx.rms_norm(wh2, .Some(norm_w), 1e-5f32) catch { _ => { assert(false); return } }
+        ctx.end_scope(warm)
+
+        let mark = ctx.begin_scope()
+        for _step in 0u64..1000u64 {
+            let live = steady_tier0_step(mut ctx, mark, w, x, norm_w) catch { _ => { assert(false); return } }
+            assert(live == pin_m)
+        }
+        let (end_s, end_m) = ctx.live_counts()
+        assert(end_s == pin_s && end_m == pin_m)
+    }
+}
+
+test "tier0 arithmetic broadcast gemm norms softmax and embedding" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(7u64)
+        let a = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let bias = ctx.from_f32_slice([10.0f32, 20.0], [2u64], false) catch { _ => { assert(false); return } }
+        let sum = ctx.add(a, bias) catch { _ => { assert(false); return } }
+        let sum_v = ctx.to_f32_vec(sum) catch { _ => { assert(false); return } }
+        assert(sum_v[0u64] == 11.0f32 && sum_v[1u64] == 22.0f32 && sum_v[2u64] == 13.0f32 && sum_v[3u64] == 24.0f32)
+
+        let b = ctx.from_f32_slice([5.0f32, 6.0, 7.0, 8.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+        let mm_out = ctx.mm(a, b) catch { _ => { assert(false); return } }
+        let mm_v = ctx.to_f32_vec(mm_out) catch { _ => { assert(false); return } }
+        assert(mm_v[0u64] == 19.0f32 && mm_v[1u64] == 22.0f32 && mm_v[2u64] == 43.0f32 && mm_v[3u64] == 50.0f32)
+
+        let addmm_out = ctx.addmm(bias, a, b, 1.0f32, 1.0f32) catch { _ => { assert(false); return } }
+        let addmm_v = ctx.to_f32_vec(addmm_out) catch { _ => { assert(false); return } }
+        assert(addmm_v[0u64] == 29.0f32 && addmm_v[3u64] == 70.0f32)
+
+        let sm = ctx.softmax(a, -1i64) catch { _ => { assert(false); return } }
+        let sm_v = ctx.to_f32_vec(sm) catch { _ => { assert(false); return } }
+        assert(std.f32.abs((sm_v[0u64] + sm_v[1u64]) - 1.0f32) < 1e-5f32)
+        assert(std.f32.abs((sm_v[2u64] + sm_v[3u64]) - 1.0f32) < 1e-5f32)
+
+        let w = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [3u64, 2u64], false) catch { _ => { assert(false); return } }
+        let idx = ctx.from_i64_slice([2i64, 0i64], [2u64], false) catch { _ => { assert(false); return } }
+        let emb = ctx.embedding(w, idx) catch { _ => { assert(false); return } }
+        let emb_v = ctx.to_f32_vec(emb) catch { _ => { assert(false); return } }
+        assert(emb_v[0u64] == 5.0f32 && emb_v[1u64] == 6.0f32 && emb_v[2u64] == 1.0f32 && emb_v[3u64] == 2.0f32)
+    }
+}

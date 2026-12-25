@@ -1,0 +1,253 @@
+/// Scalar types, devices, error enum, Bf16, Complex64, and SliceArg for marrow_core.
+namespace marrow_core
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DType {
+    F32
+    F64
+    F16
+    Bf16
+    I64
+    I32
+    I16
+    I8
+    U8
+    U16
+    U32
+    U64
+    Bool
+    C64
+}
+
+pub fn DType.byte_size(dt: DType) -> u64 {
+    match dt {
+        DType.F32 => 4u64
+        DType.F64 => 8u64
+        DType.F16 => 2u64
+        DType.Bf16 => 2u64
+        DType.I64 => 8u64
+        DType.I32 => 4u64
+        DType.I16 => 2u64
+        DType.I8 => 1u64
+        DType.U8 => 1u64
+        DType.U16 => 2u64
+        DType.U32 => 4u64
+        DType.U64 => 8u64
+        DType.Bool => 1u64
+        DType.C64 => 8u64
+    }
+}
+
+pub fn DType.is_float(dt: DType) -> bool {
+    match dt {
+        DType.F32 => true
+        DType.F64 => true
+        DType.F16 => true
+        DType.Bf16 => true
+        _ => false
+    }
+}
+
+pub fn DType.is_int(dt: DType) -> bool {
+    match dt {
+        DType.I64 => true
+        DType.I32 => true
+        DType.I16 => true
+        DType.I8 => true
+        DType.U8 => true
+        DType.U16 => true
+        DType.U32 => true
+        DType.U64 => true
+        _ => false
+    }
+}
+
+pub fn DType.to_pt2_enum(dt: DType) -> u64 {
+    match dt {
+        DType.U8 => 1u64
+        DType.I8 => 2u64
+        DType.I16 => 3u64
+        DType.I32 => 4u64
+        DType.I64 => 5u64
+        DType.F16 => 6u64
+        DType.F32 => 7u64
+        DType.F64 => 8u64
+        DType.C64 => 10u64
+        DType.Bool => 12u64
+        DType.Bf16 => 13u64
+        DType.U16 => 28u64
+        DType.U32 => 34u64
+        DType.U64 => 35u64
+    }
+}
+
+pub fn DType.from_pt2_enum(code: u64) -> Option<DType> {
+    match code {
+        1u64 => .Some(DType.U8)
+        2u64 => .Some(DType.I8)
+        3u64 => .Some(DType.I16)
+        4u64 => .Some(DType.I32)
+        5u64 => .Some(DType.I64)
+        6u64 => .Some(DType.F16)
+        7u64 => .Some(DType.F32)
+        8u64 => .Some(DType.F64)
+        10u64 => .Some(DType.C64)
+        12u64 => .Some(DType.Bool)
+        13u64 => .Some(DType.Bf16)
+        28u64 => .Some(DType.U16)
+        34u64 => .Some(DType.U32)
+        35u64 => .Some(DType.U64)
+        _ => .None
+    }
+}
+
+pub fn DType.from_safetensors_name(name: str) -> Option<DType> {
+    if name == "F32" { return .Some(DType.F32) }
+    if name == "F64" { return .Some(DType.F64) }
+    if name == "F16" { return .Some(DType.F16) }
+    if name == "BF16" { return .Some(DType.Bf16) }
+    if name == "I64" { return .Some(DType.I64) }
+    if name == "I32" { return .Some(DType.I32) }
+    if name == "I16" { return .Some(DType.I16) }
+    if name == "I8" { return .Some(DType.I8) }
+    if name == "U8" { return .Some(DType.U8) }
+    if name == "U16" { return .Some(DType.U16) }
+    if name == "U32" { return .Some(DType.U32) }
+    if name == "U64" { return .Some(DType.U64) }
+    if name == "BOOL" { return .Some(DType.Bool) }
+    .None
+}
+
+pub fn DType.to_safetensors_name(dt: DType) -> str {
+    match dt {
+        DType.F32 => "F32"
+        DType.F64 => "F64"
+        DType.F16 => "F16"
+        DType.Bf16 => "BF16"
+        DType.I64 => "I64"
+        DType.I32 => "I32"
+        DType.I16 => "I16"
+        DType.I8 => "I8"
+        DType.U8 => "U8"
+        DType.U16 => "U16"
+        DType.U32 => "U32"
+        DType.U64 => "U64"
+        DType.Bool => "BOOL"
+        DType.C64 => "C64"
+    }
+}
+
+fn dtype_rank(dt: DType) -> u8 {
+    match dt {
+        DType.Bool => 0u8
+        DType.U8 => 1u8
+        DType.I8 => 2u8
+        DType.U16 => 3u8
+        DType.I16 => 4u8
+        DType.U32 => 5u8
+        DType.I32 => 6u8
+        DType.U64 => 7u8
+        DType.I64 => 8u8
+        DType.Bf16 => 9u8
+        DType.F16 => 10u8
+        DType.F32 => 11u8
+        DType.F64 => 12u8
+        DType.C64 => 13u8
+    }
+}
+
+pub fn DType.promote(lhs: DType, rhs: DType) -> DType {
+    if lhs == rhs {
+        return lhs
+    }
+    if (lhs == DType.F16 && rhs == DType.Bf16) || (lhs == DType.Bf16 && rhs == DType.F16) {
+        return DType.F32
+    }
+    if dtype_rank(lhs) >= dtype_rank(rhs) {
+        lhs
+    } else {
+        rhs
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Device {
+    Cpu
+    Cuda { index: u8 }
+    Metal { index: u8 }
+    Meta
+}
+
+@derive(Show)
+pub enum MarrowError {
+    ShapeMismatch { detail: str }
+    DTypeMismatch { expected: DType, got: DType }
+    DeviceMismatch { expected: Device, got: Device }
+    OutOfBounds { index: i64, size: u64 }
+    InvalidStride { detail: str }
+    StaleHandle { key_raw: u64 }
+    InplaceVersionConflict { expected: u32, got: u32 }
+    UnsupportedOp { name: str }
+    InvalidArchive { detail: str }
+    Io { detail: str }
+}
+
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Bf16 {
+    pub bits: u16
+}
+
+/// Round-to-nearest-even conversion from f32 to Bf16, flushing NaN to quiet NaN 0x7FC0.
+@overflow(wrap)
+pub fn Bf16.from_f32_rne(value: f32) -> Bf16 {
+    let bits = std.f32.to_bits(value)
+    if (bits & 0x7FFF_FFFFu32) > 0x7F80_0000u32 {
+        return Bf16 { bits: 0x7FC0u16 }
+    }
+    let rounding_bias = 0x7FFFu32 + ((bits >> 16u32) & 1u32)
+    Bf16 { bits: ((bits + rounding_bias) >> 16u32).to_u16() }
+}
+
+pub fn Bf16.to_f32(b: Bf16) -> f32 {
+    std.f32.from_bits(b.bits.to_u32() << 16u32)
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Complex64 {
+    pub re: f32
+    pub im: f32
+}
+
+pub fn Complex64.add(a: Complex64, b: Complex64) -> Complex64 {
+    Complex64 { re: a.re + b.re, im: a.im + b.im }
+}
+
+pub fn Complex64.sub(a: Complex64, b: Complex64) -> Complex64 {
+    Complex64 { re: a.re - b.re, im: a.im - b.im }
+}
+
+pub fn Complex64.mul(a: Complex64, b: Complex64) -> Complex64 {
+    Complex64 {
+        re: a.re * b.re - a.im * b.im,
+        im: a.re * b.im + a.im * b.re,
+    }
+}
+
+pub fn Complex64.conj(a: Complex64) -> Complex64 {
+    Complex64 { re: a.re, im: -a.im }
+}
+
+pub fn Complex64.abs(a: Complex64) -> f32 {
+    std.f32.sqrt(a.re * a.re + a.im * a.im)
+}
+
+@derive(Copy, Eq)
+pub enum SliceArg {
+    All
+    Index { at: i64 }
+    Range { start: i64, stop: i64, step: i64 }
+    NewAxis
+    Ellipsis
+}

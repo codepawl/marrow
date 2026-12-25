@@ -1,0 +1,121 @@
+/// Unit tests for safetensors round-trip/validation and GGUF v3 F32 + Q8_0 loading.
+namespace marrow_io
+
+fn build_synthetic_gguf_v3(q8_bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Magic "GGUF", version 3, tensor_count 1, kv_count 0
+    b.push_u32_le(gguf.MAGIC_LE)
+    b.push_u32_le(3u32)
+    b.push_u64_le(1u64)
+    b.push_u64_le(0u64)
+    // Tensor descriptor: name "w", n_dims 1, dims [32], elem_type Q8_0 (8), offset 0
+    b.push_u64_le(1u64)
+    b.push_str("w")
+    b.push_u32_le(1u32)
+    b.push_u64_le(32u64)
+    b.push_u32_le(GGML_TYPE_Q8_0)
+    b.push_u64_le(0u64)
+    // Pad header to 32-byte alignment
+    while b.len() % 32u64 != 0u64 {
+        b.push_byte(0u8)
+    }
+    b.push_bytes(q8_bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "safetensors write and read round-trip preserves F32 Bf16 I64 F64" {
+    let ctx = marrow_core.Context.default(1u64)
+    let t_f32 = ctx.from_f32_slice([1.25f32, -2.5, 3.0, 4.75], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    let t_bf16 = ctx.from_bf16_slice(
+        [marrow_core.Bf16.from_f32_rne(1.5f32), marrow_core.Bf16.from_f32_rne(-3.0f32)],
+        [2u64],
+        false,
+    ) catch { _ => { assert(false); return } }
+    let t_i64 = ctx.from_i64_slice([42i64, -7i64, 100000i64], [3u64], false) catch { _ => { assert(false); return } }
+    let t_f64 = ctx.from_f64_slice([3.141592653589793f64], [1u64], false) catch { _ => { assert(false); return } }
+
+    let map = Map.new<str, marrow_core.Tensor>()
+    map.insert("a_f32", t_f32)
+    map.insert("b_bf16", t_bf16)
+    map.insert("c_i64", t_i64)
+    map.insert("d_f64", t_f64)
+
+    let blob = write_safetensors(ctx, map) catch { _ => { assert(false); return } }
+    let loaded = read_safetensors(mut ctx, blob, false) catch { _ => { assert(false); return } }
+    assert(loaded.len() == 4u64)
+
+    let lf32 = loaded.get("a_f32") catch { _ => { assert(false); return } }
+    let fv = ctx.to_f32_vec(lf32) catch { _ => { assert(false); return } }
+    assert(fv[0u64] == 1.25f32 && fv[3u64] == 4.75f32)
+
+    let li64 = loaded.get("c_i64") catch { _ => { assert(false); return } }
+    let iv = ctx.to_i64_vec(li64) catch { _ => { assert(false); return } }
+    assert(iv[0u64] == 42i64 && iv[1u64] == -7i64 && iv[2u64] == 100000i64)
+
+    let lf64 = loaded.get("d_f64") catch { _ => { assert(false); return } }
+    let dv = ctx.to_f64_vec(lf64) catch { _ => { assert(false); return } }
+    assert(std.f64.abs(dv[0u64] - 3.141592653589793f64) < 1e-12f64)
+}
+
+test "safetensors rejects oversized header overlapping ranges and bad lengths" {
+    // Header len > 100 MiB
+    let huge = std.bytes.Bytes.new()
+    huge.push_u64_le(105_000_000u64)
+    let huge_err = try { let _p = parse_safetensors_header(huge.view_of())?; false } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        other => {
+            std.r#test.fail_msg("expected InvalidArchive for huge header, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(huge_err)
+
+    // Overlapping data_offsets
+    let hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}"
+    let overlap = std.bytes.Bytes.new()
+    overlap.push_u64_le(hdr.len())
+    overlap.push_str(hdr)
+    for _i in 0u64..12u64 { overlap.push_byte(0u8) }
+    let overlap_err = try { let _p = parse_safetensors_header(overlap.view_of())?; false } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        other => {
+            std.r#test.fail_msg("expected InvalidArchive for overlapping offsets, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(overlap_err)
+
+    // Size mismatch (claims 8 bytes for 1 F32)
+    let bad_sz = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,8]}}"
+    let bad = std.bytes.Bytes.new()
+    bad.push_u64_le(bad_sz.len())
+    bad.push_str(bad_sz)
+    for _i in 0u64..8u64 { bad.push_byte(0u8) }
+    let bad_err = try { let _p = parse_safetensors_header(bad.view_of())?; false } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        other => {
+            std.r#test.fail_msg("expected InvalidArchive for size mismatch, got ${std.text.show(other)}")
+            false
+        }
+    }
+    assert(bad_err)
+}
+
+test "gguf adapter reads and dequantizes Q8_0 tensor" {
+    // f16 0.5 = 0x3800
+    let block = std.bytes.Bytes.new()
+    block.push_u16_le(0x3800u16)
+    for i in 0u64..32u64 {
+        let val: i32 = i.to_i32() - 16i32
+        let u: u8 = if val < 0i32 { (val + 256i32).to_u8() } else { val.to_u8() }
+        block.push_byte(u)
+    }
+    let gguf_bytes = build_synthetic_gguf_v3(block.view_of())
+    let ctx = marrow_core.Context.default(1u64)
+    let t = read_gguf_tensor_f32(mut ctx, gguf_bytes, "w", false) catch { _ => { assert(false); return } }
+    let vals = ctx.to_f32_vec(t) catch { _ => { assert(false); return } }
+    assert(vals.len() == 32u64)
+    assert(vals[0u64] == -8.0f32)
+    assert(vals[16u64] == 0.0f32)
+    assert(vals[31u64] == 7.5f32)
+}

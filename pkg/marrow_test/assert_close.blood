@@ -1,0 +1,121 @@
+/// Numeric comparison helpers matching PyTorch 2.16.0+cpu _DTYPE_PRECISIONS (Spec 01 §7).
+namespace marrow_test
+
+@derive(Show)
+pub enum CloseError {
+    ShapeMismatch { detail: str }
+    DTypeMismatch { expected: marrow_core.DType, got: marrow_core.DType }
+    ValueMismatch { index: u64, actual: f64, expected: f64, tol: f64 }
+    NanMismatch { index: u64, actual: f64, expected: f64 }
+    InfMismatch { index: u64, actual: f64, expected: f64 }
+    Core { detail: str }
+}
+
+@derive(Copy, Eq)
+pub struct CloseConfig {
+    pub rtol: f64
+    pub atol: f64
+    pub equal_nan: bool
+}
+
+/// Returns (rtol, atol) matching torch.testing._comparison._DTYPE_PRECISIONS verbatim.
+pub fn default_tolerances(dt: marrow_core.DType) -> (f64, f64) {
+    match dt {
+        marrow_core.DType.F16 => (0.001f64, 1e-5f64)
+        marrow_core.DType.Bf16 => (0.016f64, 1e-5f64)
+        marrow_core.DType.F32 => (1.3e-6f64, 1e-5f64)
+        marrow_core.DType.F64 => (1e-7f64, 1e-7f64)
+        marrow_core.DType.C64 => (1.3e-6f64, 1e-5f64)
+        _ => (0.0f64, 0.0f64)
+    }
+}
+
+pub fn default_config(dt: marrow_core.DType) -> CloseConfig {
+    let (rtol, atol) = default_tolerances(dt)
+    CloseConfig { rtol: rtol, atol: atol, equal_nan: false }
+}
+
+fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+fn is_inf_f64(x: f64) -> bool {
+    !is_nan_f64(x) && (x - x != 0.0f64)
+}
+
+fn check_scalar_close(index: u64, actual: f64, expected: f64, config: CloseConfig) fails { CloseError } {
+    let a_nan = is_nan_f64(actual)
+    let e_nan = is_nan_f64(expected)
+    if a_nan || e_nan {
+        if a_nan && e_nan && config.equal_nan {
+            return ()
+        }
+        fail CloseError.NanMismatch { index: index, actual: actual, expected: expected }
+    }
+    let a_inf = is_inf_f64(actual)
+    let e_inf = is_inf_f64(expected)
+    if a_inf || e_inf {
+        if actual == expected {
+            return ()
+        }
+        fail CloseError.InfMismatch { index: index, actual: actual, expected: expected }
+    }
+    let diff = std.f64.abs(actual - expected)
+    let tol = config.atol + config.rtol * std.f64.abs(expected)
+    if diff > tol {
+        fail CloseError.ValueMismatch { index: index, actual: actual, expected: expected, tol: tol }
+    }
+}
+
+pub fn assert_close_f32_slices(actual: [f32], expected: [f32], rtol: f64, atol: f64, equal_nan: bool) fails { CloseError } {
+    if actual.len() != expected.len() {
+        fail CloseError.ShapeMismatch { detail: "slice length mismatch" }
+    }
+    let config = CloseConfig { rtol: rtol, atol: atol, equal_nan: equal_nan }
+    for idx in 0u64..actual.len() {
+        check_scalar_close(idx, actual[idx].to_f64(), expected[idx].to_f64(), config)?
+    }
+}
+
+pub fn assert_close_with(ctx: marrow_core.Context, actual: marrow_core.Tensor, expected: marrow_core.Tensor, config: CloseConfig) fails { CloseError } {
+    let a_meta = ctx.resolve_meta(actual) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+    let e_meta = ctx.resolve_meta(expected) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+    if a_meta.dtype != e_meta.dtype {
+        fail CloseError.DTypeMismatch { expected: e_meta.dtype, got: a_meta.dtype }
+    }
+    if !marrow_core.shape_eq(a_meta.shape, a_meta.rank, e_meta.shape, e_meta.rank) {
+        fail CloseError.ShapeMismatch { detail: "tensor shape mismatch" }
+    }
+    let numel = marrow_core.compute_numel(a_meta.shape, a_meta.rank)
+    if a_meta.dtype == marrow_core.DType.C64 {
+        let a_raw = ctx.to_raw_bytes(actual) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+        let e_raw = ctx.to_raw_bytes(expected) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+        for idx in 0u64..(numel * 2u64) {
+            let a_v = std.f32.from_bits(std.bytes.load_u32_le(a_raw, idx * 4u64)).to_f64()
+            let e_v = std.f32.from_bits(std.bytes.load_u32_le(e_raw, idx * 4u64)).to_f64()
+            check_scalar_close(idx, a_v, e_v, config)?
+        }
+        return ()
+    }
+    if a_meta.dtype == marrow_core.DType.I64 {
+        let a_i = ctx.to_i64_vec(actual) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+        let e_i = ctx.to_i64_vec(expected) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+        for idx in 0u64..numel {
+            if a_i[idx] != e_i[idx] {
+                fail CloseError.ValueMismatch { index: idx, actual: a_i[idx].to_f64(), expected: e_i[idx].to_f64(), tol: 0.0f64 }
+            }
+        }
+        return ()
+    }
+    let a_vals = ctx.to_f64_vec(actual) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+    let e_vals = ctx.to_f64_vec(expected) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+    for idx in 0u64..numel {
+        check_scalar_close(idx, a_vals[idx], e_vals[idx], config)?
+    }
+}
+
+pub fn assert_close(ctx: marrow_core.Context, actual: marrow_core.Tensor, expected: marrow_core.Tensor) fails { CloseError } {
+    let e_meta = ctx.resolve_meta(expected) catch { e => fail CloseError.Core { detail: std.text.show(e) } }
+    let config = default_config(e_meta.dtype)
+    assert_close_with(ctx, actual, expected, config)?
+}

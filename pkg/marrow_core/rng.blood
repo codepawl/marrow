@@ -1,0 +1,77 @@
+/// Deterministic counter-based Philox4x32-10 PRNG matching Spec 01 §5.
+namespace marrow_core
+
+@derive(Copy, Eq)
+pub struct PhiloxState {
+    pub seed: u64
+    pub offset: u64
+}
+
+@derive(Copy, Eq)
+pub struct Philox4 {
+    pub c0: u32
+    pub c1: u32
+    pub c2: u32
+    pub c3: u32
+}
+
+@overflow(wrap)
+fn philox_mulhilo(first: u32, second: u32) -> (u32, u32) {
+    let prod = first.to_u64() * second.to_u64()
+    ((prod >> 32u64).to_u32(), (prod & 0xFFFF_FFFFu64).to_u32())
+}
+
+@overflow(wrap)
+pub fn philox4x32_10(ctr0: u32, ctr1: u32, ctr2: u32, ctr3: u32, key0: u32, key1: u32) -> Philox4 {
+    let c0 = ctr0
+    let c1 = ctr1
+    let c2 = ctr2
+    let c3 = ctr3
+    let k0 = key0
+    let k1 = key1
+    let m0: u32 = 0xD251_1F53u32
+    let m1: u32 = 0xCD9E_8D57u32
+    let w0: u32 = 0x9E37_79B9u32
+    let w1: u32 = 0xBB67_AE85u32
+    for _round in 0u64..10u64 {
+        let (hi0, lo0) = philox_mulhilo(m0, c0)
+        let (hi1, lo1) = philox_mulhilo(m1, c2)
+        let next0 = hi1 ^ c1 ^ k0
+        let next1 = lo1
+        let next2 = hi0 ^ c3 ^ k1
+        let next3 = lo0
+        c0 = next0
+        c1 = next1
+        c2 = next2
+        c3 = next3
+        k0 = k0 + w0
+        k1 = k1 + w1
+    }
+    Philox4 { c0: c0, c1: c1, c2: c2, c3: c3 }
+}
+
+pub fn philox_next_4(mut state: PhiloxState) -> Philox4 {
+    let out = philox4x32_10(
+        (state.offset & 0xFFFF_FFFFu64).to_u32(),
+        (state.offset >> 32u64).to_u32(),
+        0u32,
+        0u32,
+        (state.seed & 0xFFFF_FFFFu64).to_u32(),
+        (state.seed >> 32u64).to_u32(),
+    )
+    state.offset += 1u64
+    out
+}
+
+pub fn philox_u32_to_uniform_f32(val: u32) -> f32 {
+    (val >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+pub fn philox_box_muller_f32(u0_raw: u32, u1_raw: u32) -> (f32, f32) {
+    let u1 = philox_u32_to_uniform_f32(u0_raw)
+    let u2 = philox_u32_to_uniform_f32(u1_raw)
+    let clamped_u1 = if u1 < 1e-7f32 { 1e-7f32 } else { u1 }
+    let r = std.f32.sqrt(-2.0f32 * std.f32.ln(clamped_u1))
+    let theta = 6.283185307179586f32 * u2
+    (r * std.f32.cos(theta), r * std.f32.sin(theta))
+}

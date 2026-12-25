@@ -1,0 +1,80 @@
+namespace core
+
+fn double_grad(grad: f32) -> f32 {
+    grad * 2.0
+}
+
+@budget(max_heap_allocs: 0)
+fn run_steady_step(mut ctx: Context, mark: ScopeMark) -> u64 {
+    let inner = ctx.alloc_f32(4, 16, false)
+    let inner2 = ctx.alloc_f32(4, 16, false)
+    ctx.tape.push(GradNode.Add { left: inner, right: inner2 })
+    ctx.end_scope(mark)
+    ctx.metas.len()
+}
+
+test "bf16 roundtrip matches expected values" {
+    let values = [0.0f32, 1.0, -1.5, 3.125, 42.0]
+    for val in values {
+        let encoded = Bf16.from_f32_rne(val)
+        let decoded = encoded.to_f32()
+        assert(std.f32.abs(decoded - val) <= 0.02)
+    }
+}
+
+test "philox4x32-10 replays identically after state restore" {
+    let rng = PhiloxState { seed: 20261225, offset: 0 }
+    let saved = rng
+    let first = philox_next_4(mut rng)
+    let second = philox_next_4(mut rng)
+    let rng = saved
+    let replay_first = philox_next_4(mut rng)
+    let replay_second = philox_next_4(mut rng)
+    assert(first == replay_first)
+    assert(second == replay_second)
+}
+
+test "scoped slotmap pool keeps live counts constant over 1000 steps with 0 steady heap allocs" {
+    let ctx = Context.new(42)
+    let _param = ctx.alloc_f32(4, 16, true)
+    let (pinned_storages, pinned_metas) = ctx.live_counts()
+    assert(pinned_storages == 1)
+    assert(pinned_metas == 1)
+
+    // Warm up bucket pools once.
+    let warm_mark = ctx.begin_scope()
+    let _w1 = ctx.alloc_f32(4, 16, false)
+    let _w2 = ctx.alloc_f32(4, 16, false)
+    ctx.end_scope(warm_mark)
+
+    let step_mark = ctx.begin_scope()
+    for _step in 0..1000 {
+        let live_after = run_steady_step(mut ctx, step_mark)
+        assert(live_after == pinned_metas)
+    }
+    let (final_storages, final_metas) = ctx.live_counts()
+    assert(final_storages == pinned_storages)
+    assert(final_metas == pinned_metas)
+}
+
+test "custom autograd fn pointer registry works without closures" {
+    let ctx = Context.new(7)
+    let op_id = ctx.register_custom_op(double_grad)
+    let t = ctx.alloc_f32(1, 1, false)
+    ctx.tape.push(GradNode.Custom { op_id: op_id, saved: t })
+    assert(ctx.call_custom_op(op_id, 3.5) == 7.0)
+}
+
+test "stateless Backend.CpuSimd rmsnorm matches scalar math" {
+    let input = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let weight = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let output = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    provide { Backend.CpuSimd } {
+        Backend.rmsnorm_f32(input, weight, 1e-5, mut output)
+    }
+    let expected_denom = std.f32.sqrt(204.0 / 8.0 + 1e-5)
+    for idx in 0..8 {
+        let expected = input[idx] / expected_denom
+        assert(std.f32.abs(output[idx] - expected) < 1e-5)
+    }
+}

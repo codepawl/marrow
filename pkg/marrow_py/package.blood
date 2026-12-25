@@ -1,0 +1,12 @@
+/// Zero-copy C ABI cdylib and DLPack definitions for PyTorch differential oracle testing.
+Package {
+    name: "marrow_py"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["marrow_*"]
+    }
+    deps: [
+        Dep { name: "marrow_core" }
+    ]
+}

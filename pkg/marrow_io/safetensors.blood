@@ -1,0 +1,202 @@
+/// Pure-Blood safetensors reader and writer (`caps: []`, zero `unsafe`, Spec 04 §2).
+namespace marrow_io
+
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 104_857_600u64
+
+pub struct SafeTensorEntry {
+    pub name: str
+    pub dtype: marrow_core.DType
+    pub shape: [u64; 8]
+    pub rank: u8
+    pub begin: u64
+    pub end: u64
+}
+
+fn check_no_overlapping_ranges(mut entries: Vec<SafeTensorEntry>) fails { marrow_core.MarrowError } {
+    if entries.len() < 2u64 {
+        return ()
+    }
+    // Insertion sort by begin offset (zero extra allocations).
+    for i in 1u64..entries.len() {
+        let j = i
+        while j > 0u64 && entries[j - 1u64].begin > entries[j].begin {
+            let tmp_name = entries[j - 1u64].name.clone()
+            let tmp_dt = entries[j - 1u64].dtype
+            let tmp_sh = entries[j - 1u64].shape
+            let tmp_rk = entries[j - 1u64].rank
+            let tmp_bg = entries[j - 1u64].begin
+            let tmp_en = entries[j - 1u64].end
+            entries[j - 1u64] = SafeTensorEntry {
+                name: entries[j].name.clone(),
+                dtype: entries[j].dtype,
+                shape: entries[j].shape,
+                rank: entries[j].rank,
+                begin: entries[j].begin,
+                end: entries[j].end,
+            }
+            entries[j] = SafeTensorEntry {
+                name: tmp_name,
+                dtype: tmp_dt,
+                shape: tmp_sh,
+                rank: tmp_rk,
+                begin: tmp_bg,
+                end: tmp_en,
+            }
+            j -= 1u64
+        }
+    }
+    for i in 1u64..entries.len() {
+        if entries[i].begin < entries[i - 1u64].end {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "overlapping safetensors data_offsets" }
+        }
+    }
+}
+
+pub fn parse_safetensors_header(bytes: [u8]) -> (Vec<SafeTensorEntry>, u64) fails { marrow_core.MarrowError } {
+    if bytes.len() < 8u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors truncated header length" }
+    }
+    let header_len = std.bytes.load_u64_le(bytes, 0u64)
+    if header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors header exceeds 100 MiB" }
+    }
+    if bytes.len() - 8u64 < header_len {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors truncated header json" }
+    }
+    let data_start = 8u64 + header_len
+    let payload_len = bytes.len() - data_start
+    let header_bytes = bytes[8u64..data_start]
+    let doc = std.json.Doc.parse_bytes(header_bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors header json" }
+    }
+    let root = doc.root()
+    let entries = Vec.new<SafeTensorEntry>()
+    let fields_it = root.fields()
+    while fields_it.next(root) is .Some(field) {
+        if field.key_eq("__metadata__") {
+            continue
+        }
+        let val = field.value
+        let .Some(dt_node) = val.get("dtype") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing dtype in safetensors entry" }
+        }
+        let .Some(dt_str) = dt_node.as_str() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "dtype must be string" }
+        }
+        let .Some(dt) = marrow_core.DType.from_safetensors_name(dt_str) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported safetensors dtype" }
+        }
+        let .Some(sh_node) = val.get("shape") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing shape in safetensors entry" }
+        }
+        let shape = marrow_core.zero_shape()
+        let rank: u64 = 0u64
+        let sh_it = sh_node.elems()
+        while sh_it.next(sh_node) is .Some(dim_node) {
+            if rank >= marrow_core.MAX_RANK {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "safetensors rank exceeds MAX_RANK" }
+            }
+            let .Some(dim_val) = dim_node.as_u64() else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "shape dimension must be u64" }
+            }
+            shape[rank] = dim_val
+            rank += 1u64
+        }
+        let .Some(off_node) = val.get("data_offsets") else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing data_offsets in safetensors entry" }
+        }
+        let off_it = off_node.elems()
+        let .Some(b_node) = off_it.next(off_node) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing begin" }
+        }
+        let .Some(e_node) = off_it.next(off_node) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing end" }
+        }
+        let .Some(begin) = b_node.as_u64() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets begin must be u64" }
+        }
+        let .Some(end) = e_node.as_u64() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets end must be u64" }
+        }
+        if begin > end || end > payload_len {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors data_offsets out of bounds" }
+        }
+        let expected_bytes = marrow_core.compute_numel(shape, rank.to_u8()) * dt.byte_size()
+        if end - begin != expected_bytes {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors byte length does not match shape*dtype" }
+        }
+        entries.push(SafeTensorEntry {
+            name: field.key_str(),
+            dtype: dt,
+            shape: shape,
+            rank: rank.to_u8(),
+            begin: begin,
+            end: end,
+        })
+    }
+    check_no_overlapping_ranges(mut entries)?
+    (entries, data_start)
+}
+
+pub fn read_safetensors(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let (entries, data_start) = parse_safetensors_header(bytes)?
+    let out = Map.new<str, marrow_core.Tensor>()
+    for idx in 0u64..entries.len() {
+        let entry_ref = entries.get_view(idx)
+        if entry_ref is .Some(e) {
+            let dims = Vec.with_capacity<u64>(e.rank.to_u64())
+            for d in 0u64..e.rank.to_u64() {
+                dims.push(e.shape[d])
+            }
+            let raw = bytes[(data_start + e.begin)..(data_start + e.end)]
+            let t = ctx.from_raw_bytes(raw, dims, e.dtype, pinned)?
+            out.insert(e.name.clone(), t)
+        }
+    }
+    out
+}
+
+pub fn write_safetensors(ctx: marrow_core.Context, tensors: Map<str, marrow_core.Tensor>) -> Vec<u8> fails { marrow_core.MarrowError } {
+    let keys = tensors.keys_view()
+    let header_bytes = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    header_bytes.push_str("{")
+    let offset: u64 = 0u64
+    for idx in 0u64..keys.len() {
+        if idx > 0u64 {
+            header_bytes.push_str(",")
+        }
+        let name = keys[idx].clone()
+        let t = tensors.get(name.clone()) catch {
+            NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing tensor key" }
+        }
+        let meta = ctx.resolve_meta(t)?
+        let raw = ctx.to_raw_bytes(t)?
+        let end_off = offset + raw.len()
+        header_bytes.push_str("\"")
+        header_bytes.push_str(name)
+        header_bytes.push_str("\":{\"dtype\":\"")
+        header_bytes.push_str(meta.dtype.to_safetensors_name())
+        header_bytes.push_str("\",\"shape\":[")
+        for d in 0u64..meta.rank.to_u64() {
+            if d > 0u64 {
+                header_bytes.push_str(",")
+            }
+            header_bytes.push_u64(meta.shape[d])
+        }
+        header_bytes.push_str("],\"data_offsets\":[")
+        header_bytes.push_u64(offset)
+        header_bytes.push_str(",")
+        header_bytes.push_u64(end_off)
+        header_bytes.push_str("]}")
+        payload.push_bytes(raw)
+        offset = end_off
+    }
+    header_bytes.push_str("}")
+    let header_len = header_bytes.len()
+    let out = std.bytes.Bytes.with_capacity(8u64 + header_len + payload.len())
+    out.push_u64_le(header_len)
+    out.push_bytes(header_bytes.view_of())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

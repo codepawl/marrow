@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "pkg/marrow_core",
+        "pkg/marrow_io",
+        "pkg/marrow_test",
+        "pkg/marrow_cblas",
+        "pkg/marrow_py",
+        "tools/marrow_bench",
+    ]
+}

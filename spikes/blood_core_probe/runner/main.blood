@@ -1,0 +1,37 @@
+namespace runner
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { core.Backend.CpuSimd } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: runner <tiny_mlp.pt2>")
+            return 2
+        }
+        let raw = std.sys.Fs.read(args[0]) catch {
+            _ => {
+                std.sys.Stdio.eprintln("failed to read pt2 file")
+                return 3
+            }
+        }
+        let input_data = [1.0f32, -0.5, 0.25, 2.0, -1.0, 0.75, 1.5, -0.25]
+        let res = core.run_pt2_tiny_mlp(raw, input_data, 2) catch {
+            core.ProbeError.Msg { text } => {
+                std.sys.Stdio.eprintln("pt2 error: ${text}")
+                return 4
+            }
+        }
+        let out_str = "{\"prefix\":\"${res.archive_prefix}\",\"format\":\"${res.format}\",\"node_count\":${res.node_count},\"first_dtype\":${res.first_dtype_enum},\"ops\":["
+        for idx in 0..res.target_ops.len() {
+            if idx > 0 { out_str.push(",") }
+            out_str.push("\"${res.target_ops[idx]}\"")
+        }
+        out_str.push("],\"output\":[")
+        for idx in 0..res.output_data.len() {
+            if idx > 0 { out_str.push(",") }
+            out_str.push(std.text.show(res.output_data[idx]))
+        }
+        out_str.push("]}\n")
+        std.sys.Stdio.write_out(out_str) catch { _ => return 5 }
+        0
+    }
+}

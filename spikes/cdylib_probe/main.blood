@@ -1,0 +1,42 @@
+/// Spike C: Zero-copy C ABI cdylib exporting SIMD RMSNorm callable directly from PyTorch tensors.
+namespace cdylib_probe
+
+@export("marrow_rmsnorm_f32")
+@overflow(wrap)
+pub fn marrow_rmsnorm_f32(input: [f32], weight: [f32], mut output: [f32], eps: f32) -> i32 {
+    let length = input.len()
+    if length == 0 || weight.len() < length || output.len() < length {
+        return 1
+    }
+    let acc = std.simd.f32x4.splat(0.0)
+    let idx: u64 = 0
+    while idx + 4 <= length {
+        let chunk = std.simd.f32x4.load_slice(input, idx)
+        acc = std.simd.f32x4.fma(chunk, chunk, acc)
+        idx += 4
+    }
+    let sum_sq = std.simd.f32x4.reduce_add(acc)
+    while idx < length {
+        let val = input[idx]
+        sum_sq += val * val
+        idx += 1
+    }
+    let scale = 1.0 / std.f32.sqrt(sum_sq / length.to_f32() + eps)
+    let vec_scale = std.simd.f32x4.splat(scale)
+    let out_idx: u64 = 0
+    while out_idx + 4 <= length {
+        let chunk = std.simd.f32x4.load_slice(input, out_idx)
+        let w_chunk = std.simd.f32x4.load_slice(weight, out_idx)
+        std.simd.f32x4.store_slice(
+            std.simd.f32x4.mul(w_chunk, std.simd.f32x4.mul(chunk, vec_scale)),
+            mut output,
+            out_idx,
+        )
+        out_idx += 4
+    }
+    while out_idx < length {
+        output[out_idx] = weight[out_idx] * (input[out_idx] * scale)
+        out_idx += 1
+    }
+    0
+}

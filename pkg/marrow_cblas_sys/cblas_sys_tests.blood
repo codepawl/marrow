@@ -1,0 +1,55 @@
+/// Verification test comparing native LP64 CBLAS (`blas.cblas.Live`) against `Backend.CpuSimd`.
+namespace marrow_cblas_sys
+
+test "Cblas gemm matches CpuSimd across transpose flags alpha beta and 128x128" {
+    let a = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let b = [7.0f32, 8.0, 9.0, 10.0, 11.0, 12.0]
+    let c_simd = [1.0f32, 2.0, 3.0, 4.0]
+    let c_sys = [1.0f32, 2.0, 3.0, 4.0]
+
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, false, 2u64, 2u64, 3u64, 1.5f32, a, 3u64, b, 2u64, 0.5f32, mut c_simd, 2u64)
+    }
+    provide { Cblas } {
+        marrow_core.Backend.gemm_f32(false, false, 2u64, 2u64, 3u64, 1.5f32, a, 3u64, b, 2u64, 0.5f32, mut c_sys, 2u64)
+    }
+    for i in 0u64..4u64 {
+        assert(std.f32.abs(c_simd[i] - c_sys[i]) < 1e-4f32)
+    }
+
+    let c_simd_t = [0.0f32, 0.0, 0.0, 0.0]
+    let c_sys_t = [0.0f32, 0.0, 0.0, 0.0]
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, true, 2u64, 2u64, 3u64, 1.0f32, a, 3u64, b, 3u64, 0.0f32, mut c_simd_t, 2u64)
+    }
+    provide { Cblas } {
+        marrow_core.Backend.gemm_f32(false, true, 2u64, 2u64, 3u64, 1.0f32, a, 3u64, b, 3u64, 0.0f32, mut c_sys_t, 2u64)
+    }
+    for i in 0u64..4u64 {
+        assert(std.f32.abs(c_simd_t[i] - c_sys_t[i]) < 1e-4f32)
+    }
+
+    // 128x128x128 parity check
+    let dim: u64 = 128u64
+    let mat_a = Vec.with_capacity<f32>(dim * dim)
+    let mat_b = Vec.with_capacity<f32>(dim * dim)
+    let out_simd = Vec.with_capacity<f32>(dim * dim)
+    let out_sys = Vec.with_capacity<f32>(dim * dim)
+    for i in 0u64..(dim * dim) {
+        let va = ((i % 31u64).to_f32() - 15.0f32) * 0.05f32
+        let vb = ((i % 29u64).to_f32() - 14.0f32) * 0.05f32
+        mat_a.push(va)
+        mat_b.push(vb)
+        out_simd.push(0.0f32)
+        out_sys.push(0.0f32)
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, mat_a, dim, mat_b, dim, 0.0f32, mut out_simd, dim)
+    }
+    provide { Cblas } {
+        marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, mat_a, dim, mat_b, dim, 0.0f32, mut out_sys, dim)
+    }
+    for i in 0u64..(dim * dim) {
+        assert(std.f32.abs(out_simd[i] - out_sys[i]) < 1e-4f32)
+    }
+}

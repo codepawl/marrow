@@ -1,0 +1,58 @@
+/// Backend.BlasRef layer bridging `marrow_core.Backend` to pure-Blood `pkg/blas` (`blas.Ref`).
+namespace marrow_cblas
+
+pub layer BlasRef: marrow_core.Backend {
+    fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.add_f32(lhs, rhs, mut out)
+        }
+    }
+
+    fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.rmsnorm_f32(input, weight, eps, mut out)
+        }
+    }
+
+    fn layernorm_f32(input: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32], mut mean_out: [f32], mut rstd_out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.layernorm_f32(input, weight, bias, eps, mut out, mut mean_out, mut rstd_out)
+        }
+    }
+
+    fn softmax_f32(input: [f32], rows: u64, cols: u64, mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.softmax_f32(input, rows, cols, mut out)
+        }
+    }
+
+    fn gemm_f32(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64) {
+        let ta = if trans_a { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
+        let tb = if trans_b { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
+        let blas_ok = try {
+            provide { blas.Ref } {
+                blas.Blas.sgemm(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)?
+            }
+            true
+        } catch {
+            blas.Error.InvalidStride { .. } | blas.Error.InvalidLeadingDim { .. } | blas.Error.BufferTooSmall { .. } | blas.Error.DimensionOverflow => false
+        }
+        if !blas_ok {
+            provide { marrow_core.Backend.CpuSimd } {
+                marrow_core.Backend.gemm_f32(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+            }
+        }
+    }
+
+    fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.sdpa_f32(q, k, v, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, scale, mut out)
+        }
+    }
+
+    fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
+        provide { marrow_core.Backend.CpuSimd } {
+            marrow_core.Backend.conv2d_f32(input, weight, bias, cfg_ints, mut out)
+        }
+    }
+}

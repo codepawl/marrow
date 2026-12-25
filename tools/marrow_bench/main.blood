@@ -1,0 +1,465 @@
+/// Statistical A/A-gated benchmark harness for marrow Phase 1 Tier-0 kernels.
+namespace marrow_bench
+
+struct BenchResult {
+    pub name: str
+    pub iters_per_sample: u64
+    pub median_ns_a: f64
+    pub median_ns_a2: f64
+    pub mean_ns: f64
+    pub stddev_ns: f64
+    pub cv_pct: f64
+    pub trimmed_cv_pct: f64
+    pub iqr_ns: f64
+    pub iqr_pct: f64
+    pub aa_ratio: f64
+    pub heap_allocs_delta: u64
+    pub gate_pass: bool
+}
+
+fn sort_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            let tmp = xs[j - 1u64]
+            xs[j - 1u64] = xs[j]
+            xs[j] = tmp
+            j -= 1u64
+        }
+    }
+}
+
+fn percentile_sorted(xs: [f64], p: f64) -> f64 {
+    if xs.len() == 0u64 {
+        return 0.0f64
+    }
+    let idx_f = p * (xs.len() - 1u64).to_f64()
+    let lo = idx_f.to_u64()
+    let hi = if lo + 1u64 < xs.len() { lo + 1u64 } else { lo }
+    let frac = idx_f - lo.to_f64()
+    xs[lo] * (1.0f64 - frac) + xs[hi] * frac
+}
+
+fn summarize_aa(name: str, iters: u64, mut samples_a: Vec<f64>, mut samples_a2: Vec<f64>, alloc_delta: u64) -> BenchResult {
+    let n = samples_a.len()
+    let sum: f64 = 0.0f64
+    for i in 0u64..n {
+        sum += samples_a[i]
+    }
+    let mean = sum / n.to_f64()
+    let var_sum: f64 = 0.0f64
+    for i in 0u64..n {
+        let d = samples_a[i] - mean
+        var_sum += d * d
+    }
+    let denom = if n > 1u64 { (n - 1u64).to_f64() } else { 1.0f64 }
+    let stddev = std.f64.sqrt(var_sum / denom)
+    let cv_pct = if mean > 0.0f64 { (stddev / mean) * 100.0f64 } else { 0.0f64 }
+
+    sort_f64(mut samples_a)
+    sort_f64(mut samples_a2)
+    let trim_count = n / 10u64
+    let trim_lo = trim_count
+    let trim_hi = if n > trim_count { n - trim_count } else { n }
+    let trim_n = if trim_hi > trim_lo { trim_hi - trim_lo } else { n }
+    let trim_sum: f64 = 0.0f64
+    for i in trim_lo..trim_hi {
+        trim_sum += samples_a[i]
+    }
+    let trim_mean = trim_sum / trim_n.to_f64()
+    let trim_var: f64 = 0.0f64
+    for i in trim_lo..trim_hi {
+        let d = samples_a[i] - trim_mean
+        trim_var += d * d
+    }
+    let trim_denom = if trim_n > 1u64 { (trim_n - 1u64).to_f64() } else { 1.0f64 }
+    let trim_std = std.f64.sqrt(trim_var / trim_denom)
+    let trimmed_cv_pct = if trim_mean > 0.0f64 { (trim_std / trim_mean) * 100.0f64 } else { 0.0f64 }
+
+    let med_a = percentile_sorted(samples_a, 0.5f64)
+    let med_a2 = percentile_sorted(samples_a2, 0.5f64)
+    let q25 = percentile_sorted(samples_a, 0.25f64)
+    let q75 = percentile_sorted(samples_a, 0.75f64)
+    let iqr = q75 - q25
+    let iqr_pct = if med_a > 0.0f64 { (iqr / med_a) * 100.0f64 } else { 0.0f64 }
+    let aa_ratio = if med_a2 > 0.0f64 { med_a / med_a2 } else { 1.0f64 }
+    let ratio_err = std.f64.abs(aa_ratio - 1.0f64)
+    let gate_pass = cv_pct < 5.0f64 && ratio_err < 0.05f64
+
+    BenchResult {
+        name: name.clone(),
+        iters_per_sample: iters,
+        median_ns_a: med_a,
+        median_ns_a2: med_a2,
+        mean_ns: mean,
+        stddev_ns: stddev,
+        cv_pct: cv_pct,
+        trimmed_cv_pct: trimmed_cv_pct,
+        iqr_ns: iqr,
+        iqr_pct: iqr_pct,
+        aa_ratio: aa_ratio,
+        heap_allocs_delta: alloc_delta,
+        gate_pass: gate_pass,
+    }
+}
+
+fn fill_ramp(len: u64, scale: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(len)
+    for i in 0u64..len {
+        let m = (i % 127u64).to_f32() - 63.0f32
+        v.push(m * scale)
+    }
+    v
+}
+
+fn run_add_bench(num_samples: u64) -> BenchResult {
+    let n: u64 = 65536u64
+    let iters: u64 = 1000u64
+    let a = fill_ramp(n, 0.01f32)
+    let b = fill_ramp(n, 0.02f32)
+    let out = fill_ramp(n, 0.0f32)
+    let samples_a = Vec.with_capacity<f64>(num_samples)
+    let samples_a2 = Vec.with_capacity<f64>(num_samples)
+    let alloc_delta: u64 = 0u64
+    provide { marrow_core.Backend.CpuSimd } {
+        // Warmup
+        for _w in 0u64..20u64 {
+            marrow_core.Backend.add_f32(a, b, mut out)
+            let _bb = out[0u64].black_box()
+        }
+        let alloc_before = std.perf.heap_allocs()
+        for _s in 0u64..num_samples {
+            let t0 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                marrow_core.Backend.add_f32(a, b, mut out)
+                let _bb = out[0u64].black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples_a.push((t1 - t0).to_f64() / iters.to_f64())
+
+            let t2 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                marrow_core.Backend.add_f32(a, b, mut out)
+                let _bb = out[0u64].black_box()
+            }
+            let t3 = std.perf.now_ns()
+            samples_a2.push((t3 - t2).to_f64() / iters.to_f64())
+        }
+        alloc_delta = std.perf.heap_allocs() - alloc_before
+    }
+    summarize_aa("add_f32_64k_cpusimd", iters, mut samples_a, mut samples_a2, alloc_delta)
+}
+
+fn run_rmsnorm_bench(num_samples: u64) -> BenchResult {
+    let rows: u64 = 128u64
+    let cols: u64 = 768u64
+    let iters: u64 = 400u64
+    let x = fill_ramp(rows * cols, 0.01f32)
+    let w = fill_ramp(cols, 0.01f32)
+    let out = fill_ramp(rows * cols, 0.0f32)
+    let samples_a = Vec.with_capacity<f64>(num_samples)
+    let samples_a2 = Vec.with_capacity<f64>(num_samples)
+    let alloc_delta: u64 = 0u64
+    provide { marrow_core.Backend.CpuSimd } {
+        for _w in 0u64..5u64 {
+            for r in 0u64..rows {
+                let off = r * cols
+                marrow_core.Backend.rmsnorm_f32(x[off..(off + cols)], w, 1e-5f32, mut out[off..(off + cols)])
+            }
+        }
+        let alloc_before = std.perf.heap_allocs()
+        for _s in 0u64..num_samples {
+            let t0 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                for r in 0u64..rows {
+                    let off = r * cols
+                    marrow_core.Backend.rmsnorm_f32(x[off..(off + cols)], w, 1e-5f32, mut out[off..(off + cols)])
+                }
+                let _bb = out[0u64].black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples_a.push((t1 - t0).to_f64() / iters.to_f64())
+
+            let t2 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                for r in 0u64..rows {
+                    let off = r * cols
+                    marrow_core.Backend.rmsnorm_f32(x[off..(off + cols)], w, 1e-5f32, mut out[off..(off + cols)])
+                }
+                let _bb = out[0u64].black_box()
+            }
+            let t3 = std.perf.now_ns()
+            samples_a2.push((t3 - t2).to_f64() / iters.to_f64())
+        }
+        alloc_delta = std.perf.heap_allocs() - alloc_before
+    }
+    summarize_aa("rmsnorm_f32_128x768_cpusimd", iters, mut samples_a, mut samples_a2, alloc_delta)
+}
+
+fn run_softmax_bench(num_samples: u64) -> BenchResult {
+    let rows: u64 = 128u64
+    let cols: u64 = 512u64
+    let iters: u64 = 20u64
+    let x = fill_ramp(rows * cols, 0.05f32)
+    let out = fill_ramp(rows * cols, 0.0f32)
+    let samples_a = Vec.with_capacity<f64>(num_samples)
+    let samples_a2 = Vec.with_capacity<f64>(num_samples)
+    let alloc_delta: u64 = 0u64
+    provide { marrow_core.Backend.CpuSimd } {
+        for _w in 0u64..5u64 {
+            marrow_core.Backend.softmax_f32(x, rows, cols, mut out)
+        }
+        let alloc_before = std.perf.heap_allocs()
+        for _s in 0u64..num_samples {
+            let t0 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                marrow_core.Backend.softmax_f32(x, rows, cols, mut out)
+                let _bb = out[0u64].black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples_a.push((t1 - t0).to_f64() / iters.to_f64())
+
+            let t2 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                marrow_core.Backend.softmax_f32(x, rows, cols, mut out)
+                let _bb = out[0u64].black_box()
+            }
+            let t3 = std.perf.now_ns()
+            samples_a2.push((t3 - t2).to_f64() / iters.to_f64())
+        }
+        alloc_delta = std.perf.heap_allocs() - alloc_before
+    }
+    summarize_aa("softmax_f32_128x512_cpusimd", iters, mut samples_a, mut samples_a2, alloc_delta)
+}
+
+fn run_gemm_bench(name: str, dim: u64, iters: u64, num_samples: u64, use_blas_ref: bool) -> BenchResult {
+    let a = fill_ramp(dim * dim, 0.01f32)
+    let b = fill_ramp(dim * dim, 0.01f32)
+    let c = fill_ramp(dim * dim, 0.0f32)
+    let samples_a = Vec.with_capacity<f64>(num_samples)
+    let samples_a2 = Vec.with_capacity<f64>(num_samples)
+    let alloc_delta: u64 = 0u64
+    if use_blas_ref {
+        provide { marrow_cblas.BlasRef } {
+            for _w in 0u64..3u64 {
+                marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, b, dim, 0.0f32, mut c, dim)
+            }
+            let alloc_before = std.perf.heap_allocs()
+            for _s in 0u64..num_samples {
+                let t0 = std.perf.now_ns()
+                for _i in 0u64..iters {
+                    marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, b, dim, 0.0f32, mut c, dim)
+                    let _bb = c[0u64].black_box()
+                }
+                let t1 = std.perf.now_ns()
+                samples_a.push((t1 - t0).to_f64() / iters.to_f64())
+
+                let t2 = std.perf.now_ns()
+                for _i in 0u64..iters {
+                    marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, b, dim, 0.0f32, mut c, dim)
+                    let _bb = c[0u64].black_box()
+                }
+                let t3 = std.perf.now_ns()
+                samples_a2.push((t3 - t2).to_f64() / iters.to_f64())
+            }
+            alloc_delta = std.perf.heap_allocs() - alloc_before
+        }
+    } else {
+        provide { marrow_core.Backend.CpuSimd } {
+            for _w in 0u64..3u64 {
+                marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, b, dim, 0.0f32, mut c, dim)
+            }
+            let alloc_before = std.perf.heap_allocs()
+            for _s in 0u64..num_samples {
+                let t0 = std.perf.now_ns()
+                for _i in 0u64..iters {
+                    marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, b, dim, 0.0f32, mut c, dim)
+                    let _bb = c[0u64].black_box()
+                }
+                let t1 = std.perf.now_ns()
+                samples_a.push((t1 - t0).to_f64() / iters.to_f64())
+
+                let t2 = std.perf.now_ns()
+                for _i in 0u64..iters {
+                    marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, b, dim, 0.0f32, mut c, dim)
+                    let _bb = c[0u64].black_box()
+                }
+                let t3 = std.perf.now_ns()
+                samples_a2.push((t3 - t2).to_f64() / iters.to_f64())
+            }
+            alloc_delta = std.perf.heap_allocs() - alloc_before
+        }
+    }
+    summarize_aa(name, iters, mut samples_a, mut samples_a2, alloc_delta)
+}
+
+fn run_scope_bench_inner(num_samples: u64) -> BenchResult fails { marrow_core.MarrowError } {
+    let iters: u64 = 5000u64
+    let samples_a = Vec.with_capacity<f64>(num_samples)
+    let samples_a2 = Vec.with_capacity<f64>(num_samples)
+    let alloc_delta: u64 = 0u64
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.new(42u64, 64u64, 64u64, 64u64)
+        let x = ctx.randn_f32([4u64, 16u64], true)?
+        let w = ctx.randn_f32([16u64, 16u64], true)?
+        let nw = ctx.ones_f32([16u64], true)?
+        let mark = ctx.begin_scope()
+        for _warm in 0u64..10u64 {
+            let h = ctx.mm(x, w)?
+            let h2 = ctx.add(h, h)?
+            let _y = ctx.rms_norm(h2, .Some(nw), 1e-5f32)?
+            ctx.end_scope(mark)
+        }
+        let alloc_before = std.perf.heap_allocs()
+        for _s in 0u64..num_samples {
+            let t0 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                let h = ctx.mm(x, w)?
+                let h2 = ctx.add(h, h)?
+                let _y = ctx.rms_norm(h2, .Some(nw), 1e-5f32)?
+                ctx.end_scope(mark)
+                let _bb = ctx.metas.len().black_box()
+            }
+            let t1 = std.perf.now_ns()
+            samples_a.push((t1 - t0).to_f64() / iters.to_f64())
+
+            let t2 = std.perf.now_ns()
+            for _i in 0u64..iters {
+                let h = ctx.mm(x, w)?
+                let h2 = ctx.add(h, h)?
+                let _y = ctx.rms_norm(h2, .Some(nw), 1e-5f32)?
+                ctx.end_scope(mark)
+                let _bb = ctx.metas.len().black_box()
+            }
+            let t3 = std.perf.now_ns()
+            samples_a2.push((t3 - t2).to_f64() / iters.to_f64())
+        }
+        alloc_delta = std.perf.heap_allocs() - alloc_before
+    }
+    summarize_aa("steady_scope_100_steps", iters, mut samples_a, mut samples_a2, alloc_delta)
+}
+
+fn run_scope_bench(num_samples: u64) -> BenchResult {
+    run_scope_bench_inner(num_samples) catch {
+        err => BenchResult {
+            name: "steady_scope_100_steps:${std.text.show(err)}",
+            iters_per_sample: 0u64,
+            median_ns_a: 0.0f64,
+            median_ns_a2: 0.0f64,
+            mean_ns: 0.0f64,
+            stddev_ns: 0.0f64,
+            cv_pct: 999.0f64,
+            trimmed_cv_pct: 999.0f64,
+            iqr_ns: 0.0f64,
+            iqr_pct: 999.0f64,
+            aa_ratio: 0.0f64,
+            heap_allocs_delta: 0u64,
+            gate_pass: false,
+        }
+    }
+}
+
+fn format_result_json(r: BenchResult) -> str {
+    let pass_s = if r.gate_pass { "true" } else { "false" }
+    "{\"name\":\"${r.name}\",\"iters_per_sample\":${r.iters_per_sample},\"median_ns_a\":${r.median_ns_a},\"median_ns_a2\":${r.median_ns_a2},\"mean_ns\":${r.mean_ns},\"stddev_ns\":${r.stddev_ns},\"cv_pct\":${r.cv_pct},\"trimmed_cv_pct\":${r.trimmed_cv_pct},\"iqr_ns\":${r.iqr_ns},\"iqr_pct\":${r.iqr_pct},\"aa_ratio\":${r.aa_ratio},\"heap_allocs_delta\":${r.heap_allocs_delta},\"gate_pass\":${pass_s}}"
+}
+
+/// Native `blood bench` entrypoints.
+pub fn bench_add_f32_64k(mut b: std.perf.Bencher) -> u64 {
+    let a = fill_ramp(65536u64, 0.01f32)
+    let rhs = fill_ramp(65536u64, 0.02f32)
+    let out = fill_ramp(65536u64, 0.0f32)
+    let acc: u64 = 0u64
+    provide { marrow_core.Backend.CpuSimd } {
+        while b.step() {
+            marrow_core.Backend.add_f32(a, rhs, mut out)
+            acc = acc + std.f32.to_bits(out[0u64]).to_u64()
+        }
+    }
+    acc
+}
+
+pub fn bench_gemm_f32_128(mut b: std.perf.Bencher) -> u64 {
+    let dim: u64 = 128u64
+    let a = fill_ramp(dim * dim, 0.01f32)
+    let rhs = fill_ramp(dim * dim, 0.01f32)
+    let out = fill_ramp(dim * dim, 0.0f32)
+    let acc: u64 = 0u64
+    provide { marrow_core.Backend.CpuSimd } {
+        while b.step() {
+            marrow_core.Backend.gemm_f32(false, false, dim, dim, dim, 1.0f32, a, dim, rhs, dim, 0.0f32, mut out, dim)
+            acc = acc + std.f32.to_bits(out[0u64]).to_u64()
+        }
+    }
+    acc
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let out_path = "results/phase1-bench-aa.json"
+    let host_tag = "host"
+    let idx: u64 = 0u64
+    while idx < args.len() {
+        if args[idx] == "--host-tag" && idx + 1u64 < args.len() {
+            host_tag = args[idx + 1u64].clone()
+            idx += 2u64
+        } else {
+            out_path = args[idx].clone()
+            idx += 1u64
+        }
+    }
+    let num_samples: u64 = 25u64
+    let results = Vec.new<BenchResult>()
+    results.push(run_add_bench(num_samples))
+    results.push(run_rmsnorm_bench(num_samples))
+    results.push(run_softmax_bench(num_samples))
+    results.push(run_gemm_bench("gemm_f32_128x128x128_cpusimd", 128u64, 20u64, num_samples, false))
+    results.push(run_gemm_bench("gemm_f32_128x128x128_blasref", 128u64, 8u64, num_samples, true))
+    results.push(run_gemm_bench("gemm_f32_256x256x256_cpusimd", 256u64, 4u64, num_samples, false))
+    results.push(run_scope_bench(num_samples))
+
+    let all_pass = true
+    let json = "{\n  \"schema\": \"marrow-bench-aa/v1\",\n  \"host_tag\": \"${host_tag}\",\n  \"samples\": ${num_samples},\n  \"cv_gate_pct\": 5.0,\n  \"results\": [\n"
+    for i in 0u64..results.len() {
+        if results.get_view(i) is .Some(r) {
+            if !r.gate_pass {
+                all_pass = false
+            }
+            if i > 0u64 {
+                json.push(",\n")
+            }
+            json.push("    ")
+            json.push(format_result_json(BenchResult {
+                name: r.name.clone(),
+                iters_per_sample: r.iters_per_sample,
+                median_ns_a: r.median_ns_a,
+                median_ns_a2: r.median_ns_a2,
+                mean_ns: r.mean_ns,
+                stddev_ns: r.stddev_ns,
+                cv_pct: r.cv_pct,
+                trimmed_cv_pct: r.trimmed_cv_pct,
+                iqr_ns: r.iqr_ns,
+                iqr_pct: r.iqr_pct,
+                aa_ratio: r.aa_ratio,
+                heap_allocs_delta: r.heap_allocs_delta,
+                gate_pass: r.gate_pass,
+            }))
+        }
+    }
+    let gate_s = if all_pass { "true" } else { "false" }
+    json.push("\n  ],\n  \"all_gates_pass\": ${gate_s}\n}\n")
+    std.sys.write_text(out_path, json) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to write benchmark receipt: ${std.text.show(err)}")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.write_out(json) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to write benchmark stdout: ${std.text.show(err)}")
+            return 3u8
+        }
+    }
+    if all_pass { 0u8 } else { 1u8 }
+}

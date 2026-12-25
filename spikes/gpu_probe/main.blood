@@ -1,0 +1,27 @@
+/// Spike D: Minimal pure-Blood kernel lowered via `--emit ir` -> `opt` -> `llc -march=nvptx64 -mcpu=sm_86` -> `ptxas`.
+namespace gpu_probe
+
+pub extern service Gpu {
+    fn tid_x() -> u32 = "__blood_gpu_tid_x"
+    fn bid_x() -> u32 = "__blood_gpu_bid_x"
+    fn bdim_x() -> u32 = "__blood_gpu_bdim_x"
+    fn ld_f32(addr: u64) -> f32 = "__blood_gpu_ld_f32"
+    fn st_f32(addr: u64, value: f32) = "__blood_gpu_st_f32"
+}
+
+pub fn k_vec_add_f32(a_ptr: u64, b_ptr: u64, out_ptr: u64, length: u64) -> u8 needs { Gpu } {
+    let tid = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if tid < length {
+        let byte_off = tid * 4
+        let lhs = Gpu.ld_f32(a_ptr + byte_off)
+        let rhs = Gpu.ld_f32(b_ptr + byte_off)
+        Gpu.st_f32(out_ptr + byte_off, lhs + rhs)
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { gpu_probe.Gpu } {
+        k_vec_add_f32(0u64, 0u64, 0u64, 0u64)
+    }
+}

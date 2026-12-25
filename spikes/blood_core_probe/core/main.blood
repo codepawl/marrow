@@ -1,0 +1,418 @@
+/// Spike B: Verify Blood v0.0.22 core patterns for marrow (`caps: []`, zero `unsafe`).
+namespace core
+
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Bf16 {
+    pub bits: u16
+}
+
+@overflow(wrap)
+pub fn Bf16.from_f32_rne(value: f32) -> Bf16 {
+    let bits = std.f32.to_bits(value)
+    let rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    Bf16 { bits: ((bits + rounding_bias) >> 16).to_u16() }
+}
+
+pub fn Bf16.to_f32(b: Bf16) -> f32 {
+    std.f32.from_bits(b.bits.to_u32() << 16)
+}
+
+@derive(Copy, Eq)
+pub struct PhiloxState {
+    pub seed: u64
+    pub offset: u64
+}
+
+@derive(Copy, Eq)
+pub struct Philox4 {
+    pub c0: u32
+    pub c1: u32
+    pub c2: u32
+    pub c3: u32
+}
+
+@overflow(wrap)
+fn philox_mulhilo(first: u32, second: u32) -> (u32, u32) {
+    let prod = first.to_u64() * second.to_u64()
+    ((prod >> 32).to_u32(), (prod & 0xFFFF_FFFF).to_u32())
+}
+
+@overflow(wrap)
+pub fn philox4x32_10(ctr0: u32, ctr1: u32, ctr2: u32, ctr3: u32, key0: u32, key1: u32) -> Philox4 {
+    let c0 = ctr0
+    let c1 = ctr1
+    let c2 = ctr2
+    let c3 = ctr3
+    let k0 = key0
+    let k1 = key1
+    let m0: u32 = 0xD251_1F53
+    let m1: u32 = 0xCD9E_8D57
+    let w0: u32 = 0x9E37_79B9
+    let w1: u32 = 0xBB67_AE85
+    for _round in 0..10 {
+        let (hi0, lo0) = philox_mulhilo(m0, c0)
+        let (hi1, lo1) = philox_mulhilo(m1, c2)
+        let next0 = hi1 ^ c1 ^ k0
+        let next1 = lo1
+        let next2 = hi0 ^ c3 ^ k1
+        let next3 = lo0
+        c0 = next0
+        c1 = next1
+        c2 = next2
+        c3 = next3
+        k0 = k0 + w0
+        k1 = k1 + w1
+    }
+    Philox4 { c0: c0, c1: c1, c2: c2, c3: c3 }
+}
+
+pub fn philox_next_4(mut state: PhiloxState) -> Philox4 {
+    let out = philox4x32_10(
+        (state.offset & 0xFFFF_FFFF).to_u32(),
+        (state.offset >> 32).to_u32(),
+        0,
+        0,
+        (state.seed & 0xFFFF_FFFF).to_u32(),
+        (state.seed >> 32).to_u32(),
+    )
+    state.offset += 1
+    out
+}
+
+pub struct Storage {
+    pub data: Vec<f32>
+    pub bucket: u64
+    pub pinned: bool
+}
+
+@derive(Copy, Eq)
+pub struct Tensor {
+    pub key_raw: u64
+}
+
+pub struct TensorMeta {
+    pub storage_key: std.SlotMap.Key<Storage>
+    pub offset: u64
+    pub len: u64
+    pub rows: u64
+    pub cols: u64
+    pub pinned: bool
+    pub version: u32
+}
+
+pub enum GradNode {
+    Add { left: Tensor, right: Tensor }
+    Relu { input: Tensor }
+    Custom { op_id: u32, saved: Tensor }
+}
+
+pub enum ProbeError {
+    Msg { text: str }
+}
+
+pub struct CustomBackwardFn {
+    pub func: fn(f32) -> f32
+}
+
+pub struct Context {
+    pub storages: std.SlotMap<Storage>
+    pub metas: std.SlotMap<TensorMeta>
+    pub tape: Vec<GradNode>
+    pub free_buckets: Vec<Vec<Storage>>
+    pub scope_storage_keys: Vec<std.SlotMap.Key<Storage>>
+    pub scope_meta_keys: Vec<std.SlotMap.Key<TensorMeta>>
+    pub custom_ops: Vec<CustomBackwardFn>
+    pub rng: PhiloxState
+}
+
+@derive(Copy, Eq)
+pub struct ScopeMark {
+    pub storage_pos: u64
+    pub meta_pos: u64
+    pub tape_pos: u64
+}
+
+fn bucket_index(length: u64) -> u64 {
+    if length <= 16 {
+        return 0
+    }
+    let idx: u64 = 0
+    let cap: u64 = 16
+    while cap < length && idx < 20 {
+        cap = cap * 2
+        idx += 1
+    }
+    idx
+}
+
+fn bucket_capacity(idx: u64) -> u64 {
+    let cap: u64 = 16
+    for _step in 0..idx {
+        cap = cap * 2
+    }
+    cap
+}
+
+pub fn Context.new(seed: u64) -> Context {
+    let buckets = Vec.with_capacity<Vec<Storage>>(21)
+    for _idx in 0..21 {
+        buckets.push(Vec.new<Storage>())
+    }
+    Context {
+        storages: std.SlotMap.with_capacity<Storage>(16),
+        metas: std.SlotMap.with_capacity<TensorMeta>(16),
+        tape: Vec.with_capacity<GradNode>(16),
+        free_buckets: buckets,
+        scope_storage_keys: Vec.with_capacity<std.SlotMap.Key<Storage>>(16),
+        scope_meta_keys: Vec.with_capacity<std.SlotMap.Key<TensorMeta>>(16),
+        custom_ops: Vec.new<CustomBackwardFn>(),
+        rng: PhiloxState { seed: seed, offset: 0 },
+    }
+}
+
+pub fn Context.begin_scope(ctx: Context) -> ScopeMark {
+    ScopeMark {
+        storage_pos: ctx.scope_storage_keys.len(),
+        meta_pos: ctx.scope_meta_keys.len(),
+        tape_pos: ctx.tape.len(),
+    }
+}
+
+pub fn Context.alloc_f32(mut ctx: Context, rows: u64, cols: u64, pinned: bool) -> Tensor {
+    let length = rows * cols
+    let bucket = bucket_index(length)
+    let cap = bucket_capacity(bucket)
+    let recycled = ctx.free_buckets[bucket].pop() catch { NotFound => Storage { data: Vec.with_capacity<f32>(cap), bucket: bucket, pinned: pinned } }
+    recycled.pinned = pinned
+    recycled.data.clear()
+    for _idx in 0..length {
+        recycled.data.push(0.0)
+    }
+    let s_key = ctx.storages.insert(move recycled)
+    let meta = TensorMeta {
+        storage_key: s_key,
+        offset: 0,
+        len: length,
+        rows: rows,
+        cols: cols,
+        pinned: pinned,
+        version: 0,
+    }
+    let m_key = ctx.metas.insert(move meta)
+    if !pinned {
+        ctx.scope_storage_keys.push(s_key)
+        ctx.scope_meta_keys.push(m_key)
+    }
+    Tensor { key_raw: std.SlotMap.Key.raw(m_key) }
+}
+
+pub fn Context.end_scope(mut ctx: Context, mark: ScopeMark) {
+    while ctx.scope_meta_keys.len() > mark.meta_pos {
+        let m_key = ctx.scope_meta_keys.pop() catch { NotFound => break }
+        let _removed = ctx.metas.remove(m_key)
+    }
+    while ctx.scope_storage_keys.len() > mark.storage_pos {
+        let s_key = ctx.scope_storage_keys.pop() catch { NotFound => break }
+        let removed = ctx.storages.remove(s_key)
+        if removed is .Some(storage) {
+            if !storage.pinned {
+                let b = storage.bucket
+                ctx.free_buckets[b].push(move storage)
+            }
+        }
+    }
+    while ctx.tape.len() > mark.tape_pos {
+        let _node = ctx.tape.pop() catch { NotFound => break }
+    }
+}
+
+pub fn Context.register_custom_op(mut ctx: Context, func: fn(f32) -> f32) -> u32 {
+    let op_id = ctx.custom_ops.len().to_u32()
+    ctx.custom_ops.push(CustomBackwardFn { func: func })
+    op_id
+}
+
+pub fn Context.call_custom_op(ctx: Context, op_id: u32, grad: f32) -> f32 {
+    let entry = ctx.custom_ops[op_id.to_u64()]
+    let func = entry.func
+    func(grad)
+}
+
+pub fn Context.live_counts(ctx: Context) -> (u64, u64) {
+    (ctx.storages.len(), ctx.metas.len())
+}
+
+/// Stateless compute service wired via `provide { Backend.CpuSimd }`.
+pub service Backend {
+    fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut output: [f32]);
+    fn linear_relu_f32(input: [f32], weight: [f32], bias: [f32], batch: u64, in_dim: u64, out_dim: u64, apply_relu: bool, mut output: [f32]);
+}
+
+pub layer Backend.CpuSimd: Backend {
+    @overflow(wrap)
+    fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut output: [f32]) {
+        let length = input.len()
+        let acc = std.simd.f32x4.splat(0.0)
+        let idx: u64 = 0
+        while idx + 4 <= length {
+            let chunk = std.simd.f32x4.load_slice(input, idx)
+            acc = std.simd.f32x4.fma(chunk, chunk, acc)
+            idx += 4
+        }
+        let sum_sq = std.simd.f32x4.reduce_add(acc)
+        while idx < length {
+            let val = input[idx]
+            sum_sq += val * val
+            idx += 1
+        }
+        let denom = std.simd.f32x4.sqrt(std.simd.f32x4.splat(sum_sq / length.to_f32() + eps))
+        let scale = 1.0 / std.simd.f32x4.lane(denom, 0)
+        let vec_scale = std.simd.f32x4.splat(scale)
+        let out_idx: u64 = 0
+        while out_idx + 4 <= length {
+            let chunk = std.simd.f32x4.load_slice(input, out_idx)
+            let w_chunk = std.simd.f32x4.load_slice(weight, out_idx)
+            std.simd.f32x4.store_slice(
+                std.simd.f32x4.mul(w_chunk, std.simd.f32x4.mul(chunk, vec_scale)),
+                mut output,
+                out_idx,
+            )
+            out_idx += 4
+        }
+        while out_idx < length {
+            output[out_idx] = weight[out_idx] * (input[out_idx] * scale)
+            out_idx += 1
+        }
+    }
+
+    fn linear_relu_f32(input: [f32], weight: [f32], bias: [f32], batch: u64, in_dim: u64, out_dim: u64, apply_relu: bool, mut output: [f32]) {
+        for row in 0..batch {
+            for col in 0..out_dim {
+                let sum = bias[col]
+                for inner in 0..in_dim {
+                    sum += input[row * in_dim + inner] * weight[col * in_dim + inner]
+                }
+                if apply_relu && sum < 0.0 {
+                    sum = 0.0
+                }
+                output[row * out_dim + col] = sum
+            }
+        }
+    }
+}
+
+pub struct Pt2ProbeResult {
+    pub archive_prefix: str
+    pub format: str
+    pub node_count: u64
+    pub target_ops: Vec<str>
+    pub first_dtype_enum: u64
+    pub output_data: Vec<f32>
+}
+
+fn read_f32_vec(raw: [u8]) -> Vec<f32> {
+    let count = raw.len() / 4
+    let out = Vec.with_capacity<f32>(count)
+    for idx in 0..count {
+        let bits = std.bytes.load_u32_le(raw, idx * 4)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+/// Parses `tiny_mlp.pt2` via `pkg/zip` + `std.json.Doc`, loads raw `weight_*` blobs, and runs forward pass.
+pub fn run_pt2_tiny_mlp(archive_bytes: [u8], input_data: [f32], batch: u64) -> Pt2ProbeResult needs { Backend } fails { ProbeError } {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(archive_bytes, opts) catch { _ => fail ProbeError.Msg { text: "zip open failed" } }
+
+    let model_json_path = ""
+    let weights_cfg_path = ""
+    let prefix = ""
+    for entry in archive.entries() {
+        let path = entry.path
+        if path.contains("/models/") && path.ends_with(".json") {
+            model_json_path = path.clone()
+            let parts = path.split("/")
+            if parts.len() > 0 {
+                prefix = parts[0].clone()
+            }
+        }
+        if path.ends_with("_weights_config.json") {
+            weights_cfg_path = path.clone()
+        }
+    }
+    if model_json_path.is_empty() || weights_cfg_path.is_empty() {
+        fail ProbeError.Msg { text: "missing model.json or weights_config.json in pt2" }
+    }
+
+    let fmt_bytes = archive.bytes("${prefix}/archive_format", opts) catch { _ => fail ProbeError.Msg { text: "missing archive_format" } }
+    let fmt_str = std.text.from_utf8(fmt_bytes) catch { _ => fail ProbeError.Msg { text: "bad archive_format utf8" } }
+
+    let model_bytes = archive.bytes(model_json_path, opts) catch { _ => fail ProbeError.Msg { text: "missing model.json bytes" } }
+    let doc = std.json.Doc.parse_bytes(model_bytes) catch { _ => fail ProbeError.Msg { text: "model.json parse failed" } }
+    let root = doc.root()
+    let .Some(gm) = root.get("graph_module") else { fail ProbeError.Msg { text: "missing graph_module" } }
+    let .Some(graph) = gm.get("graph") else { fail ProbeError.Msg { text: "missing graph" } }
+    let .Some(nodes) = graph.get("nodes") else { fail ProbeError.Msg { text: "missing nodes" } }
+
+    let target_ops = Vec.new<str>()
+    let node_count: u64 = 0
+    let elems_it = nodes.elems()
+    while elems_it.next(nodes) is .Some(elem) {
+        node_count += 1
+        if elem.get("target") is .Some(target_node) {
+            if target_node.as_str() is .Some(target_str) {
+                target_ops.push(target_str)
+            }
+        }
+    }
+
+    let first_dtype_enum: u64 = 0
+    if graph.get("tensor_values") is .Some(tv_node) {
+        let fields_it = tv_node.fields()
+        while fields_it.next(tv_node) is .Some(field) {
+            if field.value.get("dtype") is .Some(dt_node) {
+                if dt_node.as_u64() is .Some(dt_val) {
+                    first_dtype_enum = dt_val
+                    break
+                }
+            }
+        }
+    }
+
+    let wcfg_bytes = archive.bytes(weights_cfg_path, opts) catch { _ => fail ProbeError.Msg { text: "missing weights_config bytes" } }
+    let wcfg_doc = std.json.Doc.parse_bytes(wcfg_bytes) catch { _ => fail ProbeError.Msg { text: "weights_config parse failed" } }
+    let .Some(cfg_obj) = wcfg_doc.root().get("config") else { fail ProbeError.Msg { text: "missing config" } }
+
+    let w1_path = ""
+    let b1_path = ""
+    let w2_path = ""
+    let b2_path = ""
+    if cfg_obj.get("fc1.weight") is .Some(n) { if n.get("path_name") is .Some(pn) { if pn.as_str() is .Some(p) { w1_path = p } } }
+    if cfg_obj.get("fc1.bias") is .Some(n) { if n.get("path_name") is .Some(pn) { if pn.as_str() is .Some(p) { b1_path = p } } }
+    if cfg_obj.get("fc2.weight") is .Some(n) { if n.get("path_name") is .Some(pn) { if pn.as_str() is .Some(p) { w2_path = p } } }
+    if cfg_obj.get("fc2.bias") is .Some(n) { if n.get("path_name") is .Some(pn) { if pn.as_str() is .Some(p) { b2_path = p } } }
+
+    let w1 = read_f32_vec(archive.bytes("${prefix}/data/weights/${w1_path}", opts) catch { _ => fail ProbeError.Msg { text: "missing w1" } })
+    let b1 = read_f32_vec(archive.bytes("${prefix}/data/weights/${b1_path}", opts) catch { _ => fail ProbeError.Msg { text: "missing b1" } })
+    let w2 = read_f32_vec(archive.bytes("${prefix}/data/weights/${w2_path}", opts) catch { _ => fail ProbeError.Msg { text: "missing w2" } })
+    let b2 = read_f32_vec(archive.bytes("${prefix}/data/weights/${b2_path}", opts) catch { _ => fail ProbeError.Msg { text: "missing b2" } })
+
+    let hidden = Vec.with_capacity<f32>(batch * 6)
+    for _idx in 0..(batch * 6) { hidden.push(0.0) }
+    Backend.linear_relu_f32(input_data, w1, b1, batch, 4, 6, true, mut hidden)
+
+    let output = Vec.with_capacity<f32>(batch * 3)
+    for _idx in 0..(batch * 3) { output.push(0.0) }
+    Backend.linear_relu_f32(hidden, w2, b2, batch, 6, 3, false, mut output)
+
+    Pt2ProbeResult {
+        archive_prefix: prefix,
+        format: fmt_str.trim(),
+        node_count: node_count,
+        target_ops: target_ops,
+        first_dtype_enum: first_dtype_enum,
+        output_data: output,
+    }
+}

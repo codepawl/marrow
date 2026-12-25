@@ -1,0 +1,6 @@
+/// Core tensor metadata, memory pool, numerics, RNG, stateless Backend service, and Tier-0 ops (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_core"
+    version: "0.1.0"
+    caps: []
+}
