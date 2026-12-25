@@ -429,7 +429,7 @@ def build_optin_runner(backend: str, blood_exe: str) -> Path:
     (ws / "pkg").mkdir(parents=True, exist_ok=True)
     for pkg_name in ("marrow_core", "marrow_io", "marrow_prof"):
         shutil.copytree(REPO_ROOT / "pkg" / pkg_name, ws / "pkg" / pkg_name)
-    if (REPO_ROOT / "package.lock").exists():
+    if backend != "cblas_sys" and (REPO_ROOT / "package.lock").exists():
         shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
 
     extra_dep = ""
@@ -518,7 +518,7 @@ def build_train_bin(backend: str, blood_exe: str) -> Path:
     (ws / "pkg").mkdir(parents=True, exist_ok=True)
     for pkg_name in ("marrow_core", "marrow_autograd", "marrow_nn", "marrow_optim"):
         shutil.copytree(REPO_ROOT / "pkg" / pkg_name, ws / "pkg" / pkg_name)
-    if (REPO_ROOT / "package.lock").exists():
+    if backend != "cblas_sys" and (REPO_ROOT / "package.lock").exists():
         shutil.copy2(REPO_ROOT / "package.lock", ws / "package.lock")
 
     extra_dep = ""
