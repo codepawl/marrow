@@ -419,8 +419,16 @@ fn binary_f32_op(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor 
     let same_contig = shape_eq(a_meta.shape, a_meta.rank, b_meta.shape, b_meta.rank)
         && is_contiguous(a_meta.shape, a_meta.strides, a_meta.rank)
         && is_contiguous(b_meta.shape, b_meta.strides, b_meta.rank)
-        && a_meta.storage_offset == 0i64
-        && b_meta.storage_offset == 0i64
+    let a_contig = is_contiguous(a_meta.shape, a_meta.strides, a_meta.rank)
+    let b_contig = is_contiguous(b_meta.shape, b_meta.strides, b_meta.rank)
+    let b_numel = compute_numel(b_meta.shape, b_meta.rank)
+    let trail_bcast = !same_contig && a_contig && b_contig
+        && b_numel > 0u64 && numel % b_numel == 0u64
+        && shape_eq(a_meta.shape, a_meta.rank, out_shape, out_rank)
+        && b_meta.rank <= out_rank
+        && is_trailing_match(b_meta.shape, b_meta.rank, out_shape, out_rank)
+    let a_off = a_meta.storage_offset.to_u64()
+    let b_off = b_meta.storage_offset.to_u64()
 
     let storages_view = ctx.storages.values_view()
     match storages_view[a_idx].buf {
@@ -428,35 +436,74 @@ fn binary_f32_op(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor 
             match storages_view[b_idx].buf {
                 StorageBuf.CpuF32 { data: b_data } => {
                     if same_contig {
+                        let a_sl = a_data[a_off..(a_off + numel)]
+                        let b_sl = b_data[b_off..(b_off + numel)]
                         if op_kind == 0u8 {
-                            Backend.add_f32(a_data[0u64..numel], b_data[0u64..numel], mut out_data)
+                            Backend.add_f32(a_sl, b_sl, mut out_data)
                         } else if op_kind == 1u8 {
                             let idx: u64 = 0u64
                             while idx + 8u64 <= numel {
-                                let av = std.simd.f32x8.load_slice(a_data, idx)
-                                let bv = std.simd.f32x8.load_slice(b_data, idx)
+                                let av = std.simd.f32x8.load_slice(a_sl, idx)
+                                let bv = std.simd.f32x8.load_slice(b_sl, idx)
                                 std.simd.f32x8.store_slice(std.simd.f32x8.sub(av, bv), mut out_data, idx)
                                 idx += 8u64
                             }
-                            while idx < numel { out_data[idx] = a_data[idx] - b_data[idx]; idx += 1u64 }
+                            while idx < numel { out_data[idx] = a_sl[idx] - b_sl[idx]; idx += 1u64 }
                         } else if op_kind == 2u8 {
                             let idx: u64 = 0u64
                             while idx + 8u64 <= numel {
-                                let av = std.simd.f32x8.load_slice(a_data, idx)
-                                let bv = std.simd.f32x8.load_slice(b_data, idx)
+                                let av = std.simd.f32x8.load_slice(a_sl, idx)
+                                let bv = std.simd.f32x8.load_slice(b_sl, idx)
                                 std.simd.f32x8.store_slice(std.simd.f32x8.mul(av, bv), mut out_data, idx)
                                 idx += 8u64
                             }
-                            while idx < numel { out_data[idx] = a_data[idx] * b_data[idx]; idx += 1u64 }
+                            while idx < numel { out_data[idx] = a_sl[idx] * b_sl[idx]; idx += 1u64 }
                         } else {
                             let idx: u64 = 0u64
                             while idx + 8u64 <= numel {
-                                let av = std.simd.f32x8.load_slice(a_data, idx)
-                                let bv = std.simd.f32x8.load_slice(b_data, idx)
+                                let av = std.simd.f32x8.load_slice(a_sl, idx)
+                                let bv = std.simd.f32x8.load_slice(b_sl, idx)
                                 std.simd.f32x8.store_slice(std.simd.f32x8.div(av, bv), mut out_data, idx)
                                 idx += 8u64
                             }
-                            while idx < numel { out_data[idx] = a_data[idx] / b_data[idx]; idx += 1u64 }
+                            while idx < numel { out_data[idx] = a_sl[idx] / b_sl[idx]; idx += 1u64 }
+                        }
+                    } else if trail_bcast {
+                        let a_sl = a_data[a_off..(a_off + numel)]
+                        let b_sl = b_data[b_off..(b_off + b_numel)]
+                        let chunks = numel / b_numel
+                        for ch in 0u64..chunks {
+                            let base = ch * b_numel
+                            if op_kind == 0u8 {
+                                Backend.add_f32(a_sl[base..(base + b_numel)], b_sl, mut out_data[base..(base + b_numel)])
+                            } else if op_kind == 1u8 {
+                                let idx: u64 = 0u64
+                                while idx + 8u64 <= b_numel {
+                                    let av = std.simd.f32x8.load_slice(a_sl, base + idx)
+                                    let bv = std.simd.f32x8.load_slice(b_sl, idx)
+                                    std.simd.f32x8.store_slice(std.simd.f32x8.sub(av, bv), mut out_data, base + idx)
+                                    idx += 8u64
+                                }
+                                while idx < b_numel { out_data[base + idx] = a_sl[base + idx] - b_sl[idx]; idx += 1u64 }
+                            } else if op_kind == 2u8 {
+                                let idx: u64 = 0u64
+                                while idx + 8u64 <= b_numel {
+                                    let av = std.simd.f32x8.load_slice(a_sl, base + idx)
+                                    let bv = std.simd.f32x8.load_slice(b_sl, idx)
+                                    std.simd.f32x8.store_slice(std.simd.f32x8.mul(av, bv), mut out_data, base + idx)
+                                    idx += 8u64
+                                }
+                                while idx < b_numel { out_data[base + idx] = a_sl[base + idx] * b_sl[idx]; idx += 1u64 }
+                            } else {
+                                let idx: u64 = 0u64
+                                while idx + 8u64 <= b_numel {
+                                    let av = std.simd.f32x8.load_slice(a_sl, base + idx)
+                                    let bv = std.simd.f32x8.load_slice(b_sl, idx)
+                                    std.simd.f32x8.store_slice(std.simd.f32x8.div(av, bv), mut out_data, base + idx)
+                                    idx += 8u64
+                                }
+                                while idx < b_numel { out_data[base + idx] = a_sl[base + idx] / b_sl[idx]; idx += 1u64 }
+                            }
                         }
                     } else {
                         let a_bst = broadcast_strides(a_meta.shape, a_meta.strides, a_meta.rank, out_shape, out_rank)
@@ -500,24 +547,84 @@ pub fn Context.div(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Bac
     binary_f32_op(mut ctx, a, b, 3u8)?
 }
 
+fn is_trailing_match(b_shape: [u64; 8], b_rank: u8, out_shape: [u64; 8], out_rank: u8) -> bool {
+    if b_rank == 0u8 { return true }
+    let offset = (out_rank - b_rank).to_u64()
+    for i in 0u64..b_rank.to_u64() {
+        if b_shape[i] != out_shape[offset + i] {
+            return false
+        }
+    }
+    true
+}
+
 fn scalar_f32_op(mut ctx: Context, a: Tensor, s: f32, op_kind: u8) -> Tensor fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
     check_cpu_f32(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     let a_idx = ctx.storage_index(meta.storage_key_raw)?
     let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let contig = is_contiguous(meta.shape, meta.strides, meta.rank)
+    let a_off = meta.storage_offset.to_u64()
     let storages_view = ctx.storages.values_view()
     match storages_view[a_idx].buf {
         StorageBuf.CpuF32 { data: a_data } => {
-            for linear in 0u64..numel {
-                let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
-                let v = a_data[ai]
-                if op_kind == 0u8 { out_data[linear] = v + s }
-                else if op_kind == 1u8 { out_data[linear] = v - s }
-                else if op_kind == 2u8 { out_data[linear] = v * s }
-                else if op_kind == 3u8 { out_data[linear] = v / s }
-                else if op_kind == 4u8 { out_data[linear] = if v > 0.0f32 { v } else { 0.0f32 } }
-                else { out_data[linear] = v / (1.0f32 + std.f32.exp(-v)) }
+            if contig {
+                let a_sl = a_data[a_off..(a_off + numel)]
+                let s_vec = std.simd.f32x8.splat(s)
+                if op_kind == 0u8 {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(a_sl, i), s_vec), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { out_data[i] = a_sl[i] + s; i += 1u64 }
+                } else if op_kind == 1u8 {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(a_sl, i), s_vec), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { out_data[i] = a_sl[i] - s; i += 1u64 }
+                } else if op_kind == 2u8 {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(a_sl, i), s_vec), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { out_data[i] = a_sl[i] * s; i += 1u64 }
+                } else if op_kind == 3u8 {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(a_sl, i), s_vec), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { out_data[i] = a_sl[i] / s; i += 1u64 }
+                } else if op_kind == 4u8 {
+                    let zero_v = std.simd.f32x8.splat(0.0f32)
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(a_sl, i), zero_v), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { let v = a_sl[i]; out_data[i] = if v > 0.0f32 { v } else { 0.0f32 }; i += 1u64 }
+                } else {
+                    for i in 0u64..numel {
+                        let v = a_sl[i]
+                        out_data[i] = v / (1.0f32 + std.f32.exp(-v))
+                    }
+                }
+            } else {
+                for linear in 0u64..numel {
+                    let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+                    let v = a_data[ai]
+                    if op_kind == 0u8 { out_data[linear] = v + s }
+                    else if op_kind == 1u8 { out_data[linear] = v - s }
+                    else if op_kind == 2u8 { out_data[linear] = v * s }
+                    else if op_kind == 3u8 { out_data[linear] = v / s }
+                    else if op_kind == 4u8 { out_data[linear] = if v > 0.0f32 { v } else { 0.0f32 } }
+                    else { out_data[linear] = v / (1.0f32 + std.f32.exp(-v)) }
+                }
             }
         }
         _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
@@ -865,19 +972,15 @@ pub fn Context.rms_norm(mut ctx: Context, input: Tensor, weight: Option<Tensor>,
     let storages_view = ctx.storages.values_view()
     match storages_view[x_idx].buf {
         StorageBuf.CpuF32 { data: x_data } => {
-            if has_weight {
+            if has_weight && rows > 0u64 {
                 match storages_view[w_idx].buf {
                     StorageBuf.CpuF32 { data: w_data } => {
-                        for r in 0u64..rows {
-                            let row_s = x_off + r * cols
-                            let out_s = r * cols
-                            Backend.rmsnorm_f32(
-                                x_data[row_s..(row_s + cols)],
-                                w_data[w_off..(w_off + cols)],
-                                eps,
-                                mut out_data[out_s..(out_s + cols)],
-                            )
-                        }
+                        Backend.rmsnorm_f32(
+                            x_data[x_off..(x_off + numel)],
+                            w_data[w_off..(w_off + cols)],
+                            eps,
+                            mut out_data,
+                        )
                     }
                     _ => {}
                 }

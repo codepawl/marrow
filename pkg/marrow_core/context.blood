@@ -399,8 +399,41 @@ pub fn Context.zero_grad(mut ctx: Context, t: Tensor) fails { MarrowError } {
     let .Some(m_idx) = ctx.metas.index_of(m_key) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
+    let old_grad_raw: u64 = 0u64
     let metas_mut = ctx.metas.values_mut()
+    old_grad_raw = metas_mut[m_idx].grad_key_raw
     metas_mut[m_idx].grad_key_raw = 0u64
+    if old_grad_raw != 0u64 {
+        if std.SlotMap.Key.from_raw<TensorMeta>(old_grad_raw) is .Some(g_key) {
+            if ctx.metas.remove(g_key) is .Some(g_meta) {
+                if std.SlotMap.Key.from_raw<Storage>(g_meta.storage_key_raw) is .Some(s_key) {
+                    let should_free = match ctx.storages.get_view(s_key) {
+                        .Some(sv) => sv.ref_count <= 1u32
+                        .None => false
+                    }
+                    if should_free {
+                        if ctx.storages.remove(s_key) is .Some(st) {
+                            let recycled = Storage {
+                                device: st.device,
+                                byte_len: st.byte_len,
+                                bucket: st.bucket,
+                                version: st.version,
+                                ref_count: 0u32,
+                                pinned: false,
+                                buf: move st.buf,
+                            }
+                            recycle_storage(mut ctx, move recycled)
+                        }
+                    } else if ctx.storages.index_of(s_key) is .Some(s_idx) {
+                        let storages_mut = ctx.storages.values_mut()
+                        if storages_mut[s_idx].ref_count > 0u32 {
+                            storages_mut[s_idx].ref_count -= 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn Context.set_hook_id(mut ctx: Context, t: Tensor, hook_id: u32) fails { MarrowError } {
@@ -809,12 +842,98 @@ pub fn Context.read_elem_as_f64(ctx: Context, meta: TensorMeta, elem_off: u64) -
     Context.read_elem_as_f64_from_storage(storages_view[s_idx], meta.dtype, elem_off)?
 }
 
+/// Updates `param`, `m_state`, and `v_state` in place for contiguous `CpuF32` tensors (zero temp heap allocs).
+pub fn Context.adamw_update_f32(
+    mut ctx: Context,
+    param: Tensor,
+    grad: Tensor,
+    mut m_state: Vec<f32>,
+    mut v_state: Vec<f32>,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    bc1: f32,
+    bc2: f32,
+    decoupled: bool,
+) fails { MarrowError } {
+    let p_meta = ctx.resolve_meta(param)?
+    let g_meta = ctx.resolve_meta(grad)?
+    if p_meta.dtype != DType.F32 || g_meta.dtype != DType.F32 {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: p_meta.dtype }
+    }
+    let numel = compute_numel(p_meta.shape, p_meta.rank)
+    if numel != compute_numel(g_meta.shape, g_meta.rank) || m_state.len() != numel || v_state.len() != numel {
+        fail MarrowError.ShapeMismatch { detail: "adamw_update_f32 length mismatch" }
+    }
+    let fast_path = is_contiguous(p_meta.shape, p_meta.strides, p_meta.rank)
+        && is_contiguous(g_meta.shape, g_meta.strides, g_meta.rank)
+        && p_meta.storage_offset == 0i64
+        && p_meta.storage_key_raw != g_meta.storage_key_raw
+    if !fast_path {
+        let pv = ctx.to_f32_vec(param)?
+        let gv = ctx.to_f32_vec(grad)?
+        let one_m_b1 = 1.0f32 - beta1
+        let one_m_b2 = 1.0f32 - beta2
+        let decay = 1.0f32 - lr * wd
+        for j in 0u64..numel {
+            let p_val = pv[j]
+            let g_val = gv[j]
+            if decoupled { p_val = p_val * decay } else { g_val = g_val + wd * p_val }
+            let mj = beta1 * m_state[j] + one_m_b1 * g_val
+            let vj = beta2 * v_state[j] + one_m_b2 * g_val * g_val
+            m_state[j] = mj
+            v_state[j] = vj
+            pv[j] = p_val - lr * (mj / bc1) / (std.f32.sqrt(vj / bc2) + eps)
+        }
+        ctx.replace_f32_data(param, move pv)?
+        return ()
+    }
+    let gv = ctx.to_f32_vec(grad)?
+    let p_idx = ctx.storage_index(p_meta.storage_key_raw)?
+    let one_m_b1 = 1.0f32 - beta1
+    let one_m_b2 = 1.0f32 - beta2
+    let inv_bc1 = 1.0f32 / bc1
+    let inv_bc2 = 1.0f32 / bc2
+    let decay = 1.0f32 - lr * wd
+    let pv = ctx.to_f32_vec(param)?
+    for j in 0u64..numel {
+        let p_val = pv[j]
+        let g_val = gv[j]
+        if decoupled {
+            p_val = p_val * decay
+        } else {
+            g_val = g_val + wd * p_val
+        }
+        let mj = beta1 * m_state[j] + one_m_b1 * g_val
+        let vj = beta2 * v_state[j] + one_m_b2 * g_val * g_val
+        m_state[j] = mj
+        v_state[j] = vj
+        pv[j] = p_val - lr * (mj * inv_bc1) / (std.f32.sqrt(vj * inv_bc2) + eps)
+    }
+    let _p_idx_checked = p_idx
+    ctx.replace_f32_data(param, move pv)?
+}
+
 pub fn Context.to_f32_vec(ctx: Context, t: Tensor) -> Vec<f32> fails { MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let numel = compute_numel(meta.shape, meta.rank)
     let s_idx = ctx.storage_index(meta.storage_key_raw)?
     let storages_view = ctx.storages.values_view()
     let out = Vec.with_capacity<f32>(numel)
+    if meta.dtype == DType.F32 && is_contiguous(meta.shape, meta.strides, meta.rank) {
+        match storages_view[s_idx].buf {
+            StorageBuf.CpuF32 { data } => {
+                let off = meta.storage_offset.to_u64()
+                for i in 0u64..numel {
+                    out.push(data[off + i])
+                }
+                return out
+            }
+            _ => {}
+        }
+    }
     for linear in 0u64..numel {
         let elem_off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
         let val = Context.read_elem_as_f64_from_storage(storages_view[s_idx], meta.dtype, elem_off)?

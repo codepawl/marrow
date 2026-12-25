@@ -134,42 +134,17 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
 pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
     opt.step_count += 1u64
     let t = opt.step_count.to_f64()
-    let bc1 = 1.0f64 - std.f64.pow(opt.beta1.to_f64(), t)
-    let bc2 = 1.0f64 - std.f64.pow(opt.beta2.to_f64(), t)
-    let b1 = opt.beta1.to_f64()
-    let b2 = opt.beta2.to_f64()
-    let eps = opt.eps.to_f64()
-    let lr = opt.lr.to_f64()
-    let wd = opt.weight_decay.to_f64()
+    let bc1 = (1.0f64 - std.f64.pow(opt.beta1.to_f64(), t)).to_f32()
+    let bc2 = (1.0f64 - std.f64.pow(opt.beta2.to_f64(), t)).to_f32()
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         if ctx.get_grad(p)? is .Some(g_t) {
-            let pv = ctx.to_f32_vec(p)?
-            let gv = ctx.to_f32_vec(g_t)?
-            let numel = pv.len()
-            let m_next = Vec.with_capacity<f32>(numel)
-            let v_next = Vec.with_capacity<f32>(numel)
-            let m_ref = opt.m_states[i]
-            let v_ref = opt.v_states[i]
-            for j in 0u64..numel {
-                let p_val = pv[j].to_f64()
-                let g_val = gv[j].to_f64()
-                if opt.decoupled {
-                    p_val = p_val * (1.0f64 - lr * wd)
-                } else {
-                    g_val = g_val + wd * p_val
-                }
-                let mj = b1 * m_ref[j].to_f64() + (1.0f64 - b1) * g_val
-                let vj = b2 * v_ref[j].to_f64() + (1.0f64 - b2) * g_val * g_val
-                let m_hat = mj / bc1
-                let v_hat = vj / bc2
-                pv[j] = (p_val - lr * m_hat / (std.f64.sqrt(v_hat) + eps)).to_f32()
-                m_next.push(mj.to_f32())
-                v_next.push(vj.to_f32())
-            }
-            opt.m_states[i] = move m_next
-            opt.v_states[i] = move v_next
-            ctx.replace_f32_data(p, move pv)?
+            ctx.adamw_update_f32(
+                p, g_t,
+                mut opt.m_states[i], mut opt.v_states[i],
+                opt.lr, opt.beta1, opt.beta2, opt.eps, opt.weight_decay,
+                bc1, bc2, opt.decoupled,
+            )?
         }
     }
 }

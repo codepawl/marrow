@@ -7,33 +7,82 @@ fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor 
     let numel = compute_numel(meta.shape, meta.rank)
     let a_idx = ctx.storage_index(meta.storage_key_raw)?
     let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let contig = is_contiguous(meta.shape, meta.strides, meta.rank)
+    let a_off = meta.storage_offset.to_u64()
     let storages_view = ctx.storages.values_view()
     match storages_view[a_idx].buf {
         StorageBuf.CpuF32 { data: a_data } => {
-            for linear in 0u64..numel {
-                let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
-                let v = a_data[ai]
-                if op_kind == 0u8 { out_data[linear] = -v }
-                else if op_kind == 1u8 { out_data[linear] = std.f32.abs(v) }
-                else if op_kind == 2u8 { out_data[linear] = std.f32.exp(v) }
-                else if op_kind == 3u8 { out_data[linear] = std.f32.ln(v) }
-                else if op_kind == 4u8 { out_data[linear] = std.f32.sqrt(v) }
-                else if op_kind == 5u8 { out_data[linear] = 1.0f32 / std.f32.sqrt(v) }
-                else if op_kind == 6u8 { out_data[linear] = std.f32.tanh(v) }
-                else if op_kind == 7u8 { out_data[linear] = 1.0f32 / (1.0f32 + std.f32.exp(-v)) }
-                else if op_kind == 8u8 {
-                    // GELU tanh approximation
+            if contig {
+                let a_sl = a_data[a_off..(a_off + numel)]
+                if op_kind == 0u8 {
+                    let zero_v = std.simd.f32x8.splat(0.0f32)
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.sub(zero_v, std.simd.f32x8.load_slice(a_sl, i)), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { out_data[i] = -a_sl[i]; i += 1u64 }
+                } else if op_kind == 1u8 {
+                    for i in 0u64..numel { out_data[i] = std.f32.abs(a_sl[i]) }
+                } else if op_kind == 2u8 {
+                    for i in 0u64..numel { out_data[i] = std.f32.exp(a_sl[i]) }
+                } else if op_kind == 3u8 {
+                    for i in 0u64..numel { out_data[i] = std.f32.ln(a_sl[i]) }
+                } else if op_kind == 4u8 {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= numel {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(std.simd.f32x8.load_slice(a_sl, i)), mut out_data, i)
+                        i += 8u64
+                    }
+                    while i < numel { out_data[i] = std.f32.sqrt(a_sl[i]); i += 1u64 }
+                } else if op_kind == 5u8 {
+                    for i in 0u64..numel { out_data[i] = 1.0f32 / std.f32.sqrt(a_sl[i]) }
+                } else if op_kind == 6u8 {
+                    for i in 0u64..numel { out_data[i] = std.f32.tanh(a_sl[i]) }
+                } else if op_kind == 7u8 {
+                    for i in 0u64..numel { out_data[i] = 1.0f32 / (1.0f32 + std.f32.exp(-a_sl[i])) }
+                } else if op_kind == 8u8 {
                     let k = 0.7978845608028654f32
-                    let inner = k * (v + 0.044715f32 * v * v * v)
-                    out_data[linear] = 0.5f32 * v * (1.0f32 + std.f32.tanh(inner))
+                    for i in 0u64..numel {
+                        let v = a_sl[i]
+                        let inner = k * (v + 0.044715f32 * v * v * v)
+                        out_data[i] = 0.5f32 * v * (1.0f32 + std.f32.tanh(inner))
+                    }
                 } else if op_kind == 9u8 {
-                    // GELU exact erf
                     let inv_sqrt2 = 0.7071067811865475f32
-                    out_data[linear] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+                    for i in 0u64..numel {
+                        let v = a_sl[i]
+                        out_data[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+                    }
                 } else if op_kind == 10u8 {
-                    out_data[linear] = std.f32.pow(v, param)
+                    for i in 0u64..numel { out_data[i] = std.f32.pow(a_sl[i], param) }
                 } else {
-                    out_data[linear] = if v > 0.0f32 { 1.0f32 } else { 0.0f32 }
+                    for i in 0u64..numel { out_data[i] = if a_sl[i] > 0.0f32 { 1.0f32 } else { 0.0f32 } }
+                }
+            } else {
+                for linear in 0u64..numel {
+                    let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+                    let v = a_data[ai]
+                    if op_kind == 0u8 { out_data[linear] = -v }
+                    else if op_kind == 1u8 { out_data[linear] = std.f32.abs(v) }
+                    else if op_kind == 2u8 { out_data[linear] = std.f32.exp(v) }
+                    else if op_kind == 3u8 { out_data[linear] = std.f32.ln(v) }
+                    else if op_kind == 4u8 { out_data[linear] = std.f32.sqrt(v) }
+                    else if op_kind == 5u8 { out_data[linear] = 1.0f32 / std.f32.sqrt(v) }
+                    else if op_kind == 6u8 { out_data[linear] = std.f32.tanh(v) }
+                    else if op_kind == 7u8 { out_data[linear] = 1.0f32 / (1.0f32 + std.f32.exp(-v)) }
+                    else if op_kind == 8u8 {
+                        let k = 0.7978845608028654f32
+                        let inner = k * (v + 0.044715f32 * v * v * v)
+                        out_data[linear] = 0.5f32 * v * (1.0f32 + std.f32.tanh(inner))
+                    } else if op_kind == 9u8 {
+                        let inv_sqrt2 = 0.7071067811865475f32
+                        out_data[linear] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+                    } else if op_kind == 10u8 {
+                        out_data[linear] = std.f32.pow(v, param)
+                    } else {
+                        out_data[linear] = if v > 0.0f32 { 1.0f32 } else { 0.0f32 }
+                    }
                 }
             }
         }

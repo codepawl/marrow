@@ -30,51 +30,61 @@ pub layer Backend.CpuSimd: Backend {
 
     @overflow(wrap)
     fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]) {
-        let length = input.len()
-        if length == 0u64 {
+        let total = input.len()
+        if total == 0u64 {
             return ()
         }
-        let acc = std.simd.f32x8.splat(0.0f32)
-        let idx: u64 = 0u64
-        while idx + 8u64 <= length {
-            let chunk = std.simd.f32x8.load_slice(input, idx)
-            acc = std.simd.f32x8.fma(chunk, chunk, acc)
-            idx += 8u64
-        }
-        let sum_sq = std.simd.f32x8.reduce_add(acc)
-        while idx < length {
-            let val = input[idx]
-            sum_sq += val * val
-            idx += 1u64
-        }
-        let scale = 1.0f32 / std.f32.sqrt(sum_sq / length.to_f32() + eps)
-        let vec_scale = std.simd.f32x8.splat(scale)
-        let has_weight = weight.len() >= length
-        let out_idx: u64 = 0u64
-        if has_weight {
-            while out_idx + 8u64 <= length {
-                let chunk = std.simd.f32x8.load_slice(input, out_idx)
-                let w_chunk = std.simd.f32x8.load_slice(weight, out_idx)
-                std.simd.f32x8.store_slice(
-                    std.simd.f32x8.mul(w_chunk, std.simd.f32x8.mul(chunk, vec_scale)),
-                    mut out,
-                    out_idx,
-                )
-                out_idx += 8u64
-            }
-            while out_idx < length {
-                out[out_idx] = weight[out_idx] * (input[out_idx] * scale)
-                out_idx += 1u64
-            }
+        let has_weight = weight.len() > 0u64
+        let cols = if has_weight && total > weight.len() && total % weight.len() == 0u64 {
+            weight.len()
         } else {
-            while out_idx + 8u64 <= length {
-                let chunk = std.simd.f32x8.load_slice(input, out_idx)
-                std.simd.f32x8.store_slice(std.simd.f32x8.mul(chunk, vec_scale), mut out, out_idx)
-                out_idx += 8u64
+            total
+        }
+        let rows = total / cols
+        for r in 0u64..rows {
+            let base = r * cols
+            let row_in = input[base..(base + cols)]
+            let acc = std.simd.f32x8.splat(0.0f32)
+            let idx: u64 = 0u64
+            while idx + 8u64 <= cols {
+                let chunk = std.simd.f32x8.load_slice(row_in, idx)
+                acc = std.simd.f32x8.fma(chunk, chunk, acc)
+                idx += 8u64
             }
-            while out_idx < length {
-                out[out_idx] = input[out_idx] * scale
-                out_idx += 1u64
+            let sum_sq = std.simd.f32x8.reduce_add(acc)
+            while idx < cols {
+                let val = row_in[idx]
+                sum_sq += val * val
+                idx += 1u64
+            }
+            let scale = 1.0f32 / std.f32.sqrt(sum_sq / cols.to_f32() + eps)
+            let vec_scale = std.simd.f32x8.splat(scale)
+            let out_idx: u64 = 0u64
+            if has_weight && weight.len() >= cols {
+                while out_idx + 8u64 <= cols {
+                    let chunk = std.simd.f32x8.load_slice(row_in, out_idx)
+                    let w_chunk = std.simd.f32x8.load_slice(weight, out_idx)
+                    std.simd.f32x8.store_slice(
+                        std.simd.f32x8.mul(w_chunk, std.simd.f32x8.mul(chunk, vec_scale)),
+                        mut out,
+                        base + out_idx,
+                    )
+                    out_idx += 8u64
+                }
+                while out_idx < cols {
+                    out[base + out_idx] = weight[out_idx] * (row_in[out_idx] * scale)
+                    out_idx += 1u64
+                }
+            } else {
+                while out_idx + 8u64 <= cols {
+                    let chunk = std.simd.f32x8.load_slice(row_in, out_idx)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.mul(chunk, vec_scale), mut out, base + out_idx)
+                    out_idx += 8u64
+                }
+                while out_idx < cols {
+                    out[base + out_idx] = row_in[out_idx] * scale
+                    out_idx += 1u64
+                }
             }
         }
     }
@@ -276,7 +286,43 @@ pub layer Backend.CpuSimd: Backend {
             }
             return ()
         }
-        // General transposed fallback (trans_a == true).
+        if trans_a && !trans_b {
+            // Vectorized path for Linear weight-gradient GEMMs (dW = dY^T @ X).
+            let bm: u64 = 32u64
+            let bk: u64 = 32u64
+            let i0: u64 = 0u64
+            while i0 < m {
+                let i_end = if i0 + bm < m { i0 + bm } else { m }
+                let p0: u64 = 0u64
+                while p0 < k {
+                    let p_end = if p0 + bk < k { p0 + bk } else { k }
+                    for p in p0..p_end {
+                        let a_row = p * lda
+                        let b_row = p * ldb
+                        for i in i0..i_end {
+                            let a_val = alpha * a[a_row + i]
+                            let a_vec = std.simd.f32x8.splat(a_val)
+                            let c_row = i * ldc
+                            let j: u64 = 0u64
+                            while j + 8u64 <= n {
+                                let b_vec = std.simd.f32x8.load_slice(b, b_row + j)
+                                let c_vec = std.simd.f32x8.load_slice(c, c_row + j)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.fma(a_vec, b_vec, c_vec), mut c, c_row + j)
+                                j += 8u64
+                            }
+                            while j < n {
+                                c[c_row + j] = c[c_row + j] + a_val * b[b_row + j]
+                                j += 1u64
+                            }
+                        }
+                    }
+                    p0 += bk
+                }
+                i0 += bm
+            }
+            return ()
+        }
+        // General transposed fallback (trans_a && trans_b).
         for i in 0u64..m {
             let c_row = i * ldc
             for p in 0u64..k {
@@ -295,6 +341,48 @@ pub layer Backend.CpuSimd: Backend {
             return ()
         }
         let group = heads / kv_heads
+        let score_len = seq_q * seq_k
+        if score_len <= 262144u64 {
+            let scores = Vec.with_capacity<f32>(score_len)
+            let probs = Vec.with_capacity<f32>(score_len)
+            for _i in 0u64..score_len { scores.push(0.0f32); probs.push(0.0f32) }
+            for h in 0u64..heads {
+                let kv_h = h / group
+                let q_off = h * seq_q * head_dim
+                let k_off = kv_h * seq_k * head_dim
+                let v_off = kv_h * seq_k * head_dim
+                provide { Backend.CpuSimd } {
+                    Backend.gemm_f32(
+                        false, true,
+                        seq_q, seq_k, head_dim,
+                        scale,
+                        q[q_off..(q_off + seq_q * head_dim)], head_dim,
+                        k[k_off..(k_off + seq_k * head_dim)], head_dim,
+                        0.0f32, mut scores, seq_k,
+                    )
+                }
+                if is_causal {
+                    for sq in 0u64..seq_q {
+                        let base = sq * seq_k
+                        for sk in (sq + 1u64)..seq_k {
+                            scores[base + sk] = -1.0e30f32
+                        }
+                    }
+                }
+                provide { Backend.CpuSimd } {
+                    Backend.softmax_f32(scores.view_of(), seq_q, seq_k, mut probs)
+                    Backend.gemm_f32(
+                        false, false,
+                        seq_q, head_dim, seq_k,
+                        1.0f32,
+                        probs.view_of(), seq_k,
+                        v[v_off..(v_off + seq_k * head_dim)], head_dim,
+                        0.0f32, mut out[q_off..(q_off + seq_q * head_dim)], head_dim,
+                    )
+                }
+            }
+            return ()
+        }
         for h in 0u64..heads {
             let kv_h = h / group
             let q_head_off = h * seq_q * head_dim

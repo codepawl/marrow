@@ -39,7 +39,13 @@ pub layer Metal: marrow_core.Backend needs { MetalSys } {
         }
     }
     fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]) {
-        let rc = MetalSys.rmsnorm_f32(input, weight, mut out, 1u64, input.len(), eps)
+        let cols = if weight.len() > 0u64 && input.len() >= weight.len() && input.len() % weight.len() == 0u64 {
+            weight.len()
+        } else {
+            input.len()
+        }
+        let rows = if cols > 0u64 { input.len() / cols } else { 0u64 }
+        let rc = MetalSys.rmsnorm_f32(input, weight, mut out, rows, cols, eps)
         if rc != 0i32 {
             provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.rmsnorm_f32(input, weight, eps, mut out) }
         }

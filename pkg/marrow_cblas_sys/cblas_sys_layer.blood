@@ -43,6 +43,59 @@ pub layer Cblas: marrow_core.Backend needs { blas.Blas } {
     }
 
     fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]) {
+        if heads == 0u64 || kv_heads == 0u64 || seq_q == 0u64 || seq_k == 0u64 || head_dim == 0u64 {
+            return ()
+        }
+        let group = heads / kv_heads
+        let score_len = seq_q * seq_k
+        if score_len <= 262144u64 {
+            let scores = Vec.with_capacity<f32>(score_len)
+            let probs = Vec.with_capacity<f32>(score_len)
+            for _i in 0u64..score_len { scores.push(0.0f32); probs.push(0.0f32) }
+            for h in 0u64..heads {
+                let kv_h = h / group
+                let q_off = h * seq_q * head_dim
+                let k_off = kv_h * seq_k * head_dim
+                let v_off = kv_h * seq_k * head_dim
+                let q_sl = q[q_off..(q_off + seq_q * head_dim)]
+                let k_sl = k[k_off..(k_off + seq_k * head_dim)]
+                let v_sl = v[v_off..(v_off + seq_k * head_dim)]
+                let ok1 = try {
+                    blas.Blas.sgemm(blas.Transpose.NoTrans, blas.Transpose.Trans, seq_q, seq_k, head_dim, scale, q_sl, head_dim, k_sl, head_dim, 0.0f32, mut scores, seq_k)?
+                    true
+                } catch {
+                    blas.Error.InvalidStride { .. } | blas.Error.InvalidLeadingDim { .. } | blas.Error.BufferTooSmall { .. } | blas.Error.DimensionOverflow => false
+                }
+                if !ok1 {
+                    provide { marrow_core.Backend.CpuSimd } {
+                        marrow_core.Backend.gemm_f32(false, true, seq_q, seq_k, head_dim, scale, q_sl, head_dim, k_sl, head_dim, 0.0f32, mut scores, seq_k)
+                    }
+                }
+                if is_causal {
+                    for sq in 0u64..seq_q {
+                        let base = sq * seq_k
+                        for sk in (sq + 1u64)..seq_k {
+                            scores[base + sk] = -1.0e30f32
+                        }
+                    }
+                }
+                provide { marrow_core.Backend.CpuSimd } {
+                    marrow_core.Backend.softmax_f32(scores.view_of(), seq_q, seq_k, mut probs)
+                }
+                let ok2 = try {
+                    blas.Blas.sgemm(blas.Transpose.NoTrans, blas.Transpose.NoTrans, seq_q, head_dim, seq_k, 1.0f32, probs.view_of(), seq_k, v_sl, head_dim, 0.0f32, mut out[q_off..(q_off + seq_q * head_dim)], head_dim)?
+                    true
+                } catch {
+                    blas.Error.InvalidStride { .. } | blas.Error.InvalidLeadingDim { .. } | blas.Error.BufferTooSmall { .. } | blas.Error.DimensionOverflow => false
+                }
+                if !ok2 {
+                    provide { marrow_core.Backend.CpuSimd } {
+                        marrow_core.Backend.gemm_f32(false, false, seq_q, head_dim, seq_k, 1.0f32, probs.view_of(), seq_k, v_sl, head_dim, 0.0f32, mut out[q_off..(q_off + seq_q * head_dim)], head_dim)
+                    }
+                }
+            }
+            return ()
+        }
         provide { marrow_core.Backend.CpuSimd } {
             marrow_core.Backend.sdpa_f32(q, k, v, heads, kv_heads, seq_q, seq_k, head_dim, is_causal, scale, mut out)
         }

@@ -94,37 +94,100 @@ pub fn Context.embedding_bag(mut ctx: Context, weight: Tensor, indices: Tensor, 
 }
 
 pub fn Context.native_layer_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, eps: f32) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
-    let meta = ctx.resolve_meta(x)?
+    let x_c = ctx.contiguous(x)?
+    let meta = ctx.resolve_meta(x_c)?
+    check_cpu_f32(meta)?
     let norm_dim = meta.shape[meta.rank.to_u64() - 1u64]
     let total = compute_numel(meta.shape, meta.rank)
     let rows = total / norm_dim
-    let xv = ctx.to_f32_vec(x)?
+    let x_idx = ctx.storage_index(meta.storage_key_raw)?
+    let x_off = meta.storage_offset.to_u64()
     let has_w = weight.is_some()
+    let w_idx: u64 = 0u64
+    let w_off: u64 = 0u64
+    if weight is .Some(w) {
+        let w_c = ctx.contiguous(w)?
+        let wm = ctx.resolve_meta(w_c)?
+        w_idx = ctx.storage_index(wm.storage_key_raw)?
+        w_off = wm.storage_offset.to_u64()
+    }
     let has_b = bias.is_some()
-    let wv = if weight is .Some(w) { ctx.to_f32_vec(w)? } else { Vec.new<f32>() }
-    let bv = if bias is .Some(b) { ctx.to_f32_vec(b)? } else { Vec.new<f32>() }
+    let b_idx: u64 = 0u64
+    let b_off: u64 = 0u64
+    if bias is .Some(b) {
+        let b_c = ctx.contiguous(b)?
+        let bm = ctx.resolve_meta(b_c)?
+        b_idx = ctx.storage_index(bm.storage_key_raw)?
+        b_off = bm.storage_offset.to_u64()
+    }
     let (y_out, y_bucket) = ctx.pop_f32_buf(total)
     let means = Vec.with_capacity<f32>(rows)
     let rstds = Vec.with_capacity<f32>(rows)
-    for r in 0u64..rows {
-        let base = r * norm_dim
-        let s: f64 = 0.0f64
-        for c in 0u64..norm_dim { s += xv[base + c].to_f64() }
-        let mean = s / norm_dim.to_f64()
-        let vs: f64 = 0.0f64
-        for c in 0u64..norm_dim {
-            let d = xv[base + c].to_f64() - mean
-            vs += d * d
+    let inv_n = 1.0f32 / norm_dim.to_f32()
+    let empty_f: [f32] = []
+    let storages_view = ctx.storages.values_view()
+    match storages_view[x_idx].buf {
+        StorageBuf.CpuF32 { data: x_data } => {
+            let w_sl: [f32] = if has_w {
+                match storages_view[w_idx].buf {
+                    StorageBuf.CpuF32 { data: wd } => wd[w_off..(w_off + norm_dim)]
+                    _ => empty_f
+                }
+            } else { empty_f }
+            let b_sl: [f32] = if has_b {
+                match storages_view[b_idx].buf {
+                    StorageBuf.CpuF32 { data: bd } => bd[b_off..(b_off + norm_dim)]
+                    _ => empty_f
+                }
+            } else { empty_f }
+            for r in 0u64..rows {
+                let row_in = x_data[(x_off + r * norm_dim)..(x_off + (r + 1u64) * norm_dim)]
+                let out_base = r * norm_dim
+                let sum_acc = std.simd.f32x8.splat(0.0f32)
+                let i: u64 = 0u64
+                while i + 8u64 <= norm_dim {
+                    sum_acc = std.simd.f32x8.add(sum_acc, std.simd.f32x8.load_slice(row_in, i))
+                    i += 8u64
+                }
+                let s = std.simd.f32x8.reduce_add(sum_acc)
+                while i < norm_dim { s += row_in[i]; i += 1u64 }
+                let mean = s * inv_n
+                let mean_v = std.simd.f32x8.splat(mean)
+                let var_acc = std.simd.f32x8.splat(0.0f32)
+                let j: u64 = 0u64
+                while j + 8u64 <= norm_dim {
+                    let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(row_in, j), mean_v)
+                    var_acc = std.simd.f32x8.fma(d, d, var_acc)
+                    j += 8u64
+                }
+                let vs = std.simd.f32x8.reduce_add(var_acc)
+                while j < norm_dim {
+                    let d = row_in[j] - mean
+                    vs += d * d
+                    j += 1u64
+                }
+                let rstd = 1.0f32 / std.f32.sqrt(vs * inv_n + eps)
+                means.push(mean)
+                rstds.push(rstd)
+                let rstd_v = std.simd.f32x8.splat(rstd)
+                let k: u64 = 0u64
+                while k + 8u64 <= norm_dim {
+                    let norm_v = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(row_in, k), mean_v), rstd_v)
+                    if has_w { norm_v = std.simd.f32x8.mul(norm_v, std.simd.f32x8.load_slice(w_sl, k)) }
+                    if has_b { norm_v = std.simd.f32x8.add(norm_v, std.simd.f32x8.load_slice(b_sl, k)) }
+                    std.simd.f32x8.store_slice(norm_v, mut y_out, out_base + k)
+                    k += 8u64
+                }
+                while k < norm_dim {
+                    let nv = (row_in[k] - mean) * rstd
+                    if has_w { nv = nv * w_sl[k] }
+                    if has_b { nv = nv + b_sl[k] }
+                    y_out[out_base + k] = nv
+                    k += 1u64
+                }
+            }
         }
-        let rstd = 1.0f64 / std.f64.sqrt(vs / norm_dim.to_f64() + eps.to_f64())
-        means.push(mean.to_f32())
-        rstds.push(rstd.to_f32())
-        for c in 0u64..norm_dim {
-            let norm = (xv[base + c].to_f64() - mean) * rstd
-            let w_val = if has_w { wv[c].to_f64() } else { 1.0f64 }
-            let b_val = if has_b { bv[c].to_f64() } else { 0.0f64 }
-            y_out[base + c] = (norm * w_val + b_val).to_f32()
-        }
+        _ => {}
     }
     let y_t = ctx.register_f32_tensor(move y_out, y_bucket, meta.shape, meta.rank, false)
     let m_t = ctx.from_f32_slice(means.view_of(), [rows], false)?
@@ -181,12 +244,13 @@ pub fn Context.native_group_norm(mut ctx: Context, x: Tensor, weight: Option<Ten
 }
 
 pub fn Context.native_batch_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, running_mean: Option<Tensor>, running_var: Option<Tensor>, training: bool, eps: f32) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
-    let meta = ctx.resolve_meta(x)?
+    let x_c = ctx.contiguous(x)?
+    let meta = ctx.resolve_meta(x_c)?
+    check_cpu_f32(meta)?
     let batch = meta.shape[0u64]
     let channels = meta.shape[1u64]
     let spatial = compute_numel(meta.shape, meta.rank) / (batch * channels)
     let count = batch * spatial
-    let xv = ctx.to_f32_vec(x)?
     let has_w = weight.is_some()
     let has_b = bias.is_some()
     let wv = if weight is .Some(w) { ctx.to_f32_vec(w)? } else { Vec.new<f32>() }
@@ -196,26 +260,64 @@ pub fn Context.native_batch_norm(mut ctx: Context, x: Tensor, weight: Option<Ten
     let (y_out, y_bucket) = ctx.pop_f32_buf(batch * channels * spatial)
     let save_mean = Vec.with_capacity<f32>(channels)
     let save_rstd = Vec.with_capacity<f32>(channels)
-    for c in 0u64..channels {
-        let mean: f64 = if !rm.is_empty() { rm[c].to_f64() } else { 0.0f64 }
-        let var: f64 = if !rv.is_empty() { rv[c].to_f64() } else { 1.0f64 }
-        if training {
-            let s: f64 = 0.0f64
-            for n in 0u64..batch {
-                let base = (n * channels + c) * spatial
-                for sp in 0u64..spatial { s += xv[base + sp].to_f64() }
-            }
-            mean = s / count.to_f64()
-            let vs: f64 = 0.0f64
-            for n in 0u64..batch {
-                let base = (n * channels + c) * spatial
-                for sp in 0u64..spatial {
-                    let d = xv[base + sp].to_f64() - mean
-                    vs += d * d
+    if !training {
+        let x_idx = ctx.storage_index(meta.storage_key_raw)?
+        let x_off = meta.storage_offset.to_u64()
+        let storages_view = ctx.storages.values_view()
+        match storages_view[x_idx].buf {
+            StorageBuf.CpuF32 { data: x_data } => {
+                for c in 0u64..channels {
+                    let mean_d: f64 = if !rm.is_empty() { rm[c].to_f64() } else { 0.0f64 }
+                    let var_d: f64 = if !rv.is_empty() { rv[c].to_f64() } else { 1.0f64 }
+                    let rstd_d = 1.0f64 / std.f64.sqrt(var_d + eps.to_f64())
+                    let wc = if has_w { wv[c].to_f64() } else { 1.0f64 }
+                    let bc = if has_b { bv[c].to_f64() } else { 0.0f64 }
+                    let scale = (rstd_d * wc).to_f32()
+                    let shift = (bc - mean_d * rstd_d * wc).to_f32()
+                    let scale_v = std.simd.f32x8.splat(scale)
+                    let shift_v = std.simd.f32x8.splat(shift)
+                    save_mean.push(mean_d.to_f32())
+                    save_rstd.push(rstd_d.to_f32())
+                    for n in 0u64..batch {
+                        let base = (n * channels + c) * spatial
+                        let in_sl = x_data[(x_off + base)..(x_off + base + spatial)]
+                        let sp: u64 = 0u64
+                        while sp + 8u64 <= spatial {
+                            let xv_8 = std.simd.f32x8.load_slice(in_sl, sp)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(xv_8, scale_v, shift_v), mut y_out, base + sp)
+                            sp += 8u64
+                        }
+                        while sp < spatial {
+                            y_out[base + sp] = in_sl[sp] * scale + shift
+                            sp += 1u64
+                        }
+                    }
                 }
             }
-            var = vs / count.to_f64()
+            _ => {}
         }
+        let y_t = ctx.register_f32_tensor(move y_out, y_bucket, meta.shape, meta.rank, false)
+        let m_t = ctx.from_f32_slice(save_mean.view_of(), [channels], false)?
+        let r_t = ctx.from_f32_slice(save_rstd.view_of(), [channels], false)?
+        return (y_t, m_t, r_t)
+    }
+    let xv = ctx.to_f32_vec(x_c)?
+    for c in 0u64..channels {
+        let s: f64 = 0.0f64
+        for n in 0u64..batch {
+            let base = (n * channels + c) * spatial
+            for sp in 0u64..spatial { s += xv[base + sp].to_f64() }
+        }
+        let mean = s / count.to_f64()
+        let vs: f64 = 0.0f64
+        for n in 0u64..batch {
+            let base = (n * channels + c) * spatial
+            for sp in 0u64..spatial {
+                let d = xv[base + sp].to_f64() - mean
+                vs += d * d
+            }
+        }
+        let var = vs / count.to_f64()
         let rstd = 1.0f64 / std.f64.sqrt(var + eps.to_f64())
         save_mean.push(mean.to_f32())
         save_rstd.push(rstd.to_f32())
