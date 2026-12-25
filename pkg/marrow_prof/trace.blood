@@ -19,32 +19,33 @@ pub fn TraceRecorder.new() -> TraceRecorder {
     TraceRecorder { events: Vec.new<TraceEvent>() }
 }
 
-pub fn TraceRecorder.record(mut recorder: TraceRecorder, move name: str, move category: str, ts_us: u64, dur_us: u64, move detail: str) {
+pub fn TraceRecorder.record_with_ids(
+    mut recorder: TraceRecorder,
+    move name: str,
+    move category: str,
+    ts_us: u64,
+    dur_us: u64,
+    pid: u32,
+    tid: u32,
+    move detail: str,
+) {
     recorder.events.push(TraceEvent {
         name: move name,
         category: move category,
         ts_us: ts_us,
         dur_us: dur_us,
-        pid: 1u32,
-        tid: 1u32,
+        pid: pid,
+        tid: tid,
         detail: move detail,
     })
 }
 
-pub fn TraceRecorder.len(recorder: TraceRecorder) -> u64 {
-    recorder.events.len()
+pub fn TraceRecorder.record(mut recorder: TraceRecorder, move name: str, move category: str, ts_us: u64, dur_us: u64, move detail: str) {
+    recorder.record_with_ids(move name, move category, ts_us, dur_us, 1u32, 1u32, move detail)
 }
 
-fn push_json_escaped(mut out: std.bytes.Bytes, text: str) {
-    for i in 0u64..text.len() {
-        let b = std.text.byte(text, i)
-        if b == 34u8 { out.push_str("\\\"") }
-        else if b == 92u8 { out.push_str("\\\\") }
-        else if b == 10u8 { out.push_str("\\n") }
-        else if b == 13u8 { out.push_str("\\r") }
-        else if b == 9u8 { out.push_str("\\t") }
-        else { out.push_byte(b) }
-    }
+pub fn TraceRecorder.len(recorder: TraceRecorder) -> u64 {
+    recorder.events.len()
 }
 
 pub fn TraceRecorder.to_perfetto_json(recorder: TraceRecorder) -> str {
@@ -54,9 +55,9 @@ pub fn TraceRecorder.to_perfetto_json(recorder: TraceRecorder) -> str {
         if recorder.events.get_view(i) is .Some(event) {
             if i > 0u64 { out.push_str(",") }
             out.push_str("{\"name\":\"")
-            push_json_escaped(mut out, event.name)
+            marrow_core.push_json_escaped(mut out, event.name)
             out.push_str("\",\"cat\":\"")
-            push_json_escaped(mut out, event.category)
+            marrow_core.push_json_escaped(mut out, event.category)
             out.push_str("\",\"ph\":\"X\",\"ts\":")
             out.push_u64(event.ts_us)
             out.push_str(",\"dur\":")
@@ -66,7 +67,7 @@ pub fn TraceRecorder.to_perfetto_json(recorder: TraceRecorder) -> str {
             out.push_str(",\"tid\":")
             out.push_u64(event.tid.to_u64())
             out.push_str(",\"args\":{\"detail\":\"")
-            push_json_escaped(mut out, event.detail)
+            marrow_core.push_json_escaped(mut out, event.detail)
             out.push_str("\"}}")
         }
     }

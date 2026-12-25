@@ -13,40 +13,7 @@ pub fn RotaryEmbedding.new(head_dim: u64, theta: f32) -> RotaryEmbedding {
 
 /// Applies RoPE to `[B, H, S, D]` with optional `pos_offset` for KV-cache decoding.
 pub fn RotaryEmbedding.apply(rope: RotaryEmbedding, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor, pos_offset: u64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
-    if pos_offset == 0u64 {
-        return marrow_autograd.ag_rope(mut ctx, mut tape, x, rope.theta)?
-    }
-    let xm = ctx.resolve_meta(x)?
-    if xm.rank != 4u8 {
-        fail marrow_core.MarrowError.ShapeMismatch { detail: "RotaryEmbedding.apply expects [B, H, S, D]" }
-    }
-    let batch = xm.shape[0u64]
-    let heads = xm.shape[1u64]
-    let seq_len = xm.shape[2u64]
-    let head_dim = xm.shape[3u64]
-    let half = head_dim / 2u64
-    let xv = ctx.to_f32_vec(x)?
-    let out = Vec.with_capacity<f32>(xv.len())
-    for _i in 0u64..xv.len() { out.push(0.0f32) }
-    for bi in 0u64..batch {
-        for hi in 0u64..heads {
-            for s in 0u64..seq_len {
-                let pos = (pos_offset + s).to_f32()
-                let base = ((bi * heads + hi) * seq_len + s) * head_dim
-                for d in 0u64..half {
-                    let freq = std.f32.pow(rope.theta, -2.0f32 * d.to_f32() / head_dim.to_f32())
-                    let ang = pos * freq
-                    let c = std.f32.cos(ang)
-                    let sn = std.f32.sin(ang)
-                    let x0 = xv[base + d]
-                    let x1 = xv[base + d + half]
-                    out[base + d] = x0 * c - x1 * sn
-                    out[base + d + half] = x0 * sn + x1 * c
-                }
-            }
-        }
-    }
-    ctx.from_f32_slice(out.view_of(), [batch, heads, seq_len, head_dim], false)?
+    marrow_autograd.ag_rope_offset(mut ctx, mut tape, x, rope.theta, pos_offset)?
 }
 
 @derive(Copy)
@@ -82,6 +49,18 @@ pub fn KVCache.reset(mut cache: KVCache) {
     }
 }
 
+pub fn KVCache.reset_with(mut cache: KVCache, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    for i in 0u64..cache.layers.len() {
+        if cache.layers[i].k is .Some(pk) {
+            ctx.unpin_and_release(pk)?
+        }
+        if cache.layers[i].v is .Some(pv) {
+            ctx.unpin_and_release(pv)?
+        }
+        cache.layers[i] = KVLayerCache { k: .None, v: .None }
+    }
+}
+
 pub fn KVCache.update(
     mut cache: KVCache,
     mut ctx: marrow_core.Context,
@@ -89,6 +68,9 @@ pub fn KVCache.update(
     k_new: marrow_core.Tensor,
     v_new: marrow_core.Tensor,
 ) -> (marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    if layer_idx >= cache.layers.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: layer_idx.to_i64(), size: cache.layers.len() }
+    }
     let prev_k = cache.layers[layer_idx].k
     let prev_v = cache.layers[layer_idx].v
     let k_full = match prev_k {
@@ -101,6 +83,12 @@ pub fn KVCache.update(
     }
     ctx.pin(k_full)?
     ctx.pin(v_full)?
+    if prev_k is .Some(pk) {
+        ctx.unpin_and_release(pk)?
+    }
+    if prev_v is .Some(pv) {
+        ctx.unpin_and_release(pv)?
+    }
     cache.layers[layer_idx] = KVLayerCache { k: .Some(k_full), v: .Some(v_full) }
     (k_full, v_full)
 }
@@ -228,9 +216,21 @@ pub fn TransformerBlock.forward_cached(
     let k_rep = repeat_kv_heads(mut ctx, mut tape, k_full, batch, block.kv_heads, n_rep, seq_k, block.head_dim)?
     let v_rep = repeat_kv_heads(mut ctx, mut tape, v_full, batch, block.kv_heads, n_rep, seq_k, block.head_dim)?
     let scale = 1.0f32 / std.f32.sqrt(block.head_dim.to_f32())
-    // When seq_q == 1 during decode, all past keys are visible; for prefill seq_q > 1, apply causal mask.
+    // When seq_q == 1 during decode, all past keys are visible; for seq_q > 1 with past_len > 0 (chunked prefill), build lower-right causal mask.
     let is_causal = seq_q > 1u64 && past_len == 0u64
-    let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, .None, is_causal, scale)?
+    let mask_opt: Option<marrow_core.Tensor> = if seq_q > 1u64 && past_len > 0u64 {
+        let mask_vals = Vec.with_capacity<f32>(seq_q * seq_k)
+        for sq in 0u64..seq_q {
+            let max_sk = past_len + sq
+            for sk in 0u64..seq_k {
+                mask_vals.push(if sk <= max_sk { 0.0f32 } else { -1.0e35f32 })
+            }
+        }
+        .Some(ctx.from_f32_slice(mask_vals.view_of(), [1u64, 1u64, seq_q, seq_k], false)?)
+    } else {
+        .None
+    }
+    let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, mask_opt, is_causal, scale)?
     let attn_t = marrow_autograd.ag_permute(mut ctx, mut tape, attn, [0i64, 2i64, 1i64, 3i64])?
     let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq_q, dim])?
     let proj_out = block.o_proj.forward(mut ctx, mut tape, attn_cat)?
@@ -455,23 +455,13 @@ pub fn MoELayer.forward(
     let aux_sum = marrow_autograd.ag_sum_all(mut ctx, mut tape, aux_prod)?
     let aux_loss = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, aux_sum, moe.num_experts.to_f32())?
 
-    // Build differentiable expert-weighted output by evaluating selected experts per token.
-    let exp_outs = Vec.with_capacity<marrow_core.Tensor>(moe.num_experts)
-    for e in 0u64..moe.num_experts {
-        exp_outs.push(moe.experts[e].forward(mut ctx, mut tape, x2)?)
-    }
+    // Build differentiable expert-weighted output by evaluating only selected experts (counts[e] > 0).
     let out_accum = ctx.zeros([total_tokens, dim], marrow_core.DType.F32, false)?
     for e in 0u64..moe.num_experts {
-        let mask_data = Vec.with_capacity<f32>(total_tokens)
-        for t in 0u64..total_tokens {
-            let w_tok: f32 = 0.0f32
-            for k in 0u64..moe.top_k {
-                if idx_v[t * moe.top_k + k].to_u64() == e {
-                    w_tok = 1.0f32
-                }
-            }
-            mask_data.push(w_tok)
+        if counts[e] == 0.0f32 {
+            continue
         }
+        let exp_out = moe.experts[e].forward(mut ctx, mut tape, x2)?
         // Build differentiable weight column for expert e by summing matching top-k gates.
         let gate_mask = Vec.with_capacity<f32>(total_tokens * moe.top_k)
         for i in 0u64..idx_v.len() {
@@ -480,7 +470,7 @@ pub fn MoELayer.forward(
         let gm_t = ctx.from_f32_slice(gate_mask.view_of(), [total_tokens, moe.top_k], false)?
         let g_masked = marrow_autograd.ag_mul(mut ctx, mut tape, gates, gm_t)?
         let w_col = marrow_autograd.ag_sum_dim(mut ctx, mut tape, g_masked, 1i64, true)?
-        let weighted = marrow_autograd.ag_mul(mut ctx, mut tape, exp_outs[e], w_col)?
+        let weighted = marrow_autograd.ag_mul(mut ctx, mut tape, exp_out, w_col)?
         out_accum = marrow_autograd.ag_add(mut ctx, mut tape, out_accum, weighted)?
     }
     let out_dims = Vec.with_capacity<u64>(xm.rank.to_u64())
@@ -500,9 +490,34 @@ pub struct GenerateConfig {
     pub seed: u64
 }
 
+priv fn sift_down_min_prob(mut indices: Vec<u64>, probs: [f64], start: u64, heap_len: u64) {
+    let root = start
+    while root * 2u64 + 1u64 < heap_len {
+        let left = root * 2u64 + 1u64
+        let smallest = root
+        if probs[indices[left]] < probs[indices[smallest]] {
+            smallest = left
+        }
+        let right = left + 1u64
+        if right < heap_len && probs[indices[right]] < probs[indices[smallest]] {
+            smallest = right
+        }
+        if smallest == root {
+            break
+        }
+        let tmp = indices[root]
+        indices[root] = indices[smallest]
+        indices[smallest] = tmp
+        root = smallest
+    }
+}
+
 /// Samples a token id from 1D logits `[vocab]` supporting greedy, temperature, top-k, top-p, and repetition penalty.
 pub fn sample_next_token(logits_raw: [f32], history: [i64], config: GenerateConfig, mut rng: marrow_core.PhiloxState) -> i64 {
     let vocab = logits_raw.len()
+    if vocab == 0u64 {
+        return 0i64
+    }
     let logits = Vec.with_capacity<f32>(vocab)
     for i in 0u64..vocab { logits.push(logits_raw[i]) }
     if config.repetition_penalty != 1.0f32 && config.repetition_penalty > 0.0f32 {
@@ -543,15 +558,19 @@ pub fn sample_next_token(logits_raw: [f32], history: [i64], config: GenerateConf
     }
     let inv_s = if sum_p > 0.0f64 { 1.0f64 / sum_p } else { 1.0f64 }
     for i in 0u64..vocab { probs[i] = probs[i] * inv_s }
-    // Sort indices descending by probability.
-    for i in 1u64..vocab {
-        let j = i
-        while j > 0u64 && probs[indices[j - 1u64]] < probs[indices[j]] {
-            let tmp = indices[j - 1u64]
-            indices[j - 1u64] = indices[j]
-            indices[j] = tmp
-            j -= 1u64
-        }
+    // Sort indices descending by probability in O(V log V) using in-place min-heap heapsort.
+    let heap_start = vocab / 2u64
+    while heap_start > 0u64 {
+        heap_start -= 1u64
+        sift_down_min_prob(mut indices, probs.view_of(), heap_start, vocab)
+    }
+    let heap_end = vocab
+    while heap_end > 1u64 {
+        heap_end -= 1u64
+        let tmp = indices[0u64]
+        indices[0u64] = indices[heap_end]
+        indices[heap_end] = tmp
+        sift_down_min_prob(mut indices, probs.view_of(), 0u64, heap_end)
     }
     let keep = vocab
     if config.top_k > 0u64 && config.top_k < keep { keep = config.top_k }
@@ -579,21 +598,15 @@ pub fn sample_next_token(logits_raw: [f32], history: [i64], config: GenerateConf
     indices[keep - 1u64].to_i64()
 }
 
-/// Generic autoregressive generation loop calling a step callback `(ctx, tape, token_ids, cache) -> logits [1, S, V]`.
-pub fn generate(
+priv fn generate_loop(
     mut ctx: marrow_core.Context,
     mut tape: marrow_autograd.Tape,
-    prompt_ids: [i64],
-    num_layers: u64,
+    mut tokens: Vec<i64>,
+    mut cache: KVCache,
     config: GenerateConfig,
+    mut rng: marrow_core.PhiloxState,
     step_fn: fn(mut marrow_core.Context, mut marrow_autograd.Tape, marrow_core.Tensor, mut KVCache) -> Result<marrow_core.Tensor, marrow_core.MarrowError>,
-) -> Vec<i64> fails { marrow_core.MarrowError } {
-    let tokens = Vec.with_capacity<i64>(prompt_ids.len() + config.max_new_tokens)
-    for i in 0u64..prompt_ids.len() { tokens.push(prompt_ids[i]) }
-    let cache = KVCache.new(num_layers)
-    let rng = marrow_core.PhiloxState { seed: config.seed, offset: 0u64 }
-    let prev_grad = tape.grad_enabled
-    tape.grad_enabled = false
+) fails { marrow_core.MarrowError } {
     for step in 0u64..config.max_new_tokens {
         let feed = Vec.new<i64>()
         if step == 0u64 {
@@ -616,6 +629,33 @@ pub fn generate(
             break
         }
     }
+}
+
+/// Generic autoregressive generation loop calling a step callback `(ctx, tape, token_ids, cache) -> logits [1, S, V]`.
+pub fn generate(
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    prompt_ids: [i64],
+    num_layers: u64,
+    config: GenerateConfig,
+    step_fn: fn(mut marrow_core.Context, mut marrow_autograd.Tape, marrow_core.Tensor, mut KVCache) -> Result<marrow_core.Tensor, marrow_core.MarrowError>,
+) -> Vec<i64> fails { marrow_core.MarrowError } {
+    let tokens = Vec.with_capacity<i64>(prompt_ids.len() + config.max_new_tokens)
+    for i in 0u64..prompt_ids.len() { tokens.push(prompt_ids[i]) }
+    let cache = KVCache.new(num_layers)
+    let rng = marrow_core.PhiloxState { seed: config.seed, offset: 0u64 }
+    let prev_grad = tape.grad_enabled
+    tape.grad_enabled = false
+    try {
+        generate_loop(mut ctx, mut tape, mut tokens, mut cache, config, mut rng, step_fn)?
+    } catch {
+        err => {
+            tape.grad_enabled = prev_grad
+            try { cache.reset_with(mut ctx)?; () } catch { _ => () }
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
     tape.grad_enabled = prev_grad
+    cache.reset_with(mut ctx)?
     tokens
 }

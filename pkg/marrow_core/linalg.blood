@@ -5,6 +5,23 @@ namespace marrow_core
 pub fn Context.vector_norm(ctx: Context, a: Tensor, ord: f64) -> f64 fails { MarrowError } {
     let xv = ctx.to_f32_vec(a)?
     if xv.is_empty() { return 0.0f64 }
+    if ord == 0.0f64 {
+        let cnt = 0.0f64
+        for i in 0u64..xv.len() {
+            if xv[i] != 0.0f32 { cnt += 1.0f64 }
+        }
+        return cnt
+    }
+    if ord <= -1.0e30f64 {
+        let best = std.f64.abs(xv[0u64].to_f64())
+        if best != best { return best }
+        for i in 1u64..xv.len() {
+            let av = std.f64.abs(xv[i].to_f64())
+            if av != av { return av }
+            if av < best { best = av }
+        }
+        return best
+    }
     if ord == 2.0f64 {
         let acc = 0.0f64
         for i in 0u64..xv.len() {
@@ -22,6 +39,7 @@ pub fn Context.vector_norm(ctx: Context, a: Tensor, ord: f64) -> f64 fails { Mar
         let best = 0.0f64
         for i in 0u64..xv.len() {
             let av = std.f64.abs(xv[i].to_f64())
+            if av != av { return av }
             if av > best { best = av }
         }
         return best
@@ -46,6 +64,7 @@ pub fn Context.matrix_norm(ctx: Context, a: Tensor, ord: f64) -> f64 fails { Mar
         for c in 0u64..cols {
             let s = 0.0f64
             for r in 0u64..rows { s += std.f64.abs(xv[r * cols + c].to_f64()) }
+            if s != s { return s }
             if s > best { best = s }
         }
         return best
@@ -54,6 +73,7 @@ pub fn Context.matrix_norm(ctx: Context, a: Tensor, ord: f64) -> f64 fails { Mar
     for r in 0u64..rows {
         let s = 0.0f64
         for c in 0u64..cols { s += std.f64.abs(xv[r * cols + c].to_f64()) }
+        if s != s { return s }
         if s > best { best = s }
     }
     best
@@ -108,8 +128,8 @@ pub fn Context.cholesky(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowErr
             for k in 0u64..j { s += lf[i * n + k] * lf[j * n + k] }
             if i == j {
                 let diag = av[i * n + i].to_f64() - s
-                if diag <= 0.0f64 {
-                    fail MarrowError.InvalidStride { detail: "cholesky matrix is not positive definite" }
+                if !(diag > 0.0f64) {
+                    fail MarrowError.ShapeMismatch { detail: "cholesky requires symmetric positive definite matrix" }
                 }
                 lf[i * n + j] = std.f64.sqrt(diag)
             } else {
@@ -129,7 +149,13 @@ pub fn Context.linalg_solve(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fa
     if am.rank != 2u8 || am.shape[0u64] != am.shape[1u64] {
         fail MarrowError.ShapeMismatch { detail: "linalg_solve expects square 2D A" }
     }
+    if bm.rank != 1u8 && bm.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "linalg_solve expects 1D or 2D B" }
+    }
     let n = am.shape[0u64]
+    if n == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "linalg_solve expects non-empty matrix" }
+    }
     let b_is_1d = bm.rank == 1u8
     let rhs_cols = if b_is_1d { 1u64 } else { bm.shape[1u64] }
     if bm.shape[0u64] != n {
@@ -146,10 +172,13 @@ pub fn Context.linalg_solve(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fa
         let best = std.f64.abs(m_buf[col * n + col])
         for row in (col + 1u64)..n {
             let cand = std.f64.abs(m_buf[row * n + col])
+            if !(cand == cand) {
+                fail MarrowError.ShapeMismatch { detail: "linalg_solve singular matrix" }
+            }
             if cand > best { best = cand; piv = row }
         }
-        if best < 1.0e-14f64 {
-            fail MarrowError.InvalidStride { detail: "linalg_solve singular matrix" }
+        if !(best >= 1.0e-14f64) {
+            fail MarrowError.ShapeMismatch { detail: "linalg_solve singular matrix" }
         }
         if piv != col {
             for k in col..n {

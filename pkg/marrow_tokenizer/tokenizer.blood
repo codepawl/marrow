@@ -22,6 +22,8 @@ pub enum NormalizerStep {
     Lowercase
     Nfc
     Nfd
+    Nfkc
+    Nfkd
     ReplaceStr { pattern: str, content: str }
     Strip { strip_left: bool, strip_right: bool }
     Prepend { text: str }
@@ -33,6 +35,7 @@ pub enum PreTokenizerStep {
     Metaspace { replacement: str, prepend_always: bool, prepend_first: bool }
     Whitespace
     WhitespaceSplit
+    BertPreTokenizer
     Digits { individual_digits: bool }
     SplitLiteral { pattern: str, isolate: bool }
     SplitRegex { pattern: str, behavior: str, invert: bool }
@@ -218,10 +221,14 @@ fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
         }
     } else if kind == "Lowercase" {
         out.push(NormalizerStep.Lowercase)
-    } else if kind == "NFC" || kind == "NFKC" {
+    } else if kind == "NFC" {
         out.push(NormalizerStep.Nfc)
-    } else if kind == "NFD" || kind == "NFKD" {
+    } else if kind == "NFKC" {
+        out.push(NormalizerStep.Nfkc)
+    } else if kind == "NFD" {
         out.push(NormalizerStep.Nfd)
+    } else if kind == "NFKD" {
+        out.push(NormalizerStep.Nfkd)
     } else if kind == "Replace" {
         let pat_str = ""
         if node.get("pattern") is .Some(pat_node) {
@@ -311,6 +318,8 @@ fn push_pre_tokenizer_node(node: std.json.DocNode, mut out: Vec<PreTokenizerStep
         out.push(PreTokenizerStep.Whitespace)
     } else if kind == "WhitespaceSplit" {
         out.push(PreTokenizerStep.WhitespaceSplit)
+    } else if kind == "BertPreTokenizer" {
+        out.push(PreTokenizerStep.BertPreTokenizer)
     } else if kind == "Digits" {
         let individual = false
         if node.get("individual_digits") is .Some(n) {
@@ -727,6 +736,71 @@ pub fn Tokenizer.id_to_token(tokenizer: Tokenizer, id: u32) -> Option<str> {
     .None
 }
 
+fn apply_compat_decomp(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        let (cp, width) = decode_utf8_scalar_at(input, pos)
+        if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            let _w = out.push_scalar(cp - 0xFEE0u32)
+        } else if cp == 0x3000u32 || cp == 0x00A0u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 {
+            let _w = out.push_scalar(0x20u32)
+        } else {
+            match cp {
+                0x00AAu32 => out.push_str("a")
+                0x00B2u32 => out.push_str("2")
+                0x00B3u32 => out.push_str("3")
+                0x00B5u32 => { let _w = out.push_scalar(0x03BCu32) }
+                0x00B9u32 => out.push_str("1")
+                0x00BAu32 => out.push_str("o")
+                0x00BCu32 => out.push_str("1\u{2044}4")
+                0x00BDu32 => out.push_str("1\u{2044}2")
+                0x00BEu32 => out.push_str("3\u{2044}4")
+                0x2026u32 => out.push_str("...")
+                0x2070u32 => out.push_str("0")
+                0x2074u32 => out.push_str("4")
+                0x2075u32 => out.push_str("5")
+                0x2076u32 => out.push_str("6")
+                0x2077u32 => out.push_str("7")
+                0x2078u32 => out.push_str("8")
+                0x2079u32 => out.push_str("9")
+                0x2080u32 => out.push_str("0")
+                0x2081u32 => out.push_str("1")
+                0x2082u32 => out.push_str("2")
+                0x2083u32 => out.push_str("3")
+                0x2084u32 => out.push_str("4")
+                0x2085u32 => out.push_str("5")
+                0x2086u32 => out.push_str("6")
+                0x2087u32 => out.push_str("7")
+                0x2088u32 => out.push_str("8")
+                0x2089u32 => out.push_str("9")
+                0x2103u32 => out.push_str("°C")
+                0x2109u32 => out.push_str("°F")
+                0x2116u32 => out.push_str("No")
+                0x2122u32 => out.push_str("TM")
+                0xFB00u32 => out.push_str("ff")
+                0xFB01u32 => out.push_str("fi")
+                0xFB02u32 => out.push_str("fl")
+                0xFB03u32 => out.push_str("ffi")
+                0xFB04u32 => out.push_str("ffl")
+                0xFB05u32 => out.push_str("st")
+                0xFB06u32 => out.push_str("st")
+                _ => out.push_str_range(input, pos, width)
+            }
+        }
+        pos += width
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn normalize_nfkd(input: str) -> str {
+    normalize_nfd(apply_compat_decomp(input))
+}
+
+pub fn normalize_nfkc(input: str) -> str {
+    normalize_nfc(apply_compat_decomp(input))
+}
+
 fn apply_normalizers(steps: [NormalizerStep], input: str) -> str {
     let text = input.clone()
     for idx in 0u64..steps.len() {
@@ -740,6 +814,12 @@ fn apply_normalizers(steps: [NormalizerStep], input: str) -> str {
             }
             NormalizerStep.Nfd => {
                 text = normalize_nfd(text)
+            }
+            NormalizerStep.Nfkc => {
+                text = normalize_nfkc(text)
+            }
+            NormalizerStep.Nfkd => {
+                text = normalize_nfkd(text)
             }
             NormalizerStep.ReplaceStr { pattern, content } => {
                 text = std.text.replace(text, pattern, content)
@@ -849,6 +929,77 @@ fn split_gpt2_regex_approx(text: str) -> Vec<str> {
     pieces
 }
 
+fn is_bert_whitespace(cp: u32) -> bool {
+    cp == 32u32
+        || (cp >= 9u32 && cp <= 13u32)
+        || cp == 0x00A0u32
+        || (cp >= 0x2000u32 && cp <= 0x200Bu32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+fn is_bert_punctuation(cp: u32) -> bool {
+    if (cp >= 33u32 && cp <= 47u32)
+        || (cp >= 58u32 && cp <= 64u32)
+        || (cp >= 91u32 && cp <= 96u32)
+        || (cp >= 123u32 && cp <= 126u32)
+    {
+        return true
+    }
+    cp == 0x00A1u32
+        || cp == 0x00A7u32
+        || cp == 0x00ABu32
+        || cp == 0x00B6u32
+        || cp == 0x00B7u32
+        || cp == 0x00BBu32
+        || cp == 0x00BFu32
+        || (cp >= 0x2010u32 && cp <= 0x2027u32)
+        || (cp >= 0x2030u32 && cp <= 0x205Eu32)
+        || (cp >= 0x3001u32 && cp <= 0x303Fu32)
+        || (cp >= 0xFF01u32 && cp <= 0xFF0Fu32)
+        || (cp >= 0xFF1Au32 && cp <= 0xFF20u32)
+        || (cp >= 0xFF3Bu32 && cp <= 0xFF40u32)
+        || (cp >= 0xFF5Bu32 && cp <= 0xFF65u32)
+}
+
+fn split_bert_pre_tokenizer(text: str) -> Vec<str> {
+    let pieces = Vec.new<str>()
+    let length = text.len()
+    let pos: u64 = 0u64
+    let token_start: u64 = 0u64
+    let in_token = false
+    while pos < length {
+        let (cp, width) = decode_utf8_scalar_at(text, pos)
+        if is_bert_whitespace(cp) {
+            if in_token {
+                pieces.push(str_sub(text, token_start, pos))
+                in_token = false
+            }
+            pos += width
+        } else if is_bert_punctuation(cp) {
+            if in_token {
+                pieces.push(str_sub(text, token_start, pos))
+                in_token = false
+            }
+            pieces.push(str_sub(text, pos, pos + width))
+            pos += width
+        } else {
+            if !in_token {
+                token_start = pos
+                in_token = true
+            }
+            pos += width
+        }
+    }
+    if in_token {
+        pieces.push(str_sub(text, token_start, length))
+    }
+    pieces
+}
+
 fn split_whitespace_and_punct(text: str, split_punct: bool) -> Vec<str> {
     let pieces = Vec.new<str>()
     let length = text.len()
@@ -924,6 +1075,12 @@ fn apply_pre_tokenizers(steps: [PreTokenizerStep], input: str) -> Vec<str> {
                         }
                         PreTokenizerStep.WhitespaceSplit => {
                             let parts = split_whitespace_and_punct(piece.to_owned(), false)
+                            for k in 0u64..parts.len() {
+                                if parts.get_view(k) is .Some(part) { next_pieces.push(part.to_owned()) }
+                            }
+                        }
+                        PreTokenizerStep.BertPreTokenizer => {
+                            let parts = split_bert_pre_tokenizer(piece.to_owned())
                             for k in 0u64..parts.len() {
                                 if parts.get_view(k) is .Some(part) { next_pieces.push(part.to_owned()) }
                             }

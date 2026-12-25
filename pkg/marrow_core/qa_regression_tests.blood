@@ -1,0 +1,293 @@
+/// Black-box QA regression tests for marrow_core (Items #1, #6, #7, #8, #11, #21a/b, #33, #34, #37).
+namespace marrow_core
+
+fn expect_shape_mismatch(res: Result<Tensor, MarrowError>) -> bool {
+    match res {
+        .Ok(_) => false
+        .Err(MarrowError.ShapeMismatch { .. }) => true
+        .Err(_) => false
+    }
+}
+
+test "qa_reg #1 conv2d conv3d and convolution bounds errors return ShapeMismatch" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(101u64)
+        let x2 = ctx.ones_f32([2u64, 5u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        let w2 = ctx.ones_f32([4u64, 3u64, 3u64, 3u64], false) catch { _ => { assert(false); return } }
+        // [2, 5, 4, 4] vs in_channels=3
+        assert(expect_shape_mismatch(try { ctx.conv2d(x2, w2, .None, 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)? }))
+
+        let x_ok = ctx.ones_f32([1u64, 3u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        // groups = 0
+        assert(expect_shape_mismatch(try { ctx.conv2d(x_ok, w2, .None, 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 0i64)? }))
+        // stride = 0
+        assert(expect_shape_mismatch(try { ctx.conv2d(x_ok, w2, .None, 0i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)? }))
+        // negative output dims (kernel 7x7 on 4x4 input with pad 0)
+        let w_big = ctx.ones_f32([2u64, 3u64, 7u64, 7u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.conv2d(x_ok, w_big, .None, 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)? }))
+        // mismatched bias shape [3] vs c_out=4
+        let bad_bias = ctx.ones_f32([3u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.conv2d(x_ok, w2, .Some(bad_bias), 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)? }))
+
+        // conv3d bounds checks
+        let x3 = ctx.ones_f32([1u64, 3u64, 4u64, 4u64, 4u64], false) catch { _ => { assert(false); return } }
+        let w3 = ctx.ones_f32([2u64, 3u64, 3u64, 3u64, 3u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.conv3d(x3, w3, .None, 0u64, 1u64, 1u64, 0u64, 0u64, 0u64, 1u64, 1u64, 1u64, 1u64)? }))
+        assert(expect_shape_mismatch(try { ctx.conv3d(x3, w3, .None, 1u64, 1u64, 1u64, 0u64, 0u64, 0u64, 1u64, 1u64, 1u64, 0u64)? }))
+        let w3_big = ctx.ones_f32([2u64, 3u64, 6u64, 3u64, 3u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.conv3d(x3, w3_big, .None, 1u64, 1u64, 1u64, 0u64, 0u64, 0u64, 1u64, 1u64, 1u64, 1u64)? }))
+
+        // convolution 1D bounds checks
+        let x1 = ctx.ones_f32([1u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let w1 = ctx.ones_f32([2u64, 3u64, 3u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.convolution(x1, w1, .None, [1i64], [0i64], [1i64], false, [0i64], 0i64)? }))
+        assert(expect_shape_mismatch(try { ctx.convolution(x1, w1, .None, [0i64], [0i64], [1i64], false, [0i64], 1i64)? }))
+        assert(expect_shape_mismatch(try { ctx.convolution(x1, w1, .Some(bad_bias), [1i64], [0i64], [1i64], false, [0i64], 1i64)? }))
+    }
+}
+
+test "qa_reg #6 linalg_solve rejects 3D RHS with ShapeMismatch" {
+    let ctx = Context.default(106u64)
+    let a = ctx.from_f32_slice([2.0f32, 0.0, 0.0, 2.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    let b3 = ctx.ones_f32([2u64, 2u64, 2u64], false) catch { _ => { assert(false); return } }
+    assert(expect_shape_mismatch(try { ctx.linalg_solve(a, b3)? }))
+}
+
+test "qa_reg #7 replace_f32_data rejects slice view leaving original tensor intact" {
+    let ctx = Context.default(107u64)
+    let orig = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [6u64], false) catch { _ => { assert(false); return } }
+    let vw = ctx.slice_dim(orig, 0i64, 2i64, 5i64, 1i64) catch { _ => { assert(false); return } }
+    let replacement = Vec.with_capacity<f32>(3u64)
+    replacement.push(99.0f32)
+    replacement.push(99.0f32)
+    replacement.push(99.0f32)
+    let rejected = try { ctx.replace_f32_data(vw, move replacement)?; false } catch {
+        MarrowError.InvalidStride { .. } => true
+        _ => false
+    }
+    assert(rejected)
+    let orig_v = ctx.to_f32_vec(orig) catch { _ => { assert(false); return } }
+    assert(orig_v.len() == 6u64)
+    assert(orig_v[0u64] == 1.0f32 && orig_v[2u64] == 3.0f32 && orig_v[5u64] == 6.0f32)
+}
+
+fn deterministic_byte_for(total_bytes: u64, idx: u64) -> u8 {
+    if total_bytes == 3u64 {
+        // Valid Bool pattern (0x01, 0x00, 0x01)
+        if idx % 2u64 == 0u64 { 1u8 } else { 0u8 }
+    } else {
+        ((idx * 37u64 + total_bytes * 13u64 + 7u64) & 0xFFu64).to_u8()
+    }
+}
+
+layer QaRawByteTransfer: DeviceTransfer {
+    fn alloc_device(_device: Device, byte_len: u64) -> Result<u64, MarrowError> {
+        .Ok(0x4000_0000u64 + byte_len)
+    }
+    fn free_device(_device: Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn h2d_f32(_device: Device, _dst_ptr: u64, _src: [f32]) -> Result<(), MarrowError> {
+        .Err(MarrowError.UnsupportedOp { name: "h2d_f32 must not be used by to_device" })
+    }
+    fn d2h_f32(_device: Device, _src_ptr: u64, mut _dst: [f32]) -> Result<(), MarrowError> {
+        .Err(MarrowError.UnsupportedOp { name: "d2h_f32 must not be used by to_cpu" })
+    }
+    fn h2d_bytes(_device: Device, dst_ptr: u64, src: [u8]) -> Result<(), MarrowError> {
+        let expected_len = dst_ptr - 0x4000_0000u64
+        if src.len() != expected_len {
+            return .Err(MarrowError.ShapeMismatch { detail: "h2d_bytes byte_len mismatch" })
+        }
+        for i in 0u64..src.len() {
+            if src[i] != deterministic_byte_for(expected_len, i) {
+                return .Err(MarrowError.InvalidArchive { detail: "h2d_bytes payload mismatch" })
+            }
+        }
+        .Ok(())
+    }
+    fn d2h_bytes(_device: Device, src_ptr: u64, mut dst: [u8]) -> Result<(), MarrowError> {
+        let expected_len = src_ptr - 0x4000_0000u64
+        if dst.len() != expected_len {
+            return .Err(MarrowError.ShapeMismatch { detail: "d2h_bytes byte_len mismatch" })
+        }
+        for i in 0u64..dst.len() {
+            dst[i] = deterministic_byte_for(expected_len, i)
+        }
+        .Ok(())
+    }
+    fn d2d_copy(_device: Device, _dst_ptr: u64, _src_ptr: u64, _byte_len: u64) -> Result<(), MarrowError> {
+        .Ok(())
+    }
+}
+
+fn check_raw_roundtrip(mut ctx: Context, dims: [u64], dtype: DType) {
+    let numel = 1u64
+    for d in 0u64..dims.len() { numel = numel * dims[d] }
+    let byte_len = numel * dtype.byte_size()
+    let raw = Vec.with_capacity<u8>(byte_len)
+    for i in 0u64..byte_len {
+        raw.push(deterministic_byte_for(byte_len, i))
+    }
+    provide { QaRawByteTransfer } {
+        let cpu_t = ctx.from_raw_bytes(raw.view_of(), dims, dtype, false) catch { _ => { assert(false); return } }
+        let dev_t = ctx.to_device(cpu_t, Device.Cuda { index: 0u8 }) catch { _ => { assert(false); return } }
+        let dm = ctx.resolve_meta(dev_t) catch { _ => { assert(false); return } }
+        assert(dm.dtype == dtype && dm.device == Device.Cuda { index: 0u8 })
+        let back_t = ctx.to_cpu(dev_t) catch { _ => { assert(false); return } }
+        let bm = ctx.resolve_meta(back_t) catch { _ => { assert(false); return } }
+        assert(bm.dtype == dtype && bm.device == Device.Cpu)
+        let back_raw = ctx.to_raw_bytes(back_t) catch { _ => { assert(false); return } }
+        assert(back_raw.len() == byte_len)
+        for i in 0u64..byte_len {
+            assert(back_raw[i] == raw[i])
+        }
+    }
+}
+
+test "qa_reg #8 to_device and to_cpu preserve dtype and bit-exact bytes for F32 I64 F16 Bf16 Bool" {
+    let ctx = Context.default(108u64)
+    check_raw_roundtrip(mut ctx, [2u64, 2u64], DType.F32)
+    check_raw_roundtrip(mut ctx, [2u64], DType.I64)
+    check_raw_roundtrip(mut ctx, [3u64], DType.F16)
+    check_raw_roundtrip(mut ctx, [5u64], DType.Bf16)
+    check_raw_roundtrip(mut ctx, [3u64], DType.Bool)
+}
+
+test "qa_reg #11 Context unpin and unpin_and_release lifecycle" {
+    let ctx = Context.default(111u64)
+    let mark = ctx.begin_scope()
+    let t1 = ctx.full_f32([4u64], 1.0f32, true) catch { _ => { assert(false); return } }
+    let t2 = ctx.full_f32([4u64], 2.0f32, true) catch { _ => { assert(false); return } }
+    assert(ctx.live_counts().0 == 2u64 && ctx.live_counts().1 == 2u64)
+
+    ctx.unpin_and_release(t1) catch { _ => { assert(false); return } }
+    assert(ctx.live_counts().0 == 1u64 && ctx.live_counts().1 == 1u64)
+    let t1_stale = try { let _m = ctx.resolve_meta(t1)?; false } catch {
+        MarrowError.StaleHandle { .. } => true
+        _ => false
+    }
+    assert(t1_stale)
+
+    ctx.unpin(t2) catch { _ => { assert(false); return } }
+    ctx.end_scope(mark)
+    assert(ctx.live_counts().0 == 0u64 && ctx.live_counts().1 == 0u64)
+}
+
+test "qa_reg #21a/b special and linalg numerical and error contracts" {
+    let ctx = Context.default(121u64)
+
+    // erfc(7.0) ~ 4.1838256e-23 (positive non-zero)
+    let x7 = ctx.from_f32_slice([7.0f32], [1u64], false) catch { _ => { assert(false); return } }
+    let erfc7 = (ctx.to_f32_vec(ctx.erfc(x7) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } })[0u64]
+    assert(erfc7 > 4.0e-23f32 && erfc7 < 4.4e-23f32)
+
+    // erfinv(1.0) = +Inf, erfinv(-1.0) = -Inf, erfinv(2.0) = NaN
+    let ei_in = ctx.from_f32_slice([1.0f32, -1.0, 2.0], [3u64], false) catch { _ => { assert(false); return } }
+    let ei_out = ctx.to_f32_vec(ctx.erfinv(ei_in) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.to_bits(ei_out[0u64]) == 0x7F80_0000u32)
+    assert(std.f32.to_bits(ei_out[1u64]) == 0xFF80_0000u32)
+    assert(ei_out[2u64] != ei_out[2u64])
+
+    // gammaln(-0.5) = ln(2 * sqrt(pi)) ~ 1.2655121
+    let g_in = ctx.from_f32_slice([-0.5f32], [1u64], false) catch { _ => { assert(false); return } }
+    let g_out = (ctx.to_f32_vec(ctx.gammaln(g_in) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } })[0u64]
+    assert(std.f32.abs(g_out - 1.2655121f32) < 1e-4f32)
+
+    // logsumexp([-inf, -inf]) = -Inf
+    let neg_inf = std.f32.from_bits(0xFF80_0000u32)
+    let lse_in = ctx.from_f32_slice([neg_inf, neg_inf], [2u64], false) catch { _ => { assert(false); return } }
+    let lse_out = (ctx.to_f32_vec(ctx.logsumexp(lse_in, 0i64, false) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } })[0u64]
+    assert(std.f32.to_bits(lse_out) == 0xFF80_0000u32)
+
+    // vector_norm(ord=0) counts non-zero elements
+    let vn_in = ctx.from_f32_slice([0.0f32, -2.5, 0.0, 4.0, 1.0], [5u64], false) catch { _ => { assert(false); return } }
+    let vn0 = ctx.vector_norm(vn_in, 0.0f64) catch { _ => { assert(false); return } }
+    assert(std.f64.abs(vn0 - 3.0f64) < 1e-9f64)
+
+    // linalg_solve NaN and singular pivot -> ShapeMismatch
+    let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+    let a_nan = ctx.from_f32_slice([nan_f, 1.0, 1.0, 1.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    let a_sing = ctx.from_f32_slice([1.0f32, 2.0, 2.0, 4.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    let rhs = ctx.from_f32_slice([1.0f32, 2.0], [2u64], false) catch { _ => { assert(false); return } }
+    assert(expect_shape_mismatch(try { ctx.linalg_solve(a_nan, rhs)? }))
+    assert(expect_shape_mismatch(try { ctx.linalg_solve(a_sing, rhs)? }))
+
+    // cholesky non-SPD -> ShapeMismatch
+    let non_spd = ctx.from_f32_slice([1.0f32, 5.0, 5.0, 1.0], [2u64, 2u64], false) catch { _ => { assert(false); return } }
+    assert(expect_shape_mismatch(try { ctx.cholesky(non_spd)? }))
+}
+
+test "qa_reg #33 external_info on CPU tensor returns InvalidArchive without Cuda mention" {
+    let ctx = Context.default(133u64)
+    let cpu_t = ctx.ones_f32([2u64], false) catch { _ => { assert(false); return } }
+    let ok = try {
+        let _info = ctx.external_info(cpu_t)?
+        false
+    } catch {
+        MarrowError.InvalidArchive { detail } => !std.text.contains(detail, "Cuda")
+        _ => false
+    }
+    assert(ok)
+}
+
+@budget(max_heap_allocs: 0)
+fn qa_adamw_fast_step(mut ctx: Context, p: Tensor, g: Tensor, mut m: Vec<f32>, mut v: Vec<f32>) fails { MarrowError } {
+    ctx.adamw_update_f32(p, g, mut m, mut v, 0.1f32, 0.9f32, 0.999f32, 1e-8f32, 0.01f32, 0.1f32, 0.001f32, true)?
+}
+
+test "qa_reg #34 adamw_update_f32 fast path updates in place with balanced buckets" {
+    let ctx = Context.default(134u64)
+    let p = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0], [4u64], true) catch { _ => { assert(false); return } }
+    let g = ctx.from_f32_slice([0.5f32, -0.5, 1.0, -1.0], [4u64], false) catch { _ => { assert(false); return } }
+    let m = Vec.with_capacity<f32>(4u64)
+    let v = Vec.with_capacity<f32>(4u64)
+    for _i in 0u64..4u64 { m.push(0.0f32); v.push(0.0f32) }
+
+    let before_total = 0u64
+    for b in 0u64..NUM_BUCKETS { before_total += ctx.free_f32_buckets[b].len() }
+    qa_adamw_fast_step(mut ctx, p, g, mut m, mut v) catch { _ => { assert(false); return } }
+    let after_total = 0u64
+    for b in 0u64..NUM_BUCKETS { after_total += ctx.free_f32_buckets[b].len() }
+    assert(before_total == after_total)
+
+    let pv = ctx.to_f32_vec(p) catch { _ => { assert(false); return } }
+    assert(pv[0u64] < 1.0f32 && pv[1u64] > 2.0f32)
+}
+
+test "qa_reg #37 free_grad_key external free queuing and zero_grad_device" {
+    provide { MockDeviceTransfer } {
+        let ctx = Context.default(137u64)
+        let shape = [2u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let p = ctx.register_external_tensor(0xAAA0u64, 16u64, shape, 2u8, DType.F32, Device.Cuda { index: 0u8 }, 0u32, true)
+        let g1 = ctx.register_external_tensor(0xBBB1u64, 16u64, shape, 2u8, DType.F32, Device.Cuda { index: 0u8 }, 0u32, true)
+        let g2 = ctx.register_external_tensor(0xCCC2u64, 16u64, shape, 2u8, DType.F32, Device.Cuda { index: 0u8 }, 0u32, true)
+
+        ctx.set_grad(p, g1) catch { _ => { assert(false); return } }
+        // Replacing grad calls free_grad_key(g1) -> queues 0xBBB1
+        ctx.set_grad(p, g2) catch { _ => { assert(false); return } }
+        assert(ctx.pending_external_frees.len() == 1u64)
+        assert(ctx.pending_external_frees[0u64].0 == 0xBBB1u64)
+
+        // zero_grad_device frees g2 via free_grad_key and drains queue
+        ctx.zero_grad_device(p) catch { _ => { assert(false); return } }
+        assert(ctx.pending_external_frees.len() == 0u64)
+        assert((ctx.get_grad(p) catch { _ => { assert(false); return } }).is_none())
+    }
+}
+
+test "qa_reg challenger1 vector_norm with NaN and +/-inf ord returns NaN" {
+    let ctx = Context.default(141u64)
+    let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+    let pos_inf = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    let neg_inf = std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+
+    let v_tail_nan = ctx.from_f32_slice([1.0f32, nan_f], [2u64], false) catch { _ => { assert(false); return } }
+    let n_pos = ctx.vector_norm(v_tail_nan, pos_inf) catch { _ => { assert(false); return } }
+    let n_neg = ctx.vector_norm(v_tail_nan, neg_inf) catch { _ => { assert(false); return } }
+    assert(n_pos != n_pos)
+    assert(n_neg != n_neg)
+
+    let v_head_nan = ctx.from_f32_slice([nan_f, 1.0f32], [2u64], false) catch { _ => { assert(false); return } }
+    let n_head_neg = ctx.vector_norm(v_head_nan, neg_inf) catch { _ => { assert(false); return } }
+    let n_head_pos = ctx.vector_norm(v_head_nan, pos_inf) catch { _ => { assert(false); return } }
+    assert(n_head_neg != n_head_neg)
+    assert(n_head_pos != n_head_pos)
+}

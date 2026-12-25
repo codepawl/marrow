@@ -1,0 +1,128 @@
+/// Black-box QA regression tests for marrow_distributions (Items #21c, #36).
+namespace marrow_distributions
+
+test "qa_reg #21c Uniform Normal and Categorical domain and error contracts" {
+    let ctx = marrow_core.Context.default(321u64)
+    let neg_inf_bits: u32 = 0xFF80_0000u32
+
+    // Uniform.log_prob outside support -> -Inf
+    let lo = ctx.from_f32_slice([0.0f32, 1.0], [2u64], false) catch { _ => { assert(false); return } }
+    let hi = ctx.from_f32_slice([2.0f32, 3.0], [2u64], false) catch { _ => { assert(false); return } }
+    let u = Uniform { low: lo, high: hi }
+    let out_val = ctx.from_f32_slice([-0.1f32, 3.0], [2u64], false) catch { _ => { assert(false); return } }
+    let ulp = ctx.to_f32_vec(u.log_prob(mut ctx, out_val) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+    assert(std.f32.to_bits(ulp[0u64]) == neg_inf_bits)
+    assert(std.f32.to_bits(ulp[1u64]) == neg_inf_bits)
+
+    // Uniform.entropy low >= high -> ShapeMismatch
+    let u_bad = Uniform { low: hi, high: lo }
+    let u_ent_err = try { let _e = u_bad.entropy(mut ctx)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(u_ent_err)
+
+    // Normal.log_prob and entropy with scale <= 0 -> ShapeMismatch
+    let zero_s = ctx.from_f32_slice([0.0f32, 1.0], [2u64], false) catch { _ => { assert(false); return } }
+    let neg_s = ctx.from_f32_slice([-1.0f32, 1.0], [2u64], false) catch { _ => { assert(false); return } }
+    let n_zero = Normal { loc: lo, scale: zero_s }
+    let n_neg = Normal { loc: lo, scale: neg_s }
+    assert(try { let _lp = n_zero.log_prob(mut ctx, lo)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    })
+    assert(try { let _en = n_neg.entropy(mut ctx)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    })
+
+    // Categorical.log_prob OOB -> OutOfBounds
+    let probs = ctx.from_f32_slice([0.3f32, 0.7], [2u64], false) catch { _ => { assert(false); return } }
+    let cat = Categorical { probs: probs }
+    let oob_idx = ctx.from_i64_slice([2i64], [1u64], false) catch { _ => { assert(false); return } }
+    assert(try { let _lp = cat.log_prob(mut ctx, oob_idx)?; false } catch {
+        marrow_core.MarrowError.OutOfBounds { .. } => true
+        _ => false
+    })
+
+    // Categorical.sample zero and NaN probs -> ShapeMismatch
+    let zero_p = ctx.from_f32_slice([0.0f32, 0.0], [2u64], false) catch { _ => { assert(false); return } }
+    let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+    let nan_p = ctx.from_f32_slice([nan_f, 1.0], [2u64], false) catch { _ => { assert(false); return } }
+    assert(try { let _s = (Categorical { probs: zero_p }).sample(mut ctx)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    })
+    assert(try { let _s = (Categorical { probs: nan_p }).sample(mut ctx)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    })
+}
+
+test "qa_reg #36 Philox4Stream batch sampling advances 4x fewer quads and special parity holds" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(336u64)
+        let lo = ctx.zeros([8u64], marrow_core.DType.F32, false) catch { _ => { assert(false); return } }
+        let hi = ctx.ones_f32([8u64], false) catch { _ => { assert(false); return } }
+        let u = Uniform { low: lo, high: hi }
+        let off_before = ctx.get_rng_state().offset
+        let s = u.sample(mut ctx) catch { _ => { assert(false); return } }
+        let off_after = ctx.get_rng_state().offset
+        // 8 samples consume exactly 2 Philox4 quads (2 advances instead of 8)
+        assert(off_after - off_before == 2u64)
+        let sv = ctx.to_f32_vec(s) catch { _ => { assert(false); return } }
+        assert(sv.len() == 8u64)
+        for i in 0u64..8u64 {
+            assert(sv[i] > 0.0f32 && sv[i] < 1.0f32)
+        }
+
+        // Beta/Gamma parity with marrow_core.lgamma_f64 & digamma_f64
+        let lg = marrow_core.lgamma_f64(3.5f64)
+        let dg = marrow_core.digamma_f64(3.5f64)
+        assert(std.f64.abs(lg - 1.2009736023470743f64) < 1e-10f64)
+        assert(std.f64.abs(dg - 1.1031566406452102f64) < 1e-8f64)
+    }
+}
+
+test "qa_reg challenger1 distribution log_prob rejects mismatched param and value shapes" {
+    let ctx = marrow_core.Context.default(341u64)
+    let v2 = ctx.from_f32_slice([0.2f32, 0.8], [2u64], false) catch { _ => { assert(false); return } }
+    let hi2 = ctx.from_f32_slice([1.0f32, 2.0], [2u64], false) catch { _ => { assert(false); return } }
+    let v3 = ctx.from_f32_slice([0.5f32, 0.5, 0.5], [3u64], false) catch { _ => { assert(false); return } }
+    let v4 = ctx.from_f32_slice([0.5f32, 0.5, 0.5, 0.5], [4u64], false) catch { _ => { assert(false); return } }
+    let m22 = ctx.ones_f32([2u64, 2u64], false) catch { _ => { assert(false); return } }
+
+    // Uniform.log_prob: low=[2] vs value=[4] -> ShapeMismatch
+    let u_val_err = try { let _lp = (Uniform { low: v2, high: hi2 }).log_prob(mut ctx, v4)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(u_val_err)
+
+    // Uniform.log_prob: low=[2,2] vs high=[4] -> ShapeMismatch
+    let u_lh_err = try { let _lp = (Uniform { low: m22, high: v4 }).log_prob(mut ctx, m22)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(u_lh_err)
+
+    // Normal.log_prob: loc=[2] vs scale=[3] and loc=[2] vs value=[4] -> ShapeMismatch
+    let n_ls_err = try { let _lp = (Normal { loc: v2, scale: v3 }).log_prob(mut ctx, v2)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(n_ls_err)
+
+    let n_val_err = try { let _lp = (Normal { loc: v2, scale: hi2 }).log_prob(mut ctx, v4)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(n_val_err)
+
+    // Bernoulli.log_prob: probs=[2] vs value=[4] -> ShapeMismatch
+    let b_val_err = try { let _lp = (Bernoulli { probs: v2 }).log_prob(mut ctx, v4)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(b_val_err)
+}

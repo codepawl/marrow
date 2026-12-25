@@ -40,6 +40,7 @@ pub struct SGD {
     pub nesterov: bool
 }
 
+/// Creates an SGD optimizer. Unlike `AdamW`/`RMSprop`/`Adagrad`/`Muon`/`Adafactor`, `SGD.new` does not take `ctx` because velocity buffers are allocated lazily during `step`.
 pub fn SGD.new(params: [marrow_core.Tensor], lr: f32, momentum: f32, dampening: f32, weight_decay: f32, nesterov: bool) -> SGD {
     let p_vec = Vec.with_capacity<marrow_core.Tensor>(params.len())
     let lr_vec = Vec.with_capacity<f32>(params.len())
@@ -63,9 +64,24 @@ pub fn SGD.from_param_groups(groups: [ParamGroup], momentum: f32, dampening: f32
     SGD { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, velocities: v_vec, lr: base_lr, momentum: momentum, dampening: dampening, weight_decay: base_wd, nesterov: nesterov }
 }
 
+/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
 pub fn SGD.set_lr(mut opt: SGD, lr: f32) {
+    if opt.lr > 0.0f32 {
+        let ratio = lr / opt.lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn SGD.set_group_lrs(mut opt: SGD, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
+    if !lrs.is_empty() { opt.lr = lrs[0u64] }
 }
 
 pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
@@ -219,9 +235,24 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
     }
 }
 
+/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
 pub fn AdamW.set_lr(mut opt: AdamW, lr: f32) {
+    if opt.lr > 0.0f32 {
+        let ratio = lr / opt.lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn AdamW.set_group_lrs(mut opt: AdamW, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
+    if !lrs.is_empty() { opt.lr = lrs[0u64] }
 }
 
 /// Convenience wrapper returning coupled L2 `Adam` (`decoupled = false`).
@@ -344,9 +375,24 @@ pub fn RMSprop.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
     }
 }
 
+/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
 pub fn RMSprop.set_lr(mut opt: RMSprop, lr: f32) {
+    if opt.lr > 0.0f32 {
+        let ratio = lr / opt.lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn RMSprop.set_group_lrs(mut opt: RMSprop, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
+    if !lrs.is_empty() { opt.lr = lrs[0u64] }
 }
 
 pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
@@ -367,7 +413,8 @@ pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) fails { marr
                 let avg = if opt.centered {
                     let ga = a * opt.grad_avg[i][j].to_f64() + one_m_a * g
                     opt.grad_avg[i][j] = ga.to_f32()
-                    std.f64.sqrt(sq - ga * ga) + opt.eps.to_f64()
+                    let centered_var = if sq > ga * ga { sq - ga * ga } else { 0.0f64 }
+                    std.f64.sqrt(centered_var) + opt.eps.to_f64()
                 } else {
                     std.f64.sqrt(sq) + opt.eps.to_f64()
                 }
@@ -445,9 +492,24 @@ pub fn Adagrad.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
     Adagrad { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, sums: s_vec, step_count: 0u64, lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
 }
 
+/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
 pub fn Adagrad.set_lr(mut opt: Adagrad, lr: f32) {
+    if opt.lr > 0.0f32 {
+        let ratio = lr / opt.lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn Adagrad.set_group_lrs(mut opt: Adagrad, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
+    if !lrs.is_empty() { opt.lr = lrs[0u64] }
 }
 
 pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
@@ -598,9 +660,24 @@ pub fn Muon.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], mo
     Muon { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, momentum_bufs: m_vec, lr: base_lr, momentum: momentum, ns_steps: 5u64 }
 }
 
+/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
 pub fn Muon.set_lr(mut opt: Muon, lr: f32) {
+    if opt.lr > 0.0f32 {
+        let ratio = lr / opt.lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn Muon.set_group_lrs(mut opt: Muon, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
+    if !lrs.is_empty() { opt.lr = lrs[0u64] }
 }
 
 pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
@@ -728,9 +805,24 @@ pub fn Adafactor.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup
     Adafactor { params: p_vec, param_lrs: lr_vec, param_wds: wd_vec, row_factors: r_vec, col_factors: c_vec, lr: base_lr, beta2: 0.999f32, eps: 1e-8f32 }
 }
 
+/// Updates `opt.lr` and scales per-parameter `param_lrs` proportionally when `opt.lr > 0.0f32` (falls back to uniform `lr` otherwise).
 pub fn Adafactor.set_lr(mut opt: Adafactor, lr: f32) {
+    if opt.lr > 0.0f32 {
+        let ratio = lr / opt.lr
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = opt.param_lrs[i] * ratio }
+    } else {
+        for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+    }
     opt.lr = lr
-    for i in 0u64..opt.param_lrs.len() { opt.param_lrs[i] = lr }
+}
+
+/// Sets explicit per-parameter learning rates (`lrs.len() == opt.params.len()`).
+pub fn Adafactor.set_group_lrs(mut opt: Adafactor, lrs: [f32]) fails { marrow_core.MarrowError } {
+    if lrs.len() != opt.param_lrs.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
+    }
+    for i in 0u64..lrs.len() { opt.param_lrs[i] = lrs[i] }
+    if !lrs.is_empty() { opt.lr = lrs[0u64] }
 }
 
 pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) fails { marrow_core.MarrowError } {

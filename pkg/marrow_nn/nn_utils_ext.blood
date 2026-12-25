@@ -194,8 +194,23 @@ pub fn einops_reduce(
         let known_prod: u64 = 1u64
         let unknown_idx: i64 = -1i64
         for ai in 0u64..g.len() {
-            if axes.lookup(g[ai].clone()) is .Some(sz) { known_prod = known_prod * sz }
-            else if unknown_idx < 0i64 { unknown_idx = ai.to_i64() }
+            if axes.lookup(g[ai].clone()) is .Some(sz) {
+                if sz == 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "einops zero axis size" }
+                }
+                known_prod = known_prod * sz
+            } else if unknown_idx < 0i64 {
+                unknown_idx = ai.to_i64()
+            } else {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "einops ambiguous axis in group" }
+            }
+        }
+        if unknown_idx >= 0i64 {
+            if dim_sz % known_prod != 0u64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "einops axis size not divisible" }
+            }
+        } else if known_prod != dim_sz {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "einops axis size mismatch" }
         }
         for ai in 0u64..g.len() {
             let nm = g[ai].clone()
@@ -208,7 +223,18 @@ pub fn einops_reduce(
     let keep_names = Vec.new<str>()
     for gi in 0u64..rhs_groups.len() {
         let g = rhs_groups[gi]
-        for ai in 0u64..g.len() { keep_names.push(g[ai].clone()) }
+        for ai in 0u64..g.len() {
+            let nm = g[ai].clone()
+            let known_in_lhs = for fi in 0u64..flat_names.len() {
+                if flat_names[fi] == nm { break true }
+            } else {
+                false
+            }
+            if !known_in_lhs {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "einops unknown rhs axis: ${nm}" }
+            }
+            keep_names.push(nm)
+        }
     }
     // Reduce absent axes from highest index down to lowest.
     let i_rev = flat_names.len()

@@ -1,0 +1,100 @@
+/// Black-box QA regression tests for marrow_data (Items #15, #16, #32d).
+namespace marrow_data
+
+test "qa_reg #15 load_batch_parallel propagates real errors and allows valid empty sample" {
+    let ctx = marrow_core.Context.default(715u64)
+
+    // 1. Real error (InvalidArchive from malformed JSONL? No, JsonlDataset errors at parse; OutOfBounds from bad index
+    // vs DatasetKind.Token OOB, or check empty sample with target_id = -1)
+    let empty_s = Sample {
+        features: Vec.new<f32>(),
+        feature_shape: Vec.new<u64>(),
+        target: Vec.new<f32>(),
+        target_shape: Vec.new<u64>(),
+        target_id: -1i64,
+    }
+    let ds_empty = TensorDataset.new([empty_s])
+    provide { std.tasks.Tasks.Deterministic } {
+        let batch = load_batch_parallel(mut ctx, ds_empty, [0u64], false) catch { _ => { assert(false); return } }
+        assert(batch.batch_size == 1u64)
+        let tids = ctx.to_i64_vec(batch.target_ids) catch { _ => { assert(false); return } }
+        assert(tids[0u64] == -1i64)
+    }
+
+    // 2. OOB propagates OutOfBounds
+    let s0 = Sample {
+        features: [1.0f32, 2.0],
+        feature_shape: [2u64],
+        target: [0.0f32],
+        target_shape: [1u64],
+        target_id: 0i64,
+    }
+    let ds_ok = TensorDataset.new([s0])
+    provide { std.tasks.Tasks.Deterministic } {
+        let err_oob = try { let _b = load_batch_parallel(mut ctx, ds_ok, [5u64], false)?; false } catch {
+            marrow_core.MarrowError.OutOfBounds { .. } => true
+            _ => false
+        }
+        assert(err_oob)
+    }
+}
+
+test "qa_reg #16 TokenDataset preserves I64 precision > 2^24 and works with Embedding" {
+    provide { marrow_core.Backend.CpuSimd, std.tasks.Tasks.Deterministic } {
+        let ctx = marrow_core.Context.default(716u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = marrow_nn.ModuleRegistry.new()
+
+        let big0: i64 = 16_777_217i64 // 2^24 + 1 (loses precision if cast to f32)
+        let big1: i64 = 16_777_219i64
+        let tds = TokenDataset.new([big0, big1, big0, big1, big0], 2u64, 1u64)
+
+        let ts0 = tds.get_tokens(0u64) catch { _ => { assert(false); return } }
+        assert(ts0.features[0u64] == big0 && ts0.features[1u64] == big1)
+
+        let batch = load_batch_parallel_dataset(mut ctx, DatasetKind.Token { ds: tds }, [0u64, 1u64], false) catch { _ => { assert(false); return } }
+        let in_meta = ctx.resolve_meta(batch.inputs) catch { _ => { assert(false); return } }
+        assert(in_meta.dtype == marrow_core.DType.I64)
+        let in_vals = ctx.to_i64_vec(batch.inputs) catch { _ => { assert(false); return } }
+        assert(in_vals[0u64] == big0 && in_vals[1u64] == big1)
+
+        // Small-index TokenDataset directly usable with Embedding.forward
+        let small_tds = TokenDataset.new([0i64, 2i64, 1i64, 3i64], 2u64, 1u64)
+        let emb_batch = load_batch_parallel_dataset(mut ctx, DatasetKind.Token { ds: small_tds }, [0u64], false) catch { _ => { assert(false); return } }
+        let emb = marrow_nn.Embedding.new(mut ctx, mut reg, "emb", 4u64, 3u64) catch { _ => { assert(false); return } }
+        let out = emb.forward(mut ctx, mut tape, emb_batch.inputs) catch { _ => { assert(false); return } }
+        let om = ctx.resolve_meta(out) catch { _ => { assert(false); return } }
+        assert(om.rank == 3u8 && om.shape[0u64] == 1u64 && om.shape[1u64] == 2u64 && om.shape[2u64] == 3u64)
+    }
+}
+
+test "qa_reg #32d random_split subsets preserve exact counts and disjoint elements" {
+    let samples = Vec.with_capacity<Sample>(7u64)
+    for i in 0u64..7u64 {
+        samples.push(Sample {
+            features: [i.to_f32()],
+            feature_shape: [1u64],
+            target: [i.to_f32()],
+            target_shape: [1u64],
+            target_id: i.to_i64(),
+        })
+    }
+    let ds = TensorDataset.new(move samples)
+    let splits = random_split(ds, [2u64, 3u64, 2u64], 42u64) catch { _ => { assert(false); return } }
+    assert(splits.len() == 3u64)
+    assert(splits[0u64].len() == 2u64)
+    assert(splits[1u64].len() == 3u64)
+    assert(splits[2u64].len() == 2u64)
+
+    let seen = [false, false, false, false, false, false, false]
+    for s_idx in 0u64..splits.len() {
+        let sub_len = splits[s_idx].len()
+        for j in 0u64..sub_len {
+            let item = splits[s_idx].get(j) catch { _ => { assert(false); return } }
+            let id = item.target_id.to_u64()
+            assert(id < 7u64 && !seen[id])
+            seen[id] = true
+        }
+    }
+    for k in 0u64..7u64 { assert(seen[k]) }
+}

@@ -145,6 +145,9 @@ pub fn Context.convolution(
 ) -> Tensor needs { Backend } fails { MarrowError } {
     let im = ctx.resolve_meta(input)?
     let wm = ctx.resolve_meta(weight)?
+    if groups <= 0i64 {
+        fail MarrowError.ShapeMismatch { detail: "convolution groups must be positive" }
+    }
     if im.rank == 4u8 && !transposed {
         let sh = if !stride.is_empty() { stride[0u64] } else { 1i64 }
         let sw = if stride.len() > 1u64 { stride[1u64] } else { sh }
@@ -160,19 +163,50 @@ pub fn Context.convolution(
     let bv = if bias is .Some(b) { ctx.to_f32_vec(b)? } else { Vec.new<f32>() }
     let g_u = groups.to_u64()
     if im.rank == 3u8 {
+        if wm.rank != 3u8 {
+            fail MarrowError.ShapeMismatch { detail: "conv1d expects 3D input and weight" }
+        }
         let batch = im.shape[0u64]
         let c_in = im.shape[1u64]
         let in_l = im.shape[2u64]
         let c_out = if transposed { wm.shape[1u64] * g_u } else { wm.shape[0u64] }
         let k_l = wm.shape[2u64]
-        let sl = if !stride.is_empty() { stride[0u64].to_u64() } else { 1u64 }
-        let pl = if !padding.is_empty() { padding[0u64].to_u64() } else { 0u64 }
-        let dl = if !dilation.is_empty() { dilation[0u64].to_u64() } else { 1u64 }
-        let opl = if !output_padding.is_empty() { output_padding[0u64].to_u64() } else { 0u64 }
+        let sl_i = if !stride.is_empty() { stride[0u64] } else { 1i64 }
+        let pl_i = if !padding.is_empty() { padding[0u64] } else { 0i64 }
+        let dl_i = if !dilation.is_empty() { dilation[0u64] } else { 1i64 }
+        let opl_i = if !output_padding.is_empty() { output_padding[0u64] } else { 0i64 }
+        if sl_i <= 0i64 || dl_i <= 0i64 || pl_i < 0i64 || opl_i < 0i64 {
+            fail MarrowError.ShapeMismatch { detail: "conv1d invalid stride/padding/dilation" }
+        }
+        if c_in == 0u64 || c_out == 0u64 || k_l == 0u64 || c_in % g_u != 0u64 || c_out % g_u != 0u64 {
+            fail MarrowError.ShapeMismatch { detail: "conv1d channel or kernel shape mismatch" }
+        }
+        if transposed {
+            if wm.shape[0u64] != c_in {
+                fail MarrowError.ShapeMismatch { detail: "conv_transpose1d weight in_channels mismatch" }
+            }
+        } else if wm.shape[1u64] * g_u != c_in {
+            fail MarrowError.ShapeMismatch { detail: "conv1d weight in_channels mismatch" }
+        }
+        if bias is .Some(b_t) {
+            let bm = ctx.resolve_meta(b_t)?
+            if bm.rank != 1u8 || bm.shape[0u64] != c_out {
+                fail MarrowError.ShapeMismatch { detail: "conv1d bias shape mismatch" }
+            }
+        }
+        let sl = sl_i.to_u64()
+        let pl = pl_i.to_u64()
+        let dl = dl_i.to_u64()
+        let opl = opl_i.to_u64()
         let out_l = if transposed {
-            (in_l - 1u64) * sl + dl * (k_l - 1u64) + opl + 1u64 - 2u64 * pl
+            if in_l == 0u64 { fail MarrowError.ShapeMismatch { detail: "conv_transpose1d empty input" } }
+            let ol_i = (in_l.to_i64() - 1i64) * sl_i + dl_i * (k_l.to_i64() - 1i64) + opl_i + 1i64 - 2i64 * pl_i
+            if ol_i <= 0i64 { fail MarrowError.ShapeMismatch { detail: "conv_transpose1d output length must be positive" } }
+            ol_i.to_u64()
         } else {
-            (in_l + 2u64 * pl - dl * (k_l - 1u64) - 1u64) / sl + 1u64
+            let il_num = in_l.to_i64() + 2i64 * pl_i - dl_i * (k_l.to_i64() - 1i64) - 1i64
+            if il_num < 0i64 { fail MarrowError.ShapeMismatch { detail: "conv1d output length must be positive" } }
+            (il_num / sl_i + 1i64).to_u64()
         }
         let c_in_g = c_in / g_u
         let c_out_g = c_out / g_u
@@ -229,6 +263,9 @@ pub fn Context.convolution(
         return ctx.register_f32_tensor(move out_data, bucket, sh, 3u8, false)
     }
     if im.rank == 4u8 && transposed {
+        if wm.rank != 4u8 {
+            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d expects 4D input and weight" }
+        }
         let batch = im.shape[0u64]
         let c_in = im.shape[1u64]
         let ih = im.shape[2u64]
@@ -236,16 +273,39 @@ pub fn Context.convolution(
         let c_out = wm.shape[1u64] * g_u
         let kh = wm.shape[2u64]
         let kw = wm.shape[3u64]
-        let sh = if !stride.is_empty() { stride[0u64].to_u64() } else { 1u64 }
-        let sw = if stride.len() > 1u64 { stride[1u64].to_u64() } else { sh }
-        let ph = if !padding.is_empty() { padding[0u64].to_u64() } else { 0u64 }
-        let pw = if padding.len() > 1u64 { padding[1u64].to_u64() } else { ph }
-        let dh = if !dilation.is_empty() { dilation[0u64].to_u64() } else { 1u64 }
-        let dw = if dilation.len() > 1u64 { dilation[1u64].to_u64() } else { dh }
-        let oph = if !output_padding.is_empty() { output_padding[0u64].to_u64() } else { 0u64 }
-        let opw = if output_padding.len() > 1u64 { output_padding[1u64].to_u64() } else { oph }
-        let oh = (ih - 1u64) * sh + dh * (kh - 1u64) + oph + 1u64 - 2u64 * ph
-        let ow = (iw - 1u64) * sw + dw * (kw - 1u64) + opw + 1u64 - 2u64 * pw
+        let sh_i = if !stride.is_empty() { stride[0u64] } else { 1i64 }
+        let sw_i = if stride.len() > 1u64 { stride[1u64] } else { sh_i }
+        let ph_i = if !padding.is_empty() { padding[0u64] } else { 0i64 }
+        let pw_i = if padding.len() > 1u64 { padding[1u64] } else { ph_i }
+        let dh_i = if !dilation.is_empty() { dilation[0u64] } else { 1i64 }
+        let dw_i = if dilation.len() > 1u64 { dilation[1u64] } else { dh_i }
+        let oph_i = if !output_padding.is_empty() { output_padding[0u64] } else { 0i64 }
+        let opw_i = if output_padding.len() > 1u64 { output_padding[1u64] } else { oph_i }
+        if sh_i <= 0i64 || sw_i <= 0i64 || dh_i <= 0i64 || dw_i <= 0i64 || ph_i < 0i64 || pw_i < 0i64 || oph_i < 0i64 || opw_i < 0i64 {
+            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d invalid stride/padding/dilation" }
+        }
+        if c_in == 0u64 || c_out == 0u64 || kh == 0u64 || kw == 0u64 || ih == 0u64 || iw == 0u64 || c_in % g_u != 0u64 || wm.shape[0u64] != c_in {
+            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d channel or kernel shape mismatch" }
+        }
+        if bias is .Some(b_t) {
+            let bm = ctx.resolve_meta(b_t)?
+            if bm.rank != 1u8 || bm.shape[0u64] != c_out {
+                fail MarrowError.ShapeMismatch { detail: "conv_transpose2d bias shape mismatch" }
+            }
+        }
+        let oh_i = (ih.to_i64() - 1i64) * sh_i + dh_i * (kh.to_i64() - 1i64) + oph_i + 1i64 - 2i64 * ph_i
+        let ow_i = (iw.to_i64() - 1i64) * sw_i + dw_i * (kw.to_i64() - 1i64) + opw_i + 1i64 - 2i64 * pw_i
+        if oh_i <= 0i64 || ow_i <= 0i64 {
+            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d output spatial size must be positive" }
+        }
+        let sh = sh_i.to_u64()
+        let sw = sw_i.to_u64()
+        let ph = ph_i.to_u64()
+        let pw = pw_i.to_u64()
+        let dh = dh_i.to_u64()
+        let dw = dw_i.to_u64()
+        let oh = oh_i.to_u64()
+        let ow = ow_i.to_u64()
         let c_in_g = c_in / g_u
         let c_out_g = c_out / g_u
         let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * oh * ow)
@@ -289,16 +349,19 @@ pub fn Context.convolution(
         return ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
     }
     if im.rank == 5u8 && !transposed {
-        let sd = if !stride.is_empty() { stride[0u64].to_u64() } else { 1u64 }
-        let sh = if stride.len() > 1u64 { stride[1u64].to_u64() } else { sd }
-        let sw = if stride.len() > 2u64 { stride[2u64].to_u64() } else { sh }
-        let pd = if !padding.is_empty() { padding[0u64].to_u64() } else { 0u64 }
-        let ph = if padding.len() > 1u64 { padding[1u64].to_u64() } else { pd }
-        let pw = if padding.len() > 2u64 { padding[2u64].to_u64() } else { ph }
-        let dd = if !dilation.is_empty() { dilation[0u64].to_u64() } else { 1u64 }
-        let dh = if dilation.len() > 1u64 { dilation[1u64].to_u64() } else { dd }
-        let dw = if dilation.len() > 2u64 { dilation[2u64].to_u64() } else { dh }
-        return ctx.conv3d(input, weight, bias, sd, sh, sw, pd, ph, pw, dd, dh, dw, g_u)?
+        let sd_i = if !stride.is_empty() { stride[0u64] } else { 1i64 }
+        let sh_i = if stride.len() > 1u64 { stride[1u64] } else { sd_i }
+        let sw_i = if stride.len() > 2u64 { stride[2u64] } else { sh_i }
+        let pd_i = if !padding.is_empty() { padding[0u64] } else { 0i64 }
+        let ph_i = if padding.len() > 1u64 { padding[1u64] } else { pd_i }
+        let pw_i = if padding.len() > 2u64 { padding[2u64] } else { ph_i }
+        let dd_i = if !dilation.is_empty() { dilation[0u64] } else { 1i64 }
+        let dh_i = if dilation.len() > 1u64 { dilation[1u64] } else { dd_i }
+        let dw_i = if dilation.len() > 2u64 { dilation[2u64] } else { dh_i }
+        if sd_i <= 0i64 || sh_i <= 0i64 || sw_i <= 0i64 || dd_i <= 0i64 || dh_i <= 0i64 || dw_i <= 0i64 || pd_i < 0i64 || ph_i < 0i64 || pw_i < 0i64 {
+            fail MarrowError.ShapeMismatch { detail: "conv3d invalid stride/padding/dilation" }
+        }
+        return ctx.conv3d(input, weight, bias, sd_i.to_u64(), sh_i.to_u64(), sw_i.to_u64(), pd_i.to_u64(), ph_i.to_u64(), pw_i.to_u64(), dd_i.to_u64(), dh_i.to_u64(), dw_i.to_u64(), g_u)?
     }
     fail MarrowError.ShapeMismatch { detail: "unsupported convolution rank/mode" }
 }

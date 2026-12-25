@@ -1,0 +1,73 @@
+/// Black-box QA regression tests for marrow_optim (Items #14, #28, Open Q4).
+namespace marrow_optim
+
+test "qa_reg #14 ReduceLROnPlateau handles negative metrics properly" {
+    let sched = ReduceLROnPlateau.new(1.0f32, 0.5f32, 1u64, 1e-6f32, true)
+    assert(sched.step(-10.0f32) == 1.0f32)
+    // -9.9995 is WORSE than -10.0 when minimizing; after patience=1 (2 bad steps) LR decays
+    assert(sched.step(-9.9995f32) == 1.0f32)
+    let decayed = sched.step(-9.9995f32)
+    assert(std.f32.abs(decayed - 0.5f32) < 1e-6f32)
+
+    // -10.5 IS an improvement over -10.0 when minimizing; must not decay
+    let kept = sched.step(-10.5f32)
+    assert(std.f32.abs(kept - 0.5f32) < 1e-6f32)
+}
+
+test "qa_reg #28 set_lr scales per-group param_lrs proportionally across all 6 optimizers" {
+    let ctx = marrow_core.Context.default(528u64)
+    let p1 = ctx.ones_f32([2u64], true) catch { _ => { assert(false); return } }
+    let p2 = ctx.ones_f32([2u64], true) catch { _ => { assert(false); return } }
+    let groups = [
+        ParamGroup { params: [p1], lr: 0.1f32, weight_decay: 0.0f32 },
+        ParamGroup { params: [p2], lr: 0.01f32, weight_decay: 0.0f32 },
+    ]
+
+    let opt_adamw = AdamW.from_param_groups(ctx, groups, 0.9f32, 0.999f32, 1e-8f32, true) catch { _ => { assert(false); return } }
+    opt_adamw.set_lr(0.05f32)
+    assert(std.f32.abs(opt_adamw.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_adamw.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_sgd = SGD.from_param_groups(groups, 0.9f32, 0.0f32, false)
+    opt_sgd.set_lr(0.05f32)
+    assert(std.f32.abs(opt_sgd.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_sgd.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_rms = RMSprop.new(ctx, [p1, p2], 0.1f32, 0.99f32, 1e-8f32, 0.0f32, 0.0f32, false) catch { _ => { assert(false); return } }
+    opt_rms.set_group_lrs([0.1f32, 0.01f32]) catch { _ => { assert(false); return } }
+    opt_rms.set_lr(0.05f32)
+    assert(std.f32.abs(opt_rms.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_rms.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_ada = Adagrad.new(ctx, [p1, p2], 0.1f32, 0.0f32, 0.0f32, 1e-10f32) catch { _ => { assert(false); return } }
+    opt_ada.set_group_lrs([0.1f32, 0.01f32]) catch { _ => { assert(false); return } }
+    opt_ada.set_lr(0.05f32)
+    assert(std.f32.abs(opt_ada.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_ada.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_muon = Muon.from_param_groups(ctx, groups, 0.95f32) catch { _ => { assert(false); return } }
+    opt_muon.set_lr(0.05f32)
+    assert(std.f32.abs(opt_muon.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_muon.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+
+    let opt_af = Adafactor.new(ctx, [p1, p2], 0.1f32) catch { _ => { assert(false); return } }
+    opt_af.set_group_lrs([0.1f32, 0.01f32]) catch { _ => { assert(false); return } }
+    opt_af.set_lr(0.05f32)
+    assert(std.f32.abs(opt_af.param_lrs[0u64] - 0.05f32) < 1e-6f32)
+    assert(std.f32.abs(opt_af.param_lrs[1u64] - 0.005f32) < 1e-6f32)
+}
+
+test "qa_reg open_q4 RMSprop centered=true constant gradient produces finite non-NaN params" {
+    let ctx = marrow_core.Context.default(540u64)
+    let p = ctx.from_f32_slice([2.0f32, -3.0, 0.5, 4.0], [4u64], true) catch { _ => { assert(false); return } }
+    let opt = RMSprop.new(ctx, [p], 0.01f32, 0.99f32, 1e-8f32, 0.0f32, 0.0f32, true) catch { _ => { assert(false); return } }
+    let const_g = ctx.from_f32_slice([1.0f32, 1.0, 1.0, 1.0], [4u64], false) catch { _ => { assert(false); return } }
+    ctx.set_grad(p, const_g) catch { _ => { assert(false); return } }
+    for _step in 0u64..200u64 {
+        opt.step(mut ctx) catch { _ => { assert(false); return } }
+    }
+    let pv = ctx.to_f32_vec(p) catch { _ => { assert(false); return } }
+    for i in 0u64..4u64 {
+        assert(pv[i] == pv[i] && std.f32.abs(pv[i]) < 100.0f32)
+    }
+}

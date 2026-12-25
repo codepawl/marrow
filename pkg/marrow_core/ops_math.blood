@@ -397,6 +397,9 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     if xm.rank != 4u8 || wm.rank != 4u8 {
         fail MarrowError.ShapeMismatch { detail: "conv2d expects 4D NCHW input and weight" }
     }
+    if groups <= 0i64 || stride_h <= 0i64 || stride_w <= 0i64 || dil_h <= 0i64 || dil_w <= 0i64 || pad_h < 0i64 || pad_w < 0i64 {
+        fail MarrowError.ShapeMismatch { detail: "conv2d invalid stride/padding/dilation/groups" }
+    }
     let n = xm.shape[0u64]
     let c_in = xm.shape[1u64]
     let h_in = xm.shape[2u64]
@@ -404,15 +407,19 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     let c_out = wm.shape[0u64]
     let kh = wm.shape[2u64]
     let kw = wm.shape[3u64]
-    let h_out = ((h_in.to_i64() + 2i64 * pad_h - dil_h * (kh.to_i64() - 1i64) - 1i64) / stride_h + 1i64).to_u64()
-    let w_out = ((w_in.to_i64() + 2i64 * pad_w - dil_w * (kw.to_i64() - 1i64) - 1i64) / stride_w + 1i64).to_u64()
+    let g_u = groups.to_u64()
+    if c_in == 0u64 || c_out == 0u64 || kh == 0u64 || kw == 0u64 || c_in % g_u != 0u64 || c_out % g_u != 0u64 || wm.shape[1u64] * g_u != c_in {
+        fail MarrowError.ShapeMismatch { detail: "conv2d channel or kernel shape mismatch" }
+    }
+    let h_num = h_in.to_i64() + 2i64 * pad_h - dil_h * (kh.to_i64() - 1i64) - 1i64
+    let w_num = w_in.to_i64() + 2i64 * pad_w - dil_w * (kw.to_i64() - 1i64) - 1i64
+    if h_num < 0i64 || w_num < 0i64 {
+        fail MarrowError.ShapeMismatch { detail: "conv2d output spatial size must be positive" }
+    }
+    let h_out = (h_num / stride_h + 1i64).to_u64()
+    let w_out = (w_num / stride_w + 1i64).to_u64()
     let cfg = [n.to_i64(), c_in.to_i64(), h_in.to_i64(), w_in.to_i64(), c_out.to_i64(), kh.to_i64(), kw.to_i64(), stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups]
     let out_shape = [n, c_out, h_out, w_out, 0u64, 0u64, 0u64, 0u64]
-    let (out_data, bucket) = ctx.pop_f32_buf(n * c_out * h_out * w_out)
-    let x_idx = ctx.storage_index(xm.storage_key_raw)?
-    let w_idx = ctx.storage_index(wm.storage_key_raw)?
-    let x_off = xm.storage_offset.to_u64()
-    let w_off = wm.storage_offset.to_u64()
     let has_b = bias.is_some()
     let b_idx: u64 = 0u64
     let b_off: u64 = 0u64
@@ -420,9 +427,17 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
         let b_c = ctx.contiguous(b_t)?
         let bm = ctx.resolve_meta(b_c)?
         check_cpu_f32(bm)?
+        if bm.rank != 1u8 || bm.shape[0u64] != c_out {
+            fail MarrowError.ShapeMismatch { detail: "conv2d bias shape mismatch" }
+        }
         b_idx = ctx.storage_index(bm.storage_key_raw)?
         b_off = bm.storage_offset.to_u64()
     }
+    let (out_data, bucket) = ctx.pop_f32_buf(n * c_out * h_out * w_out)
+    let x_idx = ctx.storage_index(xm.storage_key_raw)?
+    let w_idx = ctx.storage_index(wm.storage_key_raw)?
+    let x_off = xm.storage_offset.to_u64()
+    let w_off = wm.storage_offset.to_u64()
     let empty_f: [f32] = []
     let storages_view = ctx.storages.values_view()
     match storages_view[x_idx].buf {

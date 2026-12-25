@@ -279,6 +279,13 @@ layer MockNnDeviceTransfer: marrow_core.DeviceTransfer {
         for i in 0u64..dst.len() { dst[i] = 0.0f32 }
         .Ok(())
     }
+    fn h2d_bytes(_device: marrow_core.Device, _dst_ptr: u64, _src: [u8]) -> Result<(), marrow_core.MarrowError> {
+        .Ok(())
+    }
+    fn d2h_bytes(_device: marrow_core.Device, _src_ptr: u64, mut dst: [u8]) -> Result<(), marrow_core.MarrowError> {
+        for i in 0u64..dst.len() { dst[i] = 0u8 }
+        .Ok(())
+    }
     fn d2d_copy(_device: marrow_core.Device, _dst_ptr: u64, _src_ptr: u64, _byte_len: u64) -> Result<(), marrow_core.MarrowError> {
         .Ok(())
     }

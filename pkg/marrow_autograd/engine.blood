@@ -84,12 +84,18 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
             push_if_valid(mut stack, v.meta.grad_node_idx)
         }
         GradNode.RoPE { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.RoPEOffset { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
         GradNode.Conv1d { input, weight, bias, .. } => {
             push_if_valid(mut stack, input.meta.grad_node_idx)
             push_if_valid(mut stack, weight.meta.grad_node_idx)
             if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
         }
         GradNode.Conv2d { input, weight, bias, .. } => {
+            push_if_valid(mut stack, input.meta.grad_node_idx)
+            push_if_valid(mut stack, weight.meta.grad_node_idx)
+            if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
+        }
+        GradNode.Conv3d { input, weight, bias, .. } => {
             push_if_valid(mut stack, input.meta.grad_node_idx)
             push_if_valid(mut stack, weight.meta.grad_node_idx)
             if bias is .Some(b) { push_if_valid(mut stack, b.meta.grad_node_idx) }
@@ -124,6 +130,7 @@ fn push_node_parents(mut stack: Vec<u64>, node: GradNode) {
             for i in 0u64..inputs.len() { push_if_valid(mut stack, inputs[i].meta.grad_node_idx) }
         }
         GradNode.SliceDim { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
+        GradNode.SliceDimStep { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
         GradNode.Select { input, .. } => push_if_valid(mut stack, input.meta.grad_node_idx)
         GradNode.Where { lhs, rhs, .. } => {
             push_if_valid(mut stack, lhs.meta.grad_node_idx)
@@ -207,6 +214,20 @@ fn compute_unary_grad(mut ctx: marrow_core.Context, op: UnaryKind, input: SavedT
 }
 
 pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let prev_grad_flag = tape.grad_enabled
+    tape.grad_enabled = false
+    try {
+        tape.backward_body(mut ctx, loss, grad_output, retain_graph)?
+    } catch {
+        err => {
+            tape.grad_enabled = prev_grad_flag
+            fail clone_marrow_error(err)
+        }
+    }
+    tape.grad_enabled = prev_grad_flag
+}
+
+priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_core.Tensor, grad_output: Option<marrow_core.Tensor>, retain_graph: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let loss_meta = ctx.resolve_meta(loss)?
     let root_idx = loss_meta.grad_node_idx
     if root_idx == marrow_core.NO_GRAD_NODE {
@@ -251,8 +272,6 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
     node_grads[root_idx] = seed_grad.key_raw
     let ready = Vec.with_capacity<u64>(n_nodes)
     ready.push(root_idx)
-    let prev_grad_flag = tape.grad_enabled
-    tape.grad_enabled = false
 
     while ready.len() > 0u64 {
         let cur = ready.pop() catch { NotFound => break }
@@ -284,17 +303,18 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
         match node {
             GradNode.Released => {}
             GradNode.AccumulateGrad { leaf } => {
-                let l_meta = ctx.resolve_meta(leaf)?
-                let final_g = if l_meta.hook_id != 0u32 {
-                    let h_idx = (l_meta.hook_id - 1u32).to_u64()
-                    let h_entry = tape.tensor_hooks[h_idx]
-                    let h_fn = h_entry.func
-                    match h_fn(mut ctx, g) {
-                        .Ok(val) => val
-                        .Err(err) => fail clone_marrow_error(err)
+                let _l_meta = ctx.resolve_meta(leaf)?
+                let final_g = g
+                for lh_i in 0u64..tape.leaf_hooks.len() {
+                    let lh = tape.leaf_hooks[lh_i]
+                    if lh.tensor_key_raw == leaf.key_raw && lh.hook_id != 0u32 {
+                        let h_idx = (lh.hook_id - 1u32).to_u64()
+                        let h_fn = tape.tensor_hooks[h_idx].func
+                        final_g = match h_fn(mut ctx, final_g) {
+                            .Ok(val) => val
+                            .Err(err) => fail clone_marrow_error(err)
+                        }
                     }
-                } else {
-                    g
                 }
                 match ctx.get_grad(leaf)? {
                     .Some(prev_g) => {
@@ -771,6 +791,12 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
             }
+            GradNode.RoPEOffset { input, theta, seq_len, pos_offset } => {
+                if input.meta.requires_grad {
+                    let dx = backward_rope_offset(mut ctx, input, theta, seq_len, pos_offset, g)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
             GradNode.Conv1d { input, weight, bias, stride, pad, dilation, groups } => {
                 let (dx, dw, db) = ctx.conv1d_backward(g, input.tensor, weight.tensor, stride, pad, dilation, groups)?
                 if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
@@ -781,6 +807,14 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
             }
             GradNode.Conv2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => {
                 let (dx, dwt, db) = ctx.convolution_backward_2d_ext(g, input.tensor, weight.tensor, sh, sw, ph, pw, dh, dw, groups)?
+                if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
+                if weight.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dwt)? }
+                if bias is .Some(bs) {
+                    if bs.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, bs.meta.grad_node_idx, db)? }
+                }
+            }
+            GradNode.Conv3d { input, weight, bias, sd, sh, sw, pd, ph, pw, dd, dh, dw, groups } => {
+                let (dx, dwt, db) = backward_conv3d(mut ctx, input, weight, sd, sh, sw, pd, ph, pw, dd, dh, dw, groups, g)?
                 if input.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)? }
                 if weight.meta.requires_grad { add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, weight.meta.grad_node_idx, dwt)? }
                 if bias is .Some(bs) {
@@ -908,6 +942,13 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
                     add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
                 }
             }
+            GradNode.SliceDimStep { input, dim, start, stop, step } => {
+                if input.meta.requires_grad {
+                    let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
+                    let dx = ctx.slice_scatter(zeros, g, dim, start, stop, step)?
+                    add_grad_to_node(mut ctx, mut node_grads, mut deps, mut ready, input.meta.grad_node_idx, dx)?
+                }
+            }
             GradNode.Select { input, dim, index } => {
                 if input.meta.requires_grad {
                     let zeros = ctx.zeros(input.meta.shape[0u64..input.meta.rank.to_u64()], marrow_core.DType.F32, false)?
@@ -995,5 +1036,4 @@ pub fn Tape.backward(mut tape: Tape, mut ctx: marrow_core.Context, loss: marrow_
             }
         }
     }
-    tape.grad_enabled = prev_grad_flag
 }

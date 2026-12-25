@@ -229,6 +229,9 @@ pub fn Context.conv3d(
     if im.rank != 5u8 || wm.rank != 5u8 {
         fail MarrowError.ShapeMismatch { detail: "conv3d expects 5D NCDHW input and weight" }
     }
+    if sd == 0u64 || sh == 0u64 || sw == 0u64 || dd == 0u64 || dh == 0u64 || dw == 0u64 || groups == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "conv3d stride, dilation, and groups must be positive" }
+    }
     let batch = im.shape[0u64]
     let c_in = im.shape[1u64]
     let id = im.shape[2u64]
@@ -238,15 +241,32 @@ pub fn Context.conv3d(
     let kd = wm.shape[2u64]
     let kh = wm.shape[3u64]
     let kw = wm.shape[4u64]
-    let od = (id + 2u64 * pd - dd * (kd - 1u64) - 1u64) / sd + 1u64
-    let oh = (ih + 2u64 * ph - dh * (kh - 1u64) - 1u64) / sh + 1u64
-    let ow = (iw + 2u64 * pw - dw * (kw - 1u64) - 1u64) / sw + 1u64
+    if c_in == 0u64 || c_out == 0u64 || kd == 0u64 || kh == 0u64 || kw == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 || wm.shape[1u64] * groups != c_in {
+        fail MarrowError.ShapeMismatch { detail: "conv3d channel or kernel shape mismatch" }
+    }
+    let od_num = id.to_i64() + 2i64 * pd.to_i64() - dd.to_i64() * (kd.to_i64() - 1i64) - 1i64
+    let oh_num = ih.to_i64() + 2i64 * ph.to_i64() - dh.to_i64() * (kh.to_i64() - 1i64) - 1i64
+    let ow_num = iw.to_i64() + 2i64 * pw.to_i64() - dw.to_i64() * (kw.to_i64() - 1i64) - 1i64
+    if od_num < 0i64 || oh_num < 0i64 || ow_num < 0i64 {
+        fail MarrowError.ShapeMismatch { detail: "conv3d output spatial size must be positive" }
+    }
+    let od = (od_num / sd.to_i64() + 1i64).to_u64()
+    let oh = (oh_num / sh.to_i64() + 1i64).to_u64()
+    let ow = (ow_num / sw.to_i64() + 1i64).to_u64()
     let c_in_g = c_in / groups
     let c_out_g = c_out / groups
     let iv = ctx.to_f32_vec(input)?
     let wv = ctx.to_f32_vec(weight)?
     let has_b = bias.is_some()
-    let bv = if bias is .Some(b) { ctx.to_f32_vec(b)? } else { Vec.new<f32>() }
+    let bv = if bias is .Some(b) {
+        let bm = ctx.resolve_meta(b)?
+        if bm.rank != 1u8 || bm.shape[0u64] != c_out {
+            fail MarrowError.ShapeMismatch { detail: "conv3d bias shape mismatch" }
+        }
+        ctx.to_f32_vec(b)?
+    } else {
+        Vec.new<f32>()
+    }
     let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * od * oh * ow)
     for n in 0u64..batch {
         for oc in 0u64..c_out {

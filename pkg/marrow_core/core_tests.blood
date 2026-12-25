@@ -180,6 +180,21 @@ layer MockDeviceTransfer: DeviceTransfer {
         }
         .Ok(())
     }
+    fn h2d_bytes(_device: Device, _dst_ptr: u64, _src: [u8]) -> Result<(), MarrowError> {
+        .Ok(())
+    }
+    fn d2h_bytes(_device: Device, _src_ptr: u64, mut dst: [u8]) -> Result<(), MarrowError> {
+        let count = dst.len() / 4u64
+        for i in 0u64..count {
+            let bits = std.f32.to_bits(i.to_f32() + 1.0f32)
+            let base = i * 4u64
+            dst[base] = (bits & 0xFFu32).to_u8()
+            dst[base + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+            dst[base + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+            dst[base + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+        }
+        .Ok(())
+    }
     fn d2d_copy(_device: Device, _dst_ptr: u64, _src_ptr: u64, _byte_len: u64) -> Result<(), MarrowError> {
         .Ok(())
     }

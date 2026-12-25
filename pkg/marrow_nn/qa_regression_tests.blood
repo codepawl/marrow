@@ -1,0 +1,227 @@
+/// Black-box QA regression tests for marrow_nn (Items #9, #10, #11, #12, #17, #29, #31, #32a/b/c).
+namespace marrow_nn
+
+fn qa_failing_step(mut _ctx: marrow_core.Context, mut _tape: marrow_autograd.Tape, _ids: marrow_core.Tensor, mut _cache: KVCache) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    .Err(marrow_core.MarrowError.InvalidArchive { detail: "intentional step_fn failure" })
+}
+
+test "qa_reg #9 ModuleRegistry.to_device moves Linear BatchNorm2d and offset view in place" {
+    provide { MockNnDeviceTransfer } {
+        let ctx = marrow_core.Context.default(409u64)
+        let reg = ModuleRegistry.new()
+        let root = reg.add_module("net")
+        let fc = Linear.new(mut ctx, mut reg, "fc", 4u64, 3u64, true) catch { _ => { assert(false); return } }
+        let bn = BatchNorm2d.new(mut ctx, mut reg, "bn", 3u64, 1e-5f32, 0.1f32) catch { _ => { assert(false); return } }
+        reg.register_child(root, "fc", fc.mod_id)
+        reg.register_child(root, "bn", bn.mod_id)
+
+        // Add an offset slice view buffer on root to verify storage_offset resets to 0
+        let base_buf = ctx.from_f32_slice([10.0f32, 20.0, 30.0, 40.0], [4u64], true) catch { _ => { assert(false); return } }
+        let view_buf = ctx.slice_dim(base_buf, 0i64, 1i64, 3i64, 1i64) catch { _ => { assert(false); return } }
+        reg.register_buffer(mut ctx, root, "offset_buf", view_buf) catch { _ => { assert(false); return } }
+
+        reg.to_device(mut ctx, root, marrow_core.Device.Cuda { index: 0u8 }) catch { _ => { assert(false); return } }
+
+        let fc_wm = ctx.resolve_meta(fc.weight) catch { _ => { assert(false); return } }
+        let bn_rm = ctx.resolve_meta(bn.running_mean) catch { _ => { assert(false); return } }
+        let vm = ctx.resolve_meta(view_buf) catch { _ => { assert(false); return } }
+        assert(fc_wm.device == marrow_core.Device.Cuda { index: 0u8 } && fc_wm.storage_offset == 0i64)
+        assert(bn_rm.device == marrow_core.Device.Cuda { index: 0u8 } && bn_rm.storage_offset == 0i64)
+        assert(vm.device == marrow_core.Device.Cuda { index: 0u8 } && vm.storage_offset == 0i64)
+    }
+}
+
+test "qa_reg #10 TransformerBlock.forward_cached chunked prefill matches full prefill" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(410u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let block = TransformerBlock.new(mut ctx, mut reg, "blk", 8u64, 16u64, 2u64, 2u64, 1e-5f32) catch { _ => { assert(false); return } }
+        let x = ctx.randn_f32([1u64, 6u64, 8u64], false) catch { _ => { assert(false); return } }
+
+        let cache_full = KVCache.new(1u64)
+        let y_full = block.forward_cached(mut ctx, mut tape, x, mut cache_full, 0u64, true, 10000.0f32) catch { _ => { assert(false); return } }
+        let full_v = ctx.to_f32_vec(y_full) catch { _ => { assert(false); return } }
+
+        let cache_chunk = KVCache.new(1u64)
+        let x0 = ctx.slice_dim(x, 1i64, 0i64, 3i64, 1i64) catch { _ => { assert(false); return } }
+        let x1 = ctx.slice_dim(x, 1i64, 3i64, 6i64, 1i64) catch { _ => { assert(false); return } }
+        let y0 = block.forward_cached(mut ctx, mut tape, x0, mut cache_chunk, 0u64, true, 10000.0f32) catch { _ => { assert(false); return } }
+        let y1 = block.forward_cached(mut ctx, mut tape, x1, mut cache_chunk, 0u64, true, 10000.0f32) catch { _ => { assert(false); return } }
+        let y_chunk = ctx.cat([y0, y1], 1i64) catch { _ => { assert(false); return } }
+        let chunk_v = ctx.to_f32_vec(y_chunk) catch { _ => { assert(false); return } }
+
+        assert(full_v.len() == chunk_v.len())
+        for i in 0u64..full_v.len() {
+            assert(std.f32.abs(full_v[i] - chunk_v[i]) < 1e-5f32)
+        }
+        cache_full.reset_with(mut ctx) catch { _ => { assert(false); return } }
+        cache_chunk.reset_with(mut ctx) catch { _ => { assert(false); return } }
+    }
+}
+
+test "qa_reg #11 KVCache.update over 10 steps and reset_with leaks zero pinned buffers" {
+    let ctx = marrow_core.Context.default(411u64)
+    let base_counts = ctx.live_counts()
+    let cache = KVCache.new(1u64)
+    for _step in 0u64..10u64 {
+        let mark = ctx.begin_scope()
+        let kn = ctx.ones_f32([1u64, 2u64, 1u64, 4u64], false) catch { _ => { assert(false); return } }
+        let vn = ctx.ones_f32([1u64, 2u64, 1u64, 4u64], false) catch { _ => { assert(false); return } }
+        let _kv = cache.update(mut ctx, 0u64, kn, vn) catch { _ => { assert(false); return } }
+        ctx.end_scope(mark)
+        // Only the 2 current cache tensors (k_full, v_full) remain live
+        let cur = ctx.live_counts()
+        assert(cur.0 == base_counts.0 + 2u64 && cur.1 == base_counts.1 + 2u64)
+    }
+    cache.reset_with(mut ctx) catch { _ => { assert(false); return } }
+    let after = ctx.live_counts()
+    assert(after.0 == base_counts.0 && after.1 == base_counts.1)
+}
+
+test "qa_reg #12 generate restores tape.grad_enabled when step_fn fails" {
+    let ctx = marrow_core.Context.default(412u64)
+    let tape = marrow_autograd.Tape.new()
+    let cfg = GenerateConfig {
+        max_new_tokens: 4u64,
+        temperature: 0.0f32,
+        top_k: 0u64,
+        top_p: 1.0f32,
+        repetition_penalty: 1.0f32,
+        eos_token_id: -1i64,
+        seed: 1u64,
+    }
+    let failed = try {
+        let _ids = generate(mut ctx, mut tape, [1i64, 2i64], 1u64, cfg, qa_failing_step)?
+        false
+    } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(failed)
+    assert(tape.grad_enabled)
+}
+
+test "qa_reg #17 fuse_conv_bn_eval requires eval mode and sets requires_grad false" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(417u64)
+        let reg = ModuleRegistry.new()
+        let conv = Conv2d.new(mut ctx, mut reg, "c", 3u64, 4u64, 3u64, 3u64, 1i64, 1i64, 1i64, 1i64, false) catch { _ => { assert(false); return } }
+        let bn = BatchNorm2d.new(mut ctx, mut reg, "bn", 4u64, 1e-5f32, 0.1f32) catch { _ => { assert(false); return } }
+
+        let train_err = try { let _f = fuse_conv_bn_eval(mut ctx, mut reg, "fused", conv, bn)?; false } catch {
+            marrow_core.MarrowError.InvalidStride { .. } => true
+            _ => false
+        }
+        assert(train_err)
+
+        reg.eval(bn.mod_id)
+        let fused = fuse_conv_bn_eval(mut ctx, mut reg, "fused", conv, bn) catch { _ => { assert(false); return } }
+        assert(!(ctx.resolve_meta(fused.weight) catch { _ => { assert(false); return } }).requires_grad)
+        let .Some(fb) = fused.bias else { assert(false); return }
+        assert(!(ctx.resolve_meta(fb) catch { _ => { assert(false); return } }).requires_grad)
+    }
+}
+
+test "qa_reg #29 einops_reduce rejects ambiguous LHS axes and unknown RHS axis" {
+    let ctx = marrow_core.Context.default(429u64)
+    let tape = marrow_autograd.Tape.new()
+    let x = ctx.ones_f32([6u64, 4u64], false) catch { _ => { assert(false); return } }
+    let axes = Map.new<str, u64>()
+
+    let ambig = try { let _r = einops_reduce(mut ctx, mut tape, x, "(a b) c -> a c", "mean", axes)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(ambig)
+
+    let unk_rhs = try { let _r = einops_reduce(mut ctx, mut tape, x, "a b -> a z", "mean", axes)?; false } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(unk_rhs)
+}
+
+test "qa_reg #31 Dropout1d in Sequential and Conv3d.forward_tape" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(431u64)
+        let reg = ModuleRegistry.new()
+        let tape = marrow_autograd.Tape.new()
+        let d1 = Dropout1d.new(mut reg, "drop1d", 0.5f32)
+        let seq = Sequential.new(mut reg, "seq")
+        seq.push(mut reg, Layer.Dropout1d { inner: d1 })
+        reg.eval(seq.mod_id)
+        let x1 = ctx.ones_f32([2u64, 3u64, 4u64], false) catch { _ => { assert(false); return } }
+        let y1 = seq.forward(mut ctx, mut tape, reg, x1) catch { _ => { assert(false); return } }
+        let y1_v = ctx.to_f32_vec(y1) catch { _ => { assert(false); return } }
+        assert(y1_v[0u64] == 1.0f32 && y1_v.len() == 24u64)
+
+        let c3 = Conv3d.new(mut ctx, mut reg, "c3", 1u64, 2u64, 2u64, 2u64, 2u64, 1u64, 1u64, 1u64, 0u64, 0u64, 0u64, 1u64, true) catch { _ => { assert(false); return } }
+        let x3 = ctx.ones_f32([1u64, 1u64, 3u64, 3u64, 3u64], true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x3, true) catch { _ => { assert(false); return } }
+        let y3 = c3.forward_tape(mut ctx, mut tape, x3) catch { _ => { assert(false); return } }
+        let l3 = marrow_autograd.ag_sum_all(mut ctx, mut tape, y3) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, l3, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(x3) catch { _ => { assert(false); return } }).is_some())
+        assert((ctx.get_grad(c3.weight) catch { _ => { assert(false); return } }).is_some())
+    }
+}
+
+test "qa_reg #32a/b/c RotaryEmbedding offset backward, odd head_dim, sample_next_token, MoELayer skip" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(432u64)
+        let tape = marrow_autograd.Tape.new()
+        let reg = ModuleRegistry.new()
+
+        // #32a: RotaryEmbedding.apply pos_offset > 0 differentiable + odd head_dim rejected
+        let rope_ok = RotaryEmbedding.new(4u64, 10000.0f32)
+        let xr = ctx.ones_f32([1u64, 1u64, 2u64, 4u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(xr, true) catch { _ => { assert(false); return } }
+        let yr = rope_ok.apply(mut ctx, mut tape, xr, 5u64) catch { _ => { assert(false); return } }
+        let lr = marrow_autograd.ag_sum_all(mut ctx, mut tape, yr) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, lr, .None, false) catch { _ => { assert(false); return } }
+        assert((ctx.get_grad(xr) catch { _ => { assert(false); return } }).is_some())
+
+        let rope_odd = RotaryEmbedding.new(5u64, 10000.0f32)
+        let x_odd = ctx.ones_f32([1u64, 1u64, 2u64, 5u64], false) catch { _ => { assert(false); return } }
+        let odd_err = try { let _yo = rope_odd.apply(mut ctx, mut tape, x_odd, 0u64)?; false } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(odd_err)
+
+        // #32b: sample_next_token heapsort top_k / greedy
+        let logits = [-10.0f32, 0.5, 12.0, -5.0, 1.0, 2.0]
+        let cfg_greedy = GenerateConfig {
+            max_new_tokens: 1u64, temperature: 0.0f32, top_k: 0u64, top_p: 1.0f32,
+            repetition_penalty: 1.0f32, eos_token_id: -1i64, seed: 7u64,
+        }
+        let rng = marrow_core.PhiloxState { seed: 7u64, offset: 0u64 }
+        assert(sample_next_token(logits, [], cfg_greedy, mut rng) == 2i64)
+        let cfg_topk = GenerateConfig {
+            max_new_tokens: 1u64, temperature: 0.5f32, top_k: 2u64, top_p: 1.0f32,
+            repetition_penalty: 1.0f32, eos_token_id: -1i64, seed: 7u64,
+        }
+        let tok = sample_next_token(logits, [], cfg_topk, mut rng)
+        assert(tok == 2i64 || tok == 5i64)
+
+        // #32c: MoELayer skips zero-token experts cleanly
+        tape.clear()
+        let moe = MoELayer.new(mut ctx, mut reg, "moe", 4u64, 8u64, 4u64, 1u64) catch { _ => { assert(false); return } }
+        // Force router weights so all tokens route strictly to expert 0
+        ctx.write_f32_inplace(moe.router.weight, [
+            10.0f32, 10.0, 10.0, 10.0,
+            -10.0, -10.0, -10.0, -10.0,
+            -10.0, -10.0, -10.0, -10.0,
+            -10.0, -10.0, -10.0, -10.0,
+        ]) catch { _ => { assert(false); return } }
+        let xm = ctx.ones_f32([2u64, 4u64], false) catch { _ => { assert(false); return } }
+        let (ym, aux) = moe.forward(mut ctx, mut tape, xm) catch { _ => { assert(false); return } }
+        let sum_ym = marrow_autograd.ag_sum_all(mut ctx, mut tape, ym) catch { _ => { assert(false); return } }
+        let loss_m = marrow_autograd.ag_add(mut ctx, mut tape, sum_ym, aux) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss_m, .None, false) catch { _ => { assert(false); return } }
+        // Unselected expert 3 receives no gradient when skipped
+        assert((ctx.get_grad(moe.experts[0u64].gate_proj.weight) catch { _ => { assert(false); return } }).is_some())
+        assert((ctx.get_grad(moe.experts[3u64].gate_proj.weight) catch { _ => { assert(false); return } }).is_none())
+    }
+}

@@ -146,21 +146,28 @@ pub fn backward_sdpa(
     (dqt, dkt, dvt)
 }
 
-pub fn backward_rope(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+pub fn backward_rope_offset(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     let xm = input.meta
+    if xm.rank != 4u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_rope expects [B, H, S, D]" }
+    }
     let batch = xm.shape[0u64]
     let heads = xm.shape[1u64]
     let head_dim = xm.shape[3u64]
+    if head_dim == 0u64 || (head_dim % 2u64) != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "rope requires non-zero even head_dim" }
+    }
     let half = head_dim / 2u64
     let gv = ctx.to_f32_vec(g)?
     let (out_data, bucket) = ctx.pop_f32_buf(gv.len())
     for bi in 0u64..batch {
         for hi in 0u64..heads {
             for pos in 0u64..seq_len {
+                let abs_pos = (pos_offset + pos).to_f32()
                 let base = ((bi * heads + hi) * seq_len + pos) * head_dim
                 for d in 0u64..half {
                     let freq = std.f32.pow(theta, -2.0f32 * d.to_f32() / head_dim.to_f32())
-                    let ang = pos.to_f32() * freq
+                    let ang = abs_pos * freq
                     let c = std.f32.cos(ang)
                     let s = std.f32.sin(ang)
                     let g0 = gv[base + d]
@@ -172,6 +179,90 @@ pub fn backward_rope(mut ctx: marrow_core.Context, input: SavedTensor, theta: f3
         }
     }
     ctx.register_f32_tensor(move out_data, bucket, xm.shape, 4u8, false)
+}
+
+pub fn backward_rope(mut ctx: marrow_core.Context, input: SavedTensor, theta: f32, seq_len: u64, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    backward_rope_offset(mut ctx, input, theta, seq_len, 0u64, g)?
+}
+
+pub fn backward_conv3d(
+    mut ctx: marrow_core.Context,
+    input: SavedTensor,
+    weight: SavedTensor,
+    sd: u64,
+    sh: u64,
+    sw: u64,
+    pd: u64,
+    ph: u64,
+    pw: u64,
+    dd: u64,
+    dh: u64,
+    dw: u64,
+    groups: u64,
+    g: marrow_core.Tensor,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let im = input.meta
+    let wm = weight.meta
+    let gm = ctx.resolve_meta(g)?
+    let batch = im.shape[0u64]
+    let c_in = im.shape[1u64]
+    let id = im.shape[2u64]
+    let ih = im.shape[3u64]
+    let iw = im.shape[4u64]
+    let c_out = wm.shape[0u64]
+    let c_in_g = wm.shape[1u64]
+    let kd = wm.shape[2u64]
+    let kh = wm.shape[3u64]
+    let kw = wm.shape[4u64]
+    let od = gm.shape[2u64]
+    let oh = gm.shape[3u64]
+    let ow = gm.shape[4u64]
+    let c_out_g = c_out / groups
+    let iv = ctx.to_f32_vec(input.tensor)?
+    let wv = ctx.to_f32_vec(weight.tensor)?
+    let gv = ctx.to_f32_vec(g)?
+    let (dx, dx_b) = ctx.pop_f32_buf(iv.len())
+    let (dwt, dw_b) = ctx.pop_f32_buf(wv.len())
+    let (db, db_b) = ctx.pop_f32_buf(c_out)
+    for n in 0u64..batch {
+        for oc in 0u64..c_out {
+            let grp = oc / c_out_g
+            for oz in 0u64..od {
+                for oy in 0u64..oh {
+                    for ox in 0u64..ow {
+                        let oi = ((((n * c_out + oc) * od + oz) * oh + oy) * ow) + ox
+                        let g_val = gv[oi]
+                        db[oc] = db[oc] + g_val
+                        for ic_l in 0u64..c_in_g {
+                            let ic = grp * c_in_g + ic_l
+                            for kz in 0u64..kd {
+                                let iz = (oz * sd + kz * dd).to_i64() - pd.to_i64()
+                                if iz < 0i64 || iz.to_u64() >= id { continue }
+                                for ky in 0u64..kh {
+                                    let iy = (oy * sh + ky * dh).to_i64() - ph.to_i64()
+                                    if iy < 0i64 || iy.to_u64() >= ih { continue }
+                                    for kx in 0u64..kw {
+                                        let ix = (ox * sw + kx * dw).to_i64() - pw.to_i64()
+                                        if ix < 0i64 || ix.to_u64() >= iw { continue }
+                                        let ii = ((((n * c_in + ic) * id + iz.to_u64()) * ih + iy.to_u64()) * iw) + ix.to_u64()
+                                        let wi = ((((oc * c_in_g + ic_l) * kd + kz) * kh + ky) * kw) + kx
+                                        dx[ii] = dx[ii] + g_val * wv[wi]
+                                        dwt[wi] = dwt[wi] + g_val * iv[ii]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ch_sh = marrow_core.zero_shape()
+    ch_sh[0u64] = c_out
+    let dxt = ctx.register_f32_tensor(move dx, dx_b, im.shape, 5u8, false)
+    let dwt_t = ctx.register_f32_tensor(move dwt, dw_b, wm.shape, 5u8, false)
+    let dbt = ctx.register_f32_tensor(move db, db_b, ch_sh, 1u8, false)
+    (dxt, dwt_t, dbt)
 }
 
 pub fn backward_batch_norm(
@@ -295,12 +386,18 @@ pub fn backward_group_norm(
 pub fn backward_upsample2d(mut ctx: marrow_core.Context, input: SavedTensor, bilinear: bool, g: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     let im = input.meta
     let gm = ctx.resolve_meta(g)?
+    if im.rank != 4u8 || gm.rank != 4u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_upsample2d requires 4D [N, C, H, W] tensors" }
+    }
     let batch = im.shape[0u64]
     let channels = im.shape[1u64]
     let ih = im.shape[2u64]
     let iw = im.shape[3u64]
     let oh = gm.shape[2u64]
     let ow = gm.shape[3u64]
+    if ih == 0u64 || iw == 0u64 || oh == 0u64 || ow == 0u64 || gm.shape[0u64] != batch || gm.shape[1u64] != channels {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_upsample2d requires positive spatial dims and matching N, C" }
+    }
     let gv = ctx.to_f32_vec(g)?
     let (dx, dx_b) = ctx.pop_f32_buf(batch * channels * ih * iw)
     for i in 0u64..(batch * channels * ih * iw) { dx[i] = 0.0f32 }
@@ -326,7 +423,11 @@ pub fn backward_upsample2d(mut ctx: marrow_core.Context, input: SavedTensor, bil
                     let sy = (oy.to_f64() + 0.5f64) * r_h - 0.5f64
                     if sy < 0.0f64 { sy = 0.0f64 }
                     let y0 = sy.to_u64()
-                    if y0 >= ih - 1u64 { y0 = if ih > 1u64 { ih - 2u64 } else { 0u64 } }
+                    if ih == 1u64 {
+                        y0 = 0u64
+                    } else if y0 >= ih - 1u64 {
+                        y0 = ih - 2u64
+                    }
                     let y1 = if y0 + 1u64 < ih { y0 + 1u64 } else { y0 }
                     let wy = sy - y0.to_f64()
                     if wy < 0.0f64 { wy = 0.0f64 }
@@ -335,7 +436,11 @@ pub fn backward_upsample2d(mut ctx: marrow_core.Context, input: SavedTensor, bil
                         let sx = (ox.to_f64() + 0.5f64) * r_w - 0.5f64
                         if sx < 0.0f64 { sx = 0.0f64 }
                         let x0 = sx.to_u64()
-                        if x0 >= iw - 1u64 { x0 = if iw > 1u64 { iw - 2u64 } else { 0u64 } }
+                        if iw == 1u64 {
+                            x0 = 0u64
+                        } else if x0 >= iw - 1u64 {
+                            x0 = iw - 2u64
+                        }
                         let x1 = if x0 + 1u64 < iw { x0 + 1u64 } else { x0 }
                         let wx = sx - x0.to_f64()
                         if wx < 0.0f64 { wx = 0.0f64 }
@@ -366,11 +471,24 @@ pub fn backward_loss_ext(
     match kind {
         LossExtKind.Nll { ignore_index } => {
             let am = a.meta
+            if am.rank != 2u8 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "nll_loss expects 2D [N, C] log_probs" }
+            }
             let n = am.shape[0u64]
             let cols = am.shape[1u64]
             let tv = ctx.to_i64_vec(b.tensor)?
+            if tv.len() != n {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "nll_loss targets length mismatch" }
+            }
             let cnt: u64 = 0u64
-            for i in 0u64..n { if tv[i] != ignore_index { cnt += 1u64 } }
+            for i in 0u64..n {
+                let tgt = tv[i]
+                if tgt == ignore_index { continue }
+                if tgt < 0i64 || tgt.to_u64() >= cols {
+                    fail marrow_core.MarrowError.OutOfBounds { index: tgt, size: cols }
+                }
+                cnt += 1u64
+            }
             let sc = if cnt > 0u64 { -g_scale / cnt.to_f32() } else { 0.0f32 }
             let (da, da_b) = ctx.pop_f32_buf(n * cols)
             for i in 0u64..(n * cols) { da[i] = 0.0f32 }
@@ -470,17 +588,39 @@ pub fn backward_loss_ext(
 
 pub fn backward_reduce_to_shape(mut ctx: marrow_core.Context, grad: marrow_core.Tensor, target_meta: marrow_core.TensorMeta) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     let gm = ctx.resolve_meta(grad)?
+    if gm.rank < target_meta.rank {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_reduce_to_shape: grad rank < target rank" }
+    }
     let t_numel = marrow_core.compute_numel(target_meta.shape, target_meta.rank)
     let g_numel = marrow_core.compute_numel(gm.shape, gm.rank)
-    if gm.rank == target_meta.rank && g_numel == t_numel {
-        return grad
+    if gm.rank == target_meta.rank {
+        let same_shape = true
+        for d in 0u64..gm.rank.to_u64() {
+            if gm.shape[d] != target_meta.shape[d] {
+                same_shape = false
+                break
+            }
+        }
+        if same_shape {
+            return grad
+        }
+    }
+    let off = gm.rank.to_u64() - target_meta.rank.to_u64()
+    for tax in 0u64..target_meta.rank.to_u64() {
+        let td = target_meta.shape[tax]
+        let gd = gm.shape[off + tax]
+        if td != gd && td != 1u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_reduce_to_shape: incompatible shapes" }
+        }
     }
     let gv = ctx.to_f32_vec(grad)?
     let (out, bucket) = ctx.pop_f32_buf(t_numel)
     for i in 0u64..t_numel { out[i] = 0.0f32 }
+    if g_numel == 0u64 || t_numel == 0u64 {
+        return ctx.register_f32_tensor(move out, bucket, target_meta.shape, target_meta.rank, false)
+    }
     let g_strides = marrow_core.contiguous_strides(gm.shape, gm.rank)
     let t_strides = marrow_core.contiguous_strides(target_meta.shape, target_meta.rank)
-    let off = gm.rank.to_u64() - target_meta.rank.to_u64()
     for lin in 0u64..g_numel {
         let rem = lin
         let t_lin: u64 = 0u64
@@ -502,13 +642,19 @@ pub fn backward_reduce_to_shape(mut ctx: marrow_core.Context, grad: marrow_core.
 
 pub fn backward_var_dim(mut ctx: marrow_core.Context, input: SavedTensor, dim: i64, keepdim: bool, correction: f64, g: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let im = input.meta
+    if im.rank == 0u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "backward_var_dim requires rank >= 1" }
+    }
     let d = if dim < 0i64 { (im.rank.to_i64() + dim).to_u64() } else { dim.to_u64() }
+    if d >= im.rank.to_u64() {
+        fail marrow_core.MarrowError.OutOfBounds { index: dim, size: im.rank.to_u64() }
+    }
     let mean_t = ctx.mean_dim(input.tensor, d.to_i64(), true)?
     let diff_t = ctx.sub(input.tensor, mean_t)?
     let g_exp = if keepdim { g } else { ctx.unsqueeze(g, d.to_i64())? }
     let dim_sz = im.shape[d].to_f64()
-    let denom = if dim_sz > correction { dim_sz - correction } else { 1.0f64 }
-    let scale = (2.0f64 / denom).to_f32()
+    let nan_f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let scale = if dim_sz > correction { (2.0f64 / (dim_sz - correction)).to_f32() } else { nan_f32 }
     let scaled_diff = ctx.mul_scalar(diff_t, scale)?
     ctx.mul(scaled_diff, g_exp)?
 }

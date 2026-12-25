@@ -82,6 +82,7 @@ pub enum Layer {
     LayerNorm { inner: LayerNorm }
     RMSNorm { inner: RMSNorm }
     Dropout { inner: Dropout }
+    Dropout1d { inner: Dropout1d }
     Dropout2d { inner: Dropout2d }
     MaxPool1d { inner: MaxPool1d }
     MaxPool2d { inner: MaxPool2d }
@@ -123,6 +124,7 @@ pub fn Layer.module_id(layer: Layer) -> Option<u32> {
         Layer.LayerNorm { inner } => .Some(inner.mod_id)
         Layer.RMSNorm { inner } => .Some(inner.mod_id)
         Layer.Dropout { inner } => .Some(inner.mod_id)
+        Layer.Dropout1d { inner } => .Some(inner.mod_id)
         Layer.Dropout2d { inner } => .Some(inner.mod_id)
         _ => .None
     }
@@ -142,6 +144,7 @@ pub fn Layer.forward(layer: Layer, mut ctx: marrow_core.Context, mut tape: marro
         Layer.LayerNorm { inner } => inner.forward(mut ctx, mut tape, x)?
         Layer.RMSNorm { inner } => inner.forward(mut ctx, mut tape, x)?
         Layer.Dropout { inner } => inner.forward(mut ctx, mut tape, reg, x)?
+        Layer.Dropout1d { inner } => inner.forward(mut ctx, mut tape, reg, x)?
         Layer.Dropout2d { inner } => inner.forward(mut ctx, mut tape, reg, x)?
         Layer.MaxPool1d { inner } => inner.forward(mut ctx, mut tape, x)?
         Layer.MaxPool2d { inner } => inner.forward(mut ctx, mut tape, x)?

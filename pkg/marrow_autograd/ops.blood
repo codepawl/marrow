@@ -393,15 +393,25 @@ pub fn ag_custom(mut ctx: marrow_core.Context, mut tape: Tape, op_id: u32, paylo
 
 /// Runs `fn_id` with `grad_enabled = false`, saving `PhiloxState` for deterministic replay in backward.
 pub fn ag_checkpoint(mut ctx: marrow_core.Context, mut tape: Tape, fn_id: u32, inputs: [marrow_core.Tensor]) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    if fn_id.to_u64() >= tape.checkpoint_fns.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: fn_id.to_i64(), size: tape.checkpoint_fns.len() }
+    }
     let saved_rng = ctx.get_rng_state()
     let prev_grad = tape.grad_enabled
     tape.grad_enabled = false
     let func = tape.checkpoint_fns[fn_id.to_u64()].func
-    let out = match func(mut ctx, mut tape, inputs) {
-        .Ok(val) => val
-        .Err(err) => fail clone_marrow_error(err)
+    let ok_val = marrow_core.Tensor { key_raw: 0u64 }
+    let has_err = false
+    let err_copy = marrow_core.MarrowError.OutOfBounds { index: 0i64, size: 0u64 }
+    match func(mut ctx, mut tape, inputs) {
+        .Ok(val) => { ok_val = val }
+        .Err(err) => { has_err = true; err_copy = clone_marrow_error(err) }
     }
     tape.grad_enabled = prev_grad
+    if has_err {
+        fail err_copy
+    }
+    let out = ok_val
     if !tape.grad_enabled || !needs_grad_any(ctx, inputs)? {
         return out
     }

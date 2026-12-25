@@ -177,6 +177,11 @@ pub fn Conv3d.forward(layer: Conv3d, mut ctx: marrow_core.Context, x: marrow_cor
     ctx.conv3d(x, layer.weight, layer.bias, layer.sd, layer.sh, layer.sw, layer.pd, layer.ph, layer.pw, layer.dd, layer.dh, layer.dw, layer.groups)?
 }
 
+/// Differentiable 3D convolution forward taking `mut tape` (consistent with `Conv1d.forward` and `Conv2d.forward`).
+pub fn Conv3d.forward_tape(layer: Conv3d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    marrow_autograd.ag_conv3d(mut ctx, mut tape, x, layer.weight, layer.bias, layer.sd, layer.sh, layer.sw, layer.pd, layer.ph, layer.pw, layer.dd, layer.dh, layer.dw, layer.groups)?
+}
+
 @derive(Copy)
 pub struct ConvTranspose2d {
     pub mod_id: u32
@@ -298,6 +303,7 @@ pub fn BatchNorm1d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, mo
     BatchNorm1d { mod_id: mod_id, num_features: num_features, weight: w, bias: b, running_mean: rm, running_var: rv, eps: eps, momentum: momentum }
 }
 
+/// Forward pass taking `reg: ModuleRegistry` to query `reg.is_training(layer.mod_id)` for train vs eval mode.
 pub fn BatchNorm1d.forward(layer: BatchNorm1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(x)?
     let training = reg.is_training(layer.mod_id)
@@ -533,6 +539,7 @@ pub fn Dropout1d.new(mut reg: ModuleRegistry, move name: str, p: f32) -> Dropout
     Dropout1d { mod_id: reg.add_module(move name), p: p }
 }
 
+/// Forward pass taking `reg: ModuleRegistry` to query `reg.is_training(layer.mod_id)` for train vs eval mode.
 pub fn Dropout1d.forward(layer: Dropout1d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if !reg.is_training(layer.mod_id) || layer.p <= 0.0f32 {
         return x
@@ -556,6 +563,7 @@ pub fn Dropout2d.new(mut reg: ModuleRegistry, move name: str, p: f32) -> Dropout
     Dropout2d { mod_id: reg.add_module(move name), p: p }
 }
 
+/// Forward pass taking `reg: ModuleRegistry` to query `reg.is_training(layer.mod_id)` for train vs eval mode.
 pub fn Dropout2d.forward(layer: Dropout2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if !reg.is_training(layer.mod_id) || layer.p <= 0.0f32 {
         return x
@@ -569,9 +577,15 @@ pub fn Dropout2d.forward(layer: Dropout2d, mut ctx: marrow_core.Context, mut tap
     marrow_autograd.ag_mul(mut ctx, mut tape, x, mask)?
 }
 
-/// Fuses a `Conv2d` and `BatchNorm2d` in eval mode into an equivalent `Conv2d` with bias.
+/// Fuses a `Conv2d` and `BatchNorm2d` in eval mode into an equivalent `Conv2d` with bias (`requires_grad = false`).
 pub fn fuse_conv_bn_eval(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, move name: str, conv: Conv2d, bn: BatchNorm2d) -> Conv2d fails { marrow_core.MarrowError } {
+    if reg.is_training(bn.mod_id) {
+        fail marrow_core.MarrowError.InvalidStride { detail: "fuse_conv_bn_eval requires batchnorm in eval mode" }
+    }
     let wm = ctx.resolve_meta(conv.weight)?
+    if wm.rank != 4u8 || wm.shape[0u64] != bn.num_features {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fuse_conv_bn_eval conv out_channels must match bn num_features" }
+    }
     let c_out = wm.shape[0u64]
     let c_in_g = wm.shape[1u64]
     let kh = wm.shape[2u64]
@@ -598,10 +612,13 @@ pub fn fuse_conv_bn_eval(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, 
         b_new.push(((b_old[o].to_f64() - mean[o].to_f64()) * scale + beta[o].to_f64()).to_f32())
     }
     let mod_id = reg.add_module(move name)
+    reg.eval(mod_id)
     let wt = ctx.from_f32_slice(w_new.view_of(), [c_out, c_in_g, kh, kw], true)?
     let bt = ctx.from_f32_slice(b_new.view_of(), [c_out], true)?
     reg.register_param(mut ctx, mod_id, "weight", wt)?
     reg.register_param(mut ctx, mod_id, "bias", bt)?
+    ctx.set_requires_grad(wt, false)?
+    ctx.set_requires_grad(bt, false)?
     Conv2d {
         mod_id: mod_id,
         weight: wt,

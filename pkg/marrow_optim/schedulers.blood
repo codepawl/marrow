@@ -172,6 +172,7 @@ pub struct ReduceLROnPlateau {
     pub best_metric: f32
     pub bad_epochs: u64
     pub minimize: bool
+    pub has_best: bool
 }
 
 pub fn ReduceLROnPlateau.new(initial_lr: f32, factor: f32, patience: u64, min_lr: f32, minimize: bool) -> ReduceLROnPlateau {
@@ -181,17 +182,23 @@ pub fn ReduceLROnPlateau.new(initial_lr: f32, factor: f32, patience: u64, min_lr
         patience: patience,
         min_lr: min_lr,
         threshold: 1e-4f32,
-        best_metric: if minimize { 1.0e30f32 } else { -1.0e30f32 },
+        best_metric: 0.0f32,
         bad_epochs: 0u64,
         minimize: minimize,
+        has_best: false,
     }
 }
 
 pub fn ReduceLROnPlateau.step(mut scheduler: ReduceLROnPlateau, metric: f32) -> f32 {
-    let improved = if scheduler.minimize {
-        metric < scheduler.best_metric * (1.0f32 - scheduler.threshold)
+    let improved = if metric != metric {
+        false
+    } else if !scheduler.has_best {
+        scheduler.has_best = true
+        true
+    } else if scheduler.minimize {
+        metric < scheduler.best_metric - std.f32.abs(scheduler.best_metric) * scheduler.threshold
     } else {
-        metric > scheduler.best_metric * (1.0f32 + scheduler.threshold)
+        metric > scheduler.best_metric + std.f32.abs(scheduler.best_metric) * scheduler.threshold
     }
     if improved {
         scheduler.best_metric = metric

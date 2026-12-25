@@ -1,0 +1,23 @@
+/// Black-box QA regression tests for marrow_tokenizer (Item #30).
+namespace marrow_tokenizer
+
+test "qa_reg #30 BertPreTokenizer, NFKC/NFKD normalization, and Gemma standalone System" {
+    // 1. BertPreTokenizer isolates punctuation and whitespace
+    let bert_json = "{\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"hello\":1,\",\":2,\"world\":3,\"!\":4}}}"
+    let bert_tok = Tokenizer.from_json_bytes(std.bytes.of_str(bert_json).view_of()) catch { _ => { assert(false); return } }
+    let ids = bert_tok.encode("hello, world!", false)
+    assert(ids.len() == 4u64)
+    assert(ids[0u64] == 1u32 && ids[1u64] == 2u32 && ids[2u64] == 3u32 && ids[3u64] == 4u32)
+
+    // 2. NFKC / NFKD compatibility decomposition (e.g. fullwidth 'Ａ' \u{FF21} -> 'A', ligature 'ﬁ' \u{FB01} -> 'fi')
+    assert(normalize_nfkc("\u{FF21}\u{FB01}") == "Afi")
+    assert(normalize_nfkd("\u{FF21}é") == "Ae\u{0301}")
+
+    // 3. ChatFormat.Gemma preserves standalone System message even without trailing User
+    let msgs = [
+        ChatMessage { role: ChatRole.System, content: "Only system." },
+    ]
+    let out = format_chat(ChatFormat.Gemma, msgs, true)
+    assert(std.text.contains(out, "<start_of_turn>user\nOnly system.<end_of_turn>\n"))
+    assert(std.text.ends_with(out, "<start_of_turn>model\n"))
+}

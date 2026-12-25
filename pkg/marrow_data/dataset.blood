@@ -134,6 +134,29 @@ pub fn TokenDataset.get(ds: TokenDataset, index: u64) -> Sample fails { marrow_c
     }
 }
 
+pub struct TokenSample {
+    pub features: Vec<i64>
+    pub targets: Vec<i64>
+}
+
+pub fn TokenDataset.get_tokens(ds: TokenDataset, index: u64) -> TokenSample fails { marrow_core.MarrowError } {
+    let n = ds.len()
+    if index >= n {
+        fail marrow_core.MarrowError.OutOfBounds { index: index.to_i64(), size: n }
+    }
+    let start = index * ds.stride
+    let feat = Vec.with_capacity<i64>(ds.seq_len)
+    let tgt = Vec.with_capacity<i64>(ds.seq_len)
+    for i in 0u64..ds.seq_len {
+        feat.push(ds.tokens[start + i])
+        tgt.push(ds.tokens[start + i + 1u64])
+    }
+    TokenSample {
+        features: feat,
+        targets: tgt,
+    }
+}
+
 pub struct JsonlDataset {
     pub samples: Vec<Sample>
 }
@@ -217,10 +240,12 @@ pub fn random_split(base: TensorDataset, lengths: [u64], seed: u64) -> Vec<Subse
     for i in 0u64..lengths.len() {
         let take = lengths[i]
         let idx_vec = Vec.with_capacity<u64>(take)
-        for j in 0u64..take { idx_vec.push(perm[cursor + j]) }
+        let cloned = Vec.with_capacity<Sample>(take)
+        for j in 0u64..take {
+            idx_vec.push(j)
+            cloned.push(clone_sample(base.samples[perm[cursor + j]]))
+        }
         cursor += take
-        let cloned = Vec.with_capacity<Sample>(total)
-        for k in 0u64..total { cloned.push(clone_sample(base.samples[k])) }
         out.push(Subset.new(TensorDataset.new(move cloned), move idx_vec))
     }
     out

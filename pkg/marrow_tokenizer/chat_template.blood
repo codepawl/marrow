@@ -96,11 +96,22 @@ pub fn format_chat(format: ChatFormat, messages: [ChatMessage], add_generation_p
                         out.push_str("<end_of_turn>\n")
                     }
                     ChatRole.Assistant => {
+                        if !pending_system.is_empty() {
+                            out.push_str("<start_of_turn>user\n")
+                            out.push_str(pending_system)
+                            out.push_str("<end_of_turn>\n")
+                            pending_system = ""
+                        }
                         out.push_str("<start_of_turn>model\n")
                         out.push_str(message.content)
                         out.push_str("<end_of_turn>\n")
                     }
                 }
+            }
+            if !pending_system.is_empty() {
+                out.push_str("<start_of_turn>user\n")
+                out.push_str(pending_system)
+                out.push_str("<end_of_turn>\n")
             }
             if add_generation_prompt {
                 out.push_str("<start_of_turn>model\n")

@@ -3,4 +3,7 @@ Package {
     name: "marrow_prof"
     version: "0.2.0"
     caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+    ]
 }

@@ -251,3 +251,28 @@ pub enum SliceArg {
     NewAxis
     Ellipsis
 }
+
+fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Appends RFC 8259 JSON-escaped UTF-8 bytes of `text` (without surrounding quotes) to `out`.
+pub fn push_json_escaped(mut out: std.bytes.Bytes, text: str) {
+    for i in 0u64..text.len() {
+        let b = std.text.byte(text, i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 0x0Fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}

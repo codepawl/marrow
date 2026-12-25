@@ -63,6 +63,12 @@ pub struct NodeHookEntry {
 }
 
 @derive(Copy)
+pub struct LeafHookEntry {
+    pub tensor_key_raw: u64
+    pub hook_id: u32
+}
+
+@derive(Copy)
 pub struct CheckpointForwardFn {
     pub func: fn(mut marrow_core.Context, mut Tape, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>
 }
@@ -108,8 +114,10 @@ pub enum GradNode {
     ActExt { op: ActExtKind, input: SavedTensor }
     Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, is_causal: bool, scale: f32 }
     RoPE { input: SavedTensor, theta: f32, seq_len: u64 }
+    RoPEOffset { input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64 }
     Conv1d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, stride: u64, pad: u64, dilation: u64, groups: u64 }
     Conv2d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, sh: u64, sw: u64, ph: u64, pw: u64, dh: u64, dw: u64, groups: u64 }
+    Conv3d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, sd: u64, sh: u64, sw: u64, pd: u64, ph: u64, pw: u64, dd: u64, dh: u64, dw: u64, groups: u64 }
     ConvTranspose2d { input: SavedTensor, weight: SavedTensor, bias: Option<SavedTensor>, sh: u64, sw: u64, ph: u64, pw: u64, dh: u64, dw: u64, groups: u64 }
     BatchNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, mean: SavedTensor, rstd: SavedTensor, eps: f32 }
     GroupNorm { input: SavedTensor, weight: Option<SavedTensor>, bias: Option<SavedTensor>, mean: SavedTensor, rstd: SavedTensor, groups: u64 }
@@ -123,6 +131,7 @@ pub enum GradNode {
     Expand { input: SavedTensor }
     Cat { inputs: Vec<SavedTensor>, dim: i64 }
     SliceDim { input: SavedTensor, dim: i64, start: i64, stop: i64 }
+    SliceDimStep { input: SavedTensor, dim: i64, start: i64, stop: i64, step: i64 }
     Select { input: SavedTensor, dim: i64, index: i64 }
     Where { cond: SavedTensor, lhs: SavedTensor, rhs: SavedTensor }
     Clamp { input: SavedTensor, lo: f32, hi: f32 }
@@ -190,8 +199,10 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.ActExt { op, input } => GradNode.ActExt { op: op, input: input }
         GradNode.Sdpa { q, k, v, mask, is_causal, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, is_causal: is_causal, scale: scale }
         GradNode.RoPE { input, theta, seq_len } => GradNode.RoPE { input: input, theta: theta, seq_len: seq_len }
+        GradNode.RoPEOffset { input, theta, seq_len, pos_offset } => GradNode.RoPEOffset { input: input, theta: theta, seq_len: seq_len, pos_offset: pos_offset }
         GradNode.Conv1d { input, weight, bias, stride, pad, dilation, groups } => GradNode.Conv1d { input: input, weight: weight, bias: bias, stride: stride, pad: pad, dilation: dilation, groups: groups }
         GradNode.Conv2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => GradNode.Conv2d { input: input, weight: weight, bias: bias, sh: sh, sw: sw, ph: ph, pw: pw, dh: dh, dw: dw, groups: groups }
+        GradNode.Conv3d { input, weight, bias, sd, sh, sw, pd, ph, pw, dd, dh, dw, groups } => GradNode.Conv3d { input: input, weight: weight, bias: bias, sd: sd, sh: sh, sw: sw, pd: pd, ph: ph, pw: pw, dd: dd, dh: dh, dw: dw, groups: groups }
         GradNode.ConvTranspose2d { input, weight, bias, sh, sw, ph, pw, dh, dw, groups } => GradNode.ConvTranspose2d { input: input, weight: weight, bias: bias, sh: sh, sw: sw, ph: ph, pw: pw, dh: dh, dw: dw, groups: groups }
         GradNode.BatchNorm { input, weight, bias, mean, rstd, eps } => GradNode.BatchNorm { input: input, weight: weight, bias: bias, mean: mean, rstd: rstd, eps: eps }
         GradNode.GroupNorm { input, weight, bias, mean, rstd, groups } => GradNode.GroupNorm { input: input, weight: weight, bias: bias, mean: mean, rstd: rstd, groups: groups }
@@ -205,6 +216,7 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.Expand { input } => GradNode.Expand { input: input }
         GradNode.Cat { inputs, dim } => GradNode.Cat { inputs: clone_saved_vec(inputs), dim: dim }
         GradNode.SliceDim { input, dim, start, stop } => GradNode.SliceDim { input: input, dim: dim, start: start, stop: stop }
+        GradNode.SliceDimStep { input, dim, start, stop, step } => GradNode.SliceDimStep { input: input, dim: dim, start: start, stop: stop, step: step }
         GradNode.Select { input, dim, index } => GradNode.Select { input: input, dim: dim, index: index }
         GradNode.Where { cond, lhs, rhs } => GradNode.Where { cond: cond, lhs: lhs, rhs: rhs }
         GradNode.Clamp { input, lo, hi } => GradNode.Clamp { input: input, lo: lo, hi: hi }
@@ -225,6 +237,7 @@ pub struct Tape {
     pub custom_ops: Vec<CustomBackwardFn>
     pub tensor_hooks: Vec<TensorHookFn>
     pub node_hooks: Vec<NodeHookEntry>
+    pub leaf_hooks: Vec<LeafHookEntry>
     pub checkpoint_fns: Vec<CheckpointForwardFn>
 }
 
@@ -236,12 +249,15 @@ pub fn Tape.new() -> Tape {
         custom_ops: Vec.new<CustomBackwardFn>(),
         tensor_hooks: Vec.new<TensorHookFn>(),
         node_hooks: Vec.new<NodeHookEntry>(),
+        leaf_hooks: Vec.new<LeafHookEntry>(),
         checkpoint_fns: Vec.new<CheckpointForwardFn>(),
     }
 }
 
 pub fn Tape.clear(mut tape: Tape) {
     tape.nodes.clear()
+    tape.tensor_hooks.clear()
+    tape.leaf_hooks.clear()
     tape.node_hooks.clear()
     tape.generation += 1u64
 }
@@ -275,17 +291,32 @@ pub fn Tape.register_custom_op(mut tape: Tape, func: fn(mut marrow_core.Context,
     op_id
 }
 
+pub fn Tape.register_tensor_hook_entry(mut tape: Tape, mut ctx: marrow_core.Context, t: marrow_core.Tensor, move entry: TensorHookFn) -> u32 fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    tape.tensor_hooks.push(move entry)
+    let hook_id = tape.tensor_hooks.len().to_u32()
+    ctx.set_hook_id(t, hook_id)?
+    let is_attached_non_leaf = if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation {
+        if meta.grad_node_idx < tape.nodes.len() {
+            !(tape.nodes[meta.grad_node_idx] is GradNode.AccumulateGrad { .. })
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if is_attached_non_leaf {
+        tape.node_hooks.push(NodeHookEntry { node_idx: meta.grad_node_idx, hook_id: hook_id })
+    } else {
+        tape.leaf_hooks.push(LeafHookEntry { tensor_key_raw: t.key_raw, hook_id: hook_id })
+    }
+    hook_id
+}
+
 /// Registers a tensor backward hook returning a 1-based hook ID (0 means no hook).
 /// Works on both leaf tensors and intermediate non-leaf tensors attached to the current tape.
 pub fn Tape.register_tensor_hook(mut tape: Tape, mut ctx: marrow_core.Context, t: marrow_core.Tensor, func: fn(mut marrow_core.Context, marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError>) -> u32 fails { marrow_core.MarrowError } {
-    let meta = ctx.resolve_meta(t)?
-    tape.tensor_hooks.push(TensorHookFn { func: func })
-    let hook_id = tape.tensor_hooks.len().to_u32()
-    ctx.set_hook_id(t, hook_id)?
-    if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation {
-        tape.node_hooks.push(NodeHookEntry { node_idx: meta.grad_node_idx, hook_id: hook_id })
-    }
-    hook_id
+    tape.register_tensor_hook_entry(mut ctx, t, TensorHookFn { func: func })?
 }
 
 pub fn Tape.register_checkpoint_fn(mut tape: Tape, func: fn(mut marrow_core.Context, mut Tape, [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError>) -> u32 {

@@ -1,0 +1,29 @@
+/// Black-box QA regression tests for marrow_prof (Items #13, #37).
+namespace marrow_prof
+
+test "qa_reg #13 #37 TraceRecorder.record_with_ids and RFC 8259 control-char escaping" {
+    let rec = TraceRecorder.new()
+    rec.record_with_ids(
+        "op\"\\name\n\t\u{0001}\u{001f}",
+        "cat\r\u{0008}\u{000c}",
+        100u64,
+        25u64,
+        7u32,
+        42u32,
+        "detail\"\\\u{0002}",
+    )
+    assert(rec.len() == 1u64)
+    let json = rec.to_perfetto_json()
+    assert(std.text.contains(json, "\"pid\":7"))
+    assert(std.text.contains(json, "\"tid\":42"))
+    assert(std.text.contains(json, "\\\""))
+    assert(std.text.contains(json, "\\\\"))
+    assert(std.text.contains(json, "\\n"))
+    assert(std.text.contains(json, "\\t"))
+    assert(std.text.contains(json, "\\r"))
+    assert(std.text.contains(json, "\\b"))
+    assert(std.text.contains(json, "\\f"))
+    assert(std.text.contains(json, "\\u0001"))
+    assert(std.text.contains(json, "\\u001f"))
+    assert(std.text.contains(json, "\\u0002"))
+}

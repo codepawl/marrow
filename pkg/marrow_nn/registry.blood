@@ -131,13 +131,7 @@ pub fn ModuleRegistry.apply_hooks(
     }
     if bwd_id > 0u32 {
         let bh_fn = reg.bwd_hooks[(bwd_id - 1u32).to_u64()].func
-        let meta = ctx.resolve_meta(cur)?
-        tape.tensor_hooks.push(marrow_autograd.TensorHookFn { func: bh_fn })
-        let hook_id = tape.tensor_hooks.len().to_u32()
-        ctx.set_hook_id(cur, hook_id)?
-        if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation {
-            tape.node_hooks.push(marrow_autograd.NodeHookEntry { node_idx: meta.grad_node_idx, hook_id: hook_id })
-        }
+        let _hid = tape.register_tensor_hook_entry(mut ctx, cur, move marrow_autograd.TensorHookFn { func: bh_fn })?
     }
     cur
 }
@@ -305,20 +299,11 @@ pub fn ModuleRegistry.to_device(
             }
         }
     }
-    let moved_params = Vec.with_capacity<marrow_core.Tensor>(param_tensors.len())
     for i in 0u64..param_tensors.len() {
-        moved_params.push(ctx.to_device(param_tensors[i], target)?)
+        ctx.move_tensor_to_device(param_tensors[i], target)?
     }
-    let moved_buffers = Vec.with_capacity<marrow_core.Tensor>(buffer_tensors.len())
     for i in 0u64..buffer_tensors.len() {
-        moved_buffers.push(ctx.to_device(buffer_tensors[i], target)?)
-    }
-    let m_arr = reg.modules.view_of_mut()
-    for i in 0u64..moved_params.len() {
-        m_arr[idx].params[i].tensor = moved_params[i]
-    }
-    for i in 0u64..moved_buffers.len() {
-        m_arr[idx].buffers[i].tensor = moved_buffers[i]
+        ctx.move_tensor_to_device(buffer_tensors[i], target)?
     }
     for i in 0u64..child_ids.len() {
         reg.to_device(mut ctx, child_ids[i], target)?
