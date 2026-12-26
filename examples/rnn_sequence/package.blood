@@ -1,7 +1,7 @@
 /// Sequence classifier example using LSTM, Linear head, gradient clipping, and AdamW.
 Package {
     name: "marrow_rnn_sequence"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "marrow_rnn_sequence.main"
     caps: [.Stdio]
     deps: [

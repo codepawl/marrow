@@ -72,7 +72,7 @@ fn usage_line() -> str {
 }
 
 fn help_text() -> str {
-    "marrow_run 0.2.0 - Native zero-CPython CPU (.pt2) model runner\n\nusage:\n  marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]\n\noptions:\n  --in <file.npy>      Input tensor (.npy <f4 or <i8), repeatable in signature order\n  --out <file.npy>     Output tensor path (.npy), repeatable in signature order\n  --trace <trace.json> Write Perfetto JSON trace to path\n  --warmup <N>         Number of warmup iterations (default: 0)\n  --iters <M>          Number of timed iterations >= 1 (default: 1)\n  --bench              Print benchmark summary JSON to stdout\n  --version, -V, -v    Print version and exit\n  --help, -h           Print this help and exit\n\nnote:\n  Executes exported .pt2 graphs on CPU only (Backend.CpuSimd).\n  Bf16/F16 models accept F32 .npy inputs with automatic CPU upcast (warns on stderr).\n"
+    "marrow_run 0.2.1 - Native zero-CPython CPU (.pt2) model runner\n\nusage:\n  marrow_run <model.pt2> [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--version] [--help]\n\noptions:\n  --in <file.npy>      Input tensor (.npy <f4 or <i8), repeatable in signature order\n  --out <file.npy>     Output tensor path (.npy), repeatable in signature order\n  --trace <trace.json> Write Perfetto JSON trace to path\n  --warmup <N>         Number of warmup iterations (default: 0)\n  --iters <M>          Number of timed iterations >= 1 (default: 1)\n  --bench              Print benchmark summary JSON to stdout\n  --version, -V, -v    Print version and exit\n  --help, -h           Print this help and exit\n\nnote:\n  Executes exported .pt2 graphs on CPU only (Backend.CpuSimd).\n  Bf16/F16 models accept F32 .npy inputs with automatic CPU upcast (warns on stderr).\n"
 }
 
 fn load_pt2_file(mut ctx: marrow_core.Context, model_path: str) -> marrow_io.Pt2Program needs { std.sys.Fs } fails { marrow_core.MarrowError } {
@@ -163,7 +163,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             std.sys.Stdio.write_out(help_text()) catch { _ => {} }
             return 0u8
         } else if arg == "--version" || arg == "-V" || arg == "-v" {
-            std.sys.Stdio.write_out("marrow_run 0.2.0\n") catch { _ => {} }
+            std.sys.Stdio.write_out("marrow_run 0.2.1\n") catch { _ => {} }
             return 0u8
         } else if std.text.starts_with(arg, "-") {
             std.sys.Stdio.eprintln("unknown option: ${arg}")

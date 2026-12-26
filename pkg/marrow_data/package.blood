@@ -1,7 +1,7 @@
 /// Datasets, Philox samplers, parallel DataLoader (`std.tasks`), and checkpoint file IO (`caps: [.Fs, .Scheduler]`, zero `unsafe`).
 Package {
     name: "marrow_data"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: [.Fs, .Scheduler]
     deps: [
         Dep { name: "marrow_core" }

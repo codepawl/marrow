@@ -54,7 +54,7 @@ Pin model weights and optimizer state with `ctx.pin(tensor)` so scope cleanup ke
 
 When using parallel `DataLoader` helpers in `marrow_data`, declare `caps: [.Fs, .Scheduler]` in `package.blood` and wrap calls in `provide { std.tasks.Tasks.Deterministic }`.
 
-## Intentional non-goals (`v0.2.0`)
+## Intentional non-goals (`v0.2.1`)
 
 These PyTorch features are intentionally excluded to keep the runtime small, safe, and free of dynamic Python dependencies:
 

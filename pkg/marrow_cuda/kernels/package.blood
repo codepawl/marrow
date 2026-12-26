@@ -1,7 +1,7 @@
 /// Pure-Blood GPU kernels lowered via `tools/marrow_nvptx.py` to NVPTX64 cubin (`caps: []`, zero `unsafe`).
 Package {
     name: "marrow_cuda_kernels"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "marrow_cuda_kernels.main"
     caps: []
     ffi: Ffi {

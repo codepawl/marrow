@@ -2,7 +2,17 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-26
+
+### Added
+
+- Light and dark `README.md` logo and hero assets under `assets/` matching the CodePawl achromatic system.
+
+### Performance
+
+- Added native FP16 Metal graph arena, `MPSGraphExecutable` Conv2D, and single-command-buffer training with accurate GPU completion timing (removing the `commitAndContinue` timer skew).
+- Added CUDA NHWC `MiniResNet` training (multi-block Welford BatchNorm and gather `col2im`) plus fused `bias+act` and `SiLU*Mul` kernels.
+- Reconciled `nax_bench` and cross-OS benchmark receipts under `results/`, adding `check_docs_and_benchmark_consistency()` to `tests/regression_guard.py`.
 
 ### Fixed
 
@@ -22,6 +32,8 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 ### Changed
 
 - Updated `docs/` and `examples/` guides with `workspace.blood` snippets, Windows `.exe` commands, and an index at `examples/README.md`.
+- Tightened `README.md` benchmark tables to same-precision highlights linking full receipts in `docs/benchmarks.md`.
+- Bumped package manifests, `marrow_run`, CI checks, and pinned install docs from `0.2.0` to `0.2.1`.
 
 ## [0.2.0] - 2026-12-25
 

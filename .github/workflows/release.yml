@@ -92,7 +92,7 @@ jobs:
           blood build marrow_run.main --release -o "$OUT"
           VER="$("$OUT" --version)"
           echo "$VER"
-          echo "$VER" | grep -q "marrow_run 0.2.0"
+          echo "$VER" | grep -q "marrow_run ${GITHUB_REF_NAME#v}"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$OUT" > "${OUT}.sha256"
           else

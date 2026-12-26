@@ -47,18 +47,18 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Add `marrow` to an existing Blood project
 
-Run `blood pkg add` for each package you need, pinned to `v0.2.0`:
+Run `blood pkg add` for each package you need, pinned to `v0.2.1`:
 
 ```bash
-blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.2.0
-blood pkg add github:codepawl/marrow --name=marrow_autograd --path=pkg/marrow_autograd --tag=v0.2.0
-blood pkg add github:codepawl/marrow --name=marrow_nn --path=pkg/marrow_nn --tag=v0.2.0
-blood pkg add github:codepawl/marrow --name=marrow_optim --path=pkg/marrow_optim --tag=v0.2.0
-blood pkg add github:codepawl/marrow --name=marrow_io --path=pkg/marrow_io --tag=v0.2.0
-blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_tokenizer --tag=v0.2.0
+blood pkg add github:codepawl/marrow --name=marrow_core --path=pkg/marrow_core --tag=v0.2.1
+blood pkg add github:codepawl/marrow --name=marrow_autograd --path=pkg/marrow_autograd --tag=v0.2.1
+blood pkg add github:codepawl/marrow --name=marrow_nn --path=pkg/marrow_nn --tag=v0.2.1
+blood pkg add github:codepawl/marrow --name=marrow_optim --path=pkg/marrow_optim --tag=v0.2.1
+blood pkg add github:codepawl/marrow --name=marrow_io --path=pkg/marrow_io --tag=v0.2.1
+blood pkg add github:codepawl/marrow --name=marrow_tokenizer --path=pkg/marrow_tokenizer --tag=v0.2.1
 ```
 
-`--tag=v0.2.0` pins the tagged release, while `main` includes subsequent bugfixes, documentation updates, and GPU improvements.
+`--tag=v0.2.1` pins the tagged release, while `main` includes subsequent bugfixes, documentation updates, and GPU improvements.
 
 ## Minimal Blood program
 

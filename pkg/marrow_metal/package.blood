@@ -1,7 +1,7 @@
 /// Opt-in Apple Silicon Metal 4 + MPS Backend package (macOS ARM64, isolated from default workspace).
 Package {
     name: "marrow_metal"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

@@ -1,7 +1,7 @@
 /// Opt-in native LP64 CBLAS Backend wrapper over `pkg/blas/cblas` (Accelerate on macOS, OpenBLAS on Linux/Windows).
 Package {
     name: "marrow_cblas_sys"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

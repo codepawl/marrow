@@ -1,7 +1,7 @@
 /// Pure-Blood serialization adapters for safetensors, GGUF, `.mckpt`, and `.npy` (`caps: []`, zero `unsafe`).
 Package {
     name: "marrow_io"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

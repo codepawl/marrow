@@ -1,7 +1,7 @@
 /// Statistical A/A-gated benchmark harness for marrow Phase 1 kernels.
 Package {
     name: "marrow_bench"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "marrow_bench.main"
     caps: [.Stdio, .Fs, .Env]
     deps: [
