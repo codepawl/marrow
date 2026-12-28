@@ -1,0 +1,193 @@
+namespace a2_gate
+
+fn sdpa_samples(mut ctx: marrow_core.Context, dims: [u64], seed: u64) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let n = 1u64
+    for i in 0u64..dims.len() { n *= dims[i] }
+    let data = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        data.push(((i * 37u64 + seed) % 41u64).to_f32() / 64.0f32 - 0.3125f32)
+    }
+    ctx.from_f32_slice(data.view_of(), dims, false)?
+}
+
+fn sdpa_read_back(
+    mut ctx: marrow_core.Context, host: marrow_core.Tensor, device: marrow_core.Tensor
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(device)?
+    assert(m.device == marrow_core.Device.Cuda { index: 0u8 })
+    let h = ctx.to_device_backend(device, marrow_core.Device.Cpu)?
+    let ref_vals = ctx.to_f32_vec(host)?
+    let real = ctx.to_f32_vec(h)?
+    assert(ref_vals.len() == real.len())
+    let max_abs = 0.0f32
+    for i in 0u64..real.len() {
+        let diff = std.f32.abs(ref_vals[i] - real[i])
+        assert(diff >= 0.0f32)
+        if diff > max_abs { max_abs = diff }
+    }
+    max_abs
+}
+
+fn sdpa_run_case(
+    mut ctx: marrow_core.Context, q: marrow_core.Tensor, k: marrow_core.Tensor, v: marrow_core.Tensor,
+    dy: marrow_core.Tensor, mask: Option<marrow_core.Tensor>, causal: bool,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.set_requires_grad(q, true)?
+    ctx.set_requires_grad(k, true)?
+    ctx.set_requires_grad(v, true)?
+    let tape = marrow_autograd.Tape.new()
+    let out = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k, v, mask, causal, 0.3f32)?
+    tape.backward(mut ctx, out, .Some(dy), false)?
+    let .Some(dq) = ctx.get_grad(q)? else { fail marrow_core.MarrowError.Io { detail: "no dQ" } }
+    let .Some(dk) = ctx.get_grad(k)? else { fail marrow_core.MarrowError.Io { detail: "no dK" } }
+    let .Some(dv) = ctx.get_grad(v)? else { fail marrow_core.MarrowError.Io { detail: "no dV" } }
+    (out, dq, dk, dv)
+}
+
+fn check_mask(
+    kind: u64, dim: u64, dt: marrow_core.DType, causal: bool
+) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(113u64)
+    ctx.strict_device = true
+    let dev = marrow_core.Device.Cuda { index: 0u8 }
+    let mark = ctx.begin_scope()
+    let q = sdpa_samples(mut ctx, [2u64, 4u64, 3u64, dim], 17u64)?
+    let k = sdpa_samples(mut ctx, [2u64, 2u64, 5u64, dim], 21u64)?
+    let v = sdpa_samples(mut ctx, [2u64, 2u64, 5u64, dim], 4u64)?
+    let g = sdpa_samples(mut ctx, [2u64, 4u64, 3u64, dim], 11u64)?
+    if kind == 8u64 {
+        q = sdpa_samples(mut ctx, [4u64, 3u64, dim], 17u64)?
+        k = sdpa_samples(mut ctx, [2u64, 5u64, dim], 21u64)?
+        v = sdpa_samples(mut ctx, [2u64, 5u64, dim], 4u64)?
+        g = sdpa_samples(mut ctx, [4u64, 3u64, dim], 11u64)?
+    }
+    let mask = if kind == 0u64 {
+        sdpa_samples(mut ctx, [2u64, 4u64, 3u64, 5u64], 2u64)?
+    } else if kind == 1u64 {
+        ctx.from_raw_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8], [2u64, 1u64, 1u64, 5u64], marrow_core.DType.Bool, false)?
+    } else if kind == 2u64 {
+        ctx.from_f32_slice([-3.4e38f32, 0.0f32, 0.1f32], [3u64, 1u64], false)?
+    } else if kind == 3u64 {
+        sdpa_samples(mut ctx, [4u64, 1u64, 5u64], 23u64)?
+    } else if kind == 4u64 {
+        ctx.from_raw_bytes([0u8, 1u8, 0u8, 1u8, 0u8], [5u64], marrow_core.DType.Bool, false)?
+    } else if kind == 6u64 {
+        sdpa_samples(mut ctx, [5u64, 3u64], 7u64)?
+    } else if kind == 7u64 {
+        ctx.from_f32_slice([0.25f32], [], false)?
+    } else {
+        sdpa_samples(mut ctx, [3u64, 5u64], 4u64)?
+    }
+    let qd = ctx.dev_cast_dtype(ctx.to_device_backend(q, dev)?, dt)?
+    let kd = ctx.dev_cast_dtype(ctx.to_device_backend(k, dev)?, dt)?
+    let vd = ctx.dev_cast_dtype(ctx.to_device_backend(v, dev)?, dt)?
+    let gd = ctx.dev_cast_dtype(ctx.to_device_backend(g, dev)?, dt)?
+    let md = ctx.to_device_backend(mask, dev)?
+    if kind == 5u64 { md = ctx.dev_cast_dtype(md, dt)? }
+    if kind == 6u64 {
+        mask = ctx.transpose(mask, 0i64, 1i64)?
+        md = ctx.transpose(md, 0i64, 1i64)?
+    }
+    let host_mask: Option<marrow_core.Tensor> = if kind == 9u64 { .None } else { .Some(mask) }
+    let gpu_mask: Option<marrow_core.Tensor> = if kind == 9u64 { .None } else { .Some(md) }
+    let (yh, qh, kh, vh) = sdpa_run_case(mut ctx, q, k, v, g, host_mask, causal)?
+    let (yg, qg, kg, vg) = sdpa_run_case(mut ctx, qd, kd, vd, gd, gpu_mask, causal)?
+    let e = sdpa_read_back(mut ctx, yh, yg)?
+    let eq = sdpa_read_back(mut ctx, qh, qg)?
+    let ek = sdpa_read_back(mut ctx, kh, kg)?
+    let ev = sdpa_read_back(mut ctx, vh, vg)?
+    let dtype = marrow_core.dtype_code_i64(dt)
+    std.sys.Stdio.eprintln("mask=${kind} width=${dim} dtype=${dtype} causal=${causal} max_abs y=${e} dQ=${eq} dK=${ek} dV=${ev}")
+    let tol = if dtype == 0i64 { 0.00001f32 } else if dtype == 1i64 { 0.0008f32 } else { 0.005f32 }
+    assert(e < tol && eq < tol && ek < tol && ev < tol)
+    for p in [q,k,v,qd,kd,vd] { ctx.zero_grad_backend(p)? }
+    ctx.end_scope_backend(mark)
+}
+
+fn sdpa_shape_error(result: Result<marrow_core.Tensor, marrow_core.MarrowError>) -> bool {
+    match result {
+        .Err(marrow_core.MarrowError.ShapeMismatch { .. }) => true
+        _ => false
+    }
+}
+
+fn sdpa_check_errors() needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(113u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let dev = marrow_core.Device.Cuda { index: 0u8 }
+    let q = ctx.full_on_device([2u64, 4u64, 3u64, 7u64], 0.25f32, marrow_core.DType.F32, dev, false)?
+    let k = ctx.full_on_device([2u64, 2u64, 5u64, 7u64], 0.75f32, marrow_core.DType.F32, dev, false)?
+    let v = ctx.full_on_device([2u64, 2u64, 5u64, 7u64], 0.5f32, marrow_core.DType.F32, dev, false)?
+    let scalar = ctx.full_on_device([], 0.0f32, marrow_core.DType.F32, dev, false)?
+    let bad_mask = ctx.full_on_device([4u64, 5u64], 1.0f32, marrow_core.DType.F32, dev, false)?
+    let high_rank = ctx.full_on_device([1u64, 1u64, 1u64, 1u64, 1u64], 1.0f32, marrow_core.DType.F32, dev, false)?
+    let bad_width = ctx.full_on_device([2u64, 2u64, 5u64, 5u64], 1.0f32, marrow_core.DType.F32, dev, false)?
+    let bad_batch = ctx.full_on_device([1u64, 2u64, 5u64, 7u64], 1.0f32, marrow_core.DType.F32, dev, false)?
+    let bad_heads = ctx.full_on_device([2u64, 3u64, 5u64, 7u64], 1.0f32, marrow_core.DType.F32, dev, false)?
+    let wrong_dt = ctx.dev_cast_dtype(k, marrow_core.DType.F16)?
+    let host = ctx.ones_f32([2u64, 2u64, 5u64, 7u64], false)?
+    let host_mask = ctx.ones_f32([5u64], false)?
+    assert(sdpa_shape_error(try { ctx.sdpa(scalar, k, v, true, 0.0f32)? }))
+    assert(sdpa_shape_error(try { ctx.sdpa(q, k, q, true, 0.0f32)? }))
+    for bad in [bad_width, bad_batch, bad_heads] {
+        assert(sdpa_shape_error(try { ctx.sdpa_masked(q, bad, bad, .Some(scalar), false, 0.0f32)? }))
+    }
+    for m in [bad_mask, high_rank] {
+        assert(sdpa_shape_error(try { ctx.sdpa_masked(q, k, v, .Some(m), false, 0.0f32)? }))
+    }
+    let bad_dtype = try {
+        let _y = ctx.sdpa(q, wrong_dt, v, false, 0.0f32)?
+        false
+    } catch {
+        marrow_core.MarrowError.DTypeMismatch { .. } => true
+        _ => false
+    }
+    assert(bad_dtype)
+    let bad_key = try {
+        let _y = ctx.sdpa(q, host, v, true, 0.0f32)?
+        false
+    } catch {
+        marrow_core.MarrowError.DeviceMismatch { .. } => true
+        _ => false
+    }
+    assert(bad_key)
+    let bad_dev = try {
+        let _y = ctx.sdpa_masked(q, k, v, .Some(host_mask), true, 0.0f32)?
+        false
+    } catch {
+        marrow_core.MarrowError.DeviceMismatch { .. } => true
+        _ => false
+    }
+    assert(bad_dev)
+    ctx.set_requires_grad(q, true)?
+    let tape = marrow_autograd.Tape.new()
+    let y = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k, v, .Some(scalar), false, 0.0f32)?
+    ctx.write_f32_inplace_backend(scalar, [2.0f32])?
+    let conflict = try {
+        tape.backward(mut ctx, y, .Some(q), false)?
+        false
+    } catch {
+        marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+        _ => false
+    }
+    assert(conflict)
+    ctx.end_scope_backend(mark)
+    std.sys.Stdio.eprintln("Rejected 7 invalid shapes, wrong key dtype, host key, host mask, and stale mask")
+}
+
+fn run_attention_suite() needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    sdpa_check_errors()?
+    check_mask(0u64, 7u64, marrow_core.DType.F32, false)?
+    for dt in [marrow_core.DType.F32, marrow_core.DType.F16, marrow_core.DType.Bf16] {
+        check_mask(1u64, 64u64, dt, false)?
+        check_mask(2u64, 33u64, dt, true)?
+        check_mask(3u64, 137u64, dt, false)?
+        check_mask(4u64, 4u64, dt, true)?
+        check_mask(5u64, 71u64, dt, false)?
+        check_mask(6u64, 31u64, dt, false)?
+        check_mask(7u64, 32u64, dt, true)?
+        check_mask(8u64, 39u64, dt, false)?
+        check_mask(9u64, 32u64, dt, true)?
+    }
+}

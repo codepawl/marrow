@@ -162,11 +162,10 @@ pub fn Context.sdpa_masked(
     }
     let qm0 = ctx.resolve_meta(q)?
     if dev_is_gpu(qm0.device) {
-        let hd = qm0.shape[qm0.rank.to_u64() - 1u64]
-        let eff_sc = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(hd.to_f32()) }
-        let (out, _lse) = ctx.dev_sdpa(q, k, v, .Some(mask_t), is_causal, eff_sc)?
+        let (out, _lse) = ctx.dev_sdpa(q, k, v, .Some(mask_t), is_causal, scale)?
         return out
     }
+    let args = ctx.sdpa_args(q, k, v, .Some(mask_t), is_causal)?
     let qc = ctx.contiguous(q)?
     let kc = ctx.contiguous(k)?
     let vc = ctx.contiguous(v)?
@@ -176,15 +175,12 @@ pub fn Context.sdpa_masked(
     check_cpu_f32(qm)?
     check_cpu_f32(km)?
     check_cpu_f32(vm)?
-    if qm.rank != 4u8 || km.rank != 4u8 || vm.rank != 4u8 {
-        fail MarrowError.ShapeMismatch { detail: "sdpa_masked expects 4D [B, H, S, D] tensors" }
-    }
-    let batch = qm.shape[0u64]
-    let heads = qm.shape[1u64]
-    let seq_q = qm.shape[2u64]
-    let head_dim = qm.shape[3u64]
-    let kv_heads = km.shape[1u64]
-    let seq_k = km.shape[2u64]
+    let batch = args[0u64].to_u64()
+    let heads = args[1u64].to_u64()
+    let kv_heads = args[2u64].to_u64()
+    let seq_q = args[3u64].to_u64()
+    let seq_k = args[4u64].to_u64()
+    let head_dim = args[5u64].to_u64()
     let group_sz = heads / kv_heads
     let qv = ctx.to_f32_vec(qc)?
     let kv = ctx.to_f32_vec(kc)?
@@ -193,20 +189,14 @@ pub fn Context.sdpa_masked(
     let mask_is_bool = mm.dtype == DType.Bool
     let mask_f = if mask_is_bool { Vec.new<f32>() } else { ctx.to_f32_vec(mask_t)? }
     let mask_b = if mask_is_bool { ctx.to_raw_bytes(mask_t)? } else { Vec.new<u8>() }
-    let m_pad = [1u64, 1u64, 1u64, 1u64]
-    let m_off = 4u64 - mm.rank.to_u64()
-    for i in 0u64..mm.rank.to_u64() { m_pad[m_off + i] = mm.shape[i] }
     let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }
     let (out_data, bucket) = ctx.pop_f32_buf(batch * heads * seq_q * head_dim)
     let scores = Vec.with_capacity<f32>(seq_k)
     for _j in 0u64..seq_k { scores.push(0.0f32) }
     for bi in 0u64..batch {
-        let m_bi = if m_pad[0u64] == 1u64 { 0u64 } else { bi }
         for hi in 0u64..heads {
-            let m_hi = if m_pad[1u64] == 1u64 { 0u64 } else { hi }
             let kvh = hi / group_sz
             for sq in 0u64..seq_q {
-                let m_sq = if m_pad[2u64] == 1u64 { 0u64 } else { sq }
                 let q_base = ((bi * heads + hi) * seq_q + sq) * head_dim
                 let rmax: f32 = -3.4028235e38f32
                 for sk in 0u64..seq_k {
@@ -214,8 +204,7 @@ pub fn Context.sdpa_masked(
                         scores[sk] = -3.4028235e38f32
                         continue
                     }
-                    let m_sk = if m_pad[3u64] == 1u64 { 0u64 } else { sk }
-                    let m_idx = ((m_bi * m_pad[1u64] + m_hi) * m_pad[2u64] + m_sq) * m_pad[3u64] + m_sk
+                    let m_idx = bi * args[9u64].to_u64() + hi * args[10u64].to_u64() + sq * args[11u64].to_u64() + sk * args[12u64].to_u64()
                     let k_base = ((bi * kv_heads + kvh) * seq_k + sk) * head_dim
                     let dot: f64 = 0.0f64
                     for d in 0u64..head_dim { dot += qv[q_base + d].to_f64() * kv[k_base + d].to_f64() }
@@ -246,7 +235,7 @@ pub fn Context.sdpa_masked(
             }
         }
     }
-    ctx.register_f32_tensor(move out_data, bucket, qm.shape, 4u8, false)
+    ctx.register_f32_tensor(move out_data, bucket, qm.shape, qm.rank, false)
 }
 
 /// 3D convolution (`NCDHW`) supporting stride, padding, dilation, and groups.
@@ -286,15 +275,10 @@ pub fn Context.conv3d(
     if c_in == 0u64 || c_out == 0u64 || kd == 0u64 || kh == 0u64 || kw == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 || wm.shape[1u64] * groups != c_in {
         fail MarrowError.ShapeMismatch { detail: "conv3d channel or kernel shape mismatch" }
     }
-    let od_num = id.to_i64() + 2i64 * pd.to_i64() - dd.to_i64() * (kd.to_i64() - 1i64) - 1i64
-    let oh_num = ih.to_i64() + 2i64 * ph.to_i64() - dh.to_i64() * (kh.to_i64() - 1i64) - 1i64
-    let ow_num = iw.to_i64() + 2i64 * pw.to_i64() - dw.to_i64() * (kw.to_i64() - 1i64) - 1i64
-    if od_num < 0i64 || oh_num < 0i64 || ow_num < 0i64 {
-        fail MarrowError.ShapeMismatch { detail: "conv3d output spatial size must be positive" }
-    }
-    let od = (od_num / sd.to_i64() + 1i64).to_u64()
-    let oh = (oh_num / sh.to_i64() + 1i64).to_u64()
-    let ow = (ow_num / sw.to_i64() + 1i64).to_u64()
+    let od = spatial_axis(id, kd, sd.to_i64(), pd.to_i64(), dd.to_i64(), false, 0i64, .None)?
+    let oh = spatial_axis(ih, kh, sh.to_i64(), ph.to_i64(), dh.to_i64(), false, 0i64, .None)?
+    let ow = spatial_axis(iw, kw, sw.to_i64(), pw.to_i64(), dw.to_i64(), false, 0i64, .None)?
+    check_spatial_size([batch, c_out, od, oh, ow])?
     let c_in_g = c_in / groups
     let c_out_g = c_out / groups
     let iv = ctx.to_f32_vec(input)?
@@ -370,6 +354,7 @@ pub fn Context.convolution_backward_2d_ext(
     if dev_is_gpu(gm.device) {
         return ctx.dev_conv2d_bwd(grad_out, input, weight, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64(), dh.to_i64(), dw.to_i64(), groups.to_i64())?
     }
+    let _shape = ctx.conv2d_shape(input, weight, .None, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64(), dh.to_i64(), dw.to_i64(), groups.to_i64(), false, 0i64, 0i64, .Some(grad_out))?
     let im = ctx.resolve_meta(input)?
     let wm = ctx.resolve_meta(weight)?
     let batch = im.shape[0u64]
@@ -446,6 +431,14 @@ pub fn Context.conv1d_backward(
     let c_out = wm.shape[0u64]
     let k_l = wm.shape[2u64]
     let out_l = gm.shape[2u64]
+    if im.rank != 3u8 || wm.rank != 3u8 || gm.rank != 3u8 || groups == 0u64 ||
+        c_in == 0u64 || c_out == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 ||
+        wm.shape[1] != c_in / groups || gm.shape[0] != batch || gm.shape[1] != c_out {
+        fail MarrowError.ShapeMismatch { detail: "conv1d backward expects compatible NCW input, weights and gradient" }
+    }
+    spatial_match(im, wm)?
+    spatial_match(im, gm)?
+    let _length = spatial_axis(in_l, k_l, sl.to_i64(), pl.to_i64(), dl.to_i64(), false, 0i64, .Some(out_l))?
     let c_in_g = c_in / groups
     let c_out_g = c_out / groups
     let gv = ctx.to_f32_vec(grad_out)?
@@ -504,6 +497,7 @@ pub fn Context.conv_transpose2d_backward(
     if dev_is_gpu(gm.device) {
         return ctx.dev_conv_tr2d_bwd(grad_out, input, weight, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64(), dh.to_i64(), dw.to_i64(), groups.to_i64())?
     }
+    let _shape = ctx.conv2d_shape(input, weight, .None, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64(), dh.to_i64(), dw.to_i64(), groups.to_i64(), true, 0i64, 0i64, .Some(grad_out))?
     let im = ctx.resolve_meta(input)?
     let wm = ctx.resolve_meta(weight)?
     let batch = im.shape[0u64]
@@ -609,7 +603,12 @@ pub fn Context.softplus(mut ctx: Context, a: Tensor, beta: f32, threshold: f32) 
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
     for i in 0u64..xv.len() {
         let bx = xv[i] * beta
-        out_data[i] = if bx > threshold { xv[i] } else { std.f32.ln(1.0f32 + std.f32.exp(bx)) / beta }
+        out_data[i] = if bx > threshold {
+            xv[i]
+        } else {
+            let tail = std.f32.log1p(std.f32.exp(-std.f32.abs(bx)))
+            (std.f32.maximum(bx, 0.0f32) + tail) / beta
+        }
     }
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }

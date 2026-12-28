@@ -1,6 +1,17 @@
 /// Optimizers: SGD, Adam, AdamW, RMSprop, Adagrad, Adafactor, and Muon with ParamGroup support (`caps: []`, zero `unsafe`).
 namespace marrow_optim
 
+fn valid_nonnegative(x: f32) -> bool { x >= 0.0f32 && x <= 3.402823466e38f32 }
+fn valid_positive(x: f32) -> bool { x > 0.0f32 && x <= 3.402823466e38f32 }
+
+fn check_rates(rates: [f32]) fails { marrow_core.MarrowError } {
+    for x in rates {
+        if !valid_nonnegative(x) {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "optimizer rates and weight decay must be finite and nonnegative" }
+        }
+    }
+}
+
 pub struct ParamGroup {
     pub params: Vec<marrow_core.Tensor>
     pub lr: f32
@@ -94,6 +105,7 @@ pub fn SGD.set_group_lrs(mut opt: SGD, lrs: [f32]) fails { marrow_core.MarrowErr
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
+    check_rates(lrs)?
     let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
     opt.param_lr_scales.clear()
     for i in 0u64..lrs.len() {
@@ -104,6 +116,12 @@ pub fn SGD.set_group_lrs(mut opt: SGD, lrs: [f32]) fails { marrow_core.MarrowErr
 }
 
 pub fn SGD.step(mut opt: SGD, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
+    if !(valid_nonnegative(opt.momentum) && valid_nonnegative(opt.dampening)) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "invalid SGD hyperparameters" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
@@ -180,6 +198,7 @@ pub fn SGD.release_device_state(mut opt: SGD, mut ctx: marrow_core.Context) need
 }
 
 pub fn SGD.export_state_dict(opt: SGD, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -195,6 +214,7 @@ pub fn SGD.export_state_dict(opt: SGD, mut ctx: marrow_core.Context, param_names
 }
 
 pub fn SGD.load_state_dict(mut opt: SGD, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["v"], true)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.v") is .Some(vt) {
@@ -204,6 +224,7 @@ pub fn SGD.load_state_dict(mut opt: SGD, ctx: marrow_core.Context, param_names: 
 }
 
 pub fn SGD.export_state_dict_backend(opt: SGD, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -222,6 +243,7 @@ pub fn SGD.export_state_dict_backend(opt: SGD, mut ctx: marrow_core.Context, par
 }
 
 pub fn SGD.load_state_dict_backend(mut opt: SGD, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["v"], true)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.v") is .Some(vt) {
@@ -249,6 +271,7 @@ pub struct AdamW {
     pub dev_m: Vec<Option<marrow_core.Tensor>>
     pub dev_v: Vec<Option<marrow_core.Tensor>>
     pub step_count: u64
+    pub param_steps: Vec<u64>
     pub lr: f32
     pub beta1: f32
     pub beta2: f32
@@ -300,6 +323,7 @@ pub fn AdamW.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32
         dev_m: dm_vec,
         dev_v: dv_vec,
         step_count: 0u64,
+        param_steps: initial_steps(params.len()),
         lr: lr,
         beta1: beta1,
         beta2: beta2,
@@ -334,6 +358,7 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
     let base_wd = if wd_vec.is_empty() { 0.0f32 } else { wd_vec[0u64] }
     let sc_vec = Vec.with_capacity<f32>(lr_vec.len())
     for i in 0u64..lr_vec.len() { sc_vec.push(if base_lr > 0.0f32 { lr_vec[i] / base_lr } else { 1.0f32 }) }
+    let count = lr_vec.len()
     AdamW {
         params: p_vec,
         param_lrs: lr_vec,
@@ -344,6 +369,7 @@ pub fn AdamW.from_param_groups(ctx: marrow_core.Context, groups: [ParamGroup], b
         dev_m: dm_vec,
         dev_v: dv_vec,
         step_count: 0u64,
+        param_steps: initial_steps(count),
         lr: base_lr,
         beta1: beta1,
         beta2: beta2,
@@ -371,6 +397,7 @@ pub fn AdamW.set_group_lrs(mut opt: AdamW, lrs: [f32]) fails { marrow_core.Marro
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
+    check_rates(lrs)?
     let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
     opt.param_lr_scales.clear()
     for i in 0u64..lrs.len() {
@@ -386,15 +413,28 @@ pub fn Adam.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f32,
 }
 
 pub fn AdamW.step(mut opt: AdamW, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
+    if !(opt.beta1 >= 0.0f32 && opt.beta1 < 1.0f32 && opt.beta2 >= 0.0f32 && opt.beta2 < 1.0f32 && valid_positive(opt.eps)) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "invalid AdamW hyperparameters" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     opt.step_count += 1u64
-    let t = opt.step_count.to_f64()
-    let bc1 = (1.0f64 - std.f64.pow(opt.beta1.to_f64(), t)).to_f32()
-    let bc2 = (1.0f64 - std.f64.pow(opt.beta2.to_f64(), t)).to_f32()
+    let last_step = 0u64
+    let bc1 = 0.0f32
+    let bc2 = 0.0f32
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
         if ctx.get_grad(p)? is .Some(g_t) {
+            opt.param_steps[i] += 1u64
+            if opt.param_steps[i] != last_step {
+                last_step = opt.param_steps[i]
+                let t = last_step.to_f64()
+                bc1 = (1.0f64 - std.f64.pow(opt.beta1.to_f64(), t)).to_f32()
+                bc2 = (1.0f64 - std.f64.pow(opt.beta2.to_f64(), t)).to_f32()
+            }
             let meta = ctx.resolve_meta(p)?
             if marrow_core.dev_is_gpu(meta.device) {
                 let numel = marrow_core.compute_numel(meta.shape, meta.rank)
@@ -461,9 +501,9 @@ pub fn AdamW.release_device_state(mut opt: AdamW, mut ctx: marrow_core.Context) 
 }
 
 pub fn AdamW.export_state_dict(opt: AdamW, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
-    let step_t = ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?
-    out.insert("__step__", step_t)
+    export_steps(mut ctx, mut out, param_names, opt.step_count, opt.param_steps.view_of())?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -482,12 +522,10 @@ pub fn AdamW.export_state_dict(opt: AdamW, mut ctx: marrow_core.Context, param_n
 }
 
 pub fn AdamW.load_state_dict(mut opt: AdamW, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
-    if state.lookup("__step__") is .Some(st) {
-        let sv = ctx.to_f32_vec(st)?
-        if !sv.is_empty() {
-            opt.step_count = sv[0u64].to_u64()
-        }
-    }
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["m", "v"], true)?
+    let (step, counters) = restore_steps(ctx, state, param_names, opt.step_count, opt.param_steps.view_of())?
+    opt.step_count = step
+    opt.param_steps = move counters
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.m") is .Some(mt) {
@@ -500,9 +538,9 @@ pub fn AdamW.load_state_dict(mut opt: AdamW, ctx: marrow_core.Context, param_nam
 }
 
 pub fn AdamW.export_state_dict_backend(opt: AdamW, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
-    let step_t = ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?
-    out.insert("__step__", step_t)
+    export_steps(mut ctx, mut out, param_names, opt.step_count, opt.param_steps.view_of())?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -523,10 +561,10 @@ pub fn AdamW.export_state_dict_backend(opt: AdamW, mut ctx: marrow_core.Context,
 }
 
 pub fn AdamW.load_state_dict_backend(mut opt: AdamW, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    if state.lookup("__step__") is .Some(st) {
-        let sv = ctx.to_f32_vec(st)?
-        if !sv.is_empty() { opt.step_count = sv[0u64].to_u64() }
-    }
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["m", "v"], true)?
+    let (step, counters) = restore_steps(ctx, state, param_names, opt.step_count, opt.param_steps.view_of())?
+    opt.step_count = step
+    opt.param_steps = move counters
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -645,6 +683,7 @@ pub fn RMSprop.set_group_lrs(mut opt: RMSprop, lrs: [f32]) fails { marrow_core.M
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
+    check_rates(lrs)?
     let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
     opt.param_lr_scales.clear()
     for i in 0u64..lrs.len() {
@@ -655,6 +694,12 @@ pub fn RMSprop.set_group_lrs(mut opt: RMSprop, lrs: [f32]) fails { marrow_core.M
 }
 
 pub fn RMSprop.step(mut opt: RMSprop, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
+    if !(opt.alpha >= 0.0f32 && opt.alpha < 1.0f32 && valid_nonnegative(opt.momentum) && valid_positive(opt.eps)) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "invalid RMSprop hyperparameters" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
@@ -737,6 +782,7 @@ pub fn RMSprop.release_device_state(mut opt: RMSprop, mut ctx: marrow_core.Conte
 }
 
 pub fn RMSprop.export_state_dict(opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -755,6 +801,7 @@ pub fn RMSprop.export_state_dict(opt: RMSprop, mut ctx: marrow_core.Context, par
 }
 
 pub fn RMSprop.load_state_dict(mut opt: RMSprop, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["sq", "ga", "mb"], false)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.sq") is .Some(t) { opt.square_avg[i] = ctx.to_f32_vec(t)? }
@@ -764,6 +811,7 @@ pub fn RMSprop.load_state_dict(mut opt: RMSprop, ctx: marrow_core.Context, param
 }
 
 pub fn RMSprop.export_state_dict_backend(opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -780,6 +828,7 @@ pub fn RMSprop.export_state_dict_backend(opt: RMSprop, mut ctx: marrow_core.Cont
 }
 
 pub fn RMSprop.load_state_dict_backend(mut opt: RMSprop, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["sq", "ga", "mb"], false)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -816,6 +865,7 @@ pub struct Adagrad {
     pub sums: Vec<Vec<f32>>
     pub dev_sums: Vec<Option<marrow_core.Tensor>>
     pub step_count: u64
+    pub param_steps: Vec<u64>
     pub lr: f32
     pub lr_decay: f32
     pub weight_decay: f32
@@ -844,7 +894,7 @@ pub fn Adagrad.new(ctx: marrow_core.Context, params: [marrow_core.Tensor], lr: f
         s_vec.push(move s)
         ds_vec.push(.None)
     }
-    Adagrad { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, sums: s_vec, dev_sums: ds_vec, step_count: 0u64, lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
+    Adagrad { params: p_vec, param_lrs: lr_vec, param_lr_scales: sc_vec, param_wds: wd_vec, sums: s_vec, dev_sums: ds_vec, step_count: 0u64, param_steps: initial_steps(params.len()), lr: lr, lr_decay: lr_decay, weight_decay: weight_decay, eps: eps }
 }
 
 /// Updates `opt.lr` and preserves per-parameter LR ratios across `set_lr(0.0)`.
@@ -865,6 +915,7 @@ pub fn Adagrad.set_group_lrs(mut opt: Adagrad, lrs: [f32]) fails { marrow_core.M
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
+    check_rates(lrs)?
     let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
     opt.param_lr_scales.clear()
     for i in 0u64..lrs.len() {
@@ -875,14 +926,21 @@ pub fn Adagrad.set_group_lrs(mut opt: Adagrad, lrs: [f32]) fails { marrow_core.M
 }
 
 pub fn Adagrad.step(mut opt: Adagrad, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let step_prev = opt.step_count.to_f64()
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
+    if !(valid_nonnegative(opt.lr_decay) && valid_positive(opt.eps)) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "invalid Adagrad hyperparameters" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     opt.step_count += 1u64
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let base_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
         let p_wd = if i < opt.param_wds.len() { opt.param_wds[i] } else { opt.weight_decay }
-        let clr = base_lr.to_f64() / (1.0f64 + step_prev * opt.lr_decay.to_f64())
         if ctx.get_grad(p)? is .Some(g_t) {
+            let step_prev = opt.param_steps[i].to_f64()
+            opt.param_steps[i] += 1u64
+            let clr = base_lr.to_f64() / (1.0f64 + step_prev * opt.lr_decay.to_f64())
             let meta = ctx.resolve_meta(p)?
             if marrow_core.dev_is_gpu(meta.device) {
                 let smark = ctx.begin_scope()
@@ -925,8 +983,9 @@ pub fn Adagrad.release_device_state(mut opt: Adagrad, mut ctx: marrow_core.Conte
 }
 
 pub fn Adagrad.export_state_dict(opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
-    out.insert("__step__", ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?)
+    export_steps(mut ctx, mut out, param_names, opt.step_count, opt.param_steps.view_of())?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -938,10 +997,10 @@ pub fn Adagrad.export_state_dict(opt: Adagrad, mut ctx: marrow_core.Context, par
 }
 
 pub fn Adagrad.load_state_dict(mut opt: Adagrad, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
-    if state.lookup("__step__") is .Some(st) {
-        let sv = ctx.to_f32_vec(st)?
-        if !sv.is_empty() { opt.step_count = sv[0u64].to_u64() }
-    }
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["sum"], false)?
+    let (step, counters) = restore_steps(ctx, state, param_names, opt.step_count, opt.param_steps.view_of())?
+    opt.step_count = step
+    opt.param_steps = move counters
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.sum") is .Some(t) { opt.sums[i] = ctx.to_f32_vec(t)? }
@@ -949,8 +1008,9 @@ pub fn Adagrad.load_state_dict(mut opt: Adagrad, ctx: marrow_core.Context, param
 }
 
 pub fn Adagrad.export_state_dict_backend(opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
-    out.insert("__step__", ctx.from_f32_slice([opt.step_count.to_f32()], [1u64], false)?)
+    export_steps(mut ctx, mut out, param_names, opt.step_count, opt.param_steps.view_of())?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -962,10 +1022,10 @@ pub fn Adagrad.export_state_dict_backend(opt: Adagrad, mut ctx: marrow_core.Cont
 }
 
 pub fn Adagrad.load_state_dict_backend(mut opt: Adagrad, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    if state.lookup("__step__") is .Some(st) {
-        let sv = ctx.to_f32_vec(st)?
-        if !sv.is_empty() { opt.step_count = sv[0u64].to_u64() }
-    }
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["sum"], false)?
+    let (step, counters) = restore_steps(ctx, state, param_names, opt.step_count, opt.param_steps.view_of())?
+    opt.step_count = step
+    opt.param_steps = move counters
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?
@@ -1112,6 +1172,7 @@ pub fn Muon.set_group_lrs(mut opt: Muon, lrs: [f32]) fails { marrow_core.MarrowE
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
+    check_rates(lrs)?
     let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
     opt.param_lr_scales.clear()
     for i in 0u64..lrs.len() {
@@ -1122,6 +1183,12 @@ pub fn Muon.set_group_lrs(mut opt: Muon, lrs: [f32]) fails { marrow_core.MarrowE
 }
 
 pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
+    if !(valid_nonnegative(opt.momentum)) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "invalid Muon hyperparameters" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
@@ -1189,7 +1256,7 @@ pub fn Muon.step(mut opt: Muon, mut ctx: marrow_core.Context) needs { marrow_cor
                     pv[j] = pv[j] - p_lr * u[j]
                 }
             }
-            if in_place { ctx.put_back_f32_vec_versioned(p, move pv)? } else { ctx.replace_f32_data(p, move pv)? }
+            if in_place { ctx.put_back_f32_vec_versioned(p, move pv)? } else { ctx.write_f32_inplace(p, pv.view_of())? }
         }
     }
 }
@@ -1213,6 +1280,7 @@ pub fn Muon.release_device_state(mut opt: Muon, mut ctx: marrow_core.Context) ne
 }
 
 pub fn Muon.export_state_dict(opt: Muon, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -1228,6 +1296,7 @@ pub fn Muon.export_state_dict(opt: Muon, mut ctx: marrow_core.Context, param_nam
 }
 
 pub fn Muon.load_state_dict(mut opt: Muon, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["m"], true)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.m") is .Some(mt) {
@@ -1237,6 +1306,7 @@ pub fn Muon.load_state_dict(mut opt: Muon, ctx: marrow_core.Context, param_names
 }
 
 pub fn Muon.export_state_dict_backend(opt: Muon, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -1255,6 +1325,7 @@ pub fn Muon.export_state_dict_backend(opt: Muon, mut ctx: marrow_core.Context, p
 }
 
 pub fn Muon.load_state_dict_backend(mut opt: Muon, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["m"], true)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.m") is .Some(mt) {
@@ -1369,6 +1440,7 @@ pub fn Adafactor.set_group_lrs(mut opt: Adafactor, lrs: [f32]) fails { marrow_co
     if lrs.len() != opt.param_lrs.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "set_group_lrs length mismatch" }
     }
+    check_rates(lrs)?
     let base = if !lrs.is_empty() { lrs[0u64] } else { 0.0f32 }
     opt.param_lr_scales.clear()
     for i in 0u64..lrs.len() {
@@ -1379,6 +1451,12 @@ pub fn Adafactor.set_group_lrs(mut opt: Adafactor, lrs: [f32]) fails { marrow_co
 }
 
 pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_rates(opt.param_lrs.view_of())?
+    check_rates(opt.param_wds.view_of())?
+    if !(opt.beta2 >= 0.0f32 && opt.beta2 < 1.0f32 && valid_positive(opt.eps)) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "invalid Adafactor hyperparameters" }
+    }
+    if validate_updates(ctx, opt.params.view_of(), false)? == 0u64 { return }
     for i in 0u64..opt.params.len() {
         let p = opt.params[i]
         let p_lr = if i < opt.param_lrs.len() { opt.param_lrs[i] } else { opt.lr }
@@ -1491,7 +1569,7 @@ pub fn Adafactor.step(mut opt: Adafactor, mut ctx: marrow_core.Context) needs { 
                     pv[j] = (pv[j].to_f64() - p_lr.to_f64() * g / (std.f64.sqrt(val.to_f64()) + opt.eps.to_f64())).to_f32()
                 }
             }
-            if in_place { ctx.put_back_f32_vec_versioned(p, move pv)? } else { ctx.replace_f32_data(p, move pv)? }
+            if in_place { ctx.put_back_f32_vec_versioned(p, move pv)? } else { ctx.write_f32_inplace(p, pv.view_of())? }
         }
     }
 }
@@ -1513,6 +1591,7 @@ pub fn Adafactor.release_device_state(mut opt: Adafactor, mut ctx: marrow_core.C
 }
 
 pub fn Adafactor.export_state_dict(opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -1525,6 +1604,7 @@ pub fn Adafactor.export_state_dict(opt: Adafactor, mut ctx: marrow_core.Context,
 }
 
 pub fn Adafactor.load_state_dict(mut opt: Adafactor, ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["rf", "cf"], false)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         if state.lookup("${name}.rf") is .Some(t) { opt.row_factors[i] = ctx.to_f32_vec(t)? }
@@ -1533,6 +1613,7 @@ pub fn Adafactor.load_state_dict(mut opt: Adafactor, ctx: marrow_core.Context, p
 }
 
 pub fn Adafactor.export_state_dict_backend(opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str]) -> Map<str, marrow_core.Tensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_state_names(opt.params.len(), param_names)?
     let out = Map.new<str, marrow_core.Tensor>()
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
@@ -1545,6 +1626,7 @@ pub fn Adafactor.export_state_dict_backend(opt: Adafactor, mut ctx: marrow_core.
 }
 
 pub fn Adafactor.load_state_dict_backend(mut opt: Adafactor, mut ctx: marrow_core.Context, param_names: [str], state: Map<str, marrow_core.Tensor>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    check_moments(ctx, opt.params.view_of(), param_names, state, ["rf", "cf"], false)?
     for i in 0u64..opt.params.len() {
         let name = param_names[i].clone()
         let meta = ctx.resolve_meta(opt.params[i])?

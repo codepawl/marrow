@@ -1,0 +1,56 @@
+namespace marrow_data
+
+fn chunk_type_test() fails { marrow_core.MarrowError } {
+    let cfg = ImageTransform.rgb(2u64, 1u64)
+    let ok = media_bytes("89504e470d0a1a0a0000000d49484452000000020000000108040000005e2bb7010000000061614161381cc1e70000000d49444154789c63606548f90f0001e00169031355d30000000049454e44ae426082")?
+    let bad = media_bytes("89504e470d0a1a0a0000000d49484452000000020000000108040000005e2bb7010000000061304161556285600000000d49444154789c63606548f90f0001e00169031355d30000000049454e44ae426082")?
+    let x = decode_png(ok.view_of(), cfg)?
+    assert(x.len() == 6u64 && x[0] == 5.0f32 / 255.0f32 && x[5] == 100.0f32 / 255.0f32)
+    assert(bad_png(bad.view_of(), cfg))
+}
+
+test "media validates PNG chunk types with correct CRC" {
+    chunk_type_test() catch { _ => assert(false) }
+}
+
+fn extensible_wave_test() fails { marrow_core.MarrowError } {
+    let cfg = AudioTransform { sample_rate: 44100u32, samples: 3u64 }
+    let wav = media_bytes("524946464400000057415645666d742028000000feff020044ac000010b102000400100016001000030000000100000000001000800000aa00389b716461746108000000008000400040ff7f")?
+    let (x, length) = decode_wav(wav.view_of(), cfg)?
+    assert(length == 2u64 && x[0] == -0.25f32 && x[1] == 49151.0f32 / 65536.0f32 && x[2] == 0.0f32)
+    wav[36] = 21u8
+    assert(bad_wave(wav.view_of(), cfg))
+    wav[36] = 22u8
+    wav[38] = 17u8
+    assert(bad_wave(wav.view_of(), cfg))
+    wav[38] = 16u8
+    wav[44] = 3u8
+    assert(bad_wave(wav.view_of(), cfg))
+}
+
+test "media accepts PCM16 WAV with extensible format" {
+    extensible_wave_test() catch { _ => assert(false) }
+}
+
+fn manifest_bom_test() fails { marrow_core.MarrowError } {
+    let ds = MediaDataset.from_csv(b"\xef\xbb\xbfimage.png,clip.wav,9223372036854775807", false)?
+    assert(ds.pairs[0].target_id == 9223372036854775807i64)
+    assert(bad_manifest(b"a,b,9223372036854775808"))
+    assert(ds.pairs[0].image_path == "image.png")
+}
+
+test "media reads UTF8 BOM in first path and full I64 class IDs" {
+    manifest_bom_test() catch { _ => assert(false) }
+}
+
+fn zlib_padding_test() fails { marrow_core.MarrowError } {
+    let padded = media_bytes("89504e470d0a1a0a0000000d49484452000000020000000108040000005e2bb7010000000f49444154789c63606548f90f0001e001690000f0cd224b0000000049454e44ae426082")?
+    let corrupt = media_bytes("89504e470d0a1a0a0000000d49484452000000020000000108040000005e2bb7010000000f49444154789c63606548f90f0001e001680000f10f487c0000000049454e44ae426082")?
+    let cfg = ImageTransform.rgb(2u64, 1u64)
+    assert(!bad_png(padded.view_of(), cfg))
+    assert(bad_png(corrupt.view_of(), cfg))
+}
+
+test "media accepts final IDAT padding only after a valid zlib checksum" {
+    zlib_padding_test() catch { _ => assert(false) }
+}

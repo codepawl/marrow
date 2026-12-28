@@ -1,6 +1,6 @@
 Package {
     name: "marrow_metal_nn"
-    version: "0.3.3"
+    version: "0.3.4"
     caps: []
     ffi: Ffi { symbols: [] }
     deps: [

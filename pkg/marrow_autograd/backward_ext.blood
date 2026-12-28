@@ -6,7 +6,7 @@ pub fn backward_act_ext(mut ctx: marrow_core.Context, op: ActExtKind, input: Sav
         let (sub_op, p0, p1) = match op {
             ActExtKind.LeakyRelu { slope } => (marrow_core.DEV_UNARY_LEAKY_RELU, slope, 0.0f32)
             ActExtKind.Elu { alpha } => (marrow_core.DEV_UNARY_ELU, alpha, 0.0f32)
-            ActExtKind.Hardtanh { lo, hi } => (marrow_core.DEV_UNARY_CLAMP, lo, hi)
+            ActExtKind.Hardtanh { lo, hi } => (marrow_core.DEV_UNARY_HARDTANH, lo, hi)
             ActExtKind.Relu6 => (marrow_core.DEV_UNARY_RELU6, 0.0f32, 6.0f32)
             ActExtKind.Hardsigmoid => (marrow_core.DEV_UNARY_HARDSIGMOID, 0.0f32, 0.0f32)
             ActExtKind.Hardswish => (marrow_core.DEV_UNARY_HARDSWISH, 0.0f32, 0.0f32)
@@ -60,47 +60,45 @@ pub fn backward_sdpa(
 ) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let qm = q.meta
     let km = k.meta
-    let batch = qm.shape[0u64]
-    let heads = qm.shape[1u64]
-    let seq_q = qm.shape[2u64]
-    let head_dim = qm.shape[3u64]
-    let kv_heads = km.shape[1u64]
-    let seq_k = km.shape[2u64]
+    let mt: Option<marrow_core.Tensor> = if mask is .Some(ms) {
+        ctx.check_version(ms.meta)?
+        .Some(ms.tensor)
+    } else { .None }
+    let args = ctx.sdpa_args(q.tensor, k.tensor, v.tensor, mt, is_causal)?
+    let gm = ctx.resolve_meta(g)?
+    if gm.device != qm.device { fail marrow_core.MarrowError.DeviceMismatch { expected: qm.device, got: gm.device } }
+    if gm.dtype != qm.dtype { fail marrow_core.MarrowError.DTypeMismatch { expected: qm.dtype, got: gm.dtype } }
+    if !marrow_core.shape_eq(gm.shape, gm.rank, qm.shape, qm.rank) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "SDPA output gradient must match query shape" }
+    }
+    let batch = args[0u64].to_u64()
+    let heads = args[1u64].to_u64()
+    let kv_heads = args[2u64].to_u64()
+    let seq_q = args[3u64].to_u64()
+    let seq_k = args[4u64].to_u64()
+    let head_dim = args[5u64].to_u64()
     let group_sz = heads / kv_heads
     let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(head_dim.to_f32()) }
-    if marrow_core.dev_is_gpu(qm.device) && mask.is_some() {
-        let q_cpu = save_tensor(ctx, ctx.to_device_backend(q.tensor, marrow_core.Device.Cpu)?)?
-        let k_cpu = save_tensor(ctx, ctx.to_device_backend(k.tensor, marrow_core.Device.Cpu)?)?
-        let v_cpu = save_tensor(ctx, ctx.to_device_backend(v.tensor, marrow_core.Device.Cpu)?)?
-        let g_cpu = ctx.to_device_backend(g, marrow_core.Device.Cpu)?
-        let m_cpu: Option<SavedTensor> = if mask is .Some(ms) {
-            .Some(save_tensor(ctx, ctx.to_device_backend(ms.tensor, marrow_core.Device.Cpu)?)?)
-        } else {
-            .None
-        }
-        let (dq_c, dk_c, dv_c) = backward_sdpa(mut ctx, q_cpu, k_cpu, v_cpu, m_cpu, is_causal, scale, g_cpu)?
-        return (
-            ctx.to_device_backend(dq_c, qm.device)?,
-            ctx.to_device_backend(dk_c, km.device)?,
-            ctx.to_device_backend(dv_c, v.meta.device)?,
-        )
-    }
-    if marrow_core.dev_is_gpu(qm.device) && mask.is_none() {
-        let (out_t, lse_t) = ctx.dev_sdpa(q.tensor, k.tensor, v.tensor, .None, is_causal, eff_scale)?
+    if marrow_core.dev_is_gpu(qm.device) {
         let (dop, dev, _dm) = ctx.dev_ptr_contig(g)?
-        let (op, _od, _om) = ctx.dev_ptr_contig(out_t)?
+        let mp = match mt { .Some(t) => (ctx.dev_ptr_contig(t)?).0, .None => 0u64 }
+        // The masked CUDA kernel recomputes normalization and dP in the same pass.
+        let (op, lp) = if mt.is_some() && dev is marrow_core.Device.Cuda { .. } {
+            (0u64, 0u64)
+        } else {
+            let (out_t, lse_t) = ctx.dev_sdpa(q.tensor, k.tensor, v.tensor, mt, is_causal, eff_scale)?
+            ((ctx.dev_ptr_contig(out_t)?).0, (ctx.dev_ptr_contig(lse_t)?).0)
+        }
         let (qp, _qd, _qm2) = ctx.dev_ptr_contig(q.tensor)?
         let (kp, _kd, _km2) = ctx.dev_ptr_contig(k.tensor)?
         let (vp, _vd, _vm2) = ctx.dev_ptr_contig(v.tensor)?
-        let (lp, _ld, _lm2) = ctx.dev_ptr_contig(lse_t)?
-        let dqt = ctx.alloc_device_tensor(qm.shape, 4u8, qm.dtype, dev, false)?
-        let dkt = ctx.alloc_device_tensor(km.shape, 4u8, km.dtype, dev, false)?
-        let dvt = ctx.alloc_device_tensor(v.meta.shape, 4u8, v.meta.dtype, dev, false)?
+        let dqt = ctx.alloc_device_tensor(qm.shape, qm.rank, qm.dtype, dev, false)?
+        let dkt = ctx.alloc_device_tensor(km.shape, km.rank, km.dtype, dev, false)?
+        let dvt = ctx.alloc_device_tensor(v.meta.shape, v.meta.rank, v.meta.dtype, dev, false)?
         let (dqp, _d1, _m1) = ctx.dev_tensor_ptr(dqt)?
         let (dkp, _d2, _m2) = ctx.dev_tensor_ptr(dkt)?
         let (dvp, _d3, _m3) = ctx.dev_tensor_ptr(dvt)?
-        let causal_i = if is_causal { 1i64 } else { 0i64 }
-        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SDPA_BWD, qm.dtype, [dop, op, qp, kp, vp, lp, dqp, dkp, dvp], [batch.to_i64(), heads.to_i64(), kv_heads.to_i64(), seq_q.to_i64(), seq_k.to_i64(), head_dim.to_i64(), causal_i], [eff_scale]) {
+        match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_SDPA_BWD, qm.dtype, [dop, op, qp, kp, vp, lp, dqp, dkp, dvp, mp], args, [eff_scale]) {
             .Ok(_) => {}
             .Err(err) => fail err
         }
@@ -114,12 +112,9 @@ pub fn backward_sdpa(
     let mask_is_bool = false
     let mask_f = Vec.new<f32>()
     let mask_b = Vec.new<u8>()
-    let m_pad = [1u64, 1u64, 1u64, 1u64]
     if mask is .Some(ms) {
         mask_is_bool = ms.meta.dtype == marrow_core.DType.Bool
         if mask_is_bool { mask_b = ctx.to_raw_bytes(ms.tensor)? } else { mask_f = ctx.to_f32_vec(ms.tensor)? }
-        let off = 4u64 - ms.meta.rank.to_u64()
-        for i in 0u64..ms.meta.rank.to_u64() { m_pad[off + i] = ms.meta.shape[i] }
     }
     let (dq, dq_b) = ctx.pop_f32_buf(qv.len())
     let (dk, dk_b) = ctx.pop_f32_buf(kv.len())
@@ -131,12 +126,9 @@ pub fn backward_sdpa(
     let dp = Vec.with_capacity<f64>(seq_k)
     for _j in 0u64..seq_k { probs.push(0.0f64); dp.push(0.0f64) }
     for bi in 0u64..batch {
-        let m_bi = if m_pad[0u64] == 1u64 { 0u64 } else { bi }
         for hi in 0u64..heads {
-            let m_hi = if m_pad[1u64] == 1u64 { 0u64 } else { hi }
             let kvh = hi / group_sz
             for sq in 0u64..seq_q {
-                let m_sq = if m_pad[2u64] == 1u64 { 0u64 } else { sq }
                 let q_base = ((bi * heads + hi) * seq_q + sq) * head_dim
                 let rmax = -1.0e38f64
                 for sk in 0u64..seq_k {
@@ -149,8 +141,7 @@ pub fn backward_sdpa(
                     for d in 0u64..head_dim { dot += qv[q_base + d].to_f64() * kv[k_base + d].to_f64() }
                     let val = dot * eff_scale.to_f64()
                     if has_mask {
-                        let m_sk = if m_pad[3u64] == 1u64 { 0u64 } else { sk }
-                        let m_idx = ((m_bi * m_pad[1u64] + m_hi) * m_pad[2u64] + m_sq) * m_pad[3u64] + m_sk
+                        let m_idx = bi * args[9u64].to_u64() + hi * args[10u64].to_u64() + sq * args[11u64].to_u64() + sk * args[12u64].to_u64()
                         if mask_is_bool {
                             if mask_b[m_idx] == 0u8 { val = -1.0e38f64 }
                         } else {
@@ -191,9 +182,9 @@ pub fn backward_sdpa(
             }
         }
     }
-    let dqt = ctx.register_f32_tensor(move dq, dq_b, q.meta.shape, 4u8, false)
-    let dkt = ctx.register_f32_tensor(move dk, dk_b, k.meta.shape, 4u8, false)
-    let dvt = ctx.register_f32_tensor(move dv, dv_b, v.meta.shape, 4u8, false)
+    let dqt = ctx.register_f32_tensor(move dq, dq_b, q.meta.shape, q.meta.rank, false)
+    let dkt = ctx.register_f32_tensor(move dk, dk_b, k.meta.shape, k.meta.rank, false)
+    let dvt = ctx.register_f32_tensor(move dv, dv_b, v.meta.shape, v.meta.rank, false)
     (dqt, dkt, dvt)
 }
 
@@ -664,8 +655,15 @@ pub fn backward_loss_ext(
             }
             LossExtKind.KlDiv => {
                 let g_sc = ctx.mul_scalar(g, 1.0f32 / n_f)?
-                let da = ctx.mul(ctx.neg(b.tensor)?, g_sc)?
-                return (.Some(da), .None)
+                let pos = ctx.dev_unary(b.tensor, marrow_core.DEV_UNARY_GT_ZERO, 0.0f32, 0.0f32)?
+                let zeros = ctx.full_on_device(am.shape[0u64..am.rank.to_u64()], 0.0f32, am.dtype, am.device, false)?
+                let da = ctx.mul(ctx.neg(ctx.dev_where(pos, b.tensor, zeros)?)?, g_sc)?
+                if !b.meta.requires_grad { return (.Some(da), .None) }
+                let ones = ctx.full_on_device(am.shape[0u64..am.rank.to_u64()], 1.0f32, am.dtype, am.device, false)?
+                let safe_y = ctx.dev_where(pos, b.tensor, ones)?
+                let slope = ctx.add_scalar(ctx.sub(ctx.log(safe_y)?, a.tensor)?, 1.0f32)?
+                let db = ctx.mul(ctx.dev_where(pos, slope, zeros)?, g_sc)?
+                return (.Some(da), .Some(db))
             }
             LossExtKind.CosineEmbedding { margin } => {
                 let rows = if am.rank == 1u8 { 1u64 } else { am.shape[0u64] }
@@ -772,8 +770,17 @@ pub fn backward_loss_ext(
             let tv = ctx.to_f32_vec(b.tensor)?
             let sc = g_scale / tv.len().to_f32()
             let (da, da_b) = ctx.pop_f32_buf(tv.len())
-            for i in 0u64..tv.len() { da[i] = -tv[i] * sc }
-            (.Some(ctx.register_f32_tensor(move da, da_b, a.meta.shape, a.meta.rank, false)), .None)
+            for i in 0u64..tv.len() {
+                da[i] = if tv[i] > 0.0f32 { -tv[i] * sc } else { 0.0f32 }
+            }
+            let dx = ctx.register_f32_tensor(move da, da_b, a.meta.shape, a.meta.rank, false)
+            if !b.meta.requires_grad { return (.Some(dx), .None) }
+            let xv = ctx.to_f32_vec(a.tensor)?
+            let (db, db_b) = ctx.pop_f32_buf(tv.len())
+            for i in 0u64..tv.len() {
+                db[i] = if tv[i] > 0.0f32 { (std.f32.ln(tv[i]) + 1.0f32 - xv[i]) * sc } else { 0.0f32 }
+            }
+            (.Some(dx), .Some(ctx.register_f32_tensor(move db, db_b, b.meta.shape, b.meta.rank, false)))
         }
         LossExtKind.CosineEmbedding { margin } => {
             let m1 = a.meta

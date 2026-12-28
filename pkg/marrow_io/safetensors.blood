@@ -12,14 +12,15 @@ pub struct SafeTensorEntry {
     pub end: u64
 }
 
-fn check_no_overlapping_ranges(mut entries: Vec<SafeTensorEntry>) fails { marrow_core.MarrowError } {
+fn sort_tensor_ranges(mut entries: Vec<SafeTensorEntry>) {
     if entries.len() < 2u64 {
         return ()
     }
-    // Insertion sort by begin offset (zero extra allocations).
+    // Empty tensors must precede any data starting at the same byte.
     for i in 1u64..entries.len() {
         let j = i
-        while j > 0u64 && entries[j - 1u64].begin > entries[j].begin {
+        while j > 0u64 && (entries[j - 1u64].begin > entries[j].begin ||
+            (entries[j - 1u64].begin == entries[j].begin && entries[j - 1u64].end > entries[j].end)) {
             let tmp_name = entries[j - 1u64].name.clone()
             let tmp_dt = entries[j - 1u64].dtype
             let tmp_sh = entries[j - 1u64].shape
@@ -45,10 +46,36 @@ fn check_no_overlapping_ranges(mut entries: Vec<SafeTensorEntry>) fails { marrow
             j -= 1u64
         }
     }
-    for i in 1u64..entries.len() {
-        if entries[i].begin < entries[i - 1u64].end {
+}
+
+fn validate_tensor_ranges(mut entries: Vec<SafeTensorEntry>, length: u64) fails { marrow_core.MarrowError } {
+    sort_tensor_ranges(mut entries)
+    let end = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].begin < end {
             fail marrow_core.MarrowError.InvalidArchive { detail: "overlapping safetensors data_offsets" }
         }
+        if entries[i].begin > end {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "gap in safetensors payload" }
+        }
+        end = entries[i].end
+    }
+    if end != length {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unclaimed bytes in safetensors payload" }
+    }
+}
+
+fn validate_tensor_size(shape: [u64; 8], rank: u64, width: u64, span: u64) fails { marrow_core.MarrowError } {
+    let count = 1u64
+    for i in 0u64..rank {
+        let dim = shape[i]
+        if dim > 0u64 && count > 18446744073709551615u64 / dim {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors shape overflows the element count" }
+        }
+        count *= dim
+    }
+    if span % width != 0u64 || count != span / width {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors byte length does not match shape*dtype" }
     }
 }
 
@@ -65,18 +92,50 @@ pub fn parse_safetensors_header(bytes: [u8]) -> (Vec<SafeTensorEntry>, u64) fail
     }
     let data_start = 8u64 + header_len
     let payload_len = bytes.len() - data_start
-    let header_bytes = bytes[8u64..data_start]
+    let entries = parse_safetensors_fields(bytes[8u64..data_start], payload_len)?
+    (move entries, data_start)
+}
+
+fn parse_safetensors_fields(header_bytes: [u8], payload_len: u64) -> Vec<SafeTensorEntry> fails { marrow_core.MarrowError } {
     let doc = std.json.Doc.parse_bytes(header_bytes) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors header json" }
     }
     let root = doc.root()
+    if root.kind() != std.json.Kind.Object {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors header must be an object" }
+    }
+    let names = Map.new<str, bool>()
     let entries = Vec.new<SafeTensorEntry>()
     let fields_it = root.fields()
     while fields_it.next(root) is .Some(field) {
-        if field.key_eq("__metadata__") {
+        let name = field.key_str()
+        if names.contains(name.clone()) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate tensor name in safetensors" }
+        }
+        names.insert(name.clone(), true)
+        let val = field.value
+        if name == "__metadata__" {
+            if val.kind() != std.json.Kind.Object {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors __metadata__ must be an object" }
+            }
+            let tags = val.fields()
+            while tags.next(val) is .Some(tag) {
+                if tag.value.as_str() is .None {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors __metadata__ values must be strings" }
+                }
+            }
             continue
         }
-        let val = field.value
+        let members = val.fields()
+        let seen = 0u8
+        while members.next(val) is .Some(member) {
+            let bit = if member.key_eq("shape") { 1u8 } else if member.key_eq("dtype") { 2u8 }
+                else if member.key_eq("data_offsets") { 4u8 } else { 0u8 }
+            if (seen & bit) != 0u8 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate field in safetensors entry" }
+            }
+            seen = seen | bit
+        }
         let .Some(dt_node) = val.get("dtype") else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "missing dtype in safetensors entry" }
         }
@@ -88,6 +147,9 @@ pub fn parse_safetensors_header(bytes: [u8]) -> (Vec<SafeTensorEntry>, u64) fail
         }
         let .Some(sh_node) = val.get("shape") else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "missing shape in safetensors entry" }
+        }
+        if !sh_node.is_array() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors shape must be an array" }
         }
         let shape = marrow_core.zero_shape()
         let rank: u64 = 0u64
@@ -105,12 +167,18 @@ pub fn parse_safetensors_header(bytes: [u8]) -> (Vec<SafeTensorEntry>, u64) fail
         let .Some(off_node) = val.get("data_offsets") else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "missing data_offsets in safetensors entry" }
         }
+        if !off_node.is_array() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets must be an array" }
+        }
         let off_it = off_node.elems()
         let .Some(b_node) = off_it.next(off_node) else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing begin" }
         }
         let .Some(e_node) = off_it.next(off_node) else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing end" }
+        }
+        if off_it.next(off_node) is .Some(_) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets must contain exactly two integers" }
         }
         let .Some(begin) = b_node.as_u64() else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets begin must be u64" }
@@ -121,12 +189,9 @@ pub fn parse_safetensors_header(bytes: [u8]) -> (Vec<SafeTensorEntry>, u64) fail
         if begin > end || end > payload_len {
             fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors data_offsets out of bounds" }
         }
-        let expected_bytes = marrow_core.compute_numel(shape, rank.to_u8()) * dt.byte_size()
-        if end - begin != expected_bytes {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors byte length does not match shape*dtype" }
-        }
+        validate_tensor_size(shape, rank, dt.byte_size(), end - begin)?
         entries.push(SafeTensorEntry {
-            name: field.key_str(),
+            name: move name,
             dtype: dt,
             shape: shape,
             rank: rank.to_u8(),
@@ -134,8 +199,8 @@ pub fn parse_safetensors_header(bytes: [u8]) -> (Vec<SafeTensorEntry>, u64) fail
             end: end,
         })
     }
-    check_no_overlapping_ranges(mut entries)?
-    (entries, data_start)
+    validate_tensor_ranges(mut entries, payload_len)?
+    entries
 }
 
 pub fn read_safetensors(mut ctx: marrow_core.Context, bytes: [u8], pinned: bool) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
@@ -206,6 +271,19 @@ pub struct SafeTensorsIndex {
     pub weight_map: Map<str, str>
 }
 
+fn valid_shard_path(path: str) -> bool {
+    let b = std.bytes.of_str(path)
+    let start = 0u64
+    for i in 0u64..b.len() {
+        if b[i] < 32u8 || b[i] == 58u8 || b[i] == 92u8 { return false }
+        if b[i] == 47u8 {
+            if i == start || b[i - 1u64] == 46u8 || b[i - 1u64] == 32u8 { return false }
+            start = i + 1u64
+        }
+    }
+    b.len() > start && b[b.len() - 1u64] != 46u8 && b[b.len() - 1u64] != 32u8
+}
+
 pub fn parse_safetensors_index(bytes: [u8]) -> SafeTensorsIndex fails { marrow_core.MarrowError } {
     let doc = std.json.Doc.parse_bytes(bytes) catch {
         _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors index json" }
@@ -213,21 +291,62 @@ pub fn parse_safetensors_index(bytes: [u8]) -> SafeTensorsIndex fails { marrow_c
     let root = doc.root()
     let total_size: u64 = 0u64
     if root.get("metadata") is .Some(meta) {
+        if meta.kind() != std.json.Kind.Object {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors index metadata must be an object" }
+        }
         if meta.get("total_size") is .Some(ts) {
-            if ts.as_u64() is .Some(v) { total_size = v }
+            let .Some(size) = ts.as_u64() else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors total_size must be a nonnegative integer" }
+            }
+            total_size = size
         }
     }
     let .Some(wm_node) = root.get("weight_map") else {
         fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors index missing weight_map" }
     }
+    if wm_node.kind() != std.json.Kind.Object {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors weight_map must be an object" }
+    }
     let weight_map = Map.new<str, str>()
     let it = wm_node.fields()
     while it.next(wm_node) is .Some(field) {
-        if field.value.as_str() is .Some(shard_name) {
-            weight_map.insert(field.key_str(), shard_name)
+        let key = field.key_str()
+        if weight_map.contains(key.clone()) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate tensor in safetensors weight_map" }
         }
+        let .Some(shard_name) = field.value.as_str() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors shard name must be a string" }
+        }
+        if !valid_shard_path(shard_name) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected a relative safetensors shard path" }
+        }
+        weight_map.insert(move key, shard_name)
     }
     SafeTensorsIndex { total_size: total_size, weight_map: weight_map }
+}
+
+/// Check that every indexed tensor belongs to its declared shard before loading data.
+pub fn validate_safetensors_shard(weights: Map<str, str>, filename: str, entries: [SafeTensorEntry]) fails { marrow_core.MarrowError } {
+    let named = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if weights.get_view(name) is .Some(expected) {
+            if expected != filename {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "tensor ${name} belongs to ${expected}, found in ${filename}" }
+            }
+            named += 1u64
+        }
+    }
+    let required = 0u64
+    let keys = weights.keys_view()
+    for key in keys {
+        if weights.get_view(key) is .Some(shard) {
+            if shard == filename { required += 1u64 }
+        }
+    }
+    if named != required {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing indexed tensor in shard ${filename}" }
+    }
 }
 
 pub fn read_sharded_safetensors(
@@ -236,32 +355,31 @@ pub fn read_sharded_safetensors(
     shards: Map<str, Vec<u8>>,
     pinned: bool,
 ) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
-    let all_tensors = Map.new<str, marrow_core.Tensor>()
-    let shard_keys = shards.keys_view()
-    for i in 0u64..shard_keys.len() {
-        let sk = shard_keys[i].clone()
-        let raw_vec = shards.get(sk.clone()) catch {
-            NotFound => fail marrow_core.MarrowError.InvalidArchive { detail: "missing shard buffer: ${sk}" }
+    let files = Map.new<str, (Vec<SafeTensorEntry>, u64)>()
+    let keys = index.weight_map.keys_view()
+    for key in keys {
+        let .Some(filename) = index.weight_map.get_view(key) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing shard name" }
         }
-        let parsed = read_safetensors(mut ctx, raw_vec.view_of(), pinned)?
-        let p_keys = parsed.keys_view()
-        for j in 0u64..p_keys.len() {
-            let pk = p_keys[j].clone()
-            if parsed.lookup(pk.clone()) is .Some(t) {
-                all_tensors.insert(pk, t)
-            }
+        if files.contains(filename.clone()) { continue }
+        let .Some(blob) = shards.get_view(filename) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing shard buffer: ${filename}" }
         }
+        let (entries, start) = parse_safetensors_header(blob.view_of())?
+        validate_safetensors_shard(index.weight_map, filename, entries.view_of())?
+        files.insert(filename.to_owned(), (move entries, start))
     }
     let out = Map.new<str, marrow_core.Tensor>()
-    let w_keys = index.weight_map.keys_view()
-    for i in 0u64..w_keys.len() {
-        let wname = w_keys[i].clone()
-        if all_tensors.lookup(wname.clone()) is .Some(t) {
-            out.insert(wname, t)
-        } else {
-            let shard_file = index.weight_map.lookup(wname.clone())
-            let sf_name = match shard_file { .Some(s) => s, .None => "unknown" }
-            fail marrow_core.MarrowError.InvalidArchive { detail: "tensor ${wname} missing from shard ${sf_name}" }
+    let names = files.keys_view()
+    for file in names {
+        let .Some(plan) = files.get_view(file) else { continue }
+        let .Some(blob) = shards.get_view(file) else { continue }
+        for j in 0u64..plan.0.len() {
+            let entry = plan.0[j]
+            if !index.weight_map.contains(entry.name.clone()) { continue }
+            let raw = blob[(plan.1 + entry.begin)..(plan.1 + entry.end)]
+            let t = ctx.from_raw_bytes(raw, entry.shape[0u64..entry.rank.to_u64()], entry.dtype, pinned)?
+            out.insert(entry.name.clone(), t)
         }
     }
     out

@@ -125,6 +125,12 @@ pub struct SavedTensor {
 
 pub fn save_tensor(ctx: marrow_core.Context, t: marrow_core.Tensor) -> SavedTensor fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
+    // Another view may have changed storage before this forward.
+    meta.version_snapshot = ctx.storage_version(meta.storage_key_raw)?
+    // Freezing a tensor does not reset its cached slot in the context.
+    if !meta.requires_grad {
+        meta.grad_node_idx = marrow_core.NO_GRAD_NODE
+    }
     SavedTensor { tensor: t, meta: meta }
 }
 
@@ -157,6 +163,7 @@ pub enum GradNode {
     MulScalar { input: SavedTensor, scalar: f32 }
     AddScalar { input: SavedTensor, scalar: f32 }
     ActExt { op: ActExtKind, input: SavedTensor }
+    AffineScan { decay: SavedTensor, drive: SavedTensor, state: SavedTensor }
     Sdpa { q: SavedTensor, k: SavedTensor, v: SavedTensor, mask: Option<SavedTensor>, is_causal: bool, scale: f32 }
     RoPE { input: SavedTensor, theta: f32, seq_len: u64 }
     RoPEOffset { input: SavedTensor, theta: f32, seq_len: u64, pos_offset: u64 }
@@ -248,6 +255,7 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
         GradNode.MulScalar { input, scalar } => GradNode.MulScalar { input: input, scalar: scalar }
         GradNode.AddScalar { input, scalar } => GradNode.AddScalar { input: input, scalar: scalar }
         GradNode.ActExt { op, input } => GradNode.ActExt { op: op, input: input }
+        GradNode.AffineScan { decay, drive, state } => GradNode.AffineScan { decay: decay, drive: drive, state: state }
         GradNode.Sdpa { q, k, v, mask, is_causal, scale } => GradNode.Sdpa { q: q, k: k, v: v, mask: mask, is_causal: is_causal, scale: scale }
         GradNode.RoPE { input, theta, seq_len } => GradNode.RoPE { input: input, theta: theta, seq_len: seq_len }
         GradNode.RoPEOffset { input, theta, seq_len, pos_offset } => GradNode.RoPEOffset { input: input, theta: theta, seq_len: seq_len, pos_offset: pos_offset }
@@ -287,7 +295,14 @@ pub fn clone_grad_node(node: GradNode) -> GradNode {
     }
 }
 
+@derive(Copy)
+struct NodeOwner {
+    key: u64
+    leaf: bool
+}
+
 pub struct Tape {
+    priv owners: Vec<NodeOwner>
     pub nodes: Vec<GradNode>
     pub grad_enabled: bool
     pub generation: u64
@@ -303,6 +318,7 @@ pub struct Tape {
 pub fn Tape.new() -> Tape {
     Tape {
         nodes: Vec.with_capacity<GradNode>(128u64),
+        owners: Vec.with_capacity<NodeOwner>(128u64),
         grad_enabled: true,
         generation: 1u64,
         custom_ops: Vec.new<CustomBackwardFn>(),
@@ -317,10 +333,28 @@ pub fn Tape.new() -> Tape {
 
 pub fn Tape.clear(mut tape: Tape) {
     tape.nodes.clear()
+    tape.owners.clear()
     tape.tensor_hooks.clear()
     tape.leaf_hooks.clear()
     tape.node_hooks.clear()
     tape.generation += 1u64
+}
+
+/// Discard the nodes appended by a failed forward. The enclosing scope owns
+/// the discarded outputs. Keep earlier graph branches and registered hooks.
+pub fn Tape.truncate_nodes(mut tape: Tape, count: u64) {
+    if count >= tape.nodes.len() { return }
+    tape.nodes.truncate(count)
+    tape.owners.truncate(count)
+    let write = 0u64
+    for i in 0u64..tape.node_hooks.len() {
+        let entry = tape.node_hooks[i]
+        if entry.node_idx < count {
+            tape.node_hooks[write] = entry
+            write += 1u64
+        }
+    }
+    tape.node_hooks.truncate(write)
 }
 
 pub fn Tape.set_grad_enabled(mut tape: Tape, enabled: bool) {
@@ -340,8 +374,19 @@ pub fn Tape.restore_grad(mut tape: Tape, move guard: NoGradGuard) {
 
 pub fn Tape.push_node(mut tape: Tape, move node: GradNode) -> u64 {
     let idx = tape.nodes.len()
+    let owner = if node is GradNode.AccumulateGrad { leaf } {
+        NodeOwner { key: leaf.key_raw, leaf: true }
+    } else {
+        NodeOwner { key: 0u64, leaf: false }
+    }
+    tape.owners.push(owner)
     tape.nodes.push(move node)
     idx
+}
+
+priv fn Tape.owns_slot(tape: Tape, t: marrow_core.Tensor, meta: marrow_core.TensorMeta) -> bool {
+    meta.tape_gen == tape.generation && meta.grad_node_idx < tape.owners.len() &&
+        tape.owners[meta.grad_node_idx].key == t.key_raw
 }
 
 pub fn Tape.ensure_leaf_node(mut tape: Tape, mut ctx: marrow_core.Context, t: marrow_core.Tensor) -> u64 fails { marrow_core.MarrowError } {
@@ -349,7 +394,10 @@ pub fn Tape.ensure_leaf_node(mut tape: Tape, mut ctx: marrow_core.Context, t: ma
     if !meta.requires_grad {
         return marrow_core.NO_GRAD_NODE
     }
-    if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation && meta.grad_node_idx < tape.nodes.len() {
+    if tape.owns_slot(t, meta) {
+        if !tape.owners[meta.grad_node_idx].leaf && tape.nodes[meta.grad_node_idx] is GradNode.Released {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "cannot use a consumed graph, detach or run forward again" }
+        }
         return meta.grad_node_idx
     }
     let idx = tape.push_node(GradNode.AccumulateGrad { leaf: t })
@@ -371,18 +419,13 @@ pub fn Tape.register_custom_op_v2(mut tape: Tape, func: fn(mut marrow_core.Conte
 
 pub fn Tape.register_tensor_hook_entry(mut tape: Tape, mut ctx: marrow_core.Context, t: marrow_core.Tensor, move entry: TensorHookFn) -> u32 fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
+    let is_attached_non_leaf = tape.owns_slot(t, meta) && !tape.owners[meta.grad_node_idx].leaf
+    if is_attached_non_leaf && tape.nodes[meta.grad_node_idx] is GradNode.Released {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "cannot register hook on a consumed output" }
+    }
     tape.tensor_hooks.push(move entry)
     let hook_id = tape.tensor_hooks.len().to_u32()
     ctx.set_hook_id(t, hook_id)?
-    let is_attached_non_leaf = if meta.grad_node_idx != marrow_core.NO_GRAD_NODE && meta.tape_gen == tape.generation {
-        if meta.grad_node_idx < tape.nodes.len() {
-            !(tape.nodes[meta.grad_node_idx] is GradNode.AccumulateGrad { .. })
-        } else {
-            false
-        }
-    } else {
-        false
-    }
     if is_attached_non_leaf {
         tape.node_hooks.push(NodeHookEntry { node_idx: meta.grad_node_idx, hook_id: hook_id })
     } else {
@@ -419,8 +462,15 @@ pub fn needs_grad_any(ctx: marrow_core.Context, tensors: [marrow_core.Tensor]) -
 }
 
 pub fn mark_output_grad(mut ctx: marrow_core.Context, mut tape: Tape, out: marrow_core.Tensor, move node: GradNode) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    // A callback may return an input directly. Preserve its existing graph edge.
+    let result = if (node is GradNode.Custom { .. } || node is GradNode.Checkpoint { .. }) && ctx.resolve_meta(out)?.requires_grad {
+        ctx.alias_tensor(out)?
+    } else {
+        out
+    }
     let idx = tape.push_node(move node)
-    ctx.set_requires_grad(out, true)?
-    ctx.set_grad_node_gen(out, idx, tape.generation)?
-    out
+    tape.owners[idx] = NodeOwner { key: result.key_raw, leaf: false }
+    ctx.set_requires_grad(result, true)?
+    ctx.set_grad_node_gen(result, idx, tape.generation)?
+    result
 }

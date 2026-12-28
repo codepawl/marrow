@@ -1,0 +1,46 @@
+namespace marrow_core
+
+fn check_index_type(m: TensorMeta) fails { MarrowError } {
+    if m.dtype != DType.I64 && m.dtype != DType.I32 {
+        fail MarrowError.DTypeMismatch { expected: DType.I64, got: m.dtype }
+    }
+}
+
+/// CUDA checks every index on the same stream and returns two scalars, never the label tensor.
+fn checked_classes(
+    mut ctx: Context, original: Tensor, ids: Tensor, n: u64, vocab: u64,
+    ignore: Option<i64>,
+) -> u64 needs { Backend } fails { MarrowError } {
+    if n == 0u64 { return 0u64 }
+    let dev = ctx.resolve_meta(original)?.device
+    if dev is Device.Cuda { .. } {
+        let (ptr, device, _meta) = ctx.dev_ptr_contig(ids)?
+        let result = ctx.alloc_device_tensor([2u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64], 1u8, DType.I64, device, false)?
+        let out = (ctx.dev_tensor_ptr(result)?).0
+        let skip = match ignore { .Some(x) => x, .None => 0i64 }
+        let enabled = if ignore.is_some() { 1i64 } else { 0i64 }
+        match Backend.dev_exec(device, DEV_OP_CLASS_COUNT, DType.I64, [ptr, out], [n.to_i64(), vocab.to_i64(), skip, enabled], []) {
+            .Ok(_) => {}
+            .Err(err) => fail err
+        }
+        let summary = ctx.to_i64_vec(ctx.to_device_backend(result, Device.Cpu)?)?
+        if summary[0] < 0i64 {
+            fail MarrowError.OutOfBounds { index: summary[1], size: vocab }
+        }
+        return summary[0].to_u64()
+    }
+    let cpu = if dev == Device.Cpu { original } else { ctx.to_device_backend(ids, Device.Cpu)? }
+    let targets = ctx.to_i64_vec(cpu)?
+    let count = 0u64
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        if ignore is .Some(sentinel) {
+            if t == sentinel { continue }
+        }
+        if t < 0i64 || t.to_u64() >= vocab {
+            fail MarrowError.OutOfBounds { index: t, size: vocab }
+        }
+        count += 1u64
+    }
+    count
+}

@@ -5,7 +5,7 @@ import json
 import subprocess
 from pathlib import Path
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 
 def default_binary(name: str = "marrow_run") -> Path:

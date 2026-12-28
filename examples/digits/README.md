@@ -20,3 +20,5 @@ The first command splits the scikit-learn digits dataset into 1,440 training ima
 Edit `app/main.blood` to change the model. The example trains a convolution and a linear classifier for five epochs on CPU and saves the weights to `data/digits.safetensors`. The `reload` command starts with a different seed and loads those weights. Run it again after each training run.
 
 The verifier checks that test accuracy improves and reaches at least 90%. It also checks that reloading preserves the logits exactly and that PyTorch predicts the same digits with the saved weights. If you change the architecture, update the PyTorch forward pass in `verify.py` too.
+
+Run `blood run --release marrow_digits.main -- export-c` to [export the trained classifier for mobile or embedded inference](../edge/README.md). This writes `data/marrow_edge.h`.

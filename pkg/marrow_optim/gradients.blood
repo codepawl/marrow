@@ -1,0 +1,124 @@
+namespace marrow_optim
+
+fn check_alignment(pm: marrow_core.TensorMeta, gm: marrow_core.TensorMeta) fails { marrow_core.MarrowError } {
+    if !marrow_core.shape_eq(pm.shape, pm.rank, gm.shape, gm.rank) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "gradient must match parameter shape" }
+    }
+    if pm.device != gm.device {
+        fail marrow_core.MarrowError.DeviceMismatch { expected: pm.device, got: gm.device }
+    }
+    if pm.dtype != gm.dtype {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: pm.dtype, got: gm.dtype }
+    }
+}
+
+/// Check the full update before dispatching any in-place writes or changing moments.
+fn validate_updates(ctx: marrow_core.Context, params: [marrow_core.Tensor], unscale: bool) -> u64 fails { marrow_core.MarrowError } {
+    let seen = Map.new<u64, bool>()
+    let writes = Map.new<u64, bool>()
+    if unscale {
+        for p in params { writes.insert(ctx.resolve_meta(p)?.storage_key_raw, true) }
+    }
+    let count = 0u64
+    for p in params {
+        let .Some(g) = ctx.get_grad(p)? else { continue }
+        if seen.contains(p.key_raw) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "optimizer parameter appears more than once" }
+        }
+        seen.insert(p.key_raw, true)
+        let pm = ctx.resolve_meta(p)?
+        let gm = ctx.resolve_meta(g)?
+        check_alignment(pm, gm)?
+        let active = if unscale { gm } else { pm }
+        if active.device == .Cpu {
+            if active.dtype != .F32 {
+                fail marrow_core.MarrowError.DTypeMismatch { expected: .F32, got: active.dtype }
+            }
+            if marrow_core.has_zero_stride(active.shape, active.strides, active.rank) {
+                fail marrow_core.MarrowError.InvalidStride { detail: "optimizer cannot write a broadcast view" }
+            }
+        } else {
+            if active.dtype != .F32 && active.dtype != .F16 && active.dtype != .Bf16 {
+                fail marrow_core.MarrowError.DTypeMismatch { expected: .F32, got: active.dtype }
+            }
+            if active.storage_offset != 0i64 || !marrow_core.is_contiguous(active.shape, active.strides, active.rank) {
+                fail marrow_core.MarrowError.InvalidStride { detail: "device optimizer needs a contiguous destination with zero offset" }
+            }
+        }
+        if unscale {
+            if writes.contains(gm.storage_key_raw) {
+                fail marrow_core.MarrowError.InvalidStride { detail: "unscale requires independent gradient storage" }
+            }
+            writes.insert(gm.storage_key_raw, true)
+        }
+        count += 1u64
+    }
+    count
+}
+
+/// Validate the entire parameter list before changing weights or moments.
+/// CUDA writes a single shared flag, with one host synchronization per device.
+pub fn inspect_gradients(
+    mut ctx: marrow_core.Context, params: [marrow_core.Tensor],
+) -> (u64, bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    inspect_scaled_gradients(mut ctx, params, 1.0f32)?
+}
+
+fn inspect_scaled_gradients(
+    mut ctx: marrow_core.Context, params: [marrow_core.Tensor], multiplier: f32,
+) -> (u64, bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let count = 0u64
+    let flags = Vec.new<marrow_core.Tensor>()
+    for p in params {
+        let .Some(g) = ctx.get_grad(p)? else { continue }
+        let pm = ctx.resolve_meta(p)?
+        let gm = ctx.resolve_meta(g)?
+        check_alignment(pm, gm)?
+        count += 1u64
+        if gm.device is marrow_core.Device.Cuda { .. } {
+            let flag = gradient_flag(mut ctx, mut flags, gm.device)?
+            let local = ctx.begin_scope()
+            defer ctx.end_scope_backend(local)
+            let checked = if multiplier > 1.0f32 { ctx.mul_scalar(g, multiplier)? } else { g }
+            let (src, dev, _meta) = ctx.dev_ptr_contig(checked)?
+            let dst = (ctx.dev_tensor_ptr(flag)?).0
+            let n = marrow_core.compute_numel(gm.shape, gm.rank)
+            match marrow_core.Backend.dev_exec(dev, marrow_core.DEV_OP_FLAG_NONFINITE, gm.dtype, [src, dst], [n.to_i64()], []) {
+                .Ok(_) => {}
+                .Err(err) => fail err
+            }
+        } else if gm.device == .Cpu {
+            let values = ctx.to_f32_vec(g)?
+            for x in values {
+                if !(std.f32.abs(x * multiplier) <= 3.402823466e38f32) { return (count, false) }
+            }
+        } else {
+            let local = ctx.begin_scope()
+            let checked = if multiplier > 1.0f32 { ctx.mul_scalar(g, multiplier)? } else { g }
+            let diff = ctx.sub(checked, checked)?
+            let reduced = ctx.sum_all(diff)?
+            let host = ctx.to_device_backend(reduced, .Cpu)?
+            let check = ctx.to_f32_vec(host)?[0u64]
+            ctx.end_scope_backend(local)
+            if check != 0.0f32 { return (count, false) }
+        }
+    }
+    for flag in flags {
+        let host = ctx.to_device_backend(flag, .Cpu)?
+        if ctx.to_f32_vec(host)?[0u64] != 0.0f32 { return (count, false) }
+    }
+    (count, true)
+}
+
+fn gradient_flag(
+    mut ctx: marrow_core.Context, mut flags: Vec<marrow_core.Tensor>, device: marrow_core.Device,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for flag in flags {
+        if ctx.resolve_meta(flag)?.device == device { return flag }
+    }
+    let flag = ctx.full_on_device([1u64], 0.0f32, .F32, device, false)?
+    flags.push(flag)
+    flag
+}

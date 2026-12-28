@@ -1,0 +1,50 @@
+namespace marrow_core
+
+fn check_shared_gradients() fails { MarrowError } {
+    let ctx = Context.default(32u64)
+    let a = ctx.zeros([1u64], .F32, true)?
+    let b = ctx.zeros([1u64], .F32, true)?
+    let mark = ctx.begin_scope()
+    let common = ctx.from_f32_slice([3.0f32], [1u64], false)?
+    ctx.set_grad(a, common)?
+    ctx.set_grad(a, common)?
+    ctx.set_grad(b, common)?
+    ctx.zero_grad(a)?
+    ctx.end_scope(mark)
+    let .Some(g) = ctx.get_grad(b)? else { fail MarrowError.Io { detail: "shared gradient lost" } }
+    assert(ctx.to_f32_vec(g)?[0] == 3.0f32)
+    let released = try {
+        ctx.unpin_and_release(g)?
+        true
+    } catch { _ => false }
+    assert(!released)
+    ctx.zero_grad(b)?
+    let stale = try {
+        ctx.set_grad(a, common)?
+        false
+    } catch { MarrowError.StaleHandle { .. } => true, _ => false }
+    assert(stale)
+    let recursive = try {
+        ctx.set_grad(a, a)?
+        false
+    } catch { _ => true }
+    assert(recursive)
+    ctx.zero_grad(a)?
+    assert(ctx.to_f32_vec(a)?[0] == 0.0f32)
+    let cleanup = ctx.begin_scope()
+    let p = ctx.zeros([1u64], .F32, false)?
+    let shared = ctx.zeros([1u64], .F32, false)?
+    ctx.set_grad(p, shared)?
+    ctx.set_grad(a, shared)?
+    ctx.end_step_keep(cleanup, [shared])
+    ctx.zero_grad(a)?
+    let gone = try {
+        let _m = ctx.resolve_meta(shared)?
+        false
+    } catch { _ => true }
+    assert(gone)
+}
+
+test "shared gradients remain live until their final owner detaches" {
+    check_shared_gradients() catch { _ => assert(false) }
+}

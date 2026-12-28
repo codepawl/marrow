@@ -35,6 +35,7 @@ fn open_hf_store(model_dir: str) -> HfStreamingStore needs { std.sys.Fs, DiskFsS
                     let (ents, dstart) = provide { DiskByteSource } {
                         marrow_io.inspect_safetensors_streaming(fpath.clone())?
                     }
+                    marrow_io.validate_safetensors_shard(wmap, fname, ents.view_of())?
                     for ei in 0u64..ents.len() {
                         if ents.get_view(ei) is .Some(ent) {
                             map.insert(ent.name.clone(), HfShardEntry {
@@ -147,7 +148,8 @@ fn load_hf_lora_model(
         tied_lm_head: hcfg.tie_word_embeddings,
     }
     let mod_id = reg.add_module("hf_lora")
-    let emb_v = store_load_f32(store, "model.embed_tokens.weight")?
+    let key = marrow_nn.hf_embedding_key(hcfg.tie_word_embeddings, store.entries.keys_view())
+    let emb_v = store_load_f32(store, key)?
     let tok_emb = upload_pinned_f32(mut ctx, emb_v.view_of(), [hcfg.vocab, hcfg.dim], target_dev, marrow_core.DType.F32)?
 
     let q_dim = hcfg.heads * hcfg.head_dim
@@ -233,10 +235,8 @@ fn load_hf_lora_model(
     let lm_head_w: Option<marrow_core.Tensor> = if hcfg.tie_word_embeddings {
         .None
     } else {
-        match store_load_f32_opt(store, "lm_head.weight")? {
-            .Some(lv) => .Some(upload_pinned_f32(mut ctx, lv.view_of(), [hcfg.vocab, hcfg.dim], target_dev, marrow_core.DType.F32)?)
-            .None => .None
-        }
+        let lv = store_load_f32(store, "lm_head.weight")?
+        .Some(upload_pinned_f32(mut ctx, lv.view_of(), [hcfg.vocab, hcfg.dim], target_dev, marrow_core.DType.F32)?)
     }
 
     (
@@ -248,21 +248,23 @@ fn load_hf_lora_model(
     )
 }
 
-fn select_train_device(device_req: str) -> (bool, marrow_core.Device, str) needs { RunGpuSys } {
+fn select_train_device(device_req: str) -> (bool, marrow_core.Device, str, i32) needs { RunGpuSys } {
+    let status = -1i32
     if device_req == "cpu" {
-        return (false, marrow_core.Device.Cpu, "cpu")
+        return (false, marrow_core.Device.Cpu, "cpu", status)
     }
     if device_req == "cuda" || (device_req == "auto" && RunGpuSys.has_cuda() != 0i32) {
-        if RunGpuSys.gpu_init(1i32) == 0i32 {
-            return (true, marrow_core.Device.Cuda { index: 0u8 }, "cuda")
+        status = RunGpuSys.gpu_init(1i32)
+        if status == 0i32 {
+            return (true, marrow_core.Device.Cuda { index: 0u8 }, "cuda", status)
         }
     }
     if device_req == "metal" || (device_req == "auto" && RunGpuSys.has_metal() != 0i32) {
         if RunGpuSys.gpu_init(2i32) == 0i32 {
-            return (true, marrow_core.Device.Metal { index: 0u8 }, "metal")
+            return (true, marrow_core.Device.Metal { index: 0u8 }, "metal", status)
         }
     }
-    (false, marrow_core.Device.Cpu, "cpu")
+    (false, marrow_core.Device.Cpu, "cpu", status)
 }
 
 fn vram_used_now(use_gpu: bool) -> u64 needs { RunGpuSys } {
@@ -526,9 +528,10 @@ fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         return 2u8
     }
     if !alpha_set { alpha = rank.to_f32() * 2.0f32 }
-    let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
+    let (use_gpu, target_dev, dev_name, cuda_status) = select_train_device(device_req)
     if device_req != "auto" && dev_name != device_req {
-        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", "Choose --device cpu or check the GPU runtime.")
+        let hint = if device_req == "cuda" { marrow_nn.gpu_init_message(cuda_status) } else { "Choose --device cpu or check the GPU runtime." }
+        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", hint)
         return 4u8
     }
     let compute_dt = if use_bf16 { marrow_core.DType.Bf16 } else if use_fp16 { marrow_core.DType.F16 } else { marrow_core.DType.F32 }
@@ -759,9 +762,10 @@ fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     let stream = training_stream(data_path, seq_len, if arch == "small" { 128u64 } else { 64u64 }) catch {
         err => { emit_error(json_mode, 5u8, "training data $data_path: ${std.text.show(err)}"); return 5u8 }
     }
-    let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
+    let (use_gpu, target_dev, dev_name, cuda_status) = select_train_device(device_req)
     if device_req != "auto" && dev_name != device_req {
-        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", "Choose --device cpu or check the GPU runtime.")
+        let hint = if device_req == "cuda" { marrow_nn.gpu_init_message(cuda_status) } else { "Choose --device cpu or check the GPU runtime." }
+        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", hint)
         return 4u8
     }
     let lcfg = if arch == "small" {
@@ -1034,9 +1038,10 @@ fn run_eval_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
         emit_error(json_mode, 2u8, "usage: marrow_run eval <hf_dir> --data <file.jsonl> [--adapter <adapter_dir>]")
         return 2u8
     }
-    let (use_gpu, target_dev, dev_name) = select_train_device(device_req)
+    let (use_gpu, target_dev, dev_name, cuda_status) = select_train_device(device_req)
     if device_req != "auto" && dev_name != device_req {
-        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", "Choose --device cpu or check the GPU runtime.")
+        let hint = if device_req == "cuda" { marrow_nn.gpu_init_message(cuda_status) } else { "Choose --device cpu or check the GPU runtime." }
+        emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", hint)
         return 4u8
     }
     let tok_bytes = std.sys.Fs.read("${model_dir}/tokenizer.json") catch {

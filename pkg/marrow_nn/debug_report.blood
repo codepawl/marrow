@@ -1,0 +1,100 @@
+namespace marrow_nn
+
+pub struct ParameterReport {
+    pub name: str
+    pub trainable: bool
+    pub weight: TensorStats
+    pub gradient: Option<TensorStats>
+}
+
+pub struct TrainingReport {
+    pub parameters: Vec<ParameterReport>
+    pub issue_count: u64
+}
+
+fn debug_compatible(w: TensorStats, g: TensorStats) -> bool {
+    w.device == g.device && w.dtype == g.dtype &&
+        marrow_core.shape_eq(w.shape, w.rank, g.shape, g.rank)
+}
+
+pub fn ParameterReport.has_issue(row: ParameterReport) -> bool {
+    if row.weight.first_nonfinite.is_some() { return true }
+    if row.gradient is .Some(g) {
+        return !row.trainable || g.first_nonfinite.is_some() || !debug_compatible(row.weight, g)
+    }
+    row.trainable
+}
+
+/// Snapshot named, unique parameters and any accumulated gradients.
+/// Call after backward and before clearing gradients. Buffers are excluded.
+pub fn ModuleRegistry.training_report(
+    reg: ModuleRegistry, mut ctx: marrow_core.Context, root_id: u32,
+) -> TrainingReport needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if root_id.to_u64() >= reg.modules.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: root_id.to_i64(), size: reg.modules.len() }
+    }
+    let named = reg.named_parameters(root_id)
+    let rows = Vec.with_capacity<ParameterReport>(named.len())
+    let issues = 0u64
+    for i in 0u64..named.len() {
+        let t = named[i].tensor
+        let trainable = ctx.resolve_meta(t)?.requires_grad
+        let weight = tensor_stats(mut ctx, t)?
+        let grad: Option<TensorStats> = if ctx.get_grad(t)? is .Some(g) {
+            .Some(tensor_stats(mut ctx, g)?)
+        } else {
+            .None
+        }
+        let row = ParameterReport {
+            name: named[i].name.clone(),
+            trainable: trainable,
+            weight: weight,
+            gradient: grad,
+        }
+        if row.has_issue() { issues += 1u64 }
+        rows.push(move row)
+    }
+    TrainingReport { parameters: move rows, issue_count: issues }
+}
+
+pub fn TensorStats.text(s: TensorStats) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${s.device} ${s.dtype} [")
+    for i in 0u64..s.rank.to_u64() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_u64(s.shape[i])
+    }
+    out.push_str("] zeros=${s.zero_count}/${s.elements}")
+    if s.first_nonfinite is .Some(index) {
+        out.push_str(" NaN=${s.nan_count} Inf=${s.inf_count} first_bad_index=${index}")
+    }
+    out.push_str(" finite_l2=${s.finite_l2} finite_max_abs=${s.finite_max_abs}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn debug_row(mut out: std.bytes.Bytes, row: ParameterReport) {
+    out.push_str("\n${row.name}")
+    if !row.trainable { out.push_str(" frozen") }
+    out.push_str(" weight=")
+    out.push_str(row.weight.text())
+    if row.gradient is .Some(g) {
+        if !row.trainable { out.push_str(" unexpected_gradient") }
+        if !debug_compatible(row.weight, g) { out.push_str(" mismatched_gradient") }
+        out.push_str(" gradient=")
+        out.push_str(g.text())
+    } else if row.trainable {
+        out.push_str(" missing_gradient")
+    }
+}
+
+/// Pass true for only the parameters that need attention.
+pub fn TrainingReport.text(report: TrainingReport, issues_only: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("parameters=${report.parameters.len()} issues=${report.issue_count}")
+    for i in 0u64..report.parameters.len() {
+        if report.parameters.get_view(i) is .Some(row) {
+            if !issues_only || row.has_issue() { debug_row(mut out, row) }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

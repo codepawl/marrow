@@ -25,6 +25,8 @@ pub service Collective default Collective.Local {
     fn rank() -> u32
     fn all_reduce_f32(mut ctx: Context, t: Tensor, op: ReduceOp) -> Result<Tensor, MarrowError>
     fn all_gather_f32(mut ctx: Context, t: Tensor, dim: i64) -> Result<Tensor, MarrowError>
+    /// Mean of flat gradients, returning the contiguous slice owned by this rank.
+    fn reduce_scatter_mean_f32(mut ctx: Context, t: Tensor) -> Result<Tensor, MarrowError>
     fn broadcast_f32(mut ctx: Context, t: Tensor, src_rank: u32) -> Result<Tensor, MarrowError>
     fn barrier() -> Result<(), MarrowError>
 }
@@ -33,6 +35,16 @@ pub layer Collective.Local: Collective {
     fn world_size() -> u32 { 1u32 }
     fn rank() -> u32 { 0u32 }
     fn all_reduce_f32(mut _ctx: Context, t: Tensor, _op: ReduceOp) -> Result<Tensor, MarrowError> {
+        .Ok(t)
+    }
+    fn reduce_scatter_mean_f32(mut ctx: Context, t: Tensor) -> Result<Tensor, MarrowError> {
+        let m = ctx.resolve_meta(t) catch { err => return .Err(err) }
+        if m.dtype != .F32 {
+            return .Err(MarrowError.DTypeMismatch { expected: .F32, got: m.dtype })
+        }
+        if m.rank != 1u8 {
+            return .Err(MarrowError.ShapeMismatch { detail: "expected a flat gradient" })
+        }
         .Ok(t)
     }
     fn all_gather_f32(mut _ctx: Context, t: Tensor, _dim: i64) -> Result<Tensor, MarrowError> {
@@ -58,34 +70,38 @@ pub fn simulate_ring_all_reduce_f32(shards: [Vec<f32>], op: ReduceOp) -> Vec<f32
     }
     let acc = Vec.with_capacity<f32>(numel)
     for i in 0u64..numel {
-        acc.push(shards[0u64][i])
-    }
-    for r in 1u64..world {
-        for i in 0u64..numel {
-            let v = shards[r][i]
+        let total = shards[0u64][i].to_f64()
+        for r in 1u64..world {
+            let v = shards[r][i].to_f64()
             match op {
-                ReduceOp.Sum => { acc[i] = acc[i] + v }
-                ReduceOp.Mean => { acc[i] = acc[i] + v }
-                ReduceOp.Max => { if v > acc[i] { acc[i] = v } }
-                ReduceOp.Min => { if v < acc[i] { acc[i] = v } }
+                ReduceOp.Sum => { total += v }
+                ReduceOp.Mean => { total += v }
+                ReduceOp.Max => { if v > total { total = v } }
+                ReduceOp.Min => { if v < total { total = v } }
             }
         }
-    }
-    if op == ReduceOp.Mean && world > 1u64 {
-        let inv = 1.0f32 / world.to_f32()
-        for i in 0u64..numel {
-            acc[i] = acc[i] * inv
-        }
+        if op == ReduceOp.Mean { total = total / world.to_f64() }
+        acc.push(total.to_f32())
     }
     acc
 }
 
 /// Pure-Blood all-gather simulator concatenating `shards` along axis `dim`.
 pub fn simulate_all_gather_f32(shards: [Vec<f32>], shapes: [[u64; 8]], rank: u8, dim: u64) -> Vec<f32> fails { MarrowError } {
-    if shards.is_empty() || shapes.len() != shards.len() || dim >= rank.to_u64() {
+    if shards.is_empty() || shapes.len() != shards.len() || rank.to_u64() > MAX_RANK || dim >= rank.to_u64() {
         fail MarrowError.ShapeMismatch { detail: "invalid all-gather inputs" }
     }
     let r_u = rank.to_u64()
+    for s in 0u64..shards.len() {
+        for ax in 0u64..r_u {
+            if ax != dim && shapes[s][ax] != shapes[0u64][ax] {
+                fail MarrowError.ShapeMismatch { detail: "all-gather dimensions outside the gather axis differ" }
+            }
+        }
+        if compute_numel(shapes[s], rank) != shards[s].len() {
+            fail MarrowError.ShapeMismatch { detail: "all-gather shape must describe every shard element" }
+        }
+    }
     let outer: u64 = 1u64
     let inner: u64 = 1u64
     for ax in 0u64..dim { outer = outer * shapes[0u64][ax] }
@@ -129,4 +145,20 @@ test "distributed_ring_and_gather" {
     let shapes = Vec.new<[u64; 8]>(); shapes.push(sh0); shapes.push(sh0)
     let cat = simulate_all_gather_f32(gs.view_of(), shapes.view_of(), 2u8, 1u64) catch { _ => { assert(false); return } }
     assert(cat.len() == 8u64 && cat[2u64] == 3.0f32 && cat[4u64] == 5.0f32 && cat[7u64] == 8.0f32)
+    let peak = std.f32.from_bits(2139095039u32)
+    both[0u64][0u64] = peak
+    both[1u64][0u64] = peak
+    let stable = simulate_ring_all_reduce_f32(both.view_of(), ReduceOp.Mean) catch { _ => { assert(false); return } }
+    assert(stable[0u64] == peak)
+    let bad = sh0
+    bad[0u64] = 1u64
+    bad[1u64] = 4u64
+    let rejected = try {
+        let _v = simulate_all_gather_f32(gs.view_of(), [sh0, bad], 2u8, 1u64)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected)
 }

@@ -1,0 +1,120 @@
+namespace a2_gate
+
+fn spatial_assert(
+    mut ctx: marrow_core.Context, t: marrow_core.Tensor, dt: marrow_core.DType, expected: [f32],
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let tm = ctx.resolve_meta(t)?
+    assert(tm.device == marrow_core.Device.Cuda { index: 0u8 })
+    assert(tm.dtype == dt)
+    let v = ctx.to_f32_vec(ctx.to_device_backend(t, .Cpu)?)?
+    assert(v.len() == expected.len())
+    for i in 0u64..v.len() {
+        assert(v[i] == expected[i])
+    }
+}
+
+fn spatial_case(dt: marrow_core.DType) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let dev = marrow_core.Device.Cuda { index: 0u8 }
+    let ctx = marrow_core.Context.default(24u64)
+    ctx.strict_device = true
+    let tape = marrow_autograd.Tape.new()
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let xh = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0], [1u64, 2u64, 2u64, 2u64], false)?
+    let wh = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0], [2u64, 1u64, 2u64, 2u64], false)?
+    let bh = ctx.from_f32_slice([1.0f32, -2.0], [2u64], false)?
+    let x = ctx.to_dtype(ctx.to_device_backend(xh, dev)?, dt)?
+    let w = ctx.to_dtype(ctx.to_device_backend(wh, dev)?, dt)?
+    let b = ctx.to_dtype(ctx.to_device_backend(bh, dev)?, dt)?
+    for p in [x, w, b] { ctx.set_requires_grad(p, true)? }
+    let y = marrow_autograd.ag_conv_transpose2d_padded(mut ctx, mut tape, x, w, .Some(b),
+        2u64, 2u64, 1u64, 1u64, 1u64, 1u64, 2u64, 1u64, 1u64)?
+    let ym = ctx.resolve_meta(y)?
+    assert(ym.shape[2] == 3u64 && ym.shape[3] == 3u64)
+    spatial_assert(mut ctx, y, dt, [5.0f32, 7.0, 9.0, 7.0, 5.0, 9.0, 13.0, 13.0, 17.0,
+        -10.0, -14.0, -18.0, -14.0, -10.0, -18.0, -26.0, -26.0, -34.0])?
+    tape.backward(mut ctx, y, .None, false)?
+    let .Some(dx) = ctx.get_grad(x)? else {
+        assert(false)
+        return
+    }
+    let .Some(dw) = ctx.get_grad(w)? else {
+        assert(false)
+        return
+    }
+    let .Some(db) = ctx.get_grad(b)? else {
+        assert(false)
+        return
+    }
+    spatial_assert(mut ctx, dx, dt, [4.0f32, 7.0, 6.0, 10.0, -4.0, -7.0, -6.0, -10.0])?
+    spatial_assert(mut ctx, dw, dt, [4.0f32, 7.0, 6.0, 10.0, 8.0, 14.0, 12.0, 20.0])?
+    spatial_assert(mut ctx, db, dt, [9.0f32, 9.0])?
+    for p in [x, w, b] { ctx.zero_grad_backend(p)? }
+    let bad_stride = try {
+        let _y = ctx.conv2d(x, w, .None, 0i64, 1i64, 0i64, 0i64, 1i64, 1i64, 2i64)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(bad_stride)
+    let mismatched_device = try {
+        let _y = ctx.conv2d(x, wh, .None, 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 2i64)?
+        false
+    } catch {
+        marrow_core.MarrowError.DeviceMismatch { .. } => true
+        _ => false
+    }
+    assert(mismatched_device)
+    let bad_groups = try {
+        let _y = ctx.conv2d(x, w, .None, 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 3i64)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(bad_groups)
+    let bad_grad = try {
+        let _g = ctx.convolution_backward_2d_ext(x, x, w, 1u64, 1u64, 0u64, 0u64, 1u64, 1u64, 2u64)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(bad_grad)
+    let zero_pool = try {
+        let _y = ctx.avg_pool2d(x, 2u64, 2u64, 0u64, 1u64, 0u64, 0u64)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(zero_pool)
+    tape.clear()
+    let x1 = ctx.view(x, [1u64, 2u64, 4u64])?
+    let w1 = ctx.view(w, [2u64, 1u64, 4u64])?
+    ctx.set_requires_grad(x1, true)?
+    ctx.set_requires_grad(w1, true)?
+    let y1 = marrow_autograd.ag_conv1d(mut ctx, mut tape, x1, w1, .None, 1u64, 0u64, 1u64, 2u64)?
+    spatial_assert(mut ctx, y1, dt, [30.0f32, -60.0])?
+    tape.backward(mut ctx, y1, .None, false)?
+    let .Some(dx1) = ctx.get_grad(x1)? else {
+        assert(false)
+        return
+    }
+    let .Some(dw1) = ctx.get_grad(w1)? else {
+        assert(false)
+        return
+    }
+    spatial_assert(mut ctx, dx1, dt, [1.0f32, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0])?
+    spatial_assert(mut ctx, dw1, dt, [1.0f32, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0])?
+    ctx.zero_grad_backend(x1)?
+    ctx.zero_grad_backend(w1)?
+    std.sys.Stdio.eprintln("PASS spatial ${dt} grouped Conv1d and padded ConvTranspose2d outputs and gradients")
+}
+
+fn run_spatial_suite() needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    spatial_case(marrow_core.DType.F32)?
+    spatial_case(marrow_core.DType.F16)?
+    spatial_case(marrow_core.DType.Bf16)?
+}

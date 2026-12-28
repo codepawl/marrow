@@ -196,3 +196,26 @@ pub fn normalize_slice_bound(raw: i64, dim_size: i64) -> i64 {
         adj
     }
 }
+
+/// Use identical clipping for the forward view and its inverse scatter.
+/// A negative step clips both ends to [-1, size - 1], not [0, size].
+fn slice_extent(start: i64, stop: i64, step: i64, size: i64) -> (i64, u64) fails { MarrowError } {
+    if step == 0i64 {
+        fail MarrowError.InvalidStride { detail: "slice step cannot be zero" }
+    }
+    if step > 0i64 {
+        let first = normalize_slice_bound(start, size)
+        let limit = normalize_slice_bound(stop, size)
+        let count = if first >= limit { 0i64 } else { 1i64 + (limit - first - 1i64) / step }
+        return (first, count.to_u64())
+    }
+    let first = reverse_slice_bound(start, size)
+    let limit = reverse_slice_bound(stop, size)
+    let count = if first <= limit { 0i64 } else { 1i64 - (first - limit - 1i64) / step }
+    (first, count.to_u64())
+}
+
+fn reverse_slice_bound(raw: i64, size: i64) -> i64 {
+    let pos = if raw < 0i64 { raw + size } else { raw }
+    if pos < -1i64 { -1i64 } else if pos >= size { size - 1i64 } else { pos }
+}

@@ -73,7 +73,7 @@ Empirical Spike C verified `blood build cdylib_probe --emit cdylib --emit-header
 
 ## 4. `marrow_cuda` (`Windows`/`Linux`, Opt-In FFI Package)
 
-Empirical Spike D verified both halves on `an-2` (RTX 3060, CUDA `13.5`, LLVM `21.1.8`):
+Spike D verified both halves on Windows 11 with an RTX 3060, CUDA `13.5` and LLVM `21.1.8`.
 1. `cublasLt64_13.dll` (version `131000`) loads and creates a `cublasLtHandle_t` (`status == 0`).
 2. `blood build --emit ir` (31 shards) -> `opt.exe` -> `llc.exe -march=nvptx64 -mcpu=sm_86` -> `ptxas.exe V13.5.37 --gpu-name=sm_86` emits valid `cubin` with zero errors.
 

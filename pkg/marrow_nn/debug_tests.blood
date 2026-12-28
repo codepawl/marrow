@@ -1,0 +1,144 @@
+namespace marrow_nn
+
+fn debug_check_linear() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(17u64)
+    let tape = marrow_autograd.Tape.new()
+    let reg = ModuleRegistry.new()
+    let root = reg.add_module("net")
+    let fc = Linear.new(mut ctx, mut reg, "shared", 2u64, 1u64, true)?
+    reg.register_child(root, "projection", fc.mod_id)
+    reg.register_child(root, "tied", fc.mod_id)
+    let x = ctx.from_f32_slice([3.0f32, -4.0f32], [1u64, 2u64], false)?
+    let y = fc.forward(mut ctx, mut tape, x)?
+    let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, y)?
+    tape.backward(mut ctx, loss, .None, false)?
+    let live = ctx.live_counts()
+    let report = reg.training_report(mut ctx, root)?
+    assert(report.parameters.len() == 2u64)
+    assert(report.parameters[0u64].name == "projection.weight")
+    assert(report.parameters[1u64].name == "projection.bias")
+    assert(report.issue_count == 0u64)
+    assert(report.text(true) == "parameters=2 issues=0")
+    assert(std.text.contains(report.text(false), "projection.bias"))
+    let .Some(grad) = report.parameters[0u64].gradient else {
+        assert(false)
+        return
+    }
+    assert(grad.rank == 2u8 && grad.shape[0u64] == 1u64 && grad.shape[1u64] == 2u64)
+    assert(grad.device == .Cpu && grad.dtype == .F32)
+    assert(grad.finite_l2 == 5.0f64 && grad.finite_max_abs == 4.0f64)
+    assert(grad.first_nonfinite is .None)
+    assert(ctx.live_counts() == live)
+    let .Some(g) = ctx.get_grad(fc.weight)? else {
+        assert(false)
+        return
+    }
+    let data = ctx.to_f32_vec(g)?
+    assert(data[0u64] == 3.0f32 && data[1u64] == -4.0f32)
+    ctx.zero_grad_backend(fc.weight)?
+    let missing = reg.training_report(mut ctx, root)?
+    assert(missing.issue_count == 1u64)
+    assert(std.text.contains(missing.text(true), "projection.weight"))
+    assert(std.text.contains(missing.text(true), "missing_gradient"))
+    assert(!std.text.contains(missing.text(true), "projection.bias"))
+    assert(report.text(true) == "parameters=2 issues=0")
+    reg.freeze(mut ctx, root)?
+    let frozen = reg.training_report(mut ctx, root)?
+    assert(frozen.issue_count == 1u64)
+    assert(std.text.contains(frozen.text(true), "projection.bias frozen"))
+    assert(std.text.contains(frozen.text(true), "unexpected_gradient"))
+}
+
+test "debug reports tied trainable parameters once and distinguishes missing from frozen" {
+    provide { marrow_core.Backend.CpuSimd } {
+        debug_check_linear() catch { _ => assert(false) }
+    }
+}
+
+fn debug_check_broken() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(22u64)
+    let reg = ModuleRegistry.new()
+    let id = reg.add_module("net")
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let inf = std.f32.from_bits(0x7f800000u32)
+    let w = ctx.from_f32_slice([0.0f32, -inf, 3.0f32, nan], [2u64, 2u64], false)?
+    let g = ctx.from_f64_slice([0.0f64, 0.0f64, 3.0e200f64, 4.0e200f64], [4u64], true)?
+    reg.register_param(mut ctx, id, "broken", w)?
+    ctx.set_grad(w, g)?
+    let report = reg.training_report(mut ctx, id)?
+    let stats = report.parameters[0].weight
+    assert(stats.nan_count == 1u64 && stats.inf_count == 1u64 && stats.zero_count == 1u64)
+    assert(stats.first_nonfinite is .Some(i) && i == 1u64)
+    assert(stats.finite_l2 == 3.0f64 && stats.finite_max_abs == 3.0f64)
+    let .Some(gradient) = report.parameters[0].gradient else {
+        assert(false)
+        return
+    }
+    assert(gradient.dtype == .F64)
+    assert(std.f64.abs(gradient.finite_l2 / 5.0e200f64 - 1.0f64) < 1.0e-12f64)
+    assert(report.issue_count == 1u64)
+    let out = report.text(true)
+    assert(std.text.contains(out, "first_bad_index=1"))
+    assert(std.text.contains(out, "mismatched_gradient"))
+    let stale = try {
+        let _other = reg.training_report(mut ctx, 99u32)?
+        false
+    } catch {
+        marrow_core.MarrowError.OutOfBounds { .. } => true
+        _ => false
+    }
+    assert(stale)
+}
+
+test "debug flags NaN and infinity and malformed gradients while retaining finite statistics" {
+    provide { marrow_core.Backend.CpuSimd } {
+        debug_check_broken() catch { _ => assert(false) }
+    }
+}
+
+fn debug_check_view() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(19u64)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let t = ctx.from_f32_slice([99.0f32, 3.0f32, 99.0f32, 4.0f32, 99.0f32, nan], [6u64], false)?
+    let view = ctx.slice_dim(t, 0i64, 1i64, 6i64, 2i64)?
+    let s = tensor_stats(mut ctx, view)?
+    assert(s.elements == 3u64 && s.finite_l2 == 5.0f64)
+    assert(s.first_nonfinite is .Some(i) && i == 2u64)
+    let empty = ctx.zeros([0u64], .F32, false)?
+    let zero = tensor_stats(mut ctx, empty)?
+    assert(zero.elements == 0u64 && zero.finite_l2 == 0.0f64)
+}
+
+fn debug_check_singular() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(20u64)
+    let reg = ModuleRegistry.new()
+    let tape = marrow_autograd.Tape.new()
+    let root = reg.add_module("net")
+    let w = ctx.from_f32_slice([1.0f32, 0.0f32], [2u64], false)?
+    reg.register_param(mut ctx, root, "scale", w)?
+    let output = marrow_autograd.ag_sqrt(mut ctx, mut tape, w)?
+    let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, output)?
+    tape.backward(mut ctx, loss, .None, false)?
+    let report = reg.training_report(mut ctx, root)?
+    assert(ctx.to_f32_vec(loss)?[0u64] == 1.0f32)
+    assert(report.issue_count == 1u64)
+    let .Some(g) = report.parameters[0].gradient else {
+        assert(false)
+        return
+    }
+    assert(g.inf_count == 1u64)
+    assert(g.first_nonfinite is .Some(i) && i == 1u64)
+    assert(std.text.contains(report.text(true), "scale"))
+}
+
+test "debug locates infinite gradients after a finite forward pass" {
+    provide { marrow_core.Backend.CpuSimd } {
+        debug_check_singular() catch { _ => assert(false) }
+    }
+}
+
+test "debug uses logical indices on strided views and handles empty inputs" {
+    provide { marrow_core.Backend.CpuSimd } {
+        debug_check_view() catch { _ => assert(false) }
+    }
+}

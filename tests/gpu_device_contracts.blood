@@ -1,0 +1,114 @@
+namespace a2_gate
+
+fn check_graph_device(dev: marrow_core.Device) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let m = marrow_nn.ModelCtx.new(42u64, "gpu_plan")
+    m.ctx.strict_device = true
+    m.to_device(dev)?
+    m.eval()
+    m.tape.set_grad_enabled(false)
+    let g = marrow_nn.GraphBuilder.new()
+    let n = g.input()
+    for _ in 0u64..12u64 {
+        let s = g.sigmoid(n)
+        n = g.mul(n, s)
+    }
+    let scope = m.begin_step()
+    let input = m.ctx.randn_f32([37u64, 19u64], false)?
+    let x = m.ctx.to_device_backend(input, dev)?
+    let base = m.ctx.live_counts()
+    let eager_mark = m.begin_step()
+    let eager = g.forward(mut m, x)?
+    let expected = to_cpu_f32(mut m.ctx, eager)?
+    m.end_step(eager_mark)
+    assert(m.ctx.live_counts() == base)
+    let plan = marrow_nn.CompiledGraph.new(move g, n)?
+    assert(plan.fusion_count() == 12u64 && plan.slot_count() == 2u64)
+    let out = plan.forward(mut m, x)?
+    let counts = m.ctx.live_counts()
+    assert(counts.0 == base.0 + 1u64 && counts.1 == base.1 + 1u64)
+    let stats = marrow_nn.tensor_stats(mut m.ctx, out)?
+    assert(stats.device == dev && stats.elements == 703u64 && stats.first_nonfinite is .None)
+    assert(m.ctx.live_counts() == counts)
+    let actual = to_cpu_f32(mut m.ctx, out)?
+    assert(actual.len() == expected.len())
+    for i in 0u64..actual.len() {
+        assert(std.f32.abs(actual[i] - expected[i]) < 0.00001f32)
+    }
+    m.end_step(scope)
+    std.sys.Stdio.eprintln("PASS compiled graph, 12 fusions, one live result, device diagnostics")
+}
+
+fn check_device_contracts(dev: marrow_core.Device) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    check_graph_device(dev)?
+    let ctx = marrow_core.Context.default(0u64)
+    let mark = ctx.begin_scope()
+    let raw = ctx.from_i64_slice([16777217i64, -16777217i64, 2147483647i64], [3u64], false)?
+    let wide = ctx.to_device_backend(raw, dev)?
+    let narrow = ctx.to_dtype(wide, marrow_core.DType.I32)?
+    let restored = ctx.to_dtype(narrow, marrow_core.DType.I64)?
+    let exact = ctx.to_i64_vec(ctx.to_device_backend(restored, .Cpu)?)?
+    assert(exact[0] == 16777217i64 && exact[1] == -16777217i64 && exact[2] == 2147483647i64)
+    let logits = ctx.full_on_device([2u64, 3u64], 0.0f32, marrow_core.DType.F32, dev, false)?
+    let partial = ctx.slice_dim(logits, 0i64, 1i64, 2i64, 1i64)?
+    let other = ctx.full_on_device([1u64, 3u64], 5.0f32, .F32, dev, false)?
+    let invalid_copy = try {
+        ctx.dev_copy_into_inplace(logits, other)?
+        false
+    } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+    let invalid_target = try {
+        ctx.dev_copy_into_inplace(partial, other)?
+        false
+    } catch { marrow_core.MarrowError.InvalidStride { .. } => true, _ => false }
+    let invalid_fill = try {
+        ctx.dev_fill_scalar(partial, 1.0f32)?
+        false
+    } catch { marrow_core.MarrowError.InvalidStride { .. } => true, _ => false }
+    let invalid_gradient = try {
+        let _softmax = ctx.dev_softmax_bwd(other, logits, 1i64)?
+        false
+    } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+    assert(invalid_copy && invalid_target && invalid_fill && invalid_gradient)
+    assert(to_cpu_f32(mut ctx, logits)?[0] == 0.0f32)
+    let target = ctx.to_device_backend(ctx.from_i64_slice([1i64, -100i64], [2u64], false)?, dev)?
+    let (loss, gradients) = ctx.dev_ce_fwd_bwd(logits, target, -100i64, 0.0f32, true, 1.0f32)?
+    let value = to_cpu_f32(mut ctx, loss)?
+    assert(std.f32.abs(value[0] - 1.0986123f32) < 1e-5f32)
+    let .Some(g) = gradients else { fail marrow_core.MarrowError.Io { detail: "missing CE gradient" } }
+    let grad = to_cpu_f32(mut ctx, g)?
+    assert(std.f32.abs(grad[1] + 0.6666667f32) < 1e-5f32)
+    assert(grad[3] == 0.0f32 && grad[4] == 0.0f32 && grad[5] == 0.0f32)
+    let bad = ctx.to_device_backend(ctx.from_i64_slice([-7i64, 3i64], [2u64], false)?, dev)?
+    let scalar = ctx.to_device_backend(ctx.from_i64_slice([1i64], [], false)?, dev)?
+    let bad_id = try {
+        let _loss = ctx.dev_ce_fwd_bwd(logits, bad, -100i64, 0.0f32, false, 1.0f32)?
+        false
+    } catch { marrow_core.MarrowError.OutOfBounds { index, .. } => index == -7i64, _ => false }
+    assert(bad_id)
+    let bad_count = try {
+        let _loss = ctx.dev_ce_fwd_bwd(logits, scalar, -100i64, 0.0f32, false, 1.0f32)?
+        false
+    } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+    assert(bad_count)
+    let bad_token = try {
+        let _e = ctx.embedding(logits, bad)?
+        false
+    } catch { marrow_core.MarrowError.OutOfBounds { .. } => true, _ => false }
+    assert(bad_token)
+    let bad_product = try {
+        let _y = ctx.dev_gemm(logits, logits, false, false, 1.0f32)?
+        false
+    } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+    assert(bad_product)
+    let bad_bias = try {
+        let _y = ctx.dev_linear(logits, logits, .Some(logits))?
+        false
+    } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+    assert(bad_bias)
+    let bad_norm = try {
+        let _y = ctx.dev_rmsnorm(logits, .Some(logits), 1e-5f32)?
+        false
+    } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+    assert(bad_norm)
+    ctx.end_scope_backend(mark)
+    std.sys.Stdio.eprintln("PASS device contracts, label validation and ignore index")
+}

@@ -1,0 +1,129 @@
+/// Validate convolution and pooling geometry before allocating or calling a backend.
+namespace marrow_core
+
+fn spatial_axis(
+    input: u64, kernel: u64, stride: i64, pad: i64, dilation: i64,
+    transposed: bool, output_pad: i64, gradient: Option<u64>,
+) -> u64 fails { MarrowError } {
+    let limit = std.i64.MAX
+    if input == 0u64 || kernel == 0u64 || input > limit.to_u64() || kernel > limit.to_u64() ||
+        stride <= 0i64 || dilation <= 0i64 || pad < 0i64 || pad > limit / 2i64 ||
+        kernel.to_i64() - 1i64 > (limit - 1i64) / dilation {
+        fail MarrowError.ShapeMismatch { detail: "invalid spatial input, kernel, stride, dilation or padding" }
+    }
+    let span = (kernel.to_i64() - 1i64) * dilation + 1i64
+    let border = pad * 2i64
+    if !transposed {
+        if output_pad != 0i64 || input.to_i64() > limit - border || input.to_i64() + border < span {
+            fail MarrowError.ShapeMismatch { detail: "invalid receptive field or output padding" }
+        }
+        let extent = ((input.to_i64() + border - span) / stride + 1i64).to_u64()
+        if gradient is .Some(size) && size != extent {
+            fail MarrowError.ShapeMismatch { detail: "spatial gradient size does not match output" }
+        }
+        return extent
+    }
+    if input.to_i64() - 1i64 > (limit - span) / stride {
+        fail MarrowError.ShapeMismatch { detail: "transposed convolution extent overflow" }
+    }
+    let base = (input.to_i64() - 1i64) * stride + span - border
+    // In backward, grad_out fixes the output padding without extra tape state.
+    let extra = if gradient is .Some(size) {
+        if size > limit.to_u64() || (base < 0i64 && size.to_i64() > limit + base) {
+            fail MarrowError.ShapeMismatch { detail: "transposed convolution gradient extent overflow" }
+        }
+        size.to_i64() - base
+    } else { output_pad }
+    if extra < 0i64 || (extra >= stride && extra >= dilation) || base > limit - extra || base + extra <= 0i64 {
+        fail MarrowError.ShapeMismatch { detail: "invalid transposed convolution output size or output padding" }
+    }
+    (base + extra).to_u64()
+}
+
+fn check_spatial_size(dims: [u64]) fails { MarrowError } {
+    let remaining = std.i64.MAX.to_u64() / 8u64
+    for d in dims {
+        if d == 0u64 || d > remaining {
+            fail MarrowError.ShapeMismatch { detail: "empty or oversized spatial tensor" }
+        }
+        remaining /= d
+    }
+}
+
+fn spatial_match(expected: TensorMeta, other: TensorMeta) fails { MarrowError } {
+    if expected.device != other.device {
+        fail MarrowError.DeviceMismatch { expected: expected.device, got: other.device }
+    }
+    if expected.dtype != other.dtype {
+        fail MarrowError.DTypeMismatch { expected: expected.dtype, got: other.dtype }
+    }
+}
+
+fn check_pool_input(m: TensorMeta, rank: u8) fails { MarrowError } {
+    if m.rank != rank { fail MarrowError.ShapeMismatch { detail: "incorrect pooling tensor rank" } }
+    check_spatial_type(m)?
+    check_spatial_size(m.shape[0u64..rank.to_u64()])?
+}
+
+fn pool_axis(input: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { MarrowError } {
+    spatial_axis(input, kernel, stride.to_i64(), pad.to_i64(), 1i64, false, 0i64, .None)?
+}
+
+fn check_pool_indices(gm: TensorMeta, im: TensorMeta) fails { MarrowError } {
+    if im.device != gm.device { fail MarrowError.DeviceMismatch { expected: gm.device, got: im.device } }
+    if im.dtype != .I64 { fail MarrowError.DTypeMismatch { expected: .I64, got: im.dtype } }
+    if !shape_eq(im.shape, im.rank, gm.shape, gm.rank) {
+        fail MarrowError.ShapeMismatch { detail: "max pooling indices must match the output shape" }
+    }
+}
+
+fn check_spatial_type(m: TensorMeta) fails { MarrowError } {
+    if m.dtype != .F32 && m.dtype != .F16 && m.dtype != .Bf16 {
+        fail MarrowError.DTypeMismatch { expected: .F32, got: m.dtype }
+    }
+}
+
+fn Context.conv2d_shape(
+    ctx: Context, x: Tensor, w: Tensor, bias: Option<Tensor>,
+    sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64,
+    transposed: bool, oph: i64, opw: i64, dy: Option<Tensor>,
+) -> [u64; 8] fails { MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let wm = ctx.resolve_meta(w)?
+    if groups <= 0i64 || xm.rank != 4u8 || wm.rank != 4u8 {
+        fail MarrowError.ShapeMismatch { detail: "conv2d requires 4D input and weight, and positive groups" }
+    }
+    check_spatial_type(xm)?
+    spatial_match(xm, wm)?
+    let g = groups.to_u64()
+    let ci = xm.shape[1]
+    if ci == 0u64 || ci % g != 0u64 || wm.shape[1] > std.i64.MAX.to_u64() / g {
+        fail MarrowError.ShapeMismatch { detail: "conv2d channels incompatible with groups" }
+    }
+    let co = if transposed { wm.shape[1] * g } else { wm.shape[0] }
+    if co == 0u64 || co % g != 0u64 || (transposed && wm.shape[0] != ci) || (!transposed && wm.shape[1] != ci / g) {
+        fail MarrowError.ShapeMismatch { detail: "conv2d weight shape mismatch" }
+    }
+    if bias is .Some(b) {
+        let bm = ctx.resolve_meta(b)?
+        spatial_match(xm, bm)?
+        if bm.rank != 1u8 || bm.shape[0] != co {
+            fail MarrowError.ShapeMismatch { detail: "conv2d bias shape mismatch" }
+        }
+    }
+    let gh: Option<u64> = .None
+    let gw: Option<u64> = .None
+    if dy is .Some(grad) {
+        let gm = ctx.resolve_meta(grad)?
+        spatial_match(xm, gm)?
+        if gm.rank != 4u8 || gm.shape[0] != xm.shape[0] || gm.shape[1] != co {
+            fail MarrowError.ShapeMismatch { detail: "conv2d gradient shape mismatch" }
+        }
+        gh = .Some(gm.shape[2])
+        gw = .Some(gm.shape[3])
+    }
+    let oh = spatial_axis(xm.shape[2], wm.shape[2], sh, ph, dh, transposed, oph, gh)?
+    let ow = spatial_axis(xm.shape[3], wm.shape[3], sw, pw, dw, transposed, opw, gw)?
+    check_spatial_size([xm.shape[0], co, oh, ow])?
+    [xm.shape[0], co, oh, ow, 0u64, 0u64, 0u64, 0u64]
+}

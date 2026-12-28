@@ -264,7 +264,18 @@ pub fn MtLlamaModelGpu.collect_params(model: MtLlamaModelGpu) -> Vec<MtGpuParam>
     }
     out.push(model.rms_final)
     out.push(model.lm_head)
-    out
+    // Shared blocks and tied embeddings accumulate into one gradient. AdamW
+    // and free must visit each allocation once, in first-use order.
+    let seen = Map.new<u64, bool>()
+    let unique = Vec.with_capacity<MtGpuParam>(out.len())
+    for i in 0u64..out.len() {
+        let param = out[i]
+        if !seen.contains(param.p) {
+            seen.insert(param.p, true)
+            unique.push(param)
+        }
+    }
+    unique
 }
 
 pub fn MtLlamaModelGpu.free(model: MtLlamaModelGpu) needs { MetalTrainSys } {
@@ -366,6 +377,8 @@ fn mt_decoder_step(
         handles.push(ps[i].p)
         handles.push(ps[i].g)
     }
+    // The graph requires 3 + 9 * n_l distinct slots. Its count check routes
+    // tied weights to the kernels below, which accumulate shared gradients.
     let graph = MetalTrainSys.llama_graph(handles[0u64..handles.len()], ps.len(), d_tokens, d_targets, d_loss,
         n_l, bsz, seq, dim, cfg.heads, cfg.kv_heads, hd, hdim, cfg.vocab, cfg.eps, cfg.rope_theta, prec_mode, loss_scale)
     if graph == 0i32 {

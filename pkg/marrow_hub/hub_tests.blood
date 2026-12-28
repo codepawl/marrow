@@ -19,3 +19,50 @@ test "hub_parse_uri_and_url" {
     let bad = parse_hf_uri("https://example.com/a.bin") catch { _ => HfRef { org: "ERR", repo: "", filename: "" } }
     assert(bad.org == "ERR")
 }
+
+fn rejects(uri: str) -> bool {
+    let _r = parse_hf_uri(uri) catch { _ => return true }
+    false
+}
+
+test "hub rejects unsafe identifiers and nonportable paths before cache lookup" {
+    for uri in [
+        "hf://../repo", "hf://org/..", "hf://a/b/c", "hf://a/b:", "hf://a/b:a//b",
+        "hf://a/b:/root", "hf://a/b:../file", "hf://a/b:a/../file", "hf://a/b:a\\..\\file",
+        "hf://a/b:%2e%2e", "hf://a/b:c:/root", "hf://a/b:x?y", "hf://a/b:[1-5]",
+        "hf://a--b/c", "hf://a/b:CON", "hf://a/b:Com1.txt", "hf://a/b:NUL/s",
+        "hf://a/b:a.", "hf://a/b:a#b", "hf://a/b:part/", "hf://a/b:/", "hf://a/model.git",
+    ] {
+        assert(rejects(uri))
+    }
+    assert(!rejects("hf://an-org/a_model.v2:onnx/model-00001-of-00002.onnx"))
+}
+
+test "hub keeps the main cache layout and separates commits and nested paths" {
+    let root = parse_hf_uri("hf://an/model:a_b") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let nested = parse_hf_uri("hf://an/model:a/b") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let rev = "1234567890abcdef1234567890abcdef12345678"
+    assert(snapshot_path("base", root, "main") == "base/hub/an--model/a_b")
+    assert(snapshot_path("base", nested, "main") == "base/hub/an--model/a/b")
+    assert(snapshot_path("base", nested, rev) == "base/hub/an--model@${rev}/a/b")
+    assert(file_url(nested, rev) == "https://huggingface.co/an/model/resolve/${rev}/a/b")
+}
+
+test "hub accepts full commit IDs and normalizes case" {
+    let rev = normalize_revision("1234567890ABCDEF1234567890ABCDEF12345678") catch { _ => "" }
+    assert(rev == "1234567890abcdef1234567890abcdef12345678")
+    for value in ["", "HEAD", "abc123", "../", "1234567890abcdef1234567890abcdef1234567g"] {
+        let invalid = normalize_revision(value) catch { _ => "rejected" }
+        assert(invalid == "rejected")
+    }
+}

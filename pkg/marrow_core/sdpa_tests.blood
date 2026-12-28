@@ -1,0 +1,24 @@
+namespace marrow_core
+
+test "sdpa validates rank, grouped heads, key shapes and mask broadcast before access" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(119u64)
+        let q = ctx.ones_f32([1u64, 4u64, 2u64, 3u64], false) catch { _ => { assert(false); return } }
+        let k = ctx.ones_f32([1u64, 2u64, 5u64, 3u64], false) catch { _ => { assert(false); return } }
+        let scalar = ctx.ones_f32([], false) catch { _ => { assert(false); return } }
+        let bad_mask = ctx.ones_f32([3u64, 5u64], false) catch { _ => { assert(false); return } }
+        let high_rank = ctx.ones_f32([1u64, 1u64, 1u64, 1u64, 1u64], false) catch { _ => { assert(false); return } }
+        let bad_width = ctx.ones_f32([1u64, 2u64, 5u64, 2u64], false) catch { _ => { assert(false); return } }
+        let bad_batch = ctx.ones_f32([2u64, 2u64, 5u64, 3u64], false) catch { _ => { assert(false); return } }
+        let bad_heads = ctx.ones_f32([1u64, 3u64, 5u64, 3u64], false) catch { _ => { assert(false); return } }
+        let zero_heads = ctx.ones_f32([1u64, 0u64, 5u64, 3u64], false) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.sdpa(scalar, k, k, false, 0.0f32)? }))
+        assert(expect_shape_mismatch(try { ctx.sdpa(q, k, q, false, 0.0f32)? }))
+        for bad in [bad_width, bad_batch, bad_heads, zero_heads] {
+            assert(expect_shape_mismatch(try { ctx.sdpa_masked(q, bad, bad, .Some(scalar), true, 0.0f32)? }))
+        }
+        for mask in [bad_mask, high_rank] {
+            assert(expect_shape_mismatch(try { ctx.sdpa_masked(q, k, k, .Some(mask), false, 1.0f32)? }))
+        }
+    }
+}

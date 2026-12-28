@@ -1,0 +1,46 @@
+/// Validate the tensor spans in a local file without constructing model tensors.
+namespace marrow_hub_bin
+
+fn tensor_summary(
+    path: str, bytes: [u8],
+) -> str fails { marrow_core.MarrowError } {
+    let (entries, _first) = marrow_io.parse_safetensors_header(bytes)?
+    let count = entries.len()
+    if count == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "no model tensors in ${path}" }
+    }
+    let params = 0u64
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"status\":\"ok\",\"path\":\"")
+    marrow_core.push_json_escaped(mut json, path)
+    json.push_str("\",\"bytes\":${bytes.len()},\"tensor_count\":${count},\"tensors\":[")
+    for i in 0u64..count {
+        let t = entries[i]
+        params += (t.end - t.begin) / t.dtype.byte_size()
+        if i != 0u64 { json.push_str(",") }
+        json.push_str("{\"name\":\"")
+        marrow_core.push_json_escaped(mut json, t.name)
+        let dt = t.dtype.to_safetensors_name()
+        json.push_str("\",\"dtype\":\"${dt}\",\"shape\":[")
+        for d in 0u64..t.rank.to_u64() {
+            if d != 0u64 { json.push_str(",") }
+            json.push_str("${t.shape[d]}")
+        }
+        json.push_str("]}")
+    }
+    json.push_str("],\"elements\":${params}}\n")
+    std.bytes.Bytes.into_str_lossy(move json)
+}
+
+fn inspect(
+    path: str,
+) -> str needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let _size = marrow_hub.cached_size(path)?
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot map ${path} for inspection" }
+    }
+    defer {
+        std.ReadMap.close(move file) catch { _ => {} }
+    }
+    tensor_summary(path, file.view_of())?
+}

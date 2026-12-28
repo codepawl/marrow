@@ -1,0 +1,123 @@
+namespace marrow_data
+
+fn exact_labels() fails { marrow_core.MarrowError } {
+    let csv_bytes = std.bytes.of_str("1,16777217\n2,9223372036854775807\n3,1.25")
+    let map = csv_dataset_from_bytes(csv_bytes.view_of(), false, 1u64)?
+    let stream = IterableSampleStream.new(move csv_bytes, false, 1u64)
+    let ids = [16777217i64, 9223372036854775807i64, 1i64]
+    for i in 0u64..3u64 {
+        let .Some(s) = stream.next()? else {
+            assert(false)
+            return
+        }
+        assert(map.samples[i].target_id == ids[i])
+        assert(s.target_id == ids[i])
+        assert(map.samples[i].target[0] == s.target[0])
+    }
+    assert(map.samples[2].target[0] == 1.25f32)
+}
+
+test "dataset contracts preserve integer CSV labels in maps and streams" {
+    exact_labels() catch { _ => assert(false) }
+}
+
+test "dataset contracts reject CSV rows missing the requested label" {
+    let missing = try {
+        let _map = csv_dataset_from_bytes(b"x,y\n1", true, 1u64)?
+        false
+    } catch { _ => true }
+    let bytes = std.bytes.of_str("x,y\n1")
+    let stream = IterableSampleStream.new(move bytes, true, 1u64)
+    let truncated = try {
+        let _s = stream.next()?
+        false
+    } catch { _ => true }
+    assert(missing && truncated)
+    let overflow = try {
+        let _map = csv_dataset_from_bytes(b"1,9223372036854775808", false, 1u64)?
+        false
+    } catch { _ => true }
+    assert(overflow)
+}
+
+test "dataset contracts accept BOM before first CSV field" {
+    let map = csv_dataset_from_bytes(b"\xef\xbb\xbf1,2", false, 1u64) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(map.samples[0].features[0] == 1.0f32)
+}
+
+test "dataset contracts preserve exact JSONL labels and unlabeled features" {
+    let ds = JsonlDataset.from_bytes(b"{\"features\":[1],\"target\":[16777217,2]}\n{\"features\":[2],\"target\":9007199254740993}\n{\"features\":[3]}") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(ds.samples[0].target_id == 16777217i64)
+    assert(ds.samples[1].target_id == 9007199254740993i64)
+    assert(ds.samples[2].target_id == 0i64)
+}
+
+fn invalid_record(bytes: [u8]) -> bool {
+    try {
+        let _ds = JsonlDataset.from_bytes(bytes)?
+        false
+    } catch { _ => true }
+}
+
+test "dataset contracts reject nonnumeric JSONL elements without shifting columns" {
+    assert(invalid_record(b"{\"features\":[1,null,2]}"))
+    assert(invalid_record(b"{\"tokens\":[true,2]}"))
+    assert(invalid_record(b"{\"features\":[1],\"target\":[null,2]}"))
+    assert(invalid_record(b"{\"features\":[1],\"target\":true}"))
+    assert(invalid_record(b"null"))
+    assert(invalid_record(b"{\"features\":\"text\"}"))
+    assert(invalid_record(b"{\"features\":[1],\"target\":[]}"))
+}
+
+fn item_with_shape(move fshape: Vec<u64>, move tshape: Vec<u64>) -> Sample {
+    Sample {
+        features: [1.0f32, 2.0f32], feature_shape: move fshape,
+        target: [3.0f32], target_shape: move tshape, target_id: 3i64,
+    }
+}
+
+test "dataset contracts reject malformed targets before allocating pinned inputs" {
+    let ctx = marrow_core.Context.default(213u64)
+    let baseline = ctx.live_counts()
+    let failed = try {
+        let _bad = collate_samples(mut ctx, [item_with_shape([2u64], [2u64])], true)?
+        false
+    } catch { _ => true }
+    assert(failed && ctx.live_counts() == baseline)
+}
+
+test "dataset contracts reject mixed implicit and multidimensional shapes in either order" {
+    let ctx = marrow_core.Context.default(214u64)
+    let failed = try {
+        let _bad = collate_samples(mut ctx, [item_with_shape([], []), item_with_shape([1u64, 2u64], [1u64])], false)?
+        false
+    } catch { _ => true }
+    assert(failed)
+}
+
+test "dataset contracts release earlier pinned batches on epoch failure" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let ctx = marrow_core.Context.default(215u64)
+        let baseline = ctx.live_counts()
+        let ds = DatasetKind.Tensor { ds: TensorDataset.new([item_with_shape([2u64], [1u64]), item_with_shape([3u64], [1u64])]) }
+        let loader = DataLoader.new(DataLoaderConfig {
+            batch_size: 1u64, shuffle: false, seed: 11u64,
+            drop_last: false, num_workers: 2u64, prefetch_factor: 2u64,
+        }, ds.len())
+        let failed = try {
+            let _bad = loader.load_epoch(mut ctx, ds, 0u64, true)?
+            false
+        } catch { _ => true }
+        assert(failed && ctx.live_counts() == baseline)
+    }
+}

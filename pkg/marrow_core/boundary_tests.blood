@@ -1,0 +1,90 @@
+namespace marrow_core
+
+fn check_empty_and_padding() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(21u64)
+    let input = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32], [1u64,1u64,3u64], false)?
+    let weight = ctx.zeros([1u64], .F32, false)?
+    let mean = ctx.zeros([1u64], .F32, false)?
+    let variance = ctx.from_f32_slice([2.0f32], [1u64], false)?
+    for training in [true, false] {
+        let _batch = ctx.native_batch_norm_with_momentum(input, .None, .None, .Some(mean), .Some(variance), training, 1e-5f32, 0.25f32)?
+        assert(ctx.to_f32_vec(mean)?[0] == 0.5f32)
+        assert(ctx.to_f32_vec(variance)?[0] == 1.75f32)
+    }
+    let empty = ctx.zeros([3u64,0u64,4u64], .F32, false)?
+    assert(ctx.to_f32_vec(ctx.softmax(empty, 1i64)?)?.is_empty())
+    assert(ctx.to_f32_vec(ctx.softmax(empty, 0i64)?)?.is_empty())
+    assert(ctx.to_f32_vec(ctx.cumsum(empty, 1i64)?)?.is_empty())
+    let padded = ctx.to_f32_vec(ctx.constant_pad_nd(input, [-1i64,1i64], 4.0f32)?)?
+    assert(padded.len() == 3u64 && padded[0] == 2.0f32 && padded[2] == 4.0f32)
+    let rejected0 = try {
+        let _value = ctx.constant_pad_nd(input, [1i64], 0.0f32)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected0)
+    let rejected1 = try {
+        let _value = ctx.constant_pad_nd(input, [1i64,1i64,0i64,0i64,0i64,0i64,0i64,0i64], 0.0f32)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected1)
+    let rejected2 = try {
+        let _value = ctx.constant_pad_nd(input, [-4i64,0i64], 0.0f32)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected2)
+    let rejected3 = try {
+        let _value = ctx.reflection_pad1d(input, 3i64, 0i64)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected3)
+    let rejected4 = try {
+        let _value = ctx.replication_pad2d(input, 0i64, 0i64, 0i64, 0i64)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected4)
+    let rejected5 = try {
+        let _value = ctx.native_layer_norm(input, .Some(weight), .None, 1e-5f32)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected5)
+    let rejected6 = try {
+        let _value = ctx.native_batch_norm(input, .None, .None, .Some(weight), .None, true, 1e-5f32)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected6)
+    let rejected7 = try {
+        let _value = ctx.native_group_norm(input, .None, .None, 1u64, 1u64, 2u64, 0u64, 1e-5f32)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected7)
+}
+
+test "empty dimensions, invalid normalization and padding return safely" {
+    provide { Backend.CpuSimd } {
+        check_empty_and_padding() catch { _ => assert(false) }
+    }
+}

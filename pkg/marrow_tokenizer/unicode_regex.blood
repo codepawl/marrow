@@ -988,6 +988,14 @@ priv fn is_unicode_ws_cp(cp: u32) -> bool {
     cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32 || cp == 0x00A0u32 || cp == 0x3000u32
 }
 
+// ByteLevel groups letters, numbers, whitespace and other scalars separately.
+fn gpt2_scalar_class(cp: u32) -> u8 {
+    if is_unicode_ws_cp(cp) { return 0u8 }
+    if is_unicode_digit_cp(cp) { return 1u8 }
+    if is_unicode_letter_cp(cp) { return 2u8 }
+    3u8
+}
+
 /// Splits text using GPT-4 (`cl100k_base`) / Llama 3 / Qwen2/3 regex semantics:
 /// contractions, optional non-newline prefix + letters, 1..K digit chunks, punctuation runs + optional newlines, whitespace runs.
 pub fn split_cl100k_llama3(text: str, max_digits: u64) -> Vec<str> {

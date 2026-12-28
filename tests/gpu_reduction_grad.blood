@@ -1,0 +1,266 @@
+/// Cross-device regression for gates, broadcast adjoints and reductions with a strided inner dimension.
+namespace a2_gate
+
+fn reduction_input(mut ctx: marrow_core.Context, dev: marrow_core.Device, dt: marrow_core.DType, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let input = if dev == marrow_core.Device.Cpu { x } else { ctx.dev_cast_dtype(ctx.to_device_backend(x, dev)?, dt)? }
+    ctx.set_requires_grad(input, true)?
+    input
+}
+
+fn collect_reduction_values(mut ctx: marrow_core.Context, mut values: Vec<f32>, x: marrow_core.Tensor, dev: marrow_core.Device, dt: marrow_core.DType) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(x)?
+    if meta.device != dev { fail marrow_core.MarrowError.DeviceMismatch { expected: dev, got: meta.device } }
+    if meta.dtype != dt { fail marrow_core.MarrowError.DTypeMismatch { expected: dt, got: meta.dtype } }
+    let host = if dev == marrow_core.Device.Cpu { x } else { ctx.to_device_backend(ctx.dev_cast_dtype(x, marrow_core.DType.F32)?, marrow_core.Device.Cpu)? }
+    let data = ctx.to_f32_vec(host)?
+    for i in 0u64..data.len() { values.push(data[i]) }
+}
+
+fn reduction_values(dev: marrow_core.Device, dt: marrow_core.DType) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(92u64)
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let x = reduction_input(mut ctx, dev, dt, ctx.randn_f32([2u64, 8u64, 7u64, 1u64, 64u64], false)?)?
+    let y = reduction_input(mut ctx, dev, dt, ctx.randn_f32([2u64, 8u64, 7u64, 15u64, 1u64], false)?)?
+    let two = reduction_input(mut ctx, dev, dt, ctx.full_f32([], 2.0f32, false)?)?
+    let prod = marrow_autograd.ag_mul(mut ctx, mut tape, x, y)?
+    let sum = marrow_autograd.ag_sum_dim(mut ctx, mut tape, prod, -2i64, true)?
+    let diff = marrow_autograd.ag_sub(mut ctx, mut tape, two, x)?
+    let gate = marrow_autograd.ag_sigmoid(mut ctx, mut tape, diff)?
+    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, sum, gate)?
+    let residual = marrow_autograd.ag_add(mut ctx, mut tape, scaled, x)?
+    let scaled_output = marrow_autograd.ag_div(mut ctx, mut tape, residual, two)?
+    let output = marrow_autograd.ag_mean_dim(mut ctx, mut tape, scaled_output, 4i64, false)?
+    let loss = marrow_autograd.ag_sum_all(mut ctx, mut tape, output)?
+    tape.backward(mut ctx, loss, .None, false)?
+    let values = Vec.new<f32>()
+    collect_reduction_values(mut ctx, mut values, output, dev, dt)?
+    for leaf in [x, y, two] {
+        let .Some(grad) = ctx.get_grad(leaf)? else { fail marrow_core.MarrowError.Io { detail: "missing leaf gradient" } }
+        let a = ctx.resolve_meta(leaf)?
+        let b = ctx.resolve_meta(grad)?
+        if !marrow_core.shape_eq(a.shape, a.rank, b.shape, b.rank) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "gradient shape mismatch" }
+        }
+        collect_reduction_values(mut ctx, mut values, grad, dev, dt)?
+        ctx.zero_grad_backend(leaf)?
+    }
+    ctx.end_scope_backend(mark)
+    values
+}
+
+fn check_reductions(dev: marrow_core.Device) -> bool needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let reference = provide { marrow_core.Backend.CpuSimd } { reduction_values(marrow_core.Device.Cpu, marrow_core.DType.F32)? }
+    let dtypes = [marrow_core.DType.F32, marrow_core.DType.F16, marrow_core.DType.Bf16]
+    let tolerances = [1e-4f32, 0.005f32, 0.005f32]
+    let passed = check_reduction_edges(dev)?
+    if !check_strided_broadcast(dev)? { passed = false }
+    if !check_unary_values(dev)? { passed = false }
+    for d in 0u64..dtypes.len() {
+        let dt = dtypes[d]
+        let actual = reduction_values(dev, dt)?
+        if actual.len() != reference.len() || actual.len() != 8961u64 { return false }
+        let worst = 0.0f32
+        for i in 0u64..actual.len() {
+            let delta = std.f32.abs(actual[i] - reference[i])
+            if !(delta <= tolerances[d] * (1.0f32 + std.f32.abs(reference[i]))) {
+                let got = actual[i]
+                let want = reference[i]
+                say("REDUCE FAIL ${dt} at ${i} got ${got} expected ${want}")
+                passed = false
+                break
+            }
+            if delta > worst { worst = delta }
+        }
+        say("REDUCE ${dt} max_abs=${worst}")
+    }
+    passed
+}
+
+fn reduction_reject(r: Result<marrow_core.Tensor, marrow_core.MarrowError>, expected: str) -> bool {
+    match r {
+        .Err(marrow_core.MarrowError.DTypeMismatch { .. }) => expected == "dtype"
+        .Err(marrow_core.MarrowError.ShapeMismatch { .. }) => expected == "shape"
+        .Err(marrow_core.MarrowError.DeviceMismatch { .. }) => expected == "device"
+        _ => false
+    }
+}
+
+fn check_reduction_edges(dev: marrow_core.Device) -> bool needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(93u64)
+    let mark = ctx.begin_scope()
+    let full = ctx.full_on_device([2u64, 2u64], 1.0f32, marrow_core.DType.F32, dev, false)?
+    let small = ctx.dev_cast_dtype(full, marrow_core.DType.F16)?
+    let flat = ctx.view(full, [4u64])?
+    let ints = ctx.to_device_backend(ctx.from_i64_slice([1i64, 2i64, 3i64, 4i64], [2u64, 2u64], false)?, dev)?
+    let mask = ctx.to_device_backend(ctx.from_bool_slice([false, true, true, false], [2u64, 2u64], false)?, dev)?
+    let zero = ctx.full_on_device([2u64, 0u64, 4u64], 0.0f32, marrow_core.DType.F32, dev, false)?
+    let empty_sum = ctx.sum_dim(zero, 1i64, false)?
+    let result = ctx.to_f32_vec(ctx.to_device_backend(empty_sum, marrow_core.Device.Cpu)?)?
+    if result.len() != 8u64 { return false }
+    for i in 0u64..result.len() { if result[i] != 0.0f32 { return false } }
+    let host = ctx.ones_f32([2u64, 2u64], false)?
+    let names = ["binary dtype", "gradient dtype", "gradient shape", "integer unary", "integer binary", "integer sum",
+                 "where dtype", "empty mean_dim", "empty mean_all", "empty argmax", "where device", "gradient device"]
+    let tests = [
+        reduction_reject(try { ctx.mul(small, full)? }, "dtype"),
+        reduction_reject(try { ctx.dev_unary_bwd(small, .Some(full), .None, marrow_core.DEV_UNARY_RELU, 0.0f32, 0.0f32)? }, "dtype"),
+        reduction_reject(try { ctx.dev_unary_bwd(full, .None, .Some(flat), marrow_core.DEV_UNARY_SIGMOID, 0.0f32, 0.0f32)? }, "shape"),
+        reduction_reject(try { ctx.sigmoid(ints)? }, "dtype"),
+        reduction_reject(try { ctx.add(ints, ints)? }, "dtype"),
+        reduction_reject(try { ctx.sum_dim(ints, 0i64, false)? }, "dtype"),
+        reduction_reject(try { ctx.dev_where(mask, small, full)? }, "dtype"),
+        reduction_reject(try { ctx.mean_dim(zero, 1i64, false)? }, "shape"),
+        reduction_reject(try { ctx.mean_all(zero)? }, "shape"),
+        reduction_reject(try { ctx.argmax(zero, .Some(1i64), false)? }, "shape"),
+        reduction_reject(try { ctx.dev_where(mask, full, host)? }, "device"),
+        reduction_reject(try { ctx.dev_unary_bwd(full, .Some(host), .None, marrow_core.DEV_UNARY_RELU, 0.0f32, 0.0f32)? }, "device"),
+    ]
+    let passed = true
+    for i in 0u64..tests.len() {
+        if !tests[i] {
+            let name = names[i]
+            say("REDUCE invalid input not rejected in ${name}")
+            passed = false
+        }
+    }
+    let invalid_k = try {
+        let _bad = ctx.topk(full, 3u64, 1i64, true, true)?
+        false
+    } catch {
+        marrow_core.MarrowError.OutOfBounds { .. } => true
+        _ => false
+    }
+    if !invalid_k {
+        say("REDUCE topk accepted k larger than the axis")
+        passed = false
+    }
+    let tape = marrow_autograd.Tape.new()
+    let base = ctx.full_on_device([2u64], 0.0f32, marrow_core.DType.F32, dev, false)?
+    ctx.set_requires_grad(base, true)?
+    let power = marrow_autograd.ag_pow_scalar(mut ctx, mut tape, base, 0.0f32)?
+    let host_seed = ctx.ones_f32([2u64], false)?
+    let wrong_device = try {
+        tape.backward(mut ctx, power, .Some(host_seed), false)?
+        false
+    } catch {
+        marrow_core.MarrowError.DeviceMismatch { .. } => true
+        _ => false
+    }
+    if !wrong_device {
+        say("REDUCE seed on wrong device")
+        passed = false
+    }
+    tape.backward(mut ctx, power, .None, false)?
+    let .Some(g) = ctx.get_grad(base)? else { return false }
+    let grad = ctx.to_f32_vec(ctx.to_device_backend(g, marrow_core.Device.Cpu)?)?
+    if grad[0u64] != 0.0f32 || grad[1u64] != 0.0f32 {
+        say("REDUCE x^0 wrong derivative")
+        passed = false
+    }
+    ctx.zero_grad_backend(base)?
+    ctx.end_scope_backend(mark)
+    passed
+}
+fn check_strided_broadcast(dev: marrow_core.Device) -> bool needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(94u64)
+    let mark = ctx.begin_scope()
+    let a = ctx.from_f32_slice([0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32], [2u64, 4u64], false)?
+    let x = ctx.to_device_backend(a, dev)?
+    let points = ctx.slice_dim(x, 1i64, 1i64, 4i64, 2i64)?
+    let scalar = ctx.select(ctx.select(x, 0i64, 1i64)?, 0i64, 1i64)?
+    let shifted = ctx.add(points, scalar)?
+    let output = ctx.to_f32_vec(ctx.to_device_backend(shifted, marrow_core.Device.Cpu)?)?
+    let expected = [6.0f32, 8.0f32, 10.0f32, 12.0f32]
+    let passed = output.len() == expected.len()
+    if passed {
+        for i in 0u64..output.len() {
+            if output[i] != expected[i] { passed = false }
+        }
+    }
+    let square = ctx.mul(scalar, scalar)?
+    let result = ctx.to_f32_vec(ctx.to_device_backend(square, marrow_core.Device.Cpu)?)?
+    if result.len() != 1u64 || result[0u64] != 25.0f32 { passed = false }
+    if !passed { say("REDUCE strided broadcast or scalar offset mismatch") }
+    ctx.end_scope_backend(mark)
+    passed
+}
+
+/// Use a shared input domain so exceptions do not obscure discrepancies at
+/// threshold and clamp boundaries. Each derivative gets its own backward pass.
+fn unary_values(index: u64, dev: marrow_core.Device) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(95u64)
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let dt = marrow_core.DType.F32
+    let values = [0.125f32, 0.5f32, 1.0f32, 1.5f32]
+    let x = reduction_input(mut ctx, dev, dt, ctx.from_f32_slice(values, [4u64], false)?)?
+    let output = match index {
+        0u64 => marrow_autograd.ag_neg(mut ctx, mut tape, x)?
+        1u64 => marrow_autograd.ag_abs(mut ctx, mut tape, x)?
+        2u64 => marrow_autograd.ag_exp(mut ctx, mut tape, x)?
+        3u64 => marrow_autograd.ag_expm1(mut ctx, mut tape, x)?
+        4u64 => marrow_autograd.ag_log(mut ctx, mut tape, x)?
+        5u64 => marrow_autograd.ag_log1p(mut ctx, mut tape, x)?
+        6u64 => marrow_autograd.ag_sqrt(mut ctx, mut tape, x)?
+        7u64 => marrow_autograd.ag_rsqrt(mut ctx, mut tape, x)?
+        8u64 => marrow_autograd.ag_reciprocal(mut ctx, mut tape, x)?
+        9u64 => marrow_autograd.ag_sin(mut ctx, mut tape, x)?
+        10u64 => marrow_autograd.ag_cos(mut ctx, mut tape, x)?
+        11u64 => marrow_autograd.ag_erf(mut ctx, mut tape, x)?
+        12u64 => marrow_autograd.ag_tanh(mut ctx, mut tape, x)?
+        13u64 => marrow_autograd.ag_sigmoid(mut ctx, mut tape, x)?
+        14u64 => marrow_autograd.ag_relu(mut ctx, mut tape, x)?
+        15u64 => marrow_autograd.ag_silu(mut ctx, mut tape, x)?
+        16u64 => marrow_autograd.ag_gelu(mut ctx, mut tape, x, true)?
+        17u64 => marrow_autograd.ag_gelu(mut ctx, mut tape, x, false)?
+        18u64 => marrow_autograd.ag_pow_scalar(mut ctx, mut tape, x, 1.5f32)?
+        19u64 => marrow_autograd.ag_add_scalar(mut ctx, mut tape, x, 0.75f32)?
+        20u64 => marrow_autograd.ag_mul_scalar(mut ctx, mut tape, x, 1.25f32)?
+        21u64 => marrow_autograd.ag_leaky_relu(mut ctx, mut tape, x, 0.1f32)?
+        22u64 => marrow_autograd.ag_elu(mut ctx, mut tape, x, 1.4f32)?
+        23u64 => marrow_autograd.ag_hardtanh(mut ctx, mut tape, x, 0.5f32, 1.0f32)?
+        24u64 => marrow_autograd.ag_clamp(mut ctx, mut tape, x, 0.5f32, 1.0f32)?
+        25u64 => marrow_autograd.ag_relu6(mut ctx, mut tape, x)?
+        26u64 => marrow_autograd.ag_hardsigmoid(mut ctx, mut tape, x)?
+        27u64 => marrow_autograd.ag_hardswish(mut ctx, mut tape, x)?
+        28u64 => marrow_autograd.ag_softplus(mut ctx, mut tape, x, 2.0f32, 0.25f32)?
+        29u64 => marrow_autograd.ag_mish(mut ctx, mut tape, x)?
+        _ => fail marrow_core.MarrowError.Io { detail: "unknown unary test case" }
+    }
+    tape.backward(mut ctx, output, .None, false)?
+    let .Some(gradient) = ctx.get_grad(x)? else { fail marrow_core.MarrowError.Io { detail: "missing unary gradient" } }
+    let result = Vec.new<f32>()
+    collect_reduction_values(mut ctx, mut result, output, dev, dt)?
+    collect_reduction_values(mut ctx, mut result, gradient, dev, dt)?
+    ctx.zero_grad_backend(x)?
+    ctx.end_scope_backend(mark)
+    result
+}
+
+fn check_unary_values(dev: marrow_core.Device) -> bool needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let names = [
+        "neg", "abs", "exp", "expm1", "log", "log1p",
+        "sqrt", "rsqrt", "reciprocal", "sin", "cos", "erf",
+        "tanh", "sigmoid", "relu", "silu", "gelu approximate", "gelu exact",
+        "pow_scalar", "add_scalar", "mul_scalar", "leaky_relu", "elu", "hardtanh",
+        "clamp", "relu6", "hardsigmoid", "hardswish", "softplus", "mish",
+    ]
+    let passed = true
+    for index in 0u64..names.len() {
+        let expected = provide { marrow_core.Backend.CpuSimd } { unary_values(index, marrow_core.Device.Cpu)? }
+        let actual = unary_values(index, dev)?
+        if expected.len() != 8u64 || actual.len() != 8u64 { return false }
+        for i in 0u64..expected.len() {
+            if !(std.f32.abs(actual[i] - expected[i]) < 0.00001f32) {
+                let op = names[index]
+                let got = actual[i]
+                let want = expected[i]
+                say("UNARY ${op} at ${i} got ${got} expected ${want}")
+                passed = false
+            }
+        }
+    }
+    if passed { say("UNARY 30 forward and backward cases passed") }
+    passed
+}

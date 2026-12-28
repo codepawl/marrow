@@ -1,0 +1,82 @@
+/// Regression tests for inverse slice geometry and shape validation before copying.
+namespace marrow_core
+
+fn check_slice_geometry() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(37u64)
+    let values = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let x = ctx.from_f32_slice(values, [2u64, 4u64], false)?
+    let zero = ctx.zeros([2u64, 4u64], DType.F32, false)?
+    let range = SliceArg.Range { start: 90i64, stop: -9i64, step: -2i64 }
+    let from_args = ctx.slice(x, [SliceArg.All, range])?
+    let from_dim = ctx.slice_dim(x, -1i64, 90i64, -9i64, -2i64)?
+    let actual = ctx.to_f32_vec(from_args)?
+    let other = ctx.to_f32_vec(from_dim)?
+    let expected = [4.0f32, 2.0f32, 8.0f32, 6.0f32]
+    assert(actual.len() == 4u64 && other.len() == 4u64)
+    for i in 0u64..4u64 {
+        assert(actual[i] == expected[i] && other[i] == expected[i])
+    }
+    let write = ctx.slice_scatter(zero, from_dim, -1i64, 90i64, -9i64, -2i64)?
+    let result = ctx.to_f32_vec(write)?
+    for i in 0u64..8u64 {
+        let target = if i % 2u64 == 0u64 { 0.0f32 } else { values[i] }
+        assert(result[i] == target)
+    }
+    let picked = ctx.select(x, 1i64, -1i64)?
+    let select_out = ctx.to_f32_vec(ctx.select_scatter(zero, picked, -1i64, 0i64)?)?
+    assert(select_out[0u64] == 4.0f32 && select_out[4u64] == 8.0f32)
+    let offset = ctx.slice_dim(x, 1i64, 1i64, 4i64, 1i64)?
+    let empty = ctx.slice_dim(offset, 0i64, 2i64, 2i64, 1i64)?
+    assert(ctx.resolve_meta(empty)?.shape[0u64] == 0u64)
+    let unchanged = ctx.to_f32_vec(ctx.slice_scatter(offset, empty, 0i64, 2i64, 2i64, 1i64)?)?
+    assert(unchanged.len() == 6u64 && unchanged[5u64] == 8.0f32)
+}
+
+test "reverse slices and scatter use the same clipped interval" {
+    provide { Backend.CpuSimd } {
+        check_slice_geometry() catch { _ => assert(false) }
+    }
+}
+
+fn check_bad_slice_shapes() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(39u64)
+    let row = ctx.ones_f32([1u64, 4u64], false)?
+    let x = ctx.ones_f32([2u64, 4u64], false)?
+    assert(expect_shape_mismatch(try { ctx.cat([row, x], 1i64)? }))
+    assert(expect_shape_mismatch(try { ctx.slice_scatter(row, x, 1i64, 0i64, 4i64, 1i64)? }))
+    assert(expect_shape_mismatch(try { ctx.slice_scatter(x, row, 1i64, 0i64, 4i64, 1i64)? }))
+    assert(expect_shape_mismatch(try { ctx.select_scatter(x, row, 0i64, 0i64)? }))
+    let invalid_step = try { ctx.slice_scatter(x, x, 1i64, 0i64, 4i64, 0i64)? }
+    assert(invalid_step is .Err(MarrowError.InvalidStride { .. }))
+    let invalid_index = try { ctx.select_scatter(x, row, 0i64, -3i64)? }
+    assert(invalid_index is .Err(MarrowError.OutOfBounds { .. }))
+}
+
+test "scatter rejects wrong shape, zero step and invalid selection before copying" {
+    provide { Backend.CpuSimd } {
+        check_bad_slice_shapes() catch { _ => assert(false) }
+    }
+}
+
+test "cat and inverse slices preserve int64 token identifiers" {
+    provide { Backend.CpuSimd } {
+        check_index_copies() catch { _ => assert(false) }
+    }
+}
+
+fn check_index_copies() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(43u64)
+    let x = ctx.from_i64_slice([16777217i64, 11i64, 33554435i64, 13i64], [2u64, 2u64], false)?
+    let col = ctx.slice_dim(x, -1i64, 0i64, 1i64, 1i64)?
+    let cat = ctx.cat([col, x], -1i64)?
+    let cat_values = ctx.to_i64_vec(cat)?
+    let expected = [16777217i64, 16777217i64, 11i64, 33554435i64, 33554435i64, 13i64]
+    assert(cat_values.len() == 6u64)
+    for i in 0u64..6u64 {
+        assert(cat_values[i] == expected[i])
+    }
+    let copy = ctx.slice_scatter(x, col, 1i64, 1i64, 2i64, 1i64)?
+    let copied = ctx.to_i64_vec(copy)?
+    assert(copied[0u64] == 16777217i64 && copied[1u64] == 16777217i64)
+    assert(copied[2u64] == 33554435i64 && copied[3u64] == 33554435i64)
+}

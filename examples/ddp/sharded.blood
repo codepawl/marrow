@@ -1,0 +1,63 @@
+namespace marrow_ddp
+
+fn sharded_train(
+    device: marrow_core.Device, reference: bool,
+) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(71u64)
+    ctx.strict_device = true
+    let tape = marrow_autograd.Tape.new()
+    let rank = marrow_core.Collective.rank().to_u64()
+    let world = marrow_core.Collective.world_size().to_u64()
+    let run_mark = ctx.begin_scope()
+    let batch = 4u64 / world
+    let start = batch * rank
+    let end = start + batch
+    let xs = [1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+              2.0f32, 1.0f32, 1.0f32, 0.0f32, -1.0f32, 1.0f32]
+    let ys = [2.0f32, -1.0f32, 3.0f32, 1.0f32]
+    let x = ctx.to_device_backend(ctx.from_f32_slice(xs[start * 3u64..end * 3u64], [batch, 3u64], false)?, device)?
+    let y = ctx.to_device_backend(ctx.from_f32_slice(ys[start..end], [batch, 1u64], false)?, device)?
+    let init = ctx.begin_scope()
+    let w = ctx.to_device_backend(ctx.from_f32_slice([0.1f32, 0.2f32, 0.3f32], [1u64, 3u64], false)?, device)?
+    let part: Option<marrow_nn.ShardedParameter> = if reference {
+        ctx.set_requires_grad(w, true)?
+        .None
+    } else {
+        .Some(marrow_nn.ShardedParameter.new(mut ctx, w)?)
+    }
+    let local = if part is .Some(p) { p.local } else { w }
+    if !reference {
+        ctx.end_scope_backend(init)
+        let meta = ctx.resolve_meta(local)?
+        assert(meta.rank == 1u8 && meta.shape[0u64] == (3u64 + world - 1u64) / world)
+    }
+    let opt = marrow_optim.AdamW.with_lr(ctx, [local], 0.025f32)?
+    let base = ctx.live_counts()
+    for step in 0u64..8u64 {
+        let mark = ctx.begin_scope()
+        let weight = if part is .Some(p) { p.materialize(mut ctx)? } else { w }
+        let pred = marrow_autograd.ag_linear(mut ctx, mut tape, x, weight, .None)?
+        let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y)?
+        tape.backward(mut ctx, loss, .None, false)?
+        tape.clear()
+        if part is .Some(p) {
+            p.reduce_grad(mut ctx, weight)?
+        }
+        opt.step(mut ctx)?
+        opt.zero_grad_backend(mut ctx)?
+        let result = if part is .Some(p) { p.materialize(mut ctx)? } else { w }
+        let values = ctx.to_f32_vec(ctx.to_device_backend(result, .Cpu)?)?
+        std.sys.Stdio.write_out("${rank} ${step} ${values[0u64]} ${values[1u64]} ${values[2u64]}\n") catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "cannot report sharded weights" }
+        }
+        ctx.end_scope_backend(mark)
+        if step == 0u64 { base = ctx.live_counts() }
+        if ctx.live_counts() != base {
+            fail marrow_core.MarrowError.Io { detail: "sharded tensor count changed at step ${step}" }
+        }
+    }
+    opt.release_device_state(mut ctx)?
+    if part is .Some(p) { p.release(mut ctx)? }
+    ctx.end_scope_backend(run_mark)
+    marrow_core.Collective.barrier() catch { err => fail err }
+}

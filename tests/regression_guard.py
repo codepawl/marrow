@@ -69,6 +69,10 @@ def check_manifest_versions() -> list[str]:
     if not version_match:
         return ["Could not read version from pkg/marrow_core/package.blood"]
     expected = version_match.group(1)
+    for name in ("marrow_run", "marrow_hub"):
+        source = (REPO_ROOT / "tools" / name / "main.blood").read_text(encoding="utf-8")
+        if f'"{name} {expected}\\n"' not in source:
+            errs.append(f"{name} --version must report {expected}")
     for base in ("pkg", "tools", "examples"):
         for mf in sorted((REPO_ROOT / base).rglob("package.blood")):
             rel = mf.relative_to(REPO_ROOT).as_posix()
@@ -232,6 +236,10 @@ def check_ci_workflows() -> list[str]:
             errs.append(f"{wf} must compile CUDA kernels with spaces in the Windows temp path")
         if "regression_guard.py" not in txt:
             errs.append(f"{wf} must run tests/regression_guard.py")
+        for entry in ("marrow_hub_bin.main", "tests/hub_cli.py", "tests/ddp_processes.py",
+                      "tests/hybrid25_consumer.py", "tests/train_cli_regression.py"):
+            if entry not in txt:
+                errs.append(f"{wf} must include {entry}")
         if "blood pkg fetch" not in txt:
             errs.append(f"{wf} must run blood pkg fetch before blood check on fresh machines")
     for path in git_tracked_files():

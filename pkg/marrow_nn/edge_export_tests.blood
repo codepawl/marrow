@@ -1,0 +1,125 @@
+namespace marrow_nn
+
+fn edge_rejected(m: ModelCtx, g: GraphBuilder, dims: [u64]) -> bool {
+    let c = try {
+        let _header = export_edge_c(m, g, dims)?
+        false
+    } catch {
+        _ => true
+    }
+    let gpu = webgpu_rejected(m, g, dims)
+    assert(c == gpu)
+    c
+}
+
+fn webgpu_rejected(m: ModelCtx, g: GraphBuilder, dims: [u64]) -> bool {
+    try {
+        let _model = export_webgpu(m, g, dims)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+fn edge_check_graph() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ModelCtx.new(42u64, "residual")
+    let g = GraphBuilder.new()
+    let x = g.input()
+    let one = g.relu(x)
+    let two = g.relu(one)
+    let sum = g.add(two, x)
+    let _y = g.mul(sum, one)
+    let dims = [1u64, 9u64]
+    assert(edge_rejected(m, g, dims))
+    m.eval()
+    let plan = edge_plan(m, g, dims)?
+    assert(plan.scratch == 36u64)
+    assert(plan.nodes[one.idx].offset != plan.nodes[sum.idx].offset)
+    assert(plan.nodes[two.idx].offset != plan.nodes[x.idx].offset)
+    assert(plan.nodes[4].offset == plan.nodes[x.idx].offset)
+    assert(!edge_rejected(m, g, dims))
+    assert(edge_rejected(m, g, [2u64, 9u64]))
+    assert(edge_rejected(m, g, [1u64, 0u64]))
+    assert(edge_rejected(m, g, [1u64, 900000000u64]))
+    assert(edge_rejected(m, g, [1u64, 70000000u64]))
+    let _t = g.sigmoid(sum)
+    assert(edge_rejected(m, g, dims))
+}
+
+test "edge preserves residual lifetimes and rejects training, shapes and unknown ops" {
+    provide { marrow_core.Backend.CpuSimd } {
+        edge_check_graph() catch { _ => assert(false) }
+    }
+}
+
+fn edge_check_parameters() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ModelCtx.new(83u64, "linear")
+    let g = GraphBuilder.new()
+    let x = g.input()
+    let _y = g.linear(mut m, "head", x, 2u64, 2u64, false)?
+    m.eval()
+    let params = m.params()
+    let dims = [1u64, 2u64]
+    assert(edge_rejected(m, g, [1u64, 3u64]))
+    m.ctx.write_f32_inplace(params[0], [f32.from_bits(1u32), -0.0f32, -1.0f32, f32.from_bits(0x7F7FFFFFu32)])?
+    assert(!edge_rejected(m, g, dims))
+    m.ctx.write_f32_inplace(params[0], [1.0f32, 2.0f32, 3.0f32, f32.from_bits(0x7F800000u32)])?
+    assert(edge_rejected(m, g, dims))
+    m.ctx.write_f32_inplace(params[0], [1.0f32, 2.0f32, 3.0f32, f32.from_bits(0x7FC00000u32)])?
+    assert(edge_rejected(m, g, dims))
+    m.ctx.unpin_and_release(params[0])?
+    assert(edge_rejected(m, g, dims))
+}
+
+test "edge exports finite parameters and rejects stale weights" {
+    provide { marrow_core.Backend.CpuSimd } {
+        edge_check_parameters() catch { _ => assert(false) }
+    }
+}
+
+test "edge rejects invalid sources, unsupported broadcasts, pooling and flatten dimensions" {
+    let m = ModelCtx.new(11u64, "invalid")
+    m.eval()
+    let dims = [1u64, 1u64, 4u64, 4u64]
+    let bad = GraphBuilder.new()
+    let _invalid = bad.relu(NodeId { idx: 1u64 })
+    assert(edge_rejected(m, bad, dims))
+    let pool = GraphBuilder.new()
+    let x = pool.input()
+    let y = pool.max_pool2d(x, 2u64, 2u64, 0u64)
+    let _mix = pool.add(x, y)
+    assert(edge_rejected(m, pool, dims))
+    let flat = GraphBuilder.new()
+    let _flat = flat.flatten(x, 0i64, -1i64)
+    assert(edge_rejected(m, flat, dims))
+    let invalid_stride = GraphBuilder.new()
+    let _z = invalid_stride.max_pool2d(x, 2u64, 0u64, 1u64)
+    assert(edge_rejected(m, invalid_stride, dims))
+    let invalid_pad = GraphBuilder.new()
+    let _empty = invalid_pad.max_pool2d(x, 2u64, 1u64, 2u64)
+    assert(edge_rejected(m, invalid_pad, dims))
+    let rank = GraphBuilder.new()
+    let line = rank.flatten(x, 1i64, 3i64)
+    assert(!edge_rejected(m, rank, dims))
+    let _bad = rank.mul(x, line)
+    assert(edge_rejected(m, rank, dims))
+    let negative = GraphBuilder.new()
+    let line2 = negative.flatten(x, -3i64, -1i64)
+    assert(!edge_rejected(m, negative, dims))
+    let same = negative.flatten(line2, -1i64, -1i64)
+    assert(!edge_rejected(m, negative, dims))
+    let _batch = negative.flatten(same, -2i64, -1i64)
+    assert(edge_rejected(m, negative, dims))
+}
+
+test "edge WebGPU dispatch and scratch limits include the boundary" {
+    let m = ModelCtx.new(12u64, "limits")
+    m.eval()
+    let g = GraphBuilder.new()
+    let x = g.input()
+    assert(!webgpu_rejected(m, g, [1u64, 33554432u64]))
+    assert(webgpu_rejected(m, g, [1u64, 33554433u64]))
+    let _y = g.relu(x)
+    assert(!webgpu_rejected(m, g, [1u64, 4194240u64]))
+    assert(webgpu_rejected(m, g, [1u64, 4194241u64]))
+}

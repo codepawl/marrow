@@ -1,0 +1,253 @@
+{
+  "version": "0.3.4",
+  "devices": [
+    "NVIDIA GeForce RTX 3060",
+    "Tesla T4"
+  ],
+  "distributed": {
+    "model": "F32 linear regression, 8 inputs and 4 outputs",
+    "transport": "Files via an SSH relay between Windows and Linux",
+    "memory": "NVML total device usage sampled throughout each process, including other applications. All values in bytes.",
+    "global_batch": 256,
+    "validation_examples": 64,
+    "warmup": 3,
+    "steps": 12,
+    "initial_mse": 0.7185478,
+    "final_mse": 0.012865595,
+    "runs": [
+      {
+        "single_local_ns": 988400,
+        "single_remote_ns": 928724,
+        "pair_ns": [
+          6076764300,
+          6072697257
+        ],
+        "pair_sync_ns": [
+          6072636900,
+          6068946000
+        ],
+        "examples_per_second": {
+          "local": 3108053.4196681506,
+          "remote": 3307764.2012050943,
+          "pair": 505.5321958101946
+        },
+        "vram": {
+          "local": {
+            "samples": 20,
+            "baseline": 9984339968,
+            "peak": 10115112960
+          },
+          "remote": {
+            "samples": 316,
+            "baseline": 469041152,
+            "peak": 616759296
+          },
+          "local_pair": {
+            "samples": 564,
+            "baseline": 9826922496,
+            "peak": 10000031744
+          },
+          "remote_pair": {
+            "samples": 1653,
+            "baseline": 469041152,
+            "peak": 616759296
+          }
+        },
+        "errors_vs_single": {
+          "gradient": 2.9999999984209325e-8,
+          "weight": 6.000000007944095e-8,
+          "loss": 1.0000000012083676e-9
+        },
+        "errors_vs_reference": {
+          "max_abs_gradient": 1.546571623545212e-8,
+          "max_abs_weight": 5.1951069779399006e-8,
+          "max_abs_loss": 2.1044921916235637e-8
+        }
+      },
+      {
+        "single_local_ns": 1077900,
+        "single_remote_ns": 814511,
+        "pair_ns": [
+          6227420900,
+          6223556787
+        ],
+        "pair_sync_ns": [
+          6097654300,
+          6220889247
+        ],
+        "examples_per_second": {
+          "local": 2849986.084052324,
+          "remote": 3771588.106237976,
+          "pair": 493.3021309030196
+        },
+        "vram": {
+          "local": {
+            "samples": 15,
+            "baseline": 9827840000,
+            "peak": 9964904448
+          },
+          "remote": {
+            "samples": 79,
+            "baseline": 469041152,
+            "peak": 616759296
+          },
+          "local_pair": {
+            "samples": 573,
+            "baseline": 9827840000,
+            "peak": 10129596416
+          },
+          "remote_pair": {
+            "samples": 1674,
+            "baseline": 469041152,
+            "peak": 616759296
+          }
+        },
+        "errors_vs_single": {
+          "gradient": 2.9999999984209325e-8,
+          "weight": 6.000000007944095e-8,
+          "loss": 1.0000000012083676e-9
+        },
+        "errors_vs_reference": {
+          "max_abs_gradient": 1.546571623545212e-8,
+          "max_abs_weight": 5.1951069779399006e-8,
+          "max_abs_loss": 2.1044921916235637e-8
+        }
+      },
+      {
+        "single_local_ns": 1272100,
+        "single_remote_ns": 950678,
+        "pair_ns": [
+          5921100600,
+          5924405903
+        ],
+        "pair_sync_ns": [
+          5918382900,
+          5921860102
+        ],
+        "examples_per_second": {
+          "local": 2414904.48864083,
+          "remote": 3231378.0270501683,
+          "pair": 518.5330057220423
+        },
+        "vram": {
+          "local": {
+            "samples": 15,
+            "baseline": 9816600576,
+            "peak": 9942392832
+          },
+          "remote": {
+            "samples": 79,
+            "baseline": 469041152,
+            "peak": 616759296
+          },
+          "local_pair": {
+            "samples": 553,
+            "baseline": 9800413184,
+            "peak": 9930661888
+          },
+          "remote_pair": {
+            "samples": 1620,
+            "baseline": 469041152,
+            "peak": 616759296
+          }
+        },
+        "errors_vs_single": {
+          "gradient": 2.9999999984209325e-8,
+          "weight": 6.000000007944095e-8,
+          "loss": 1.0000000012083676e-9
+        },
+        "errors_vs_reference": {
+          "max_abs_gradient": 1.546571623545212e-8,
+          "max_abs_weight": 5.1951069779399006e-8,
+          "max_abs_loss": 2.1044921916235637e-8
+        }
+      }
+    ]
+  },
+  "hybrid25": {
+    "cpu": {
+      "split": [
+        1,
+        1
+      ],
+      "continuous": 2,
+      "checkpoint_sha256": "62a591af78fbb2a9e58ccf9d144a0fef21aac615cb732428426b620d55b625de",
+      "identical": true
+    },
+    "cuda": {
+      "device": "NVIDIA GeForce RTX 3060",
+      "split": [
+        2,
+        2
+      ],
+      "continuous": 4,
+      "stream": "First 2049 uint16 IDs from a TinyStories training stream",
+      "batch": 1,
+      "sequence": 128,
+      "comparison": {
+        "split": {
+          "meta": {
+            "format": "mckpt",
+            "version": 1,
+            "step": 4,
+            "epoch": 0,
+            "lr": 0.00009999999747378752,
+            "grad_scaler": 1,
+            "philox_seed": 2911,
+            "philox_offset": 12582912,
+            "scheduler_state": {
+              "name": "constant",
+              "last_step": 4
+            }
+          },
+          "weights": {
+            "tensors": 74,
+            "max_abs": 3.725290298461914e-7,
+            "mean_abs": 8.163796596668229e-11,
+            "changed": 4516760,
+            "numel": 25174528
+          },
+          "optim": {
+            "tensors": 224,
+            "max_abs": 1.6298145055770874e-8,
+            "mean_abs": 8.541175793700649e-11,
+            "changed": 46797012,
+            "numel": 50349137
+          },
+          "identical": false
+        },
+        "repeat": {
+          "meta": {
+            "format": "mckpt",
+            "version": 1,
+            "step": 4,
+            "epoch": 0,
+            "lr": 0.00009999999747378752,
+            "grad_scaler": 1,
+            "philox_seed": 2911,
+            "philox_offset": 12582912,
+            "scheduler_state": {
+              "name": "constant",
+              "last_step": 4
+            }
+          },
+          "weights": {
+            "tensors": 74,
+            "max_abs": 3.9208680391311646e-7,
+            "mean_abs": 8.247051087669238e-11,
+            "changed": 4550058,
+            "numel": 25174528
+          },
+          "optim": {
+            "tensors": 224,
+            "max_abs": 1.862645149230957e-8,
+            "mean_abs": 8.620301084552123e-11,
+            "changed": 46876301,
+            "numel": 50349137
+          },
+          "identical": false
+        }
+      }
+    }
+  }
+}

@@ -73,7 +73,17 @@ pub fn CausalLM.forward(lm: CausalLM, mut ctx: marrow_core.Context, mut tape: ma
             h = blk.forward_with_options(mut ctx, mut tape, h, .None, true, true, lm.theta)?
         }
     }
-    h = lm.norm.forward(mut ctx, mut tape, h)?
+    lm.project_logits(mut ctx, mut tape, h)?
+}
+
+/// Reuse the output normalization and tied or untied projection after a custom stack.
+pub fn CausalLM.project_logits(
+    lm: CausalLM,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    hidden: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = lm.norm.forward(mut ctx, mut tape, hidden)?
     if lm.lm_head is .Some(head) {
         return head.forward(mut ctx, mut tape, h)?
     }

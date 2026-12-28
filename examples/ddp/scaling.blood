@@ -1,0 +1,128 @@
+/// Same synthetic regression problem on one device or two independent ranks.
+namespace marrow_ddp
+
+fn scale_workers(
+    device: marrow_core.Device, path: str, rank: u32, mode: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if mode == "solo" {
+        if rank != 0u32 { fail marrow_core.MarrowError.Io { detail: "solo requires rank zero" } }
+        provide { marrow_core.Collective.Local } {
+            measure_scaling(device)?
+        }
+    } else {
+        provide { marrow_dist.Collective.Files(path, rank, 2u32, 15000u32) } {
+            measure_scaling(device)?
+        }
+    }
+}
+
+fn regression_batch(
+    mut ctx: marrow_core.Context, device: marrow_core.Device, first: u64, count: u64,
+) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xs = Vec.with_capacity<f32>(count * 8u64)
+    let ys = Vec.with_capacity<f32>(count * 4u64)
+    for row in 0u64..count {
+        let state = first + row + 1u64
+        for _column in 0u64..8u64 {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let code = ((state >> 32u64) & 255u64).to_f32()
+            xs.push(code / 128.0f32 - 1.0f32)
+        }
+        for j in 0u64..4u64 {
+            let start = row * 8u64 + j
+            ys.push(xs[start] - xs[start + 4u64])
+        }
+    }
+    let x = ctx.from_f32_slice(xs.view_of(), [count, 8u64], false)?
+    let y = ctx.from_f32_slice(ys.view_of(), [count, 4u64], false)?
+    (ctx.to_device_backend(x, device)?, ctx.to_device_backend(y, device)?)
+}
+
+fn validation(
+    mut ctx: marrow_core.Context, device: marrow_core.Device, w: marrow_core.Tensor,
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let (x, y) = regression_batch(mut ctx, device, 256u64, 64u64)?
+    let pred = ctx.linear(x, w, .None)?
+    let diff = ctx.sub(pred, y)?
+    let loss = ctx.mean_all(ctx.mul(diff, diff)?)?
+    ctx.to_f32_vec(ctx.to_device_backend(loss, .Cpu)?)?[0u64]
+}
+
+fn report_values(
+    mut ctx: marrow_core.Context, name: str, value: marrow_core.Tensor,
+) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let values = ctx.to_f32_vec(ctx.to_device_backend(value, .Cpu)?)?
+    let line = name.clone()
+    for x in values.view_of() {
+        line.push(" ")
+        std.text.push_f64(mut line, x.to_f64(), 9u8)
+    }
+    std.sys.Stdio.write_out("${line}\n") catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot report ${name}" }
+    }
+}
+
+fn measure_scaling(
+    device: marrow_core.Device,
+) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(42u64)
+    ctx.strict_device = true
+    let outer = ctx.begin_scope()
+    defer ctx.end_scope_backend(outer)
+    let rank = marrow_core.Collective.rank().to_u64()
+    let world = marrow_core.Collective.world_size().to_u64()
+    let batch = 256u64 / world
+    let (x, y) = regression_batch(mut ctx, device, rank * batch, batch)?
+    let w = ctx.to_device_backend(ctx.zeros([4u64, 8u64], .F32, false)?, device)?
+    ctx.set_requires_grad(w, true)?
+    let params = [w]
+    let opt = marrow_optim.SGD.new(params, 0.75f32, 0.0f32, 0.0f32, 0.0f32, false)
+    let tape = marrow_autograd.Tape.new()
+    let start_loss = validation(mut ctx, device, w)?
+    let start = 0u64
+    let communication = 0u64
+    let warm = 3u64
+    let steps = 12u64
+    for step in 0u64..(warm + steps) {
+        if step == warm {
+            // Drain work before the rendezvous. Leave the terminal barrier for teardown.
+            marrow_core.Backend.dev_sync(device) catch { err => fail err }
+            if world > 1u64 {
+                let ready = ctx.from_f32_slice([1.0f32], [1u64], false)?
+                let _joined = marrow_core.Collective.all_reduce_f32(mut ctx, ready, .Sum) catch { err => fail err }
+            }
+            start = std.perf.now_ns()
+        }
+        let mark = ctx.begin_scope()
+        let pred = marrow_autograd.ag_linear(mut ctx, mut tape, x, w, .None)?
+        let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y)?
+        tape.backward(mut ctx, loss, .None, false)?
+        tape.clear()
+        marrow_core.Backend.dev_sync(device) catch { err => fail err }
+        let before = std.perf.now_ns()
+        marrow_nn.ddp_sync_grads(mut ctx, params)?
+        marrow_core.Backend.dev_sync(device) catch { err => fail err }
+        if step >= warm && world > 1u64 {
+            communication += std.perf.now_ns() - before
+        }
+        if step + 1u64 == warm {
+            let .Some(g) = ctx.get_grad(w)? else {
+                fail marrow_core.MarrowError.Io { detail: "missing synchronized gradient" }
+            }
+            report_values(mut ctx, "gradient", g)?
+        }
+        opt.step(mut ctx)?
+        opt.zero_grad_backend(mut ctx)?
+        ctx.end_scope_backend(mark)
+    }
+    marrow_core.Backend.dev_sync(device) catch { err => fail err }
+    let elapsed = std.perf.now_ns() - start
+    let end_loss = validation(mut ctx, device, w)?
+    report_values(mut ctx, "weight", w)?
+    std.sys.Stdio.write_out("scale ${rank} ${world} ${batch} ${warm} ${steps} ${elapsed} ${communication} ${start_loss} ${end_loss}\n") catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot report training measurement" }
+    }
+    marrow_core.Collective.barrier() catch { err => fail err }
+}

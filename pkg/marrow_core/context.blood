@@ -38,6 +38,10 @@ pub struct TensorMeta {
     pub device: Device
     pub requires_grad: bool
     pub grad_key_raw: u64
+    /// Live parameters referencing this exact gradient handle, distinct from storage aliases.
+    pub grad_owners: u32 = 0u32
+    /// Generational key of the local shard that materialized this exact tensor.
+    pub shard_owner_key: u64 = 0u64
     pub grad_node_idx: u64
     pub tape_gen: u64
     pub hook_id: u32
@@ -546,6 +550,8 @@ pub fn Context.resolve_meta(ctx: Context, t: Tensor) -> TensorMeta fails { Marro
         device: meta_view.device,
         requires_grad: meta_view.requires_grad,
         grad_key_raw: meta_view.grad_key_raw,
+        grad_owners: meta_view.grad_owners,
+        shard_owner_key: meta_view.shard_owner_key,
         grad_node_idx: meta_view.grad_node_idx,
         tape_gen: meta_view.tape_gen,
         hook_id: meta_view.hook_id,
@@ -821,11 +827,14 @@ pub fn Context.unpin_and_release(mut ctx: Context, t: Tensor) fails { MarrowErro
     let .Some(m_key) = std.SlotMap.Key.from_raw<TensorMeta>(t.key_raw) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
+    if ctx.resolve_meta(t)?.grad_owners != 0u32 {
+        fail MarrowError.UnsupportedOp { name: "detach a live gradient with zero_grad before releasing it" }
+    }
     let .Some(meta) = ctx.metas.remove(m_key) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
     if meta.grad_key_raw != 0u64 {
-        ctx.free_grad_key(meta.grad_key_raw)
+        ctx.free_grad_key(meta.grad_key_raw, false)
     }
     if std.SlotMap.Key.from_raw<Storage>(meta.storage_key_raw) is .Some(s_key) {
         let should_free = if ctx.storages.index_of(s_key) is .Some(s_idx) {
@@ -888,11 +897,15 @@ pub fn Context.set_grad_node_gen(mut ctx: Context, t: Tensor, node_idx: u64, tap
     metas_mut[m_idx].tape_gen = tape_gen
 }
 
-priv fn Context.free_grad_key(mut ctx: Context, old_grad_raw: u64) {
+priv fn Context.free_grad_key(mut ctx: Context, old_grad_raw: u64, keep: bool) {
     if old_grad_raw == 0u64 {
         return ()
     }
     if std.SlotMap.Key.from_raw<TensorMeta>(old_grad_raw) is .Some(g_key) {
+        let .Some(idx) = ctx.metas.index_of(g_key) else { return () }
+        let metas = ctx.metas.values_mut()
+        if metas[idx].grad_owners > 0u32 { metas[idx].grad_owners -= 1u32 }
+        if metas[idx].grad_owners != 0u32 || keep || metas[idx].requires_grad { return () }
         if ctx.metas.remove(g_key) is .Some(g_meta) {
             if std.SlotMap.Key.from_raw<Storage>(g_meta.storage_key_raw) is .Some(s_key) {
                 let should_free = match ctx.storages.get_view(s_key) {
@@ -930,13 +943,21 @@ pub fn Context.set_grad(mut ctx: Context, t: Tensor, grad: Tensor) fails { Marro
     let .Some(m_idx) = ctx.metas.index_of(m_key) else {
         fail MarrowError.StaleHandle { key_raw: t.key_raw }
     }
-    let old_grad_raw: u64 = 0u64
-    let metas_mut = ctx.metas.values_mut()
-    old_grad_raw = metas_mut[m_idx].grad_key_raw
-    metas_mut[m_idx].grad_key_raw = grad.key_raw
-    if old_grad_raw != 0u64 && old_grad_raw != grad.key_raw {
-        ctx.free_grad_key(old_grad_raw)
+    let .Some(g_key) = std.SlotMap.Key.from_raw<TensorMeta>(grad.key_raw) else {
+        fail MarrowError.StaleHandle { key_raw: grad.key_raw }
     }
+    let .Some(g_idx) = ctx.metas.index_of(g_key) else {
+        fail MarrowError.StaleHandle { key_raw: grad.key_raw }
+    }
+    let metas = ctx.metas.values_mut()
+    if m_idx == g_idx || metas[g_idx].grad_key_raw != 0u64 || metas[m_idx].grad_owners != 0u32 {
+        fail MarrowError.UnsupportedOp { name: "gradient handles cannot also own gradients" }
+    }
+    let previous = metas[m_idx].grad_key_raw
+    if previous == grad.key_raw { return () }
+    metas[g_idx].grad_owners += 1u32
+    metas[m_idx].grad_key_raw = grad.key_raw
+    ctx.free_grad_key(previous, false)
 }
 
 pub fn Context.get_grad(ctx: Context, t: Tensor) -> Option<Tensor> fails { MarrowError } {
@@ -958,7 +979,7 @@ pub fn Context.zero_grad(mut ctx: Context, t: Tensor) fails { MarrowError } {
     let metas_mut = ctx.metas.values_mut()
     old_grad_raw = metas_mut[m_idx].grad_key_raw
     metas_mut[m_idx].grad_key_raw = 0u64
-    ctx.free_grad_key(old_grad_raw)
+    ctx.free_grad_key(old_grad_raw, false)
 }
 
 pub fn Context.set_hook_id(mut ctx: Context, t: Tensor, hook_id: u32) fails { MarrowError } {
@@ -1348,7 +1369,7 @@ pub fn Context.end_step_keep(mut ctx: Context, mark: ScopeMark, keep: [Tensor]) 
         let keep_this = key_in_keep(m_raw, keep)
         if std.SlotMap.Key.from_raw<TensorMeta>(m_raw) is .Some(m_key) {
             let is_pinned = match ctx.metas.get_view(m_key) {
-                .Some(mv) => mv.pinned
+                .Some(mv) => mv.pinned || mv.grad_owners != 0u32
                 .None => false
             }
             if keep_this || is_pinned {
@@ -1357,8 +1378,8 @@ pub fn Context.end_step_keep(mut ctx: Context, mark: ScopeMark, keep: [Tensor]) 
             } else {
                 let removed = ctx.metas.remove(m_key)
                 if removed is .Some(meta) {
-                    if meta.grad_key_raw != 0u64 && !key_in_keep(meta.grad_key_raw, keep) {
-                        ctx.free_grad_key(meta.grad_key_raw)
+                    if meta.grad_key_raw != 0u64 {
+                        ctx.free_grad_key(meta.grad_key_raw, key_in_keep(meta.grad_key_raw, keep))
                     }
                     if std.SlotMap.Key.from_raw<Storage>(meta.storage_key_raw) is .Some(s_key) {
                         let should_free_s = if ctx.storages.index_of(s_key) is .Some(s_idx) {
@@ -1888,12 +1909,14 @@ pub fn Context.adamw_update_f32(
         && p_meta.storage_key_raw != g_meta.storage_key_raw
         && p_meta.device == Device.Cpu
         && g_meta.device == Device.Cpu
+    let one_m_b1 = 1.0f32 - beta1
+    let one_m_b2 = 1.0f32 - beta2
+    let inv_bc1 = 1.0f32 / bc1
+    let inv_bc2 = 1.0f32 / bc2
+    let decay = 1.0f32 - lr * wd
     if !fast_path {
         let pv = ctx.to_f32_vec(param)?
         let gv = ctx.to_f32_vec(grad)?
-        let one_m_b1 = 1.0f32 - beta1
-        let one_m_b2 = 1.0f32 - beta2
-        let decay = 1.0f32 - lr * wd
         for j in 0u64..numel {
             let p_val = pv[j]
             let g_val = gv[j]
@@ -1902,17 +1925,12 @@ pub fn Context.adamw_update_f32(
             let vj = beta2 * v_state[j] + one_m_b2 * g_val * g_val
             m_state[j] = mj
             v_state[j] = vj
-            pv[j] = p_val - lr * (mj / bc1) / (std.f32.sqrt(vj / bc2) + eps)
+            pv[j] = p_val - lr * (mj * inv_bc1) / (std.f32.sqrt(vj * inv_bc2) + eps)
         }
         ctx.write_f32_inplace(param, pv.view_of())?
         return ()
     }
     let g_off = g_meta.storage_offset.to_u64()
-    let one_m_b1 = 1.0f32 - beta1
-    let one_m_b2 = 1.0f32 - beta2
-    let inv_bc1 = 1.0f32 / bc1
-    let inv_bc2 = 1.0f32 / bc2
-    let decay = 1.0f32 - lr * wd
     let new_ver: u32 = 0u32
     let old_buf = {
         let storages_mut = ctx.storages.values_mut()

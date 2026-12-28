@@ -1,0 +1,380 @@
+namespace marrow_optim
+
+test "AdamW skips parameters without advancing their bias correction" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            opt.step(mut ctx)?
+            ctx.zero_grad(w)?
+            ctx.set_grad(p, ctx.ones_f32([1u64], true)?)?
+            opt.step(mut ctx)?
+            assert(std.f32.abs(ctx.to_f32_vec(p)?[0u64] - 0.899f32) < 1e-6f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "sparse AdamW checkpoint restores counters by parameter name" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            opt.step(mut ctx)?
+            let state = opt.export_state_dict_backend(mut ctx, ["w", "p"])?
+            let resumed = AdamW.with_lr(ctx, [p, w], 0.1f32)?
+            resumed.load_state_dict(ctx, ["p", "w"], state)?
+            assert(resumed.step_count == 1u64)
+            assert(resumed.param_steps[0u64] == 0u64 && resumed.param_steps[1u64] == 1u64)
+            assert(resumed.m_states[1u64][0u64] == opt.m_states[0u64][0u64])
+            ctx.zero_grad(w)?
+            ctx.set_grad(p, ctx.ones_f32([1u64], true)?)?
+            resumed.step(mut ctx)?
+            assert(std.f32.abs(ctx.to_f32_vec(p)?[0u64] - 0.899f32) < 1e-6f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "Adagrad applies LR decay to active updates across checkpoints" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = Adagrad.new(ctx, [w, p], 0.1f32, 0.5f32, 0.0f32, 1e-10f32)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            opt.step(mut ctx)?
+            let state = opt.export_state_dict(mut ctx, ["w", "p"])?
+            let resumed = Adagrad.new(ctx, [p, w], 0.1f32, 0.5f32, 0.0f32, 1e-10f32)?
+            resumed.load_state_dict_backend(mut ctx, ["p", "w"], state)?
+            ctx.zero_grad(w)?
+            ctx.set_grad(p, ctx.ones_f32([1u64], true)?)?
+            resumed.step(mut ctx)?
+            assert(std.f32.abs(ctx.to_f32_vec(p)?[0u64] - 0.9f32) < 1e-6f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "invalid AdamW beta values are rejected before mutation" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            opt.beta1 = 1.0f32
+            let rejected = try {
+                opt.step(mut ctx)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.step_count == 0u64)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "AdamW validates second moment values before loading" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            let state = opt.export_state_dict(mut ctx, ["w", "p"])?
+            state.insert("p.v", ctx.full_f32([1u64], -1.0f32, false)?)
+            let rejected = try {
+                opt.load_state_dict_backend(mut ctx, ["w", "p"], state)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.v_states[1u64][0u64] == 0.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "AdamW rejects one missing moment" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            let state = Map.new<str, marrow_core.Tensor>()
+            state.insert("w.m", ctx.ones_f32([1u64], false)?)
+            let rejected = try {
+                opt.load_state_dict(ctx, ["w", "p"], state)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.m_states[0u64][0u64] == 0.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "SGD rejects bad names and rank before replacing velocity" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = SGD.new([w, p], 0.1f32, 0.9f32, 0.0f32, 0.0f32, false)
+            let bad_count = try {
+                let _s = opt.export_state_dict(mut ctx, ["w"])?
+                false
+            } catch { _ => true }
+            assert(bad_count)
+            let state = Map.new<str, marrow_core.Tensor>()
+            state.insert("w.v", ctx.ones_f32([1u64], false)?)
+            state.insert("p.v", ctx.ones_f32([2u64], false)?)
+            let rejected = try {
+                opt.load_state_dict_backend(mut ctx, ["w","p"], state)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.velocities[0u64] is .None)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "invalid later LR does not contaminate SGD parameters" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = SGD.new([w, p], 0.1f32, 0.9f32, 0.0f32, 0.0f32, false)
+            let rejected = try {
+                opt.set_group_lrs([0.2f32, std.f32.from_bits(0x7FC0_0000u32)])?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.param_lrs[0u64] == 0.1f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "GradScaler rejects gradients overlapping another parameter" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            ctx.set_grad(w, p)?
+            let scaler = GradScaler.new(true)
+            let rejected = try {
+                let _ok = scaler.unscale_and_check_backend(mut ctx, [w, p])?
+                false
+            } catch { _ => true }
+            assert(rejected && ctx.to_f32_vec(p)?[0u64] == 1.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "bad later gradient leaves AdamW weights moments and step unchanged" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            ctx.set_grad(p, ctx.ones_f32([2u64], true)?)?
+            let rejected = try {
+                opt.step(mut ctx)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.step_count == 0u64)
+            assert(ctx.to_f32_vec(w)?[0u64] == 1.0f32 && opt.m_states[0u64][0u64] == 0.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "AdamW rejects rank changes with unchanged length" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            ctx.set_grad(w, ctx.ones_f32([1u64, 1u64], true)?)?
+            let rejected = try {
+                opt.step(mut ctx)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.step_count == 0u64)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "a duplicate parameter cannot be updated twice" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            let rejected = try {
+                let opt = AdamW.with_lr(ctx, [w, w], 0.1f32)?
+                opt.step(mut ctx)?
+                false
+            } catch { _ => true }
+            assert(rejected && ctx.to_f32_vec(w)?[0u64] == 1.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "checkpoint rejects duplicate names before exporting" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            let rejected = try {
+                let _state = opt.export_state_dict(mut ctx, ["x", "x"])?
+                false
+            } catch { _ => true }
+            assert(rejected)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "checkpoint rejects mismatched moments before updating counters" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            let state = opt.export_state_dict(mut ctx, ["w", "p"])?
+            state.insert("__step__", ctx.full_f32([1u64], 2.0f32, false)?)
+            state.insert("w.m", ctx.ones_f32([1u64], false)?)
+            state.insert("p.v", ctx.ones_f32([1u64, 1u64], false)?)
+            let rejected = try {
+                opt.load_state_dict(ctx, ["w","p"], state)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.step_count == 0u64 && opt.m_states[0u64][0u64] == 0.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "checkpoint rejects fractional optimizer steps" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let opt = AdamW.with_lr(ctx, [w, p], 0.1f32)?
+            let state = opt.export_state_dict_backend(mut ctx, ["w","p"])?
+            state.insert("__step__", ctx.full_f32([1u64], 2.5f32, false)?)
+            let rejected = try {
+                opt.load_state_dict_backend(mut ctx, ["w","p"], state)?
+                false
+            } catch { _ => true }
+            assert(rejected && opt.step_count == 0u64)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "backward_step clears stale gradients on invalid loss" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let opt = SGD.new([w], 0.1f32, 0.0f32, 0.0f32, 0.0f32, false)
+            let tape = marrow_autograd.Tape.new()
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            let rejected = try {
+                let _v = opt.backward_step(mut ctx, mut tape, w)?
+                false
+            } catch { _ => true }
+            assert(rejected && ctx.get_grad(w)? is .None)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "GradScaler does not grow on a disconnected graph" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let scaler = GradScaler.new(true)
+            scaler.growth_interval = 1u64
+            assert(!scaler.unscale_and_check_backend(mut ctx, [w])?)
+            assert(scaler.scale == 65536.0f32 && scaler.growth_tracker == 0u64)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "GradScaler prevents double unscale from duplicate parameters" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let grad = ctx.full_f32([1u64], 65536.0f32, true)?
+            ctx.set_grad(w, grad)?
+            let scaler = GradScaler.new(true)
+            let rejected = try {
+                let _ok = scaler.unscale_and_check(mut ctx, [w, w])?
+                false
+            } catch { _ => true }
+            assert(rejected && ctx.to_f32_vec(grad)?[0u64] == 65536.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "GradScaler growth stays finite" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            ctx.set_grad(w, ctx.ones_f32([1u64], true)?)?
+            let scaler = GradScaler.new(true)
+            scaler.scale = 3.0e38f32
+            scaler.growth_interval = 1u64
+            assert(scaler.unscale_and_check(mut ctx, [w])?)
+            assert(scaler.scale == 3.0e38f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "GradScaler catches overflow from unscaling" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let grad = ctx.full_f32([1u64], 3.0e38f32, true)?
+            ctx.set_grad(w, grad)?
+            let scaler = GradScaler.new(true)
+            scaler.scale = 0.5f32
+            assert(!scaler.unscale_and_check_backend(mut ctx, [w])?)
+            assert(ctx.to_f32_vec(grad)?[0u64] == 3.0e38f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "GradScaler detects invalid later gradient before mutation" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let w = ctx.ones_f32([1u64], true)?
+            let p = ctx.ones_f32([1u64], true)?
+            let grad = ctx.full_f32([1u64], 65536.0f32, true)?
+            ctx.set_grad(w, grad)?
+            ctx.set_grad(p, ctx.ones_f32([1u64, 1u64], true)?)?
+            let scaler = GradScaler.new(true)
+            let rejected = try {
+                let _ok = scaler.unscale_and_check(mut ctx, [w, p])?
+                false
+            } catch { _ => true }
+            assert(rejected && ctx.to_f32_vec(grad)?[0u64] == 65536.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "large scheduler offsets do not wrap or scan a whole training history" {
+    assert(cosine_annealing_warm_restarts_lr(1.0f32, 0.0f32, std.u64.MAX, 1u64, 1u64) == 1.0f32)
+    assert(cosine_annealing_warm_restarts_lr(1.0f32, 0.0f32, std.u64.MAX, 1u64, 2u64) == 1.0f32)
+    assert(wsd_lr(1.0f32, 0.0f32, 5u64, 1u64, std.u64.MAX, 1u64) == 1.0f32)
+}

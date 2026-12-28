@@ -17,6 +17,19 @@ struct ShardCache {
     emap: Map<str, u64>
 }
 
+/// Safetensors exporters may keep either name for a shared embedding.
+/// Prefer the canonical key so malformed or missing weights still fail on load.
+pub fn hf_embedding_key(tied: bool, names: [str]) -> str {
+    let embed = "model.embed_tokens.weight"
+    if !tied { return embed }
+    let has_head = false
+    for i in 0u64..names.len() {
+        if names[i] == embed { return embed }
+        if names[i] == "lm_head.weight" { has_head = true }
+    }
+    if has_head { "lm_head.weight" } else { embed }
+}
+
 fn open_shard_cache(file_path: str) -> ShardCache needs { marrow_io.ByteSource } fails { marrow_core.MarrowError } {
     let (entries, data_start) = marrow_io.inspect_safetensors_streaming(file_path.clone())?
     let emap = Map.new<str, u64>()
@@ -214,7 +227,9 @@ pub fn load_hf_generator(
                 let already = seen.get(shard_name.clone()) catch { _ => false }
                 if !already {
                     seen.insert(shard_name.clone(), true)
-                    shards.push(open_shard_cache("${dir_path}/${shard_name}")?)
+                    let shard = open_shard_cache("${dir_path}/${shard_name}")?
+                    marrow_io.validate_safetensors_shard(wmap, shard_name, shard.entries.view_of())?
+                    shards.push(move shard)
                 }
             }
         }
@@ -227,10 +242,15 @@ pub fn load_hf_generator(
     } else {
         0u64
     }
+    let embedding_key = if shard_by_name is .Some(index) {
+        hf_embedding_key(cfg.tie_word_embeddings, index.keys_view())
+    } else {
+        hf_embedding_key(cfg.tie_word_embeddings, shards[0u64].emap.keys_view())
+    }
     let g = DecoderGenerator.from_shape_empty(shape, max_seq, mode, gs)?
     g.set_kv_dtype(kv_dtype)?
     try {
-        upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), 0u64, "model.embed_tokens.weight", mode, false, gs)?
+        upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), 0u64, embedding_key, mode, false, gs)?
         for layer_idx in 0u64..cfg.depth {
             let base = 1u64 + 9u64 * layer_idx
             upload_hf_tensor_from_shards(g, shards.view_of(), shard_by_name, dir_path.clone(), base, "model.layers.${layer_idx}.input_layernorm.weight", mode, false, gs)?

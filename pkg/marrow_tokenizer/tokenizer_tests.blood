@@ -177,6 +177,39 @@ test "tokenizer_gguf_tiktoken_spm_batch_pair_and_bert_norm" {
     assert(std.text.ends_with(rendered, "<|im_start|>assistant\n"))
 }
 
+test "standalone decoder Replace operates on individual tokens" {
+    let json = "{\"decoder\":{\"type\":\"Replace\",\"pattern\":{\"String\":\"ab\"},\"content\":\"x\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"ab\":2},\"merges\":[]}}"
+    let bytes = std.bytes.of_str(json)
+    let tok = Tokenizer.from_json_bytes(bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(tok.decode([0u32, 1u32, 2u32], false) == "abx")
+}
+
+test "decoder Replace applies literal patterns within tokens and across a prior Fuse" {
+    let json = "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\",\"pattern\":{\"String\":\"▁\"},\"content\":\" \"},{\"type\":\"Fuse\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\"ab\"},\"content\":\"x\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"▁a\":0,\"b\":1},\"merges\":[]}}"
+    let bytes = std.bytes.of_str(json)
+    let tok = Tokenizer.from_json_bytes(bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(tok.decode([0u32, 1u32], false) == " x")
+}
+
+test "decoder Fuse preserves byte fallback results" {
+    let json = "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"<0xC3>\":0,\"<0xA9>\":1},\"merges\":[]}}"
+    let bytes = std.bytes.of_str(json)
+    let tok = Tokenizer.from_json_bytes(bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(tok.decode([0u32, 1u32], false) == "é")
+}
+
+test "Llama decoder replaces space markers before byte fallback, Fuse and Strip" {
+    let json = "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\",\"pattern\":{\"String\":\"▁\"},\"content\":\" \"},{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"},{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"▁a\":0,\"▁b\":1,\"<0xC3>\":2,\"<0xA9>\":3},\"merges\":[]}}"
+    let bytes = std.bytes.of_str(json)
+    let tok = Tokenizer.from_json_bytes(bytes.view_of()) catch { _ => { assert(false); return } }
+    assert(tok.decode([0u32, 1u32, 2u32, 3u32], false) == "a bé")
+    assert(tok.decode_prefix([0u32, 1u32, 2u32], false) == "a b")
+    let lead = tok.decode_token_bytes(0u32, true)
+    let tail = tok.decode_token_bytes(1u32, false)
+    assert(lead.view_of() == [97u8])
+    assert(tail.view_of() == [32u8, 98u8])
+}
+
 test "generated prefixes hold partial UTF-8 until the last byte arrives" {
     let json = "{\"decoder\":{\"type\":\"ByteFallback\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"<0xE1>\":1,\"<0xBB>\":2,\"<0xA7>\":3,\"<0xEF>\":4,\"<0xBF>\":5,\"<0xBD>\":6},\"merges\":[]}}"
     let bytes = std.bytes.of_str(json)
@@ -251,4 +284,17 @@ test "GGUF Qwen2 separates digits and keeps a punctuation prefix with code ident
     assert(ids.len() == 3u64 && ids[0u64] == 0u32 && ids[1u64] == 1u32 && ids[2u64] == 5u32)
     let old = gpt.encode("12(x", false)
     assert(old.len() == 3u64 && old[0u64] == 2u32 && old[1u64] == 3u32 && old[2u64] == 4u32)
+}
+
+test "ByteLevel separates Unicode punctuation from letters and preserves scalar boundaries" {
+    let pieces = split_gpt2_regex_approx("Go!” said Đạt\u{00A0}！” 猫🙂!")
+    assert(pieces.len() == 8u64)
+    assert(pieces[0u64] == "Go")
+    assert(pieces[1u64] == "!”")
+    assert(pieces[2u64] == " said")
+    assert(pieces[3u64] == " Đạt")
+    assert(pieces[4u64] == "\u{00A0}")
+    assert(pieces[5u64] == "！”")
+    assert(pieces[6u64] == " 猫")
+    assert(pieces[7u64] == "🙂!")
 }

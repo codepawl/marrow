@@ -1,0 +1,80 @@
+namespace marrow_core
+
+fn check_index_contracts() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(5u64)
+    let base = ctx.from_f32_slice([10.0f32, 20.0f32, 30.0f32, 40.0f32], [2u64, 2u64], false)?
+    let ids = ctx.from_i64_slice([1i64, 0i64], [2u64, 1u64], false)?
+    let sums = ctx.to_f32_vec(ctx.scatter_add(base, 1i64, ids, base)?)?
+    assert(sums[0] == 10.0f32 && sums[1] == 30.0f32 && sums[2] == 60.0f32 && sums[3] == 40.0f32)
+    let reduced = ctx.to_f32_vec(ctx.scatter_reduce(base, -1i64, ids, base, 0u8, false)?)?
+    assert(reduced[0] == 10.0f32 && reduced[1] == 10.0f32 && reduced[2] == 30.0f32 && reduced[3] == 40.0f32)
+    let iv = ctx.from_i64_slice([1i64, 0i64], [2u64], false)?
+    let large = ctx.from_i64_slice([9007199254740993i64, -16777217i64], [1u64, 2u64], false)?
+    let exact = ctx.to_i64_vec(ctx.index_select(large, -1i64, iv)?)?
+    assert(exact[0] == -16777217i64 && exact[1] == 9007199254740993i64)
+    let repeated = ctx.from_i64_slice([1i64, 1i64], [1u64, 2u64], false)?
+    let mean = ctx.to_f32_vec(ctx.scatter_reduce(base, 1i64, repeated, base, 2u8, false)?)?
+    assert(mean[0] == 10.0f32 && mean[1] == 15.0f32 && mean[2] == 30.0f32 && mean[3] == 40.0f32)
+    let row = ctx.from_i64_slice([-1i64], [1u64], false)?
+    let replacement = ctx.from_f32_slice([0.0f32], [1u64], false)?
+    let updated = ctx.to_f32_vec(ctx.index_put(base, row, replacement, false)?)?
+    assert(updated[0] == 10.0f32 && updated[1] == 20.0f32 && updated[2] == 0.0f32 && updated[3] == 0.0f32)
+    let bad = ctx.from_i64_slice([2i64], [1u64, 1u64], false)?
+    let outside = try {
+        let _x = ctx.scatter_value(base, 1i64, bad, 7.0f32)?
+        false
+    } catch {
+        MarrowError.OutOfBounds { .. } => true
+        _ => false
+    }
+    assert(outside)
+    let short_source = try {
+        let _x = ctx.scatter_src(base, 1i64, ids, replacement)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(short_source)
+    let rank = try {
+        let _x = ctx.index_select(base, 1i64, ids)?
+        false
+    } catch {
+        MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rank)
+    let empty = ctx.from_i64_slice([], [2u64,0u64], false)?
+    assert(ctx.to_f32_vec(ctx.gather(base, 1i64, empty)?)?.is_empty())
+}
+
+fn check_index_writes() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(8u64)
+    let huge = 9007199254740993i64
+    let base = ctx.from_i64_slice([huge, 1i64], [1u64, 2u64], false)?
+    let id = ctx.from_i64_slice([1i64], [1u64, 1u64], false)?
+    let added = ctx.to_i64_vec(ctx.scatter_add(base, 1i64, id, base)?)?
+    assert(added[0] == huge && added[1] == huge + 1i64)
+    let row = ctx.from_i64_slice([0i64], [1u64], false)?
+    let replaced = ctx.to_i64_vec(ctx.index_put(base, row, base, false)?)?
+    assert(replaced[0] == huge && replaced[1] == 1i64)
+    let mask = ctx.from_bool_slice([false, true], [1u64, 2u64], false)?
+    let masked = ctx.to_i64_vec(ctx.masked_scatter(base, mask, base)?)?
+    assert(masked[0] == huge && masked[1] == huge)
+    let fine = ctx.from_f64_slice([1.0000000001f64, 0.0f64], [1u64,2u64], false)?
+    let written = ctx.scatter_src(fine, 1i64, id, fine)?
+    assert(ctx.resolve_meta(written)?.dtype == .F64)
+    assert(ctx.to_f64_vec(written)?[1] == 1.0000000001f64)
+}
+
+test "index writes preserve source precision and destination dtype" {
+    provide { Backend.CpuSimd } {
+        check_index_writes() catch { _ => assert(false) }
+    }
+}
+
+test "index contracts preserve non-indexed axes and 64-bit elements" {
+    provide { Backend.CpuSimd } {
+        check_index_contracts() catch { _ => assert(false) }
+    }
+}

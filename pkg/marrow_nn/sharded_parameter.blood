@@ -1,0 +1,139 @@
+/// Fully sharded F32 parameters. Keep the optimizer on local shards.
+/// Materialize just the group needed for a forward/backward pair inside a scope.
+namespace marrow_nn
+
+pub struct ShardedParameter {
+    pub local: marrow_core.Tensor
+    priv shape: [u64; 8]
+    priv rank: u8
+    priv owner: u32
+    priv world: u32
+    priv width: u64
+}
+
+fn flat_padded(
+    mut ctx: marrow_core.Context, t: marrow_core.Tensor, padded: u64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(t)?
+    let n = marrow_core.compute_numel(m.shape, m.rank)
+    let flat = ctx.view(ctx.contiguous(t)?, [n])?
+    if padded == n { return flat }
+    let pad = if m.device == .Cpu {
+        ctx.zeros([padded - n], .F32, false)?
+    } else {
+        ctx.full_on_device([padded - n], 0.0f32, .F32, m.device, false)?
+    }
+    ctx.cat([flat, pad], 0i64)?
+}
+
+/// Import an identically initialized parameter on each rank. The caller still
+/// owns the source and can release it immediately after this call.
+pub fn ShardedParameter.new(
+    mut ctx: marrow_core.Context, source: marrow_core.Tensor,
+) -> ShardedParameter needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let owner = marrow_core.Collective.rank()
+    let world = marrow_core.Collective.world_size()
+    // Flattening and padding hide mismatched source shapes from all-gather.
+    if world > 1u32 {
+        let _plan = ddp_grad_plan(mut ctx, [source], .ShardSource)?
+    }
+    let m = ctx.resolve_meta(source)?
+    let n = marrow_core.compute_numel(m.shape, m.rank)
+    if m.dtype != .F32 {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: .F32, got: m.dtype }
+    }
+    if owner >= world || n == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected a valid process group and nonempty parameter" }
+    }
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let width = (n - 1u64) / world.to_u64() + 1u64
+    let flat = flat_padded(mut ctx, source, width * world.to_u64())?
+    let start = owner.to_u64() * width
+    let part = ctx.slice_dim(flat, 0i64, start.to_i64(), (start + width).to_i64(), 1i64)?
+    let shard = ctx.clone_tensor(part)?
+    ctx.set_requires_grad(shard, true)?
+    ctx.pin(shard)?
+    ShardedParameter { local: shard, shape: m.shape, rank: m.rank, owner: owner, world: world, width: width }
+}
+
+fn ShardedParameter.check_group(p: ShardedParameter) needs { marrow_core.Collective } fails { marrow_core.MarrowError } {
+    if p.owner != marrow_core.Collective.rank() || p.world != marrow_core.Collective.world_size() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "shard belongs to another process group" }
+    }
+}
+
+/// Gather into temporary training storage. Views remove padding without copying.
+pub fn ShardedParameter.materialize(
+    p: ShardedParameter, mut ctx: marrow_core.Context,
+) -> marrow_core.Tensor needs { marrow_core.Collective } fails { marrow_core.MarrowError } {
+    p.check_group()?
+    let full = marrow_core.Collective.all_gather_f32(mut ctx, p.local, 0i64) catch { err => fail err }
+    let n = marrow_core.compute_numel(p.shape, p.rank)
+    let compact = ctx.slice_dim(full, 0i64, 0i64, n.to_i64(), 1i64)?
+    let weight = ctx.view(compact, p.shape[0u64..p.rank.to_u64()])?
+    let .Some(key) = std.SlotMap.Key.from_raw<marrow_core.TensorMeta>(weight.key_raw) else {
+        fail marrow_core.MarrowError.StaleHandle { key_raw: weight.key_raw }
+    }
+    let .Some(index) = ctx.metas.index_of(key) else {
+        fail marrow_core.MarrowError.StaleHandle { key_raw: weight.key_raw }
+    }
+    let metas = ctx.metas.values_mut()
+    metas[index].requires_grad = true
+    metas[index].shard_owner_key = p.local.key_raw
+    weight
+}
+
+fn ShardedParameter.grad_plan(
+    p: ShardedParameter, ctx: marrow_core.Context, weight: marrow_core.Tensor,
+) -> GradPlan needs { marrow_core.Collective } {
+    p.check_group() catch { _ => return .WrongShard }
+    let m = ctx.resolve_meta(weight) catch { _ => return .WrongShard }
+    let local = ctx.resolve_meta(p.local) catch { _ => return .WrongShard }
+    if m.shard_owner_key != p.local.key_raw || m.device != local.device || m.dtype != .F32 ||
+        !marrow_core.shape_eq(m.shape, m.rank, p.shape, p.rank) {
+        return .WrongShard
+    }
+    // Reject stale or broadcastable local gradients before accumulating.
+    if grad_status(ctx, local) < 0.0f32 { return .InvalidShardGrad }
+    .ShardWeight
+}
+
+/// Accumulate this batch's mean on the local shard until optimizer.zero_grad.
+/// A skipped batch preserves prior gradients. Missing contributions count as zero.
+pub fn ShardedParameter.reduce_grad(
+    p: ShardedParameter, mut ctx: marrow_core.Context, weight: marrow_core.Tensor,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let plan = p.grad_plan(ctx, weight)
+    let active = ddp_grad_plan(mut ctx, [weight], plan)?
+    if !active[0u64] { return }
+    let m = ctx.resolve_meta(weight)?
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let padded = p.width * p.world.to_u64()
+    let input = if ctx.get_grad(weight)? is .Some(g) {
+        flat_padded(mut ctx, g, padded)?
+    } else if m.device == .Cpu {
+        ctx.zeros([padded], .F32, false)?
+    } else {
+        ctx.full_on_device([padded], 0.0f32, .F32, m.device, false)?
+    }
+    let reduced = marrow_core.Collective.reduce_scatter_mean_f32(mut ctx, input) catch { err => fail err }
+    let grad = if ctx.get_grad(p.local)? is .Some(previous) {
+        ctx.add(previous, reduced)?
+    } else if reduced == input {
+        ctx.clone_tensor(reduced)?
+    } else {
+        reduced
+    }
+    ctx.pin(grad)?
+    ctx.set_grad(p.local, grad)?
+    ctx.zero_grad_backend(weight)?
+}
+
+pub fn ShardedParameter.release(
+    p: ShardedParameter, mut ctx: marrow_core.Context,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.unpin_and_release(p.local)?
+    ctx.drain_external_frees_backend()
+}

@@ -1,0 +1,76 @@
+namespace marrow_core
+
+fn probe_convolution_shapes(mut ctx: Context) needs { Backend } fails { MarrowError } {
+    let x = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32], [1u64, 1u64, 2u64, 2u64], false)?
+    let y = ctx.convolution(x, x, .None, [2i64], [1i64], [1i64], true, [1i64], 1i64)?
+    let m = ctx.resolve_meta(y)?
+    assert(m.shape[2] == 3u64 && m.shape[3] == 3u64)
+    assert(ctx.to_f32_vec(y)?[8u64] == 16.0f32)
+    for output_pad in [-1i64, 2i64, 3i64] {
+        let bad = try {
+            let _y = ctx.convolution(x, x, .None, [2i64], [1i64], [1i64], true, [output_pad], 1i64)?
+            false
+        } catch { _ => true }
+        assert(bad)
+    }
+    let wrong = try {
+        let _g = ctx.convolution_backward_2d_ext(x, x, x, 1u64, 1u64, 0u64, 0u64, 1u64, 1u64, 1u64)?
+        false
+    } catch { _ => true }
+    assert(wrong)
+    let invalid_stride = try {
+        let _y = ctx.conv2d(x, x, .None, 0i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)?
+        false
+    } catch { _ => true }
+    assert(invalid_stride)
+    let too_large = try {
+        let _y = ctx.conv2d(x, x, .None, 1i64, 1i64, std.i64.MAX, 0i64, 1i64, 1i64, 1i64)?
+        false
+    } catch { _ => true }
+    assert(too_large)
+}
+
+fn probe_pool_shapes(mut ctx: Context) needs { Backend } fails { MarrowError } {
+    let x = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32], [1u64, 1u64, 2u64, 2u64], false)?
+    let zero_stride = try {
+        let _y = ctx.avg_pool2d(x, 2u64, 2u64, 0u64, 2u64, 0u64, 0u64)?
+        false
+    } catch { _ => true }
+    assert(zero_stride)
+    let oversized = try {
+        let _y = ctx.max_pool2d_with_indices(x, 3u64, 3u64, 2u64, 2u64, 0u64, 0u64)?
+        false
+    } catch { _ => true }
+    assert(oversized)
+    let bad_grad = try {
+        let _dx = ctx.avg_pool2d_backward(x, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+        false
+    } catch { _ => true }
+    assert(bad_grad)
+    let (y, idx) = ctx.max_pool2d_with_indices(x, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+    let dx = ctx.max_pool2d_with_indices_backward(y, idx, 2u64, 2u64)?
+    assert(ctx.to_f32_vec(dx)?[3u64] == 4.0f32)
+    let corrupt = ctx.from_i64_slice([4i64], [1u64, 1u64, 1u64, 1u64], false)?
+    let bad_index = try {
+        let _dx = ctx.max_pool2d_with_indices_backward(y, corrupt, 2u64, 2u64)?
+        false
+    } catch {
+        MarrowError.OutOfBounds { .. } => true
+        _ => false
+    }
+    assert(bad_index)
+}
+
+test "spatial pooling rejects invalid windows and indices before access" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(87u64)
+        probe_pool_shapes(mut ctx) catch { _ => assert(false) }
+    }
+}
+
+test "spatial convolution validates shapes before dispatch and backward" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(88u64)
+        probe_convolution_shapes(mut ctx) catch { _ => assert(false) }
+    }
+}

@@ -17,3 +17,53 @@ test "mckpt metadata rejects invalid field types without defaulting to step zero
         assert parsed.is_err()
     }
 }
+
+test "mckpt ZIP rejects a directory checkpoint version before loading tensors" {
+    let ctx = marrow_core.Context.default(123u64)
+    let params = Map.new<str, marrow_core.Tensor>()
+    let t = ctx.from_f32_slice([1.0f32], [1u64], false) catch { _ => return assert(false) }
+    params.insert("x", t)
+    let data = write_safetensors(ctx, params) catch { _ => return assert(false) }
+    for ver in [1u64, 2u64] {
+        let meta = std.bytes.of_str("{\"format\":\"mckpt\",\"version\":$ver}")
+        let archive = zip.Archive.new()
+        archive.put("meta.json", meta.view_of(), zip.Method.Stored) catch { _ => return assert(false) }
+        for name in ["weights.safetensors", "optim.safetensors"] {
+            archive.put(name, data.view_of(), zip.Method.Stored) catch { _ => return assert(false) }
+        }
+        let packed = archive.to_bytes()
+        let before = ctx.live_counts()
+        let result = try read_mckpt_bytes(mut ctx, packed.view_of(), false)
+        if ver == 1u64 {
+            assert result.is_ok()
+        } else {
+            assert result.is_err()
+            assert ctx.live_counts() == before
+        }
+    }
+}
+
+test "mckpt ZIP leaves no tensors behind on a malformed optimizer or weight shard" {
+    let ctx = marrow_core.Context.default(123u64)
+    let params = Map.new<str, marrow_core.Tensor>()
+    let t = ctx.from_f32_slice([1.0f32], [1u64], false) catch { _ => return assert(false) }
+    params.insert("x", t)
+    let valid = write_safetensors(ctx, params) catch { _ => return assert(false) }
+    let bad = valid.view_of()[0u64..valid.len() - 1u64]
+    let meta = std.bytes.of_str("{\"format\":\"mckpt\",\"version\":1}")
+    for malformed in ["optim.safetensors", "weights.safetensors"] {
+        let archive = zip.Archive.new()
+        archive.put("meta.json", meta.view_of(), zip.Method.Stored) catch { _ => return assert(false) }
+        for name in ["weights.safetensors", "optim.safetensors"] {
+            let payload = if name == malformed { bad } else { valid.view_of() }
+            archive.put(name, payload, zip.Method.Stored) catch { _ => return assert(false) }
+        }
+        let packed = archive.to_bytes()
+        for pinned in [true, false] {
+            let before = ctx.live_counts()
+            let result = try read_mckpt_bytes(mut ctx, packed.view_of(), pinned)
+            assert result.is_err()
+            assert ctx.live_counts() == before
+        }
+    }
+}

@@ -1,0 +1,55 @@
+namespace a2_gate
+
+fn check_index_edges(dev: marrow_core.Device) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(3u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let a = ctx.to_device_backend(ctx.from_f32_slice([1.0f32,2.0f32,3.0f32,4.0f32,5.0f32,6.0f32,7.0f32,8.0f32], [2u64,2u64,2u64], false)?, dev)?
+    let ids = ctx.to_device_backend(ctx.from_i64_slice([1i64,1i64], [1u64,2u64,1u64], false)?, dev)?
+    ctx.set_requires_grad(a, true)?
+    let selected = marrow_autograd.ag_gather(mut ctx, mut tape, a, -2i64, ids)?
+    let sv = ctx.to_f32_vec(ctx.to_device_backend(selected, .Cpu)?)?
+    assert(sv.len() == 2u64 && sv[0] == 3.0f32 && sv[1] == 3.0f32)
+    tape.backward(mut ctx, selected, .Some(selected), false)?
+    let .Some(delta) = ctx.get_grad(a)? else { fail marrow_core.MarrowError.Io { detail: "missing gather grad" } }
+    let hd = ctx.to_device_backend(delta, .Cpu)?
+    let dv = ctx.to_f32_vec(hd)?
+    if hd != delta { ctx.unpin(hd)? }
+    assert(dv.len() == 8u64)
+    for i in 0u64..8u64 { assert(dv[i] == (if i == 2u64 { 6.0f32 } else { 0.0f32 })) }
+    ctx.zero_grad_backend(a)?
+    let base = ctx.to_device_backend(ctx.zeros([2u64,2u64,2u64], .F32, false)?, dev)?
+    let scattered = marrow_autograd.ag_scatter_add(mut ctx, mut tape, base, 1i64, ids, a)?
+    let out = ctx.to_f32_vec(ctx.to_device_backend(scattered, .Cpu)?)?
+    assert(out.len() == 8u64 && out[2] == 4.0f32 && out[3] == 0.0f32 && out[6] == 0.0f32)
+    tape.backward(mut ctx, scattered, .Some(a), false)?
+    let .Some(grad) = ctx.get_grad(a)? else { fail marrow_core.MarrowError.Io { detail: "missing scatter grad" } }
+    let hg = ctx.to_device_backend(grad, .Cpu)?
+    let gv = ctx.to_f32_vec(hg)?
+    if hg != grad { ctx.unpin(hg)? }
+    assert(gv.len() == 8u64)
+    for i in 0u64..8u64 { assert(gv[i] == (if i == 0u64 || i == 2u64 { 3.0f32 } else { 0.0f32 })) }
+    ctx.zero_grad_backend(a)?
+    let v = ctx.to_device_backend(ctx.from_i64_slice([9007199254740993i64,-16777217i64], [2u64], false)?, dev)?
+    let ix = ctx.to_device_backend(ctx.from_i64_slice([1i64,0i64], [2u64], false)?, dev)?
+    for item in [ctx.index_select(v, 0i64, ix)?, ctx.gather(v, 0i64, ix)?] {
+        let iv = ctx.to_i64_vec(ctx.to_device_backend(item, .Cpu)?)?
+        assert(iv[0] == -16777217i64 && iv[1] == 9007199254740993i64)
+    }
+    let small = ctx.from_raw_bytes([1u8,2u8,3u8,4u8], [2u64], .I16, false)?
+    let packed = ctx.to_device_backend(small, dev)?
+    let reversed = ctx.index_select(packed, 0i64, ix)?
+    let bytes = ctx.to_raw_bytes(ctx.to_device_backend(reversed, .Cpu)?)?
+    assert(bytes[0] == 3u8 && bytes[1] == 4u8 && bytes[2] == 1u8 && bytes[3] == 2u8)
+    let bad = ctx.to_device_backend(ctx.from_i64_slice([2i64], [1u64,1u64,1u64], false)?, dev)?
+    let rejected = try {
+        let _item = ctx.scatter_add(base, 1i64, bad, a)?
+        false
+    } catch {
+        marrow_core.MarrowError.OutOfBounds { .. } => true
+        _ => false
+    }
+    assert(rejected)
+    ctx.end_scope_backend(mark)
+}

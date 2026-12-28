@@ -3668,6 +3668,7 @@ __global__ void t_kv_gqa_sdpa_devpos_i8(
 }
 
 #include "device_ops.inc.cu"
+#include "affine_scan.inc.cu"
 
 } // extern "C"
 

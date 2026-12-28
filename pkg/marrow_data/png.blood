@@ -1,0 +1,145 @@
+/// PNG scanlines use the five filter methods defined in W3C PNG, section 9.
+namespace marrow_data
+
+struct PngRows {
+    width: u64
+    height: u64
+    channels: u64
+    rows: Vec<u8>
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let da = std.i32.abs(p - a.to_i32())
+    let db = std.i32.abs(p - b.to_i32())
+    let dc = std.i32.abs(p - c.to_i32())
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+fn unfilter_rows(mut png: PngRows) fails { marrow_core.MarrowError } {
+    let stride = png.width * png.channels + 1u64
+    for y in 0u64..png.height {
+        let base = y * stride
+        let kind = png.rows[base]
+        if kind == 0u8 { continue }
+        if kind > 4u8 { fail media_error("invalid PNG scanline filter") }
+        for col in 1u64..stride {
+            let i = base + col
+            let left = col > png.channels
+            let a = if left { png.rows[i - png.channels] } else { 0u8 }
+            let b = if y > 0u64 { png.rows[i - stride] } else { 0u8 }
+            let c = if y > 0u64 && left { png.rows[i - stride - png.channels] } else { 0u8 }
+            let v = match kind {
+                1u8 => a
+                2u8 => b
+                3u8 => ((a.to_u16() + b.to_u16()) / 2u16).to_u8()
+                _ => paeth(a, b, c)
+            }
+            png.rows[i] = png.rows[i].wrapping_add(v)
+        }
+    }
+}
+
+fn png_stream(data: [u8]) -> Vec<u8> fails { marrow_core.MarrowError } {
+    let bytes = Vec.new<u8>()
+    let at = 33u64
+    let started = false
+    let ended = false
+    let palette = false
+    while at + 12u64 <= data.len() {
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        let kind = std.bytes.load_u32_be(data, at + 4u64)
+        let end = at + 8u64 + size
+        if end + 4u64 > data.len() || std.hash.crc32(data[(at + 4u64)..end]) != std.bytes.load_u32_be(data, end) {
+            fail media_error("bad PNG chunk length or checksum")
+        }
+        if kind == 0x49444154u32 {
+            if ended { fail media_error("nonconsecutive PNG IDAT chunks") }
+            started = true
+            for i in (at + 8u64)..end { bytes.push(data[i]) }
+        } else if kind == 0x49454e44u32 {
+            if bytes.is_empty() || size != 0u64 || end + 4u64 != data.len() {
+                fail media_error("missing PNG data or malformed IEND")
+            }
+            return bytes
+        } else if kind == 0x504c5445u32 {
+            if palette || started || size == 0u64 || size % 3u64 != 0u64 || size > 768u64 || data[25] == 0u8 || data[25] == 4u8 {
+                fail media_error("invalid PNG palette")
+            }
+            palette = true
+        } else {
+            for i in (at + 4u64)..(at + 8u64) {
+                let lower = data[i] | 32u8
+                if lower < 97u8 || lower > 122u8 { fail media_error("invalid PNG chunk type") }
+            }
+            if (data[at + 4u64] & 32u8) == 0u8 || kind == 0x6163544cu32 {
+                fail media_error("unsupported critical PNG chunk or animation")
+            }
+            if started { ended = true }
+        }
+        at = end + 4u64
+    }
+    fail media_error("missing PNG IEND")
+}
+
+fn decode_png_rows(data: [u8]) -> PngRows fails { marrow_core.MarrowError } {
+    if data.len() < 33u64 || data.len() > 67108864u64 ||
+        std.bytes.load_u64_be(data, 0u64) != 0x89504e470d0a1a0au64 ||
+        std.bytes.load_u32_be(data, 8u64) != 13u32 ||
+        std.bytes.load_u32_be(data, 12u64) != 0x49484452u32 ||
+        std.hash.crc32(data[12u64..29u64]) != std.bytes.load_u32_be(data, 29u64) {
+        fail media_error("expected PNG with valid IHDR, up to 64 MiB")
+    }
+    let w = std.bytes.load_u32_be(data, 16u64).to_u64()
+    let h = std.bytes.load_u32_be(data, 20u64).to_u64()
+    if w == 0u64 || h == 0u64 || w * h > 16777216u64 ||
+        data[24] != 8u8 || data[26] != 0u8 || data[27] != 0u8 || data[28] != 0u8 {
+        fail media_error("expected 8-bit noninterlaced PNG up to 16777216 pixels")
+    }
+    let channels = match data[25] {
+        0u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => fail media_error("expected grayscale or truecolor PNG")
+    }
+    let bytes = png_stream(data)?
+    let size = (w * channels + 1u64) * h
+    let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+    // A final IDAT may hold unused buffer bytes after the zlib checksum (PNG 11.2.3).
+    let rows = Vec.with_capacity<u8>(size)
+    let _stream = std.compress.deflate.inflate_zlib_consumed_into(bytes.view_of(), options, mut rows) catch {
+        _ => fail media_error("PNG zlib decoding failed")
+    }
+    if rows.len() != size { fail media_error("PNG row count mismatch") }
+    let png = PngRows { width: w, height: h, channels: channels, rows: move rows }
+    unfilter_rows(mut png)?
+    png
+}
+
+fn append_rgb(mut out: Vec<f32>, png: PngRows, cfg: ImageTransform) {
+    let stride = png.width * png.channels + 1u64
+    for c in 0u64..3u64 {
+        let channel = if png.channels <= 2u64 { 0u64 } else { c }
+        for y in 0u64..cfg.height {
+            let sy = ((2u64 * y + 1u64) * png.height) / (2u64 * cfg.height)
+            let base = sy * stride + 1u64 + channel
+            for x in 0u64..cfg.width {
+                let col = if cfg.flip_horizontal { cfg.width - 1u64 - x } else { x }
+                let sx = ((2u64 * col + 1u64) * png.width) / (2u64 * cfg.width)
+                let v = png.rows[base + sx * png.channels].to_f32() / 255.0f32
+                out.push((v - cfg.mean[c]) / cfg.stddev[c])
+            }
+        }
+    }
+}
+
+/// Decode an 8-bit noninterlaced PNG into RGB [3, height, width] in channel order.
+/// Replicate grayscale, discard alpha and ignore color profiles.
+pub fn decode_png(data: [u8], cfg: ImageTransform) -> Vec<f32> fails { marrow_core.MarrowError } {
+    let count = image_len(cfg)?
+    let png = decode_png_rows(data)?
+    let pixels = Vec.with_capacity<f32>(count)
+    append_rgb(mut pixels, png, cfg)
+    pixels
+}

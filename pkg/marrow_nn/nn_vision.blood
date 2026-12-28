@@ -91,6 +91,19 @@ pub struct Conv1d {
     pub groups: u64
 }
 
+fn check_conv_config(
+    input: u64, output: u64, groups: u64, sizes: [u64],
+) fails { marrow_core.MarrowError } {
+    if input == 0u64 || output == 0u64 || groups == 0u64 || input % groups != 0u64 || output % groups != 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "convolution groups must divide both positive channel counts" }
+    }
+    for n in sizes {
+        if n == 0u64 || n > std.i64.MAX.to_u64() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "expected positive convolution kernel, stride and dilation" }
+        }
+    }
+}
+
 pub fn Conv1d.new(
     mut ctx: marrow_core.Context,
     mut reg: ModuleRegistry,
@@ -104,7 +117,8 @@ pub fn Conv1d.new(
     groups: u64,
     use_bias: bool,
 ) -> Conv1d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let g = if groups < 1u64 { 1u64 } else { groups }
+    check_conv_config(in_channels, out_channels, groups, [kernel_size, stride, dilation])?
+    let g = groups
     let in_per_g = in_channels / g
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([out_channels, in_per_g, kernel_size], marrow_core.DType.F32, true)?
@@ -155,7 +169,8 @@ pub fn Conv3d.new(
     groups: u64,
     use_bias: bool,
 ) -> Conv3d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let g = if groups < 1u64 { 1u64 } else { groups }
+    check_conv_config(in_channels, out_channels, groups, [kd, kh, kw, sd, sh, sw])?
+    let g = groups
     let in_per_g = in_channels / g
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([out_channels, in_per_g, kd, kh, kw], marrow_core.DType.F32, true)?
@@ -208,7 +223,8 @@ pub fn ConvTranspose2d.new(
     groups: u64,
     use_bias: bool,
 ) -> ConvTranspose2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let g = if groups < 1u64 { 1u64 } else { groups }
+    check_conv_config(in_channels, out_channels, groups, [kh, kw, sh, sw])?
+    let g = groups
     let out_per_g = out_channels / g
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([in_channels, out_per_g, kh, kw], marrow_core.DType.F32, true)?
@@ -253,7 +269,8 @@ pub fn ConvTranspose1d.new(
     groups: u64,
     use_bias: bool,
 ) -> ConvTranspose1d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let g = if groups < 1u64 { 1u64 } else { groups }
+    check_conv_config(in_channels, out_channels, groups, [kernel_size, stride])?
+    let g = groups
     let out_per_g = out_channels / g
     let mod_id = reg.add_module(move name)
     let w = ctx.zeros([in_channels, out_per_g, kernel_size], marrow_core.DType.F32, true)?
@@ -310,14 +327,12 @@ pub fn BatchNorm1d.forward(layer: BatchNorm1d, mut ctx: marrow_core.Context, mut
     if meta.rank == 2u8 {
         let x3 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
         let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x3, 3i64)?
-        if training { update_running_stats(mut ctx, x4, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)? }
         let y4 = marrow_autograd.ag_batch_norm(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.momentum, layer.eps)?
         let y3 = marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 3i64)?
         return marrow_autograd.ag_squeeze(mut ctx, mut tape, y3, 2i64)?
     }
     if meta.rank == 3u8 {
         let x4 = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, x, 2i64)?
-        if training { update_running_stats(mut ctx, x4, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)? }
         let y4 = marrow_autograd.ag_batch_norm(mut ctx, mut tape, x4, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.momentum, layer.eps)?
         return marrow_autograd.ag_squeeze(mut ctx, mut tape, y4, 2i64)?
     }

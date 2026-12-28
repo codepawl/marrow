@@ -1,0 +1,456 @@
+namespace marrow_autograd
+
+fn tape_test_leaf(mut ctx: marrow_core.Context) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let x = ctx.from_f32_slice([2.0f32], [1u64], true)?
+    ctx.set_requires_grad(x, true)?
+    x
+}
+
+fn expect_leaf_grad(ctx: marrow_core.Context, x: marrow_core.Tensor, value: f32) fails { marrow_core.MarrowError } {
+    let .Some(dx) = ctx.get_grad(x)? else {
+        assert(false)
+        return
+    }
+    let expected = ctx.resolve_meta(x)?
+    let actual = ctx.resolve_meta(dx)?
+    assert(marrow_core.shape_eq(expected.shape, expected.rank, actual.shape, actual.rank))
+    assert(ctx.to_f32_vec(dx)?[0u64] == value)
+}
+
+fn expect_version_error(mut ctx: marrow_core.Context, mut tape: Tape, loss: marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rejected = try {
+        tape.backward(mut ctx, loss, .None, false)?
+        false
+    } catch {
+        marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+        _ => false
+    }
+    assert(rejected)
+}
+
+test "tape audit saves a view at forward time" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let v = ctx.view(x, [1u64])?
+            ctx.set_requires_grad(v, true)?
+            ctx.write_f32_inplace(x, [4.0f32])?
+            let y = ag_mul(mut ctx, mut tape, v, v)?
+            tape.backward(mut ctx, y, .None, true)?
+            expect_leaf_grad(ctx, v, 8.0f32)?
+            ctx.write_f32_inplace(x, [5.0f32])?
+            expect_version_error(mut ctx, mut tape, y)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit frozen tensor with a reused slot" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let _old = ag_mul_scalar(mut ctx, mut tape, x, 3.0f32)?
+            ctx.set_requires_grad(x, false)?
+            tape.clear()
+            let z = ctx.ones_f32([1u64], true)?
+            ctx.set_requires_grad(z, true)?
+            let y = ag_mul(mut ctx, mut tape, x, z)?
+            tape.backward(mut ctx, y, .None, false)?
+            expect_leaf_grad(ctx, z, 2.0f32)?
+            assert(ctx.get_grad(x)? is .None)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit leaf hook after consuming graph" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let old = ag_mul_scalar(mut ctx, mut tape, x, 3.0f32)?
+            tape.backward(mut ctx, old, .None, false)?
+            ctx.zero_grad_backend(x)?
+            let _hook = tape.register_tensor_hook(mut ctx, x, qa_hook_2x)?
+            let y = ag_mul_scalar(mut ctx, mut tape, x, 3.0f32)?
+            tape.backward(mut ctx, y, .None, false)?
+            expect_leaf_grad(ctx, x, 6.0f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit leaf hook on foreign slot never hooks another output" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let z = ctx.ones_f32([1u64], true)?
+            ctx.set_requires_grad(z, true)?
+            let other = Tape.new()
+            let _old = ag_mul(mut ctx, mut other, z, x)?
+            let y = ag_mul_scalar(mut ctx, mut tape, z, 3.0f32)?
+            let _hook = tape.register_tensor_hook(mut ctx, x, qa_hook_2x)?
+            tape.backward(mut ctx, y, .None, false)?
+            expect_leaf_grad(ctx, z, 3.0f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+fn bad_grad_shape(mut ctx: marrow_core.Context, _grad: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    try { ctx.ones_f32([2u64], false)? }
+}
+
+test "tape audit rejects malformed leaf and output hooks" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            for leaf in [false, true] {
+                let x = tape_test_leaf(mut ctx)?
+                let y = ag_mul_scalar(mut ctx, mut tape, x, 3.0f32)?
+                let t = if leaf { x } else { y }
+                let _hook = tape.register_tensor_hook(mut ctx, t, bad_grad_shape)?
+                let rejected = try {
+                    tape.backward(mut ctx, y, .None, false)?
+                    false
+                } catch {
+                    marrow_core.MarrowError.ShapeMismatch { .. } => true
+                    _ => false
+                }
+                assert(rejected)
+                assert(ctx.get_grad(x)? is .None)
+                tape.clear()
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit stale index_select" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = ctx.ones_f32([2u64], true)?
+            ctx.set_requires_grad(x, true)?
+            let index = ctx.from_i64_slice([0i64, 1i64], [2u64], false)?
+            let next = ctx.from_i64_slice([1i64, 0i64], [2u64], false)?
+            let y = ag_index_select(mut ctx, mut tape, x, 0i64, index)?
+            ctx.copy_tensor_data_inplace(index, next)?
+            expect_version_error(mut ctx, mut tape, y)?
+            assert(ctx.get_grad(x)? is .None)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit stale scatter_add" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = ctx.ones_f32([2u64], true)?
+            ctx.set_requires_grad(x, true)?
+            let index = ctx.from_i64_slice([0i64, 1i64], [2u64], false)?
+            let next = ctx.from_i64_slice([1i64, 0i64], [2u64], false)?
+            let y = ag_scatter_add(mut ctx, mut tape, x, 0i64, index, x)?
+            ctx.copy_tensor_data_inplace(index, next)?
+            expect_version_error(mut ctx, mut tape, y)?
+            assert(ctx.get_grad(x)? is .None)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit stale masked_fill" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let index = ctx.from_bool_slice([true], [1u64], false)?
+            let next = ctx.from_bool_slice([false], [1u64], false)?
+            let y = ag_masked_fill(mut ctx, mut tape, x, index, 0.0f32)?
+            ctx.copy_tensor_data_inplace(index, next)?
+            expect_version_error(mut ctx, mut tape, y)?
+            assert(ctx.get_grad(x)? is .None)
+        } catch { _ => assert(false) }
+    }
+}
+
+fn half_hook(mut ctx: marrow_core.Context, grad: marrow_core.Tensor) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    try {
+        let meta = ctx.resolve_meta(grad)?
+        if meta.dtype != marrow_core.DType.F16 {
+            fail marrow_core.MarrowError.DTypeMismatch { expected: marrow_core.DType.F16, got: meta.dtype }
+        }
+        grad
+    }
+}
+
+test "tape audit half output supplies half seed to hook" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let half = ag_to_dtype(mut ctx, mut tape, x, marrow_core.DType.F16)?
+            let _hook = tape.register_tensor_hook(mut ctx, half, half_hook)?
+            tape.backward(mut ctx, half, .None, false)?
+            expect_leaf_grad(ctx, x, 1.0f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit topk public indices cannot change during backward" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let (values, indices) = ag_topk(mut ctx, mut tape, x, 1u64, 0i64, true)?
+            ctx.bump_version(indices)?
+            expect_version_error(mut ctx, mut tape, values)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit split broadcast fanout accumulates once" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32], [2u64, 2u64], true)?
+            ctx.set_requires_grad(x, true)?
+            let a = ag_slice_dim(mut ctx, mut tape, x, 1i64, 0i64, 1i64)?
+            let b = ag_slice_dim(mut ctx, mut tape, x, 1i64, 1i64, 2i64)?
+            let cats = ag_cat(mut ctx, mut tape, [a, b, b], 1i64)?
+            let z = ag_mul(mut ctx, mut tape, cats, a)?
+            let loss = ag_sum_all(mut ctx, mut tape, z)?
+            tape.backward(mut ctx, loss, .None, false)?
+            let .Some(dx) = ctx.get_grad(x)? else {
+                assert(false)
+                return
+            }
+            let values = ctx.to_f32_vec(dx)?
+            assert(values[0u64] == 6.0f32 && values[1u64] == 2.0f32)
+            assert(values[2u64] == 14.0f32 && values[3u64] == 6.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+fn audit_ckpt_scale(mut ctx: marrow_core.Context, mut tape: Tape, inputs: [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    provide { marrow_core.Backend.CpuSimd } {
+        try { ag_mul_scalar(mut ctx, mut tape, inputs[0u64], 2.0f32)? }
+    }
+}
+
+fn audit_ckpt_identity(mut _ctx: marrow_core.Context, mut _tape: Tape, inputs: [marrow_core.Tensor]) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+    .Ok(inputs[0u64])
+}
+
+test "tape audit checkpoint shared input survives replay disposal" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let id = tape.register_checkpoint_fn(audit_ckpt_scale)
+            let (metas, stores) = ctx.live_counts()
+            for _i in 0u64..3u64 {
+                let mark = ctx.begin_scope()
+                let y = ag_checkpoint(mut ctx, mut tape, id, [x])?
+                let z = ag_add(mut ctx, mut tape, y, x)?
+                tape.backward(mut ctx, z, .None, false)?
+                expect_leaf_grad(ctx, x, 3.0f32)?
+                ctx.zero_grad_backend(x)?
+                ctx.end_scope_backend(mark)
+                let (new_metas, new_stores) = ctx.live_counts()
+                assert(new_metas == metas && new_stores == stores)
+                tape.clear()
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit checkpoint unused edge does not block another branch" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let id = tape.register_checkpoint_fn(audit_ckpt_scale)
+            let unused = ag_mul_scalar(mut ctx, mut tape, x, 9.0f32)?
+            let y = ag_checkpoint(mut ctx, mut tape, id, [x, unused])?
+            tape.backward(mut ctx, y, .None, false)?
+            expect_leaf_grad(ctx, x, 2.0f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit identity checkpoint preserves input graph" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let id = tape.register_checkpoint_fn(audit_ckpt_identity)
+            let y = ag_checkpoint(mut ctx, mut tape, id, [x])?
+            assert(y.key_raw != x.key_raw)
+            tape.backward(mut ctx, y, .None, false)?
+            expect_leaf_grad(ctx, x, 1.0f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+fn audit_bad_custom(mut ctx: marrow_core.Context, payload: u64, _g: marrow_core.Tensor) -> Result<Vec<marrow_core.Tensor>, marrow_core.MarrowError> {
+    try {
+        let grads = Vec.new<marrow_core.Tensor>()
+        if payload > 0u64 {
+            grads.push(ctx.ones_f32([2u64], false)?)
+        }
+        move grads
+    }
+}
+
+test "tape audit custom backward rejects missing or malformed gradients" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let id = tape.register_custom_op(audit_bad_custom)
+            for mode in 0u64..2u64 {
+                let out = ctx.clone_tensor(x)?
+                let y = ag_custom(mut ctx, mut tape, id, mode, [x], out)?
+                let rejected = try {
+                    tape.backward(mut ctx, y, .None, false)?
+                    false
+                } catch {
+                    marrow_core.MarrowError.ShapeMismatch { .. } => true
+                    _ => false
+                }
+                assert(rejected)
+                assert(ctx.get_grad(x)? is .None)
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit custom backward rejects unknown ids" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let out = ctx.clone_tensor(x)?
+            let rejected = try {
+                let y = ag_custom(mut ctx, mut tape, 99u32, 0u64, [x], out)?
+                tape.backward(mut ctx, y, .None, false)?
+                false
+            } catch {
+                marrow_core.MarrowError.OutOfBounds { .. } => true
+                _ => false
+            }
+            assert(rejected)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit KL divergence differentiates trainable target" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = ctx.from_f32_slice([-2.0f32, 3.0f32], [2u64], true)?
+            let target = ctx.from_f32_slice([1.0f32, 0.0f32], [2u64], true)?
+            ctx.set_requires_grad(x, true)?
+            ctx.set_requires_grad(target, true)?
+            let loss = ag_kl_div_loss(mut ctx, mut tape, x, target)?
+            tape.backward(mut ctx, loss, .None, false)?
+            expect_leaf_grad(ctx, x, -0.5f32)?
+            expect_leaf_grad(ctx, target, 1.5f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit broadcast mean loss gradients reduce to target shape" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            for kind in 0u64..3u64 {
+                let x = ctx.from_f32_slice([-2.0f32, -2.0f32], [2u64], true)?
+                let target = ctx.ones_f32([1u64], true)?
+                ctx.set_requires_grad(target, true)?
+                let loss = if kind == 0u64 {
+                    ag_smooth_l1_loss(mut ctx, mut tape, x, target, 1.0f32)?
+                } else if kind == 1u64 {
+                    ag_huber_loss(mut ctx, mut tape, x, target, 2.0f32)?
+                } else {
+                    ag_kl_div_loss(mut ctx, mut tape, x, target)?
+                }
+                tape.backward(mut ctx, loss, .None, false)?
+                expect_leaf_grad(ctx, target, kind.to_f32() + 1.0f32)?
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit smooth L1 beta zero at equality has zero gradient" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = tape_test_leaf(mut ctx)?
+            let y = ctx.clone_tensor(x)?
+            let loss = ag_smooth_l1_loss(mut ctx, mut tape, x, y, 0.0f32)?
+            tape.backward(mut ctx, loss, .None, false)?
+            expect_leaf_grad(ctx, x, 0.0f32)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit cosine loss rejects missing row labels" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = ctx.ones_f32([2u64, 3u64], true)?
+            let labels = ctx.ones_f32([1u64], true)?
+            let rejected = try {
+                let _loss = ag_cosine_embedding_loss(mut ctx, mut tape, x, x, labels, 0.0f32)?
+                false
+            } catch {
+                marrow_core.MarrowError.ShapeMismatch { .. } => true
+                _ => false
+            }
+            assert(rejected)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "tape audit cropped gather duplicate indices accumulate with zeros outside crop" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(631u64)
+            let tape = Tape.new()
+            let x = ctx.ones_f32([2u64, 3u64], true)?
+            ctx.set_requires_grad(x, true)?
+            let index = ctx.from_i64_slice([2i64, 2i64], [1u64, 2u64], false)?
+            let y = ag_gather(mut ctx, mut tape, x, -1i64, index)?
+            tape.backward(mut ctx, y, .None, false)?
+            let .Some(grad) = ctx.get_grad(x)? else {
+                assert(false)
+                return
+            }
+            let v = ctx.to_f32_vec(grad)?
+            assert(v.len() == 6u64)
+            for i in 0u64..v.len() {
+                let expected = if i == 2u64 { 2.0f32 } else { 0.0f32 }
+                assert(v[i] == expected)
+            }
+        } catch { _ => assert(false) }
+    }
+}

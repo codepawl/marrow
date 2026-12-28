@@ -99,6 +99,28 @@ test "qa_reg #32d random_split subsets preserve exact counts and disjoint elemen
     for k in 0u64..7u64 { assert(seen[k]) }
 }
 
+test "SFT response alias uses completion labels and preserves prompt masking" {
+    let vocab = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2},\"merges\":[]}}"
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(std.bytes.of_str(vocab)) catch { _ => { assert(false); return } }
+    let rows = "{\"prompt\":\"ab\",\"completion\":\"ca\"}\n{\"prompt\":\"ab\",\"response\":\"ca\"}\n{\"prompt\":\"ab\",\"completion\":\"ca\",\"response\":\"bb\"}"
+    let samples = parse_sft_jsonl_samples(std.bytes.of_str(rows), tok, 8u64, true, 3i64) catch { _ => { assert(false); return } }
+    assert(samples.len() == 3u64)
+    for i in 0u64..samples.len() {
+        assert(samples[i].input_ids.view_of() == [0i64, 1i64, 2i64, 0i64])
+        assert(samples[i].targets.view_of() == [-100i64, 2i64, 0i64, 3i64])
+    }
+}
+
+test "SFT skips missing replies and rows with no visible supervised labels" {
+    let vocab = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2},\"merges\":[]}}"
+    let tok = marrow_tokenizer.Tokenizer.from_json_bytes(std.bytes.of_str(vocab)) catch { _ => { assert(false); return } }
+    let rows = "{\"prompt\":\"ab\"}\n{\"prompt\":\"ab\",\"completion\":\"\"}\n{\"prompt\":\"abc\",\"response\":\"b\"}\n{\"messages\":[{\"role\":\"user\",\"content\":\"ab\"}]}\n{\"messages\":[{\"role\":\"assistant\",\"content\":\"\"}]}\n{\"text\":\"abc\"}"
+    let samples = parse_sft_jsonl_samples(std.bytes.of_str(rows), tok, 2u64, true, 3i64) catch { _ => { assert(false); return } }
+    assert(samples.len() == 1u64)
+    assert(samples[0u64].input_ids.view_of() == [0i64, 1i64])
+    assert(samples[0u64].targets.view_of() == [1i64, 2i64])
+}
+
 test "wave_e2 SFT chat jsonl assistant mask, packing, and dynamic padding" {
     let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"<|im_start|>\":3,\"<|im_end|>\":4,\"user\":5,\"assistant\":6,\"\\n\":7,\" \":8},\"merges\":[]}}"
     let tok = marrow_tokenizer.Tokenizer.from_json_bytes(std.bytes.of_str(tok_json)) catch { _ => { assert(false); return } }

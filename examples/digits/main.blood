@@ -110,11 +110,11 @@ fn score(mut m: marrow_nn.ModelCtx, g: marrow_nn.GraphBuilder, rows: [u8], label
     print_line("${label} correct=${correct}/${count}\n")?
 }
 
-fn experiment(reload: bool) needs { marrow_core.Backend, std.sys.Stdio, std.sys.Fs } fails { marrow_core.MarrowError } {
+fn experiment(mode: str) needs { marrow_core.Backend, std.sys.Stdio, std.sys.Fs } fails { marrow_core.MarrowError } {
+    let reload = mode != "train"
     let seed = if reload { 99u64 } else { 17u64 }
     let m = marrow_nn.ModelCtx.new(seed, "digits")
     let g = make_network(mut m)?
-    let test_rows = read_rows("data/test.bin", 357u64)?
     if reload {
         let bytes = read_file("data/digits.safetensors", "Run training before reload.")?
         let state = marrow_io.read_safetensors(mut m.ctx, bytes.view_of(), false) catch {
@@ -123,8 +123,26 @@ fn experiment(reload: bool) needs { marrow_core.Backend, std.sys.Stdio, std.sys.
         m.reg.load_state_dict(mut m.ctx, m.root_id, state, true) catch {
             err => fail marrow_core.MarrowError.InvalidArchive { detail: "data/digits.safetensors: ${std.text.show(err)}" }
         }
+        if mode == "export-webgpu" {
+            m.eval()
+            let model = marrow_nn.export_webgpu(m, g, [1u64, 1u64, 8u64, 8u64])?
+            save_file("data/model.wgsl", model.shader.view_of())?
+            save_file("data/weights.bin", model.weights.view_of())?
+            save_file("data/model.json", model.manifest.view_of())?
+            print_line("Wrote data/model.wgsl, data/weights.bin and data/model.json\n")?
+            return ()
+        }
+        if mode == "export-c" {
+            m.eval()
+            let header = marrow_nn.export_edge_c(m, g, [1u64, 1u64, 8u64, 8u64])?
+            save_file("data/marrow_edge.h", header.view_of())?
+            print_line("Wrote data/marrow_edge.h\n")?
+            return ()
+        }
+        let test_rows = read_rows("data/test.bin", 357u64)?
         score(mut m, g, test_rows.view_of(), "reload")?
     } else {
+        let test_rows = read_rows("data/test.bin", 357u64)?
         let train_rows = read_rows("data/train.bin", 1440u64)?
         score(mut m, g, test_rows.view_of(), "before")?
         let params = m.trainable_params()?
@@ -143,13 +161,13 @@ fn experiment(reload: bool) needs { marrow_core.Backend, std.sys.Stdio, std.sys.
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    let reload = args.len() == 1u64 && args[0] == "reload"
-    if args.len() > 0u64 && !reload {
-        std.sys.Stdio.eprintln("Use no argument to train or 'reload' to evaluate the saved model")
+    let mode = if args.is_empty() { "train" } else { args[0].clone() }
+    if args.len() > 1u64 || (mode != "train" && mode != "reload" && mode != "export-c" && mode != "export-webgpu") {
+        std.sys.Stdio.eprintln("usage: marrow_digits [train|reload|export-c|export-webgpu]")
         return 2u8
     }
     provide { marrow_core.Backend.CpuSimd } {
-        experiment(reload) catch {
+        experiment(mode) catch {
             err => {
                 let reason = match err {
                     marrow_core.MarrowError.Io { detail } => detail.clone()

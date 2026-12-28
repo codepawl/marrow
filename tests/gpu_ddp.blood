@@ -1,0 +1,55 @@
+namespace marrow_ddp
+
+fn gpu_workers(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rank = std.num.parse_u32(args[1u64]) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "invalid rank" }
+    }
+    let dev = marrow_core.Device.Cuda { index: 0u8 }
+    if args[2u64] == "solo" || args[2u64] == "scale" {
+        scale_workers(dev, args[0u64], rank, args[2u64])?
+        return ()
+    }
+    provide { marrow_dist.Collective.Files(args[0u64], rank, 2u32, 15000u32) } {
+        if args[2u64] == "shard" {
+            sharded_train(dev, false)?
+        } else {
+            train(dev)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 1u64 {
+        provide { marrow_core.Backend.CpuSimd } {
+            run(args) catch {
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    return 1u8
+                }
+            }
+        }
+        return 0u8
+    }
+    if args.len() != 3u64 { return 1u8 }
+    provide { marrow_cuda.CudaSys, marrow_cuda.CudaTrainSys, marrow_cuda.CudaDevSys, marrow_cuda.CudaDevice } {
+        let path = std.sys.Env.var("MARROW_DDP_CUBIN") ?? ""
+        let status = marrow_cuda.CudaTrainSys.init(path, path.len())
+        if status != 0i32 { return 2u8 }
+        let before = marrow_cuda.CudaTrainSys.live_allocs()
+        gpu_workers(args) catch {
+            err => {
+                std.sys.Stdio.eprintln(std.text.show(err))
+                return 3u8
+            }
+        }
+        let after = marrow_cuda.CudaTrainSys.live_allocs()
+        if before != after {
+            std.sys.Stdio.eprintln("CUDA allocations: ${before} -> ${after}")
+            return 4u8
+        }
+    }
+    0u8
+}

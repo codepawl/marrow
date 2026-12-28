@@ -1,0 +1,21 @@
+namespace marrow_nn
+
+test "spatial convolution constructors fail without registering invalid groups" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(8u64)
+        let reg = ModuleRegistry.new()
+        let count = reg.modules.len()
+        for groups in [0u64, 2u64, 4u64] {
+            let invalid = try {
+                let _layer = ConvTranspose2d.new(mut ctx, mut reg, "bad", 4u64, 3u64, 2u64, 2u64, 1u64, 1u64, 0u64, 0u64, groups, true)?
+                false
+            } catch { _ => true }
+            assert(invalid && reg.modules.len() == count)
+        }
+        let invalid_stride = try {
+            let _layer = Conv2d.new(mut ctx, mut reg, "bad", 1u64, 1u64, 2u64, 2u64, 1i64, 0i64, 0i64, 0i64, false)?
+            false
+        } catch { _ => true }
+        assert(invalid_stride && reg.modules.len() == count)
+    }
+}

@@ -493,7 +493,8 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
     let q_dim = hcfg.heads * hcfg.head_dim
     let kv_dim = hcfg.kv_heads * hcfg.head_dim
     let tok_emb = if start_layer == 0u64 || hcfg.tie_word_embeddings {
-        kv_dense_f32(store, "model.embed_tokens.weight", [hcfg.vocab, hcfg.dim])?
+        let key = marrow_nn.hf_embedding_key(hcfg.tie_word_embeddings, store.entries.keys_view())
+        kv_dense_f32(store, key, [hcfg.vocab, hcfg.dim])?
     } else {
         Vec.new<f32>()
     }
@@ -837,7 +838,8 @@ fn upload_hybrid_prefix(
     hybrid_gpu_check(flags, "architecture flags")?
     let q_dim = hcfg.heads * eff_hd
     let kv_dim = hcfg.kv_heads * eff_hd
-    gpu_upload_hf_weight(handle, 0u64, store, "model.embed_tokens.weight", hcfg.vocab, hcfg.dim, dmode, group_size)?
+    let key = marrow_nn.hf_embedding_key(hcfg.tie_word_embeddings, store.entries.keys_view())
+    gpu_upload_hf_weight(handle, 0u64, store, key, hcfg.vocab, hcfg.dim, dmode, group_size)?
     for li in 0u64..gpu_layers {
         let pfx = "model.layers.${li}"
         let base_slot = 1u64 + li * 9u64

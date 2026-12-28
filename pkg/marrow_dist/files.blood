@@ -1,0 +1,374 @@
+/// Process collectives over a private, single-use shared directory.
+namespace marrow_dist
+
+struct Session {
+    root: str
+    rank: u32
+    world: u32
+    timeout_ns: u64
+    seq: std.sync.Atomic<u64>
+}
+
+fn claim_rank(g: Session) needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
+    if g.rank == 0u32 {
+        let entries = std.sys.Fs.list(g.root) catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "create an empty shared directory at ${g.root} before starting the ranks" }
+        }
+        if !entries.is_empty() {
+            fail marrow_core.MarrowError.Io { detail: "cannot claim rank 0 under ${g.root}, use a new empty directory" }
+        }
+    } else {
+        wait_for(g, "${g.root}/rank-0", 0u32, 0u64, .Join, std.sys.Clock.now())?
+    }
+    std.sys.Fs.create_dir_mode("${g.root}/rank-${g.rank}", 448u32) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot claim rank ${g.rank} under ${g.root}, supply an empty shared directory and unique ranks" }
+    }
+}
+
+fn join(root: str, rank: u32, world: u32, timeout_ms: u32) -> Session needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
+    if root.is_empty() || rank >= world || timeout_ms == 0u32 {
+        fail marrow_core.MarrowError.Io { detail: "invalid rank, world size, timeout or shared directory" }
+    }
+    let group = Session {
+        root: root.clone(), rank: rank, world: world,
+        timeout_ns: timeout_ms.to_u64() * 1000000u64,
+        seq: std.sync.Atomic.new<u64>(0u64),
+    }
+    claim_rank(group)?
+    let _joined = exchange(group, .Join, [], 0u64, []) catch {
+        err => fail abort_job(group, move err)
+    }
+    group
+}
+
+@derive(Copy, Eq)
+enum Op {
+    Join
+    Barrier
+    Reduce { kind: marrow_core.ReduceOp }
+    ScatterMean
+    Gather { axis: u64 }
+    Broadcast { source: u32 }
+}
+
+fn tag(op: Op) -> str {
+    match op {
+        .Join => "join"
+        .Barrier => "barrier"
+        .Reduce { kind } => match kind {
+            .Sum => "sum"
+            .Mean => "mean"
+            .Min => "min"
+            .Max => "max"
+        }
+        .ScatterMean => "reduce-scatter-mean"
+        .Gather { axis } => "gather/${axis}"
+        .Broadcast { source } => "broadcast/${source}"
+    }
+}
+
+fn payload_len(op: Op, peer: u32, n: u64) -> u64 {
+    if op is .Broadcast { source } && peer != source {
+        return 0u64
+    }
+    n
+}
+
+// Compare headers byte for byte before decoding any floats. Never allocate
+// from a remote shape or accept equal-sized but differently shaped tensors.
+fn header(g: Session, seq: u64, peer: u32, op: Op, dims: [u64]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MRD1 ${g.world} ${seq} ${peer} ${tag(op)}\n")
+    b.push_u64_le(dims.len())
+    for dim in dims {
+        b.push_u64_le(dim)
+    }
+    b
+}
+
+fn path(g: Session, seq: u64, peer: u32) -> str {
+    "${g.root}/rank-${peer}/${seq}"
+}
+
+fn publish(g: Session, seq: u64, op: Op, dims: [u64], values: [f32]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let h = header(g, seq, g.rank, op, dims)
+    let b = std.bytes.Bytes.with_capacity(h.len() + values.len() * 4u64)
+    b.push_bytes(h.view_of())
+    for x in values {
+        b.push_u32_le(std.f32.to_bits(x))
+    }
+    std.sys.Fs.write_atomic(path(g, seq, g.rank), b.view_of()) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "rank ${g.rank} could not publish round ${seq}" }
+    }
+}
+
+fn check_abort(g: Session) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let aborted = std.sys.Fs.exists("${g.root}/abort") catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot check collective status under ${g.root}" }
+    }
+    if aborted {
+        fail marrow_core.MarrowError.Io { detail: "a rank aborted the collective under ${g.root}" }
+    }
+}
+
+fn abort_job(g: Session, move cause: marrow_core.MarrowError) -> marrow_core.MarrowError needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic("${g.root}/abort", []) catch {
+        _ => return marrow_core.MarrowError.Io { detail: "could not notify peers of failure ${std.text.show(cause)}" }
+    }
+    cause
+}
+
+fn wait_for(
+    g: Session, p: str, peer: u32, seq: u64, op: Op, start: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
+    loop {
+        check_abort(g)?
+        let ready = std.sys.Fs.exists(p) catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "cannot check ${p}" }
+        }
+        if ready {
+            break
+        }
+        if std.sys.Clock.now() - start >= g.timeout_ns {
+            fail marrow_core.MarrowError.Io { detail: "rank ${g.rank} timed out waiting for rank ${peer}, round ${seq} (${tag(op)})" }
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+// Windows maps a temporary sharing or byte-range lock violation to Denied.
+// Keep the original round deadline so a permanent denial cannot stall a job.
+fn retry_shared_file(
+    g: Session, err: std.sys.IoError, start: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
+    if std.os.target() == .Windows && err.kind is .Denied && std.sys.Clock.now() - start < g.timeout_ns {
+        check_abort(g)?
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        return true
+    }
+    false
+}
+
+fn read_peer(
+    g: Session, seq: u64, peer: u32, op: Op, dims: [u64], n: u64, start: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
+    let p = path(g, seq, peer)
+    let h = header(g, seq, peer, op, dims)
+    let size = h.len() + payload_len(op, peer, n) * 4u64
+    wait_for(g, p, peer, seq, op, start)?
+    let stat = std.sys.Fs.stat(p) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot stat ${p}" }
+    }
+    if stat.len != size {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "collective size mismatch at ${p}, expected ${size} bytes" }
+    }
+    loop {
+        let bytes = std.sys.Fs.read(p) catch {
+            err => {
+                if retry_shared_file(g, err, start)? { continue }
+                fail marrow_core.MarrowError.Io { detail: "cannot read ${p}: ${std.text.show(err.kind)}" }
+            }
+        }
+        if bytes.len() != size || !std.bytes.starts_with(bytes.view_of(), h.view_of()) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "rank, operation or shape mismatch at ${p} (${tag(op)})" }
+        }
+        return bytes
+    }
+}
+
+// Reading in ascending rank order yields the same floating point sum on
+// every rank and needs only one remote packet in memory at a time.
+fn accumulate(
+    g: Session, op: Op, peer: u32, bytes: [u8], block: u64, n: u64, mut out: [f32], mut sums: [f64],
+) {
+    let count = payload_len(op, peer, n)
+    let offset = bytes.len() - count * 4u64
+    if !sums.is_empty() {
+        let base = if op == .ScatterMean { g.rank.to_u64() * sums.len() } else { 0u64 }
+        for i in 0u64..sums.len() {
+            let from = offset + (base + i) * 4u64
+            sums[i] += std.f32.from_bits(std.bytes.load_u32_le(bytes, from)).to_f64()
+        }
+        return
+    }
+    for i in 0u64..count {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, offset + i * 4u64))
+        match op {
+            .Gather { .. } => {
+                let row = (i / block) * g.world.to_u64() + peer.to_u64()
+                out[row * block + i % block] = x
+            }
+            .Reduce { kind } => {
+                if peer == 0u32 {
+                    out[i] = x
+                } else {
+                    match kind {
+                        .Sum => out[i] += x
+                        .Mean => {}
+                        .Max => if x > out[i] || std.f32.is_nan(x) { out[i] = x }
+                        .Min => if x < out[i] || std.f32.is_nan(x) { out[i] = x }
+                    }
+                }
+            }
+            .Broadcast { .. } => out[i] = x
+            _ => {}
+        }
+    }
+}
+
+fn exchange(
+    g: Session, op: Op, dims: [u64], n: u64, values: [f32],
+) -> Vec<f32> needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
+    let seq = g.seq.fetch_add(1u64, .Relaxed)
+    let start = std.sys.Clock.now()
+    check_abort(g)?
+    publish(g, seq, op, dims, values)?
+    let total = if op == .ScatterMean { n / g.world.to_u64() } else { n }
+    let block = 1u64
+    if op is .Gather { axis } {
+        if n > std.u64.MAX / 4u64 / g.world.to_u64() || dims[axis] > std.u64.MAX / g.world.to_u64() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "all_gather result is too large" }
+        }
+        total *= g.world.to_u64()
+        if n > 0u64 {
+            for d in axis..dims.len() {
+                block *= dims[d]
+            }
+        }
+    }
+    // Sum before dividing in F64. F32 can overflow even when the mean is
+    // finite, and dividing each contribution first loses subnormals.
+    let mean = op == .ScatterMean || op == (Op.Reduce { kind: .Mean })
+    let out = Vec.with_capacity<f32>(total)
+    let sums = Vec.with_capacity<f64>(if mean { total } else { 0u64 })
+    for _i in 0u64..total {
+        if mean { sums.push(0.0f64) } else { out.push(0.0f32) }
+    }
+    for peer in 0u32..g.world {
+        let bytes = read_peer(g, seq, peer, op, dims, n, start)?
+        accumulate(g, op, peer, bytes.view_of(), block, n, mut out.view_of_mut(), mut sums.view_of_mut())
+    }
+    for sum in sums.view_of() {
+        out.push((sum / g.world.to_f64()).to_f32())
+    }
+    // Every rank has published this round, hence finished reading the last.
+    if seq > 0u64 {
+        let previous = path(g, seq - 1u64, g.rank)
+        loop {
+            std.sys.Fs.remove(previous) catch {
+                err => {
+                    if retry_shared_file(g, err, start)? { continue }
+                    fail marrow_core.MarrowError.Io { detail: "cannot retire ${previous}: ${std.text.show(err.kind)}" }
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+fn stage(
+    mut ctx: marrow_core.Context, t: marrow_core.Tensor,
+) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let host = ctx.to_device_backend(t, .Cpu)?
+    // A device-to-host copy inherits the source's pin, including leaf grads.
+    if host != t && ctx.resolve_meta(host)?.pinned {
+        ctx.unpin(host)?
+    }
+    ctx.to_f32_vec(host)?
+}
+
+fn collective(
+    g: Session, mut ctx: marrow_core.Context, t: marrow_core.Tensor, op: Op,
+) -> marrow_core.Tensor needs { std.sys.Fs, std.sys.Clock, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.dtype != .F32 {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: .F32, got: meta.dtype }
+    }
+    if op is .Broadcast { source } && source >= g.world {
+        fail marrow_core.MarrowError.OutOfBounds { index: source.to_i64(), size: g.world.to_u64() }
+    }
+    let n = marrow_core.compute_numel(meta.shape, meta.rank)
+    if op == .ScatterMean && (meta.rank != 1u8 || n % g.world.to_u64() != 0u64) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected a flat gradient divisible by world size" }
+    }
+    let local = if payload_len(op, g.rank, n) > 0u64 {
+        stage(mut ctx, t)?
+    } else {
+        Vec.new<f32>()
+    }
+    let values = exchange(g, op, meta.shape[0u64..meta.rank.to_u64()], n, local.view_of())?
+    let shape = meta.shape
+    if op == .ScatterMean {
+        shape[0u64] /= g.world.to_u64()
+    }
+    if op is .Gather { axis } {
+        shape[axis] *= g.world.to_u64()
+    }
+    let host = ctx.from_f32_slice(values.view_of(), shape[0u64..meta.rank.to_u64()], false)?
+    if meta.device == .Cpu {
+        return host
+    }
+    let out = ctx.to_device_backend(host, meta.device) catch {
+        err => {
+            ctx.unpin_and_release(host)?
+            fail err
+        }
+    }
+    ctx.unpin_and_release(host)?
+    out
+}
+
+fn run(
+    g: Session, mut ctx: marrow_core.Context, t: marrow_core.Tensor, op: Op,
+) -> Result<marrow_core.Tensor, marrow_core.MarrowError> needs { std.sys.Fs, std.sys.Clock, marrow_core.Backend } {
+    let result = collective(g, mut ctx, t, op) catch {
+        err => return .Err(abort_job(g, move err))
+    }
+    .Ok(result)
+}
+
+/// Open one layer per rank on an existing, private and empty directory.
+/// Use a new directory for each run. All ranks must invoke collectives in
+/// the same order. A failed round aborts this session.
+pub layer Collective.Files(
+    root: str, rank_id: u32, ranks: u32, timeout_ms: u32,
+): marrow_core.Collective needs { std.sys.Fs, std.sys.Clock, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let group: Session = join(root, rank_id, ranks, timeout_ms)?
+    fn world_size() -> u32 { group.world }
+    fn rank() -> u32 { group.rank }
+    fn all_reduce_f32(
+        mut ctx: marrow_core.Context, t: marrow_core.Tensor, op: marrow_core.ReduceOp,
+    ) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+        run(group, mut ctx, t, .Reduce { kind: op })
+    }
+    fn reduce_scatter_mean_f32(
+        mut ctx: marrow_core.Context, t: marrow_core.Tensor,
+    ) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+        run(group, mut ctx, t, .ScatterMean)
+    }
+    fn all_gather_f32(
+        mut ctx: marrow_core.Context, t: marrow_core.Tensor, dim: i64,
+    ) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+        let axis = try {
+            let meta = ctx.resolve_meta(t)?
+            marrow_core.normalize_dim(dim, meta.rank)?
+        } catch {
+            err => return .Err(abort_job(group, move err))
+        }
+        run(group, mut ctx, t, .Gather { axis })
+    }
+    fn broadcast_f32(
+        mut ctx: marrow_core.Context, t: marrow_core.Tensor, src_rank: u32,
+    ) -> Result<marrow_core.Tensor, marrow_core.MarrowError> {
+        run(group, mut ctx, t, .Broadcast { source: src_rank })
+    }
+    fn barrier() -> Result<(), marrow_core.MarrowError> {
+        let _out = exchange(group, .Barrier, [], 0u64, []) catch {
+            err => return .Err(abort_job(group, move err))
+        }
+        .Ok(())
+    }
+}

@@ -1,0 +1,107 @@
+namespace marrow_nn
+
+fn invalid_step(mut trainer: AdamWTrainer, mut ctx: marrow_core.Context, t: marrow_core.Tensor) -> bool needs { marrow_core.Backend } {
+    let _loss = trainer.step(mut ctx, t) catch { _ => { return true } }
+    false
+}
+
+test "custom AdamW graphs cancel failed batches, reuse weights and release moments" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(23u64)
+        let reg = ModuleRegistry.new()
+        try {
+            let lid = reg.add_module("branch")
+            let weight = ctx.from_f32_slice([0.5f32, 1.0f32], [2u64], true)?
+            reg.register_param(mut ctx, lid, "left", weight)?
+            reg.register_param(mut ctx, lid, "right", weight)?
+            let train = AdamWTrainer.new(mut ctx, mut reg, lid, marrow_core.Device.Cpu, 0.01f32)?
+            assert(train.optimizer.params.len() == 1u64)
+            assert(invalid_step(mut train, mut ctx, weight))
+            train.begin(ctx)?
+            let duplicate = try { train.begin(ctx)?; false } catch { _ => true }
+            assert(duplicate)
+            let temp = ctx.from_f32_slice([0.1f32, 0.2f32], [2u64], false)?
+            assert(invalid_step(mut train, mut ctx, temp))
+            let stale = try { let _m = ctx.resolve_meta(temp)?; false } catch { _ => true }
+            assert(stale)
+            let first = 0.0f32
+            for i in 0u64..3u64 {
+                train.begin(ctx)?
+                let y = marrow_autograd.ag_mul(mut ctx, mut train.tape, weight, weight)?
+                let loss = marrow_autograd.ag_sum_all(mut ctx, mut train.tape, y)?
+                let value = train.step(mut ctx, loss)?
+                if i == 0u64 {
+                    first = value
+                    assert(value == 1.25f32)
+                } else { assert(value < first) }
+            }
+            assert(train.optimizer.step_count == 3u64)
+            train.begin(ctx)?
+            train.abort(mut ctx)
+            train.begin(ctx)?
+            train.close(mut ctx)?
+            train.close(mut ctx)?
+            let closed = try { train.begin(ctx)?; false } catch { _ => true }
+            assert(closed)
+            assert((ctx.to_f32_vec(weight)?)[0u64] < 0.5f32)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "trainer abort clears a completed backward run before the next batch" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(72u64)
+        try {
+            let reg = ModuleRegistry.new()
+            let lid = reg.add_module("branch")
+            let weight = ctx.ones_f32([1u64], true)?
+            reg.register_param(mut ctx, lid, "weight", weight)?
+            let train = AdamWTrainer.new(mut ctx, mut reg, lid, .Cpu, 0.01f32)?
+            train.begin(ctx)?
+            let loss = marrow_autograd.ag_mul(mut ctx, mut train.tape, weight, weight)?
+            train.tape.backward(mut ctx, loss, .None, false)?
+            assert(ctx.get_grad(weight)? is .Some(_))
+            train.abort(mut ctx)
+            assert(ctx.get_grad(weight)? is .None && train.optimizer.step_count == 0u64)
+            train.begin(ctx)?
+            let good = marrow_autograd.ag_mul(mut ctx, mut train.tape, weight, weight)?
+            assert(train.step(mut ctx, good)? == 1.0f32)
+            train.close(mut ctx)?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "custom mixer keeps token dimensions and differentiates a tied language model" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(12u64)
+        let reg = ModuleRegistry.new()
+        try {
+            let cfg = CausalLMConfig.llama(11u64, 8u64, 16u64, 1u64, 2u64, 2u64)
+            cfg.tied_lm_head = true
+            let model = CausalLM.new(mut ctx, mut reg, "lm", cfg)?
+            let train = AdamWTrainer.new(mut ctx, mut reg, model.mod_id, marrow_core.Device.Cpu, 0.01f32)?
+            train.begin(ctx)?
+            let x = ctx.from_i64_slice([0i64, 1i64, 2i64, 3i64], [1u64, 4u64], false)?
+            let h = model.tok_emb.forward(mut ctx, mut train.tape, x)?
+            let block = model.blocks[0u64]
+            let (q, k, v) = block.project_mixer(mut ctx, mut train.tape, h)?
+            let malformed = ctx.zeros([1u64, 1u64, 8u64], marrow_core.DType.F32, false)?
+            let bad = try {
+                let _wrong = block.finish_mixer(mut ctx, mut train.tape, h, malformed)?
+                false
+            } catch { _ => true }
+            assert(bad)
+            let kv = marrow_autograd.ag_mul(mut ctx, mut train.tape, k, v)?
+            let mixed = marrow_autograd.ag_add(mut ctx, mut train.tape, q, kv)?
+            let hidden = block.finish_mixer(mut ctx, mut train.tape, h, mixed)?
+            let pred = model.project_logits(mut ctx, mut train.tape, hidden)?
+            let ce = token_cross_entropy(mut ctx, mut train.tape, pred, x)?
+            let value = train.step(mut ctx, ce)?
+            assert(value >= 0.0f32)
+            for i in 0u64..train.optimizer.params.len() {
+                assert(ctx.get_grad(train.optimizer.params[i])?.is_some())
+            }
+            train.close(mut ctx)?
+        } catch { _ => { assert(false) } }
+    }
+}

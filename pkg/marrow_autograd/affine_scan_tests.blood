@@ -1,0 +1,158 @@
+/// Reverse recurrence, broadcast reduction, fan-out and invalid seed coverage.
+namespace marrow_autograd
+
+fn scan_objective(
+    a: [f32], b: [f32], cols: u64
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(1u64)
+    let tape = Tape.new()
+    let decay = ctx.from_f32_slice(a, [2u64, 3u64, cols], false)?
+    let drive = ctx.from_f32_slice(b, [2u64, 3u64, 2u64], false)?
+    let state = ag_affine_scan(mut ctx, mut tape, decay, drive)?
+    let values = ctx.to_f32_vec(state)?
+    let loss = 0.0f32
+    for i in 0u64..values.len() {
+        loss += values[i] * values[i] + values[i]
+    }
+    loss
+}
+
+fn scan_gradcheck(cols: u64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(2u64)
+    let tape = Tape.new()
+    let a = [0.0f32, 0.3, -0.5, 1.0, 0.6, 0.05, 0.6, 0.1, 0.9, -0.4, 0.25, 1.0]
+    let b = [0.1f32, 0.3, -0.6, 0.5, -0.4, -0.7, 0.8, 0.9, -0.3, 0.7, 0.1, -0.2]
+    let n = cols * 6u64
+    let decay = ctx.from_f32_slice(a[0u64..n], [2u64, 3u64, cols], false)?
+    let drive = ctx.from_f32_slice(b, [2u64, 3u64, 2u64], false)?
+    ctx.set_requires_grad(decay, true)?
+    ctx.set_requires_grad(drive, true)?
+    let state = ag_affine_scan(mut ctx, mut tape, decay, drive)?
+    let y = ctx.to_f32_vec(state)?
+    for batch in 0u64..2u64 {
+        for col in 0u64..2u64 {
+            let i = batch * 6u64 + col
+            let j = batch * 3u64 * cols + col % cols
+            assert(y[i] == b[i])
+            let end = b[i + 4u64] + a[j + 2u64 * cols] * (b[i + 2u64] + a[j + cols] * b[i])
+            assert(std.f32.abs(y[i + 4u64] - end) < 1e-6f32)
+        }
+    }
+    let square = ag_mul(mut ctx, mut tape, state, state)?
+    let both = ag_add(mut ctx, mut tape, state, square)?
+    let total = ag_sum_all(mut ctx, mut tape, both)?
+    tape.backward(mut ctx, total, .None, true)?
+    let .Some(da) = ctx.get_grad(decay)? else {
+        assert(false)
+        return
+    }
+    let .Some(db) = ctx.get_grad(drive)? else {
+        assert(false)
+        return
+    }
+    let av = ctx.to_f32_vec(da)?
+    let bv = ctx.to_f32_vec(db)?
+    let eps = 0.001f32
+    for i in 0u64..n {
+        let saved = a[i]
+        a[i] = saved + eps
+        let plus = scan_objective(a[0u64..n], b, cols)?
+        a[i] = saved - eps
+        let minus = scan_objective(a[0u64..n], b, cols)?
+        a[i] = saved
+        assert(std.f32.abs((plus - minus) / (2.0f32 * eps) - av[i]) < 0.0015f32)
+    }
+    for i in 0u64..12u64 {
+        let saved = b[i]
+        b[i] = saved + eps
+        let plus = scan_objective(a[0u64..n], b, cols)?
+        b[i] = saved - eps
+        let minus = scan_objective(a[0u64..n], b, cols)?
+        b[i] = saved
+        assert(std.f32.abs((plus - minus) / (2.0f32 * eps) - bv[i]) < 0.0015f32)
+    }
+}
+
+test "affine scan forward and fanout gradients match finite differences" {
+    provide { marrow_core.Backend.CpuSimd } {
+        scan_gradcheck(1u64) catch { _ => assert(false) }
+        scan_gradcheck(2u64) catch { _ => assert(false) }
+    }
+}
+
+fn scan_invalid_inputs() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(1u64)
+    let tape = Tape.new()
+    let drive = ctx.ones_f32([1u64, 2u64, 3u64], false)?
+    let bad = ctx.ones_f32([1u64, 2u64, 2u64], false)?
+    let decay = ctx.ones_f32([1u64, 2u64, 1u64], false)?
+    let ints = ctx.zeros([1u64, 2u64, 1u64], marrow_core.DType.I64, false)?
+    let wrong_shape = false
+    let _bad = ag_affine_scan(mut ctx, mut tape, bad, drive) catch {
+        _ => {
+            wrong_shape = true
+            drive
+        }
+    }
+    assert(wrong_shape)
+    let wrong_dtype = false
+    let _ints = ag_affine_scan(mut ctx, mut tape, ints, drive) catch {
+        _ => {
+            wrong_dtype = true
+            drive
+        }
+    }
+    assert(wrong_dtype)
+    ctx.set_requires_grad(decay, true)?
+    let y = ag_affine_scan(mut ctx, mut tape, decay, drive)?
+    let wrong_seed = false
+    tape.backward(mut ctx, y, .Some(bad), false) catch { _ => { wrong_seed = true } }
+    assert(wrong_seed)
+}
+
+test "affine scan checks decay shape dtype and upstream gradient" {
+    provide { marrow_core.Backend.CpuSimd } {
+        scan_invalid_inputs() catch { _ => assert(false) }
+    }
+}
+
+fn scan_views() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(1u64)
+    let tape = Tape.new()
+    let source = ctx.from_f32_slice([9.0f32, 1.0, 2.0, 0.0, 3.0, 4.0], [1u64, 2u64, 3u64], false)?
+    let decay = ctx.slice_dim(source, 2i64, 0i64, 1i64, 1i64)?
+    let drive = ctx.slice_dim(source, 2i64, 1i64, 3i64, 1i64)?
+    ctx.set_requires_grad(decay, true)?
+    tape.set_grad_enabled(false)
+    let detached = ag_affine_scan(mut ctx, mut tape, decay, drive)?
+    tape.set_grad_enabled(true)
+    assert(!ctx.resolve_meta(detached)?.requires_grad)
+    assert(tape.nodes.is_empty())
+    let y = ag_affine_scan(mut ctx, mut tape, decay, drive)?
+    let output = ctx.to_f32_vec(y)?
+    assert(output[0] == 1.0f32 && output[1] == 2.0f32)
+    assert(output[2] == 3.0f32 && output[3] == 4.0f32)
+    tape.backward(mut ctx, y, .None, true)?
+    let .Some(ga) = ctx.get_grad(decay)? else {
+        assert(false)
+        return
+    }
+    let av = ctx.to_f32_vec(ga)?
+    assert(av[0] == 0.0f32 && av[1] == 3.0f32)
+    assert(!ctx.get_grad(drive)?.is_some())
+    ctx.write_f32_inplace(y, [1.0f32, 1.0, 1.0, 1.0])?
+    let conflict = try {
+        tape.backward(mut ctx, y, .None, false)?
+        false
+    } catch {
+        marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+        _ => false
+    }
+    assert(conflict)
+}
+
+test "affine scan respects views detach and saved output versions" {
+    provide { marrow_core.Backend.CpuSimd } {
+        scan_views() catch { err => std.r#test.fail_msg(std.text.show(err)) }
+    }
+}

@@ -1,0 +1,244 @@
+/// Two IDAT chunks with filters 0 through 4, generated independently using zlib.
+namespace marrow_data
+
+fn media_bytes(hex: str) -> Vec<u8> fails { marrow_core.MarrowError } {
+    std.text.from_hex(hex) catch { _ => fail media_error("fixture is not hex") }
+}
+
+fn rgb_fixture() -> Vec<u8> fails { marrow_core.MarrowError } {
+    media_bytes("89504e470d0a1a0a0000000d4948445200000002000000050802000000e0d1aacb0000000349444154789c63aa6782be0000002249444154601054327609654c2bef303636664a0303e63357ef9ef5f5650132818200acbd0b1ca1b375810000000049454e44ae426082")?
+}
+
+fn gray_fixture() -> Vec<u8> fails { marrow_core.MarrowError } {
+    media_bytes("89504e470d0a1a0a0000000d4948445200000002000000010800000000d14920560000000349444154789c63aa6782be000000084944415460f80f00010201003a47b91d0000000049454e44ae426082")?
+}
+
+fn rgba_fixture() -> Vec<u8> fails { marrow_core.MarrowError } {
+    media_bytes("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000349444154789c63aa6782be0000000a49444154fccfd020080005170192419134ff0000000049454e44ae426082")?
+}
+
+fn bad_png(raw: [u8], cfg: ImageTransform) -> bool {
+    try {
+        let _x = decode_png(raw, cfg)?
+        false
+    } catch { _ => true }
+}
+
+fn media_png_test() fails { marrow_core.MarrowError } {
+    let rgb = rgb_fixture()?
+    let cfg = ImageTransform.rgb(2u64, 5u64)
+    let x = decode_png(rgb.view_of(), cfg)?
+    assert(x.len() == 30u64)
+    for c in 0u64..3u64 {
+        for i in 0u64..10u64 {
+            let expected = (((3u64 * i + c) * 17u64) % 256u64).to_f32() / 255.0f32
+            assert(std.f32.abs(x[c * 10u64 + i] - expected) < 1e-6f32)
+        }
+    }
+    let gray = gray_fixture()?
+    let flip = ImageTransform.rgb(4u64, 1u64)
+    flip.flip_horizontal = true
+    flip.mean[0u64] = 0.5f32
+    flip.stddev[0u64] = 0.5f32
+    let g = decode_png(gray.view_of(), flip)?
+    assert(g[0] == 1.0f32 && g[1] == 1.0f32 && g[2] == -1.0f32 && g[3] == -1.0f32)
+    assert(g[4] == 1.0f32 && g[11] == 0.0f32)
+    let rgba = rgba_fixture()?
+    let y = decode_png(rgba.view_of(), ImageTransform.rgb(1u64, 1u64))?
+    assert(y[0] == 1.0f32 && y[1] == 0.0f32 && y[2] == 128.0f32 / 255.0f32)
+    flip.stddev[0u64] = 0.0f32
+    assert(bad_png(gray.view_of(), flip))
+    assert(bad_png(gray.view_of(), ImageTransform.rgb(0u64, 2u64)))
+    for n in 0u64..rgb.len() {
+        assert(bad_png(rgb.view_of()[0u64..n], cfg))
+    }
+    rgb[41u64] = 0u8
+    assert(bad_png(rgb.view_of(), cfg))
+}
+
+test "media PNG unfilters RGB, replicates grayscale, strips alpha and validates chunks" {
+    media_png_test() catch { _ => assert(false) }
+}
+
+/// PCM16 fixtures have a one-byte JUNK chunk with a separate pad byte.
+fn mono_fixture() -> Vec<u8> fails { marrow_core.MarrowError } {
+    media_bytes("524946463600000057415645666d74201000000001000100401f0000803e0000020010004a554e4b01000000610064617461080000000000004000800000")?
+}
+
+fn stereo_fixture() -> Vec<u8> fails { marrow_core.MarrowError } {
+    media_bytes("524946463a00000057415645666d74201000000001000200401f0000007d0000040010004a554e4b010000006100646174610c0000000080000000400040ff7f0080")?
+}
+
+fn bad_wave(raw: [u8], cfg: AudioTransform) -> bool {
+    try {
+        let (_x, _n) = decode_wav(raw, cfg)?
+        false
+    } catch { _ => true }
+}
+
+fn media_wave_test() fails { marrow_core.MarrowError } {
+    let mono = mono_fixture()?
+    let stereo = stereo_fixture()?
+    let cfg = AudioTransform { sample_rate: 8000u32, samples: 4u64 }
+    let (mix, m) = decode_wav(stereo.view_of(), cfg)?
+    assert(m == 3u64 && mix.len() == 4u64)
+    assert(mix[0] == -0.5f32 && mix[1] == 0.5f32 && mix[2] == -1.0f32 / 65536.0f32 && mix[3] == 0.0f32)
+    cfg.sample_rate = 16000u32
+    let (up, n) = decode_wav(mono.view_of(), cfg)?
+    assert(n == 4u64 && up.len() == 4u64)
+    assert(up[0] == 0.0f32 && up[1] == 0.25f32 && up[2] == 0.5f32 && up[3] == -0.25f32)
+    cfg.sample_rate = 4000u32
+    let (down, k) = decode_wav(mono.view_of(), cfg)?
+    assert(k == 2u64 && down[0] == 0.25f32 && down[1] == -0.5f32 && down[2] == 0.0f32)
+    cfg.sample_rate = 6000u32
+    let (frac, q) = decode_wav(mono.view_of(), cfg)?
+    assert(q == 3u64 && frac[0] == 0.125f32 && frac[1] == -0.25f32 && frac[2] == -0.25f32)
+    for size in 0u64..stereo.len() {
+        assert(bad_wave(stereo.view_of()[0u64..size], cfg))
+    }
+    cfg.sample_rate = 0u32
+    assert(bad_wave(mono.view_of(), cfg))
+    cfg.sample_rate = 8000u32
+    mono[32u64] = 7u8
+    assert(bad_wave(mono.view_of(), cfg))
+    stereo[50u64] = 11u8
+    assert(bad_wave(stereo.view_of(), cfg))
+}
+
+test "media WAV validates RIFF, downmixes, resamples, clips and pads" {
+    media_wave_test() catch { _ => assert(false) }
+}
+
+fn put_test_file(name: str, bytes: [u8]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.write_atomic(name, bytes) catch { _ => fail media_error("failed to prepare media fixture") }
+}
+
+fn fixture_dataset() -> MediaDataset needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let gray = gray_fixture()?
+    let rgba = rgba_fixture()?
+    let mono = mono_fixture()?
+    let stereo = stereo_fixture()?
+    put_test_file("/a,1.png", gray.view_of())?
+    put_test_file("/b.png", rgba.view_of())?
+    put_test_file("/a.wav", mono.view_of())?
+    put_test_file("/b.wav", stereo.view_of())?
+    MediaDataset.from_csv(b"image,wave,label\n\"/a,1.png\",/a.wav,0\n/b.png,/b.wav,1\n", true)?
+}
+
+fn check_training(
+    mut ctx: marrow_core.Context, batch: MediaBatch,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rgb = ctx.view(batch.images, [2u64, 6u64])?
+    let audio = ctx.view(batch.waveforms, [2u64, 4u64])?
+    let x = ctx.cat([rgb, audio], 1i64)?
+    let w = ctx.zeros([2u64, 10u64], .F32, true)?
+    ctx.set_requires_grad(w, true)?
+    let opt = marrow_optim.SGD.new([w], 0.5f32, 0.0f32, 0.0f32, 0.0f32, false)
+    let tape = marrow_autograd.Tape.new()
+    let prev = 1.0f32
+    for _i in 0u64..4u64 {
+        let mark = ctx.begin_scope()
+        let y = marrow_autograd.ag_linear(mut ctx, mut tape, x, w, .None)?
+        let loss = marrow_autograd.ag_cross_entropy(mut ctx, mut tape, y, batch.target_ids, -100i64, 0.0f32)?
+        let ce = opt.backward_step(mut ctx, mut tape, loss)?
+        assert(ce < prev)
+        prev = ce
+        ctx.end_scope_backend(mark)
+    }
+    assert(prev < 0.4f32)
+    let logits = ctx.linear(x, w, .None)?
+    let pred = ctx.to_i64_vec(ctx.argmax(logits, .Some(1i64), false)?)?
+    assert(pred[0u64] == 1i64 && pred[1u64] == 0i64)
+    opt.zero_grad_backend(mut ctx)?
+    ctx.unpin_and_release(w)?
+}
+
+fn media_batch_test() needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ds = fixture_dataset()?
+    assert(ds.len() == 2u64)
+    let ctx = marrow_core.Context.default(200u64)
+    let base = ctx.live_counts()
+    let image = ImageTransform.rgb(2u64, 1u64)
+    let audio = AudioTransform { sample_rate: 8000u32, samples: 4u64 }
+    let mark = ctx.begin_scope()
+    let batch = ds.load_batch(mut ctx, [1u64, 0u64], image, audio, false)?
+    let im = ctx.resolve_meta(batch.images)?
+    let au = ctx.resolve_meta(batch.waveforms)?
+    assert(im.rank == 4u8 && im.shape[0] == 2u64 && im.shape[1] == 3u64 && im.shape[2] == 1u64 && im.shape[3] == 2u64)
+    assert(au.rank == 3u8 && au.shape[0] == 2u64 && au.shape[1] == 1u64 && au.shape[2] == 4u64)
+    let lengths = ctx.to_i64_vec(batch.audio_lengths)?
+    let ids = ctx.to_i64_vec(batch.target_ids)?
+    assert(lengths[0u64] == 3i64 && lengths[1u64] == 4i64)
+    assert(ids[0u64] == 1i64 && ids[1u64] == 0i64)
+    check_training(mut ctx, batch)?
+    ctx.end_scope_backend(mark)
+    assert(ctx.live_counts() == base)
+    let loader = DataLoader.new(DataLoaderConfig {
+        batch_size: 2u64, shuffle: true, seed: 11u64,
+        drop_last: false, num_workers: 1u64, prefetch_factor: 1u64,
+    }, ds.len())
+    for epoch in 0u64..4u64 {
+        let scope = ctx.begin_scope()
+        let order = loader.plan_epoch(epoch)
+        let b = ds.load_batch(mut ctx, order[0u64].view_of(), image, audio, false)?
+        let classes = ctx.to_i64_vec(b.target_ids)?
+        let pixels = ctx.to_f32_vec(b.images)?
+        let sound = ctx.to_f32_vec(b.waveforms)?
+        for i in 0u64..2u64 {
+            let idx = order[0u64][i]
+            assert(classes[i] == idx.to_i64())
+            assert(pixels[i * 6u64] == idx.to_f32())
+            assert(sound[i * 4u64] == -0.5f32 * idx.to_f32())
+        }
+        ctx.end_scope_backend(scope)
+        assert(ctx.live_counts() == base)
+    }
+}
+
+test "media shuffled pairs train and predict both classes with scoped tensor cleanup" {
+    provide { std.sys.MemFs, marrow_core.Backend.CpuSimd } {
+        media_batch_test() catch { _ => assert(false) }
+    }
+}
+
+fn bad_manifest(raw: [u8]) -> bool {
+    try {
+        let _bad = MediaDataset.from_csv(raw, false)?
+        false
+    } catch { _ => true }
+}
+
+fn media_failure_test() needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    assert(bad_manifest(b"file,clip,1.5"))
+    assert(bad_manifest(b"file,clip,-2"))
+    assert(bad_manifest(b"file,clip"))
+    assert(bad_manifest(b"file,,0"))
+    let image = ImageTransform.rgb(2u64, 1u64)
+    let audio = AudioTransform { sample_rate: 8000u32, samples: 4u64 }
+    let ds = fixture_dataset()?
+    let ctx = marrow_core.Context.default(22u64)
+    let base = ctx.live_counts()
+    let range = try {
+        let _b = ds.load_batch(mut ctx, [0u64, 2u64], image, audio, true)?
+        false
+    } catch {
+        marrow_core.MarrowError.OutOfBounds { .. } => true
+        _ => false
+    }
+    assert(range)
+    put_test_file("/b.wav", b"truncated")?
+    let broken = try {
+        let _b = ds.load_batch(mut ctx, [0u64, 1u64], image, audio, true)?
+        false
+    } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(broken && ctx.live_counts() == base)
+}
+
+test "media rejects invalid manifests and partial batches without tensor leaks" {
+    provide { std.sys.MemFs } {
+        media_failure_test() catch { _ => assert(false) }
+    }
+}

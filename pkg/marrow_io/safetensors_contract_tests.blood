@@ -1,0 +1,95 @@
+namespace marrow_io
+
+fn contract_blob(json: str, count: u64) -> Vec<u8> {
+    let blob = std.bytes.Bytes.new()
+    blob.push_u64_le(json.len())
+    blob.push_str(json)
+    for i in 0u64..count { blob.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move blob)
+}
+
+layer HeaderFixture: ByteSource {
+    fn file_size(path: str) -> u64 { path.len() + 12u64 }
+    fn pread_bytes(path: str, off: u64, mut dst: [u8]) -> bool {
+        let blob = contract_blob(path, 4u64)
+        if off + dst.len() > blob.len() { return false }
+        for i in 0u64..dst.len() { dst[i] = blob[off + i] }
+        true
+    }
+    fn pread_f32(_path: str, _off: u64, mut _dst: [f32]) -> bool { false }
+}
+
+test "safetensors rejects malformed fields and payload holes in memory and through ByteSource" {
+    for header in [
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":null,\"data_offsets\":[0,4]}}",
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4,5]}}",
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"shape\":[1]}}",
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"__metadata__\":{\"a\":5}}",
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"a\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[1,4]}}",
+        "{\"a\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}",
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[4611686018427387905],\"data_offsets\":[0,4]}}",
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967297,4294967297],\"data_offsets\":[0,4]}}",
+    ] {
+        let blob = contract_blob(header, 4u64)
+        let invalid = try {
+            let _result = parse_safetensors_header(blob.view_of())?
+            false
+        } catch {
+            marrow_core.MarrowError.InvalidArchive { .. } => true
+            _ => false
+        }
+        let bad_stream = provide { HeaderFixture } {
+            try {
+                let _result = inspect_safetensors_streaming(header)?
+                false
+            } catch {
+                marrow_core.MarrowError.InvalidArchive { .. } => true
+                _ => false
+            }
+        }
+        assert(invalid && bad_stream)
+    }
+}
+
+test "safetensors rejects ambiguous or malformed shard indices" {
+    for json in [
+        "{\"weight_map\":[]}",
+        "{\"weight_map\":{\"a\":1}}",
+        "{\"weight_map\":{\"a\":\"\"}}",
+        "{\"weight_map\":{\"a\":\"x\",\"a\":\"y\"}}",
+        "{\"weight_map\":{\"a\":\"../x\"}}",
+        "{\"metadata\":{\"total_size\":-1},\"weight_map\":{\"a\":\"x\"}}",
+    ] {
+        let invalid = try {
+            let _result = parse_safetensors_index_json(std.bytes.of_str(json).view_of())?
+            false
+        } catch {
+            marrow_core.MarrowError.InvalidArchive { .. } => true
+            _ => false
+        }
+        assert(invalid)
+    }
+}
+
+test "safetensors checks weight_map binding before allocating pinned tensors" {
+    let ctx = marrow_core.Context.default(0u64)
+    let shards = Map.new<str, Vec<u8>>()
+    let a = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}"
+    let b = "{\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}"
+    shards.insert("one", contract_blob(a, 4u64))
+    shards.insert("two", contract_blob(b, 4u64))
+    let idx = "{\"weight_map\":{\"a\":\"two\",\"b\":\"one\"}}"
+    let parsed = parse_safetensors_index(std.bytes.of_str(idx).view_of()) catch {
+        _ => { assert(false); return }
+    }
+    let invalid = try {
+        let _out = read_sharded_safetensors(mut ctx, parsed, shards, true)?
+        false
+    } catch {
+        marrow_core.MarrowError.InvalidArchive { .. } => true
+        _ => false
+    }
+    assert(invalid)
+    assert(ctx.live_counts().0 == 0u64)
+}

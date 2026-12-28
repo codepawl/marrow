@@ -87,10 +87,36 @@ pub fn DataLoader.plan_epoch(loader: DataLoader, epoch: u64) -> Vec<Vec<u64>> {
     batches
 }
 
-priv fn shapes_equal(a: [u64], b: [u64]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] { return false }
+priv fn batch_dims(n: u64, shape: [u64], width: u64) -> Vec<u64> fails { marrow_core.MarrowError } {
+    if shape.len() >= marrow_core.MAX_RANK {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "batch dimension would exceed MAX_RANK" }
+    }
+    let dims = Vec.new<u64>()
+    dims.push(n)
+    if shape.is_empty() {
+        dims.push(width)
+        return dims
+    }
+    let product = 1u64
+    for i in 0u64..shape.len() {
+        let dim = shape[shape.len() - i - 1u64]
+        if dim > 9223372036854775807u64 || (dim != 0u64 && product > 9223372036854775807u64 / dim) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "sample shape exceeds stride range" }
+        }
+        product *= dim
+        dims.push(shape[i])
+    }
+    if product != width {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "sample shape does not match its values" }
+    }
+    dims
+}
+
+priv fn matches_batch(dims: [u64], shape: [u64]) -> bool {
+    if shape.is_empty() { return dims.len() == 2u64 }
+    if dims.len() != shape.len() + 1u64 { return false }
+    for i in 0u64..shape.len() {
+        if dims[i + 1u64] != shape[i] { return false }
     }
     true
 }
@@ -105,31 +131,18 @@ pub fn collate_samples(mut ctx: marrow_core.Context, samples: [Sample], pinned: 
     let fshape0 = samples[0u64].feature_shape.view_of()
     let tshape0 = samples[0u64].target_shape.view_of()
 
-    let in_dims = Vec.new<u64>()
-    in_dims.push(batch_size)
-    if !fshape0.is_empty() {
-        for d in 0u64..fshape0.len() { in_dims.push(fshape0[d]) }
-    } else {
-        in_dims.push(feat_dim)
-    }
-
-    let tgt_dims = Vec.new<u64>()
-    tgt_dims.push(batch_size)
-    if !tshape0.is_empty() {
-        for d in 0u64..tshape0.len() { tgt_dims.push(tshape0[d]) }
-    } else {
-        tgt_dims.push(tgt_dim)
-    }
+    let in_dims = batch_dims(batch_size, fshape0, feat_dim)?
+    let tgt_dims = batch_dims(batch_size, tshape0, tgt_dim)?
 
     let inputs_flat = Vec.with_capacity<f32>(batch_size * feat_dim)
     let targets_flat = Vec.with_capacity<f32>(batch_size * tgt_dim)
     let ids_flat = Vec.with_capacity<i64>(batch_size)
     for i in 0u64..batch_size {
         let sample = samples[i]
-        if sample.features.len() != feat_dim || (!fshape0.is_empty() && !shapes_equal(fshape0, sample.feature_shape.view_of())) {
+        if sample.features.len() != feat_dim || !matches_batch(in_dims.view_of(), sample.feature_shape.view_of()) {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "collate_samples feature shape mismatch" }
         }
-        if sample.target.len() != tgt_dim || (!tshape0.is_empty() && !shapes_equal(tshape0, sample.target_shape.view_of())) {
+        if sample.target.len() != tgt_dim || !matches_batch(tgt_dims.view_of(), sample.target_shape.view_of()) {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "collate_samples target shape mismatch" }
         }
         for j in 0u64..sample.features.len() { inputs_flat.push(sample.features[j]) }
@@ -378,7 +391,17 @@ pub fn DataLoader.load_epoch(
         let end = if pos + window < plan.len() { pos + window } else { plan.len() }
         for b in pos..end {
             if plan.get_view(b) is .Some(b_idx) {
-                out.push(loader.load_batch(mut ctx, dataset, b_idx.view_of(), pinned)?)
+                let batch = loader.load_batch(mut ctx, dataset, b_idx.view_of(), pinned) catch {
+                    err => {
+                        for i in 0u64..out.len() {
+                            ctx.unpin_and_release(out[i].inputs)?
+                            ctx.unpin_and_release(out[i].targets)?
+                            ctx.unpin_and_release(out[i].target_ids)?
+                        }
+                        fail err
+                    }
+                }
+                out.push(batch)
             }
         }
         pos = end

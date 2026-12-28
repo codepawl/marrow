@@ -1,0 +1,103 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Marrow WebGPU parity</title>
+<pre id="status">Checking WebGPU...</pre>
+<script type="module">
+import { createModel, loadModel } from "./marrow.mjs"
+const status = document.querySelector("#status")
+async function checkManifest(device, sample, ref) {
+  const manifest = await (await fetch("model.json")).json()
+  const shader = await (await fetch("model.wgsl")).text()
+  const weights = await (await fetch("weights.bin")).arrayBuffer()
+  const groups = manifest.groups.slice()
+  groups[0]--
+  for (const patch of [{ groups }, { groups: [] }, { offset: manifest.offset + 1 },
+    { scratch: manifest.scratch - 1 }, { input: manifest.input - 1 }, { output: manifest.output - 1 }]) {
+    try {
+      const bad = await createModel(device, { ...manifest, ...patch }, shader, weights)
+      bad.close()
+      throw new Error("Accepted mismatched manifest " + JSON.stringify(patch))
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+    }
+  }
+  const model = await createModel(device, manifest, shader, weights)
+  manifest.groups.fill(0)
+  try {
+    const first = model.predict(sample)
+    const busy = await model.predict(sample).then(() => false, () => true)
+    const prediction = await first
+    if (!busy || !(maxError(prediction, ref) < 0.0001)) throw new Error("Changed dispatch or allowed concurrent calls")
+  } finally {
+    model.close()
+  }
+}
+function maxError(logits, ref) {
+  if (logits.length !== ref.length) throw new Error("Output size mismatch")
+  let worst = 0
+  for (let j = 0; j < ref.length; j++) worst = Math.max(worst, Math.abs(logits[j] - ref[j]))
+  return worst
+}
+async function checkExtra(device, name, [count, input, output]) {
+  const rows = new Float32Array(await (await fetch(`${name}/inputs.bin`)).arrayBuffer())
+  const expected = new Float32Array(await (await fetch(`${name}/logits.bin`)).arrayBuffer())
+  if (rows.length !== count * input || expected.length !== count * output) throw new Error("Wrong fixture size")
+  const model = await loadModel(device, `./${name}/`)
+  let maxAbs = 0
+  try {
+    for (let i = 0; i < count; i++) {
+      const logits = await model.predict(rows.subarray(i * input, (i + 1) * input))
+      const ref = expected.subarray(i * output, (i + 1) * output)
+      maxAbs = Math.max(maxAbs, maxError(logits, ref))
+    }
+  } finally {
+    model.close()
+  }
+  if (!(maxAbs < 0.0001)) throw new Error(`${name} maxAbs=${maxAbs}`)
+  return { count, maxAbs }
+}
+async function run() {
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" })
+  if (!adapter || adapter.info.isFallbackAdapter) throw new Error("No hardware WebGPU adapter")
+  const device = await adapter.requestDevice()
+  const errors = []
+  device.addEventListener("uncapturederror", event => errors.push(event.error.message))
+  const model = await loadModel(device, "./")
+  const rows = new Uint8Array(await (await fetch("test.bin")).arrayBuffer())
+  const expected = new Float32Array(await (await fetch("logits.bin")).arrayBuffer())
+  if (rows.length !== 357 * 65 || expected.length !== 3570) throw new Error("Wrong fixture size")
+  const result = { vendor: adapter.info.vendor, architecture: adapter.info.architecture,
+    description: adapter.info.description, matches: 0, correct: 0, maxAbs: 0 }
+  function digit(data) {
+    return data.indexOf(Math.max(...data))
+  }
+  try {
+    const rejected = await model.predict(new Float32Array(63)).then(() => false, () => true)
+    if (!rejected) throw new Error("Wrong input accepted")
+    await checkManifest(device, Float32Array.from(rows.subarray(0, 64), v => v / 16), expected.subarray(0, 10))
+    for (let i = 0; i < 357; i++) {
+      const x = Float32Array.from(rows.subarray(i * 65, i * 65 + 64), v => v / 16)
+      const logits = await model.predict(x)
+      const ref = expected.subarray(i * 10, i * 10 + 10)
+      result.maxAbs = Math.max(result.maxAbs, maxError(logits, ref))
+      if (digit(logits) === digit(ref)) result.matches++
+      if (digit(logits) === rows[i * 65 + 64]) result.correct++
+    }
+    const extra = await (await fetch("extra.json")).json()
+    for (const [name, shape] of Object.entries(extra)) result[name] = await checkExtra(device, name, shape)
+  } finally {
+    model.close()
+    device.destroy()
+  }
+  const closed = await model.predict(new Float32Array(64)).then(() => false, () => true)
+  if (!closed || errors.length || result.matches !== 357 || !(result.maxAbs < 0.0001)) {
+    throw new Error(JSON.stringify({ result, errors, closed }))
+  }
+  return result
+}
+try {
+  status.textContent = "PASS " + JSON.stringify(await run())
+} catch (error) {
+  status.textContent = "FAIL " + error.message
+}
+</script>

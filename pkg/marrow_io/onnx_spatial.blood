@@ -1,0 +1,108 @@
+namespace marrow_io
+
+struct OnnxWindow {
+    kernel: u64
+    stride: i64
+    dilation: i64
+    before: i64
+    after: i64
+    extent: u64
+}
+
+/// ONNX pads are [top, left, bottom, right]. A strided final window can
+/// touch the right padding, but cannot start entirely inside it.
+fn onnx_window(
+    input: u64, kernel: i64, stride: i64, dilation: i64,
+    start: i64, end: i64, auto_pad: str, ceil_mode: bool,
+) -> OnnxWindow fails { marrow_core.MarrowError } {
+    let limit = std.i64.MAX
+    if input == 0u64 || input > limit.to_u64() || kernel <= 0i64 || stride <= 0i64 || dilation <= 0i64 ||
+        start < 0i64 || end < 0i64 || kernel - 1i64 > (limit - 1i64) / dilation {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX invalid window, stride, dilation or padding" }
+    }
+    let width = input.to_i64()
+    let span = (kernel - 1i64) * dilation + 1i64
+    let before = start
+    let after = end
+    if auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER" {
+        let need = span - ((width - 1i64) % stride + 1i64)
+        let total = if need > 0i64 { need } else { 0i64 }
+        before = if auto_pad == "SAME_UPPER" { total / 2i64 } else { total - total / 2i64 }
+        after = total - before
+    } else if !auto_pad.is_empty() && auto_pad != "VALID" && auto_pad != "NOTSET" {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX auto_pad ${auto_pad}" }
+    }
+    if width > limit - before || width + before > limit - after {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX spatial padding overflow" }
+    }
+    let remaining = width + before + after - span
+    let out = if remaining >= 0i64 { remaining / stride + 1i64 } else { 0i64 }
+    if ceil_mode {
+        if remaining < 0i64 && remaining > -stride { out = 1i64 }
+        if remaining > 0i64 && remaining % stride != 0i64 { out += 1i64 }
+        if out > 0i64 && out - 1i64 > (width + before - 1i64) / stride { out -= 1i64 }
+    }
+    if out <= 0i64 || out - 1i64 > (limit - span) / stride {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX window does not fit" }
+    }
+    OnnxWindow { kernel: kernel.to_u64(), stride: stride, dilation: dilation, before: before, after: after, extent: out.to_u64() }
+}
+
+fn onnx_spatial(
+    node: view OnnxNode, input: view OnnxTensor, weights: Option<view OnnxTensor>,
+) -> (OnnxWindow, OnnxWindow) fails { marrow_core.MarrowError } {
+    let kernels = attr_ints(node, "kernel_shape")
+    let strides = attr_ints(node, "strides")
+    let pads = attr_ints(node, "pads")
+    let dilations = attr_ints(node, "dilations")
+    let auto_pad = ""
+    for i in 0u64..node.attrs.len() {
+        if node.attrs[i].name == "auto_pad" { auto_pad = node.attrs[i].s_val.clone() }
+    }
+    if weights is .Some(w) {
+        if w.dims.len() != 4u64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "expected 2D Conv weights" } }
+        if kernels.is_empty() {
+            kernels.push(w.dims[2].to_i64())
+            kernels.push(w.dims[3].to_i64())
+        } else if kernels.len() != 2u64 || kernels[0] != w.dims[2].to_i64() || kernels[1] != w.dims[3].to_i64() {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX kernel_shape differs from weights" }
+        }
+    }
+    if input.dims.len() != 4u64 || kernels.len() != 2u64 ||
+        (!pads.is_empty() && (pads.len() != 4u64 || (!auto_pad.is_empty() && auto_pad != "NOTSET"))) ||
+        (!strides.is_empty() && strides.len() != 2u64) || (!dilations.is_empty() && dilations.len() != 2u64) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected 2D ONNX spatial attributes and NCHW input" }
+    }
+    if strides.is_empty() { for i in 0u64..2u64 { strides.push(1i64) } }
+    if dilations.is_empty() { for i in 0u64..2u64 { dilations.push(1i64) } }
+    if pads.is_empty() { for i in 0u64..4u64 { pads.push(0i64) } }
+    let ceil = attr_i(node, "ceil_mode", 0i64) == 1i64
+    let h = onnx_window(input.dims[2], kernels[0], strides[0], dilations[0], pads[0], pads[2], auto_pad.clone(), ceil)?
+    let w = onnx_window(input.dims[3], kernels[1], strides[1], dilations[1], pads[1], pads[3], auto_pad, ceil)?
+    let capacity = std.i64.MAX.to_u64() / 4u64
+    for d in [input.dims[0], input.dims[1], h.extent, w.extent] {
+        if d != 0u64 && d > capacity { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX spatial output overflow" } }
+        if d > 0u64 { capacity /= d }
+    }
+    (h, w)
+}
+
+/// Materialize asymmetric borders on the host before any device transfer.
+/// Symmetric borders can stay implicit in the convolution kernel.
+fn onnx_conv_input(
+    mut ctx: marrow_core.Context, node: view OnnxNode, x: view OnnxTensor, w: view OnnxTensor,
+) -> (marrow_core.Tensor, OnnxWindow, OnnxWindow) fails { marrow_core.MarrowError } {
+    let (h, width) = onnx_spatial(node, x, .Some(w))?
+    let input = ctx.from_f32_slice(x.data.view_of(), x.dims.view_of(), false)?
+    if h.before == h.after && width.before == width.after { return (input, h, width) }
+    let pad = [width.before, width.after, h.before, h.after]
+    let bytes = std.i64.MAX.to_u64() / 4u64
+    for d in [x.dims[0], x.dims[1], x.dims[2] + h.before.to_u64() + h.after.to_u64(), x.dims[3] + width.before.to_u64() + width.after.to_u64()] {
+        if d == 0u64 || d > bytes { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX padded input overflow" } }
+        bytes /= d
+    }
+    let padded = ctx.constant_pad_nd(input, pad, 0.0f32)?
+    h.before = 0i64
+    width.before = 0i64
+    (padded, h, width)
+}

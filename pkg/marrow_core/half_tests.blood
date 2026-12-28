@@ -1,0 +1,100 @@
+namespace marrow_core
+
+fn cpu_half_rounding() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(29u64)
+    let x = ctx.from_f32_slice([
+        1.00048828125f32, 1.00146484375f32, -1.00048828125f32,
+        2.98023223876953125e-8f32, 8.94069671630859375e-8f32,
+        65504.0f32, 65520.0f32,
+    ], [7u64], false)?
+    let h = ctx.to_dtype(x, .F16)?
+    let expected = [0x3c00u16, 0x3c02u16, 0xbc00u16, 0u16, 2u16, 0x7bffu16, 0x7c00u16]
+    let bytes = ctx.to_raw_bytes(h)?
+    for i in 0u64..expected.len() {
+        assert(std.bytes.load_u16_le(bytes.view_of(), i * 2u64) == expected[i])
+    }
+}
+
+test "CPU half rounds nearest even across normal, subnormal and overflow boundaries" {
+    provide { Backend.CpuSimd } {
+        cpu_half_rounding() catch { _ => assert(false) }
+    }
+}
+
+fn cpu_half_all_patterns(dtype: DType, inf: u16) needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(1u64)
+    let raw = std.bytes.Bytes.with_capacity(131072u64)
+    for i in 0u64..65536u64 {
+        raw.push_u16_le(i.to_u16())
+    }
+    let source = ctx.from_raw_bytes(raw.view_of(), [256u64, 256u64], dtype, false)?
+    let wide = ctx.to_dtype(source, .F32)?
+    let encoded = ctx.to_raw_bytes(ctx.to_dtype(wide, dtype)?)?
+    for i in 0u64..65536u64 {
+        let got = std.bytes.load_u16_le(encoded.view_of(), i * 2u64)
+        let bits = i.to_u16()
+        if (bits & 0x7fffu16) > inf {
+            // A NaN may be quieted or canonicalized when promoted.
+            assert((got & 0x7fffu16) > inf)
+        } else {
+            assert(got == bits)
+        }
+    }
+}
+
+test "CPU half and Bf16 round trip every bit pattern through F32" {
+    provide { Backend.CpuSimd } {
+        cpu_half_all_patterns(.F16, 0x7c00u16) catch { _ => assert(false) }
+        cpu_half_all_patterns(.Bf16, 0x7f80u16) catch { _ => assert(false) }
+    }
+}
+
+fn cpu_half_layout() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(3u64)
+    let initial = ctx.live_counts()
+    let mark = ctx.begin_scope()
+    let x = ctx.from_f32_slice([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], [2u64, 4u64], false)?
+    let sliced = ctx.slice_dim(x, 1i64, 1i64, 4i64, 2i64)?
+    let view = ctx.transpose(sliced, 0i64, 1i64)?
+    let expected = [1.0f32, 5.0f32, 3.0f32, 7.0f32]
+    for dtype in [DType.F16, DType.Bf16] {
+        let h = ctx.to_dtype(view, dtype)?
+        let m = ctx.resolve_meta(h)?
+        assert(m.dtype == dtype && m.rank == 2u8 && m.shape[0] == 2u64 && m.shape[1] == 2u64)
+        assert(m.storage_offset == 0i64 && is_contiguous(m.shape, m.strides, m.rank))
+        let result = ctx.to_f32_vec(h)?
+        for i in 0u64..expected.len() { assert(result[i] == expected[i]) }
+        let empty = ctx.from_f32_slice([], [2u64, 0u64], false)?
+        assert(ctx.to_raw_bytes(ctx.to_dtype(empty, dtype)?)?.is_empty())
+    }
+    ctx.end_scope_backend(mark)
+    assert(ctx.live_counts() == initial)
+}
+
+test "CPU half reads a transposed nonzero offset strided slice and preserves empty tensors" {
+    provide { Backend.CpuSimd } {
+        cpu_half_layout() catch { _ => assert(false) }
+    }
+}
+
+fn cpu_half_no_double_rounding() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(3u64)
+    // The least significant bit puts this F64 just above a halfway value.
+    let above = std.f64.from_bits(0x3ff0020000000001u64)
+    let x = ctx.from_f64_slice([above], [], true)?
+    let normal = ctx.to_raw_bytes(ctx.to_dtype(x, .F16)?)?
+    assert(std.bytes.load_u16_le(normal.view_of(), 0u64) == 0x3c01u16)
+    let initial = ctx.live_counts()
+    ctx.move_tensor_inplace_backend(x, .Cpu, .F16)?
+    assert(ctx.live_counts() == initial)
+    let m = ctx.resolve_meta(x)?
+    assert(m.rank == 0u8 && m.dtype == .F16 && m.pinned)
+    let moved = ctx.to_raw_bytes(x)?
+    assert(std.bytes.load_u16_le(moved.view_of(), 0u64) == 0x3c01u16)
+}
+
+test "CPU half F64 casts round once in ordinary and in-place conversions" {
+    provide { Backend.CpuSimd } {
+        cpu_half_no_double_rounding() catch { _ => assert(false) }
+    }
+}

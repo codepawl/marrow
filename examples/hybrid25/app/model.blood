@@ -1,0 +1,94 @@
+/// The whole architecture lives here. No native extensions, handwritten gradients or device pointers.
+namespace hybrid25
+
+fn split_heads(
+    mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape,
+    flat: marrow_core.Tensor, batch: u64, seq: u64, heads: u64, width: u64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = marrow_autograd.ag_reshape(mut ctx, mut tape, flat, [batch, seq, heads, width])?
+    let t = marrow_autograd.ag_transpose(mut ctx, mut tape, h, 1i64, 2i64)?
+    marrow_autograd.ag_reshape(mut ctx, mut tape, t, [batch * heads, seq, width])?
+}
+
+fn causal_filter(
+    mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape,
+    q: marrow_core.Tensor, seq: u64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if seq == 1u64 { return q }
+    let first = marrow_autograd.ag_slice_dim(mut ctx, mut tape, q, 1i64, 0i64, 1i64)?
+    let pad = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, first, 0.0f32)?
+    let tail = marrow_autograd.ag_slice_dim(mut ctx, mut tape, q, 1i64, 0i64, seq.to_i64() - 1i64)?
+    let delayed = marrow_autograd.ag_cat(mut ctx, mut tape, [pad, tail], 1i64)?
+    let tap = marrow_autograd.ag_mul_scalar(mut ctx, mut tape, delayed, 0.25f32)?
+    marrow_autograd.ag_add(mut ctx, mut tape, q, tap)?
+}
+
+fn mix(
+    mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape,
+    q: marrow_core.Tensor, k: marrow_core.Tensor, v: marrow_core.Tensor,
+    n: u64, seq: u64, width: u64, state: u64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let x = causal_filter(mut ctx, mut tape, q, seq)?
+    let k0 = marrow_autograd.ag_slice_dim(mut ctx, mut tape, k, 2i64, 0i64, 1i64)?
+    let v0 = marrow_autograd.ag_slice_dim(mut ctx, mut tape, v, 2i64, 0i64, 1i64)?
+    let b = marrow_autograd.ag_slice_dim(mut ctx, mut tape, k, 2i64, 1i64, state.to_i64() + 1i64)?
+    let c = marrow_autograd.ag_slice_dim(mut ctx, mut tape, v, 2i64, 1i64, state.to_i64() + 1i64)?
+    let neg = marrow_autograd.ag_neg(mut ctx, mut tape, k0)?
+    let bias = marrow_autograd.ag_add_scalar(mut ctx, mut tape, neg, 2.0f32)?
+    let decay = marrow_autograd.ag_sigmoid(mut ctx, mut tape, bias)?
+    let gate = marrow_autograd.ag_sigmoid(mut ctx, mut tape, v0)?
+    let neg_decay = marrow_autograd.ag_neg(mut ctx, mut tape, decay)?
+    let amount = marrow_autograd.ag_add_scalar(mut ctx, mut tape, neg_decay, 1.0f32)?
+    let write = marrow_autograd.ag_mul(mut ctx, mut tape, amount, x)?
+    let row = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, write, 2i64)?
+    let col = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, b, 3i64)?
+    let outer = marrow_autograd.ag_mul(mut ctx, mut tape, row, col)?
+    let drive = marrow_autograd.ag_reshape(mut ctx, mut tape, outer, [n, seq, state * width])?
+    let memory = marrow_autograd.ag_affine_scan(mut ctx, mut tape, decay, drive)?
+    let matrix = marrow_autograd.ag_reshape(mut ctx, mut tape, memory, [n, seq, state, width])?
+    let read = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, c, 3i64)?
+    let scaled = marrow_autograd.ag_mul(mut ctx, mut tape, matrix, read)?
+    let context = marrow_autograd.ag_sum_dim(mut ctx, mut tape, scaled, 2i64, false)?
+    let skip = marrow_autograd.ag_add(mut ctx, mut tape, x, context)?
+    marrow_autograd.ag_mul(mut ctx, mut tape, gate, skip)?
+}
+
+fn recurrent(
+    block: marrow_nn.TransformerBlock, mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape, input: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(input)?
+    let batch = meta.shape[0u64]
+    let seq = meta.shape[1u64]
+    let heads = block.heads
+    let width = block.head_dim
+    let packed = block.kv_heads * width / heads
+    if packed < 2u64 || packed * heads != block.kv_heads * width || seq == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "need a gate plus state channels for each head" }
+    }
+    let (q, k, v) = block.project_mixer(mut ctx, mut tape, input)?
+    let qh = split_heads(mut ctx, mut tape, q, batch, seq, heads, width)?
+    let kh = split_heads(mut ctx, mut tape, k, batch, seq, heads, packed)?
+    let vh = split_heads(mut ctx, mut tape, v, batch, seq, heads, packed)?
+    let y = mix(mut ctx, mut tape, qh, kh, vh, batch * heads, seq, width, packed - 1u64)?
+    let y4 = marrow_autograd.ag_reshape(mut ctx, mut tape, y, [batch, heads, seq, width])?
+    let aligned = marrow_autograd.ag_transpose(mut ctx, mut tape, y4, 1i64, 2i64)?
+    let mixed = marrow_autograd.ag_reshape(mut ctx, mut tape, aligned, [batch, seq, heads * width])?
+    block.finish_mixer(mut ctx, mut tape, input, mixed)?
+}
+
+fn forward(
+    model: marrow_nn.CausalLM, mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape, ids: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let x = model.tok_emb.forward(mut ctx, mut tape, ids)?
+    for i in 0u64..model.blocks.len() {
+        let block = model.blocks[i]
+        x = if i % 2u64 == 0u64 {
+            block.forward_with_options(mut ctx, mut tape, x, .None, true, true, model.theta)?
+        } else {
+            recurrent(block, mut ctx, mut tape, x)?
+        }
+    }
+    model.project_logits(mut ctx, mut tape, x)?
+}

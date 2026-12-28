@@ -225,53 +225,12 @@ pub fn BatchNorm2d.new(mut ctx: marrow_core.Context, mut reg: ModuleRegistry, mo
     }
 }
 
-priv fn update_running_stats(mut ctx: marrow_core.Context, x: marrow_core.Tensor, running_mean: marrow_core.Tensor, running_var: marrow_core.Tensor, channels: u64, momentum: f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let meta = ctx.resolve_meta(x)?
-    if marrow_core.dev_is_gpu(meta.device) {
-        // GPU BatchNorm2d.forward passes running_mean/running_var to native_batch_norm
-        // which updates running stats on-device during training.
-        return ()
-    }
-    let batch = meta.shape[0u64]
-    let total = marrow_core.compute_numel(meta.shape, meta.rank)
-    let spatial = total / (batch * channels)
-    let count = batch * spatial
-    let xv = ctx.to_f32_vec(x)?
-    let rm = ctx.to_f32_vec(running_mean)?
-    let rv = ctx.to_f32_vec(running_var)?
-    let mom = momentum.to_f64()
-    for c in 0u64..channels {
-        let s: f64 = 0.0f64
-        for n in 0u64..batch {
-            let base = (n * channels + c) * spatial
-            for sp in 0u64..spatial { s += xv[base + sp].to_f64() }
-        }
-        let mean = s / count.to_f64()
-        let vs: f64 = 0.0f64
-        for n in 0u64..batch {
-            let base = (n * channels + c) * spatial
-            for sp in 0u64..spatial {
-                let d = xv[base + sp].to_f64() - mean
-                vs += d * d
-            }
-        }
-        let unbiased = if count > 1u64 { vs / (count - 1u64).to_f64() } else { vs / count.to_f64() }
-        rm[c] = ((1.0f64 - mom) * rm[c].to_f64() + mom * mean).to_f32()
-        rv[c] = ((1.0f64 - mom) * rv[c].to_f64() + mom * unbiased).to_f32()
-    }
-    ctx.write_f32_inplace(running_mean, rm)?
-    ctx.write_f32_inplace(running_var, rv)?
-}
-
 pub fn BatchNorm2d.forward(layer: BatchNorm2d, mut ctx: marrow_core.Context, mut tape: marrow_autograd.Tape, reg: ModuleRegistry, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(x)?
     if meta.rank != 4u8 || meta.shape[1u64] != layer.num_features {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "BatchNorm2d expects [N, C, H, W]" }
     }
     let training = reg.is_training(layer.mod_id)
-    if training {
-        update_running_stats(mut ctx, x, layer.running_mean, layer.running_var, layer.num_features, layer.momentum)?
-    }
     marrow_autograd.ag_batch_norm(mut ctx, mut tape, x, .Some(layer.weight), .Some(layer.bias), .Some(layer.running_mean), .Some(layer.running_var), training, layer.momentum, layer.eps)?
 }
 
@@ -306,7 +265,11 @@ pub fn Conv2d.new_ext(
     groups: i64,
     use_bias: bool,
 ) -> Conv2d needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let g = if groups < 1i64 { 1i64 } else { groups }
+    if groups < 1i64 || stride_h < 1i64 || stride_w < 1i64 || dil_h < 1i64 || dil_w < 1i64 || pad_h < 0i64 || pad_w < 0i64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid Conv2d stride, padding, dilation or groups" }
+    }
+    check_conv_config(in_channels, out_channels, groups.to_u64(), [kernel_h, kernel_w])?
+    let g = groups
     let mod_id = reg.add_module(move name)
     let in_per_g = in_channels / g.to_u64()
     let w = ctx.zeros([out_channels, in_per_g, kernel_h, kernel_w], marrow_core.DType.F32, true)?
@@ -537,6 +500,56 @@ priv fn repeat_kv_heads(mut ctx: marrow_core.Context, mut tape: marrow_autograd.
     marrow_autograd.ag_reshape(mut ctx, mut tape, e, [batch, kv_heads * n_rep, seq_len, head_dim])?
 }
 
+/// Project a sequence before any head reshaping, Q/K normalization or RoPE.
+/// A caller can substitute a differentiable token mixer between this and finish_mixer.
+pub fn TransformerBlock.project_mixer(
+    block: TransformerBlock,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    x: marrow_core.Tensor,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = block.norm1.forward(mut ctx, mut tape, x)?
+    let q_flat = block.q_proj.forward(mut ctx, mut tape, h)?
+    let k_flat = block.k_proj.forward(mut ctx, mut tape, h)?
+    let v_flat = block.v_proj.forward(mut ctx, mut tape, h)?
+    (q_flat, k_flat, v_flat)
+}
+
+/// Feed a custom mixer's output through the block's residual and feed-forward path.
+pub fn TransformerBlock.finish_mixer(
+    block: TransformerBlock,
+    mut ctx: marrow_core.Context,
+    mut tape: marrow_autograd.Tape,
+    residual: marrow_core.Tensor,
+    mixed: marrow_core.Tensor,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(residual)?
+    let mm = ctx.resolve_meta(mixed)?
+    if xm.rank < 2u8 || xm.rank != mm.rank {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "residual and mixer must have equal rank of at least two" }
+    }
+    let last = xm.rank.to_u64() - 1u64
+    for i in 0u64..last {
+        if xm.shape[i] != mm.shape[i] {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "mixer changed the batch or sequence dimensions" }
+        }
+    }
+    let weight = ctx.resolve_meta(block.o_proj.weight)?
+    if mm.shape[last] != weight.shape[1u64] || xm.shape[last] != weight.shape[0u64] {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "mixer or residual width does not match the block" }
+    }
+    let proj_out = block.o_proj.forward(mut ctx, mut tape, mixed)?
+    let x1 = marrow_autograd.ag_add(mut ctx, mut tape, residual, proj_out)?
+
+    let h2 = block.norm2.forward(mut ctx, mut tape, x1)?
+    let gate_lin = block.gate_proj.forward(mut ctx, mut tape, h2)?
+    let gate = if block.use_gelu { marrow_autograd.ag_gelu(mut ctx, mut tape, gate_lin, true)? } else { marrow_autograd.ag_silu(mut ctx, mut tape, gate_lin)? }
+    let up = block.up_proj.forward(mut ctx, mut tape, h2)?
+    let gated = marrow_autograd.ag_mul(mut ctx, mut tape, gate, up)?
+    let ffn = block.down_proj.forward(mut ctx, mut tape, gated)?
+    marrow_autograd.ag_add(mut ctx, mut tape, x1, ffn)?
+}
+
 /// Forward pass supporting `[seq, dim]` (2D) or `[batch, seq, dim]` (3D) with real MHA/GQA, optional RoPE, and `ag_sdpa`.
 pub fn TransformerBlock.forward_with_options(
     block: TransformerBlock,
@@ -559,10 +572,7 @@ pub fn TransformerBlock.forward_with_options(
     let seq = x3m.shape[1u64]
     let q_dim = block.heads * block.head_dim
 
-    let h = block.norm1.forward(mut ctx, mut tape, x3)?
-    let q_flat = block.q_proj.forward(mut ctx, mut tape, h)?
-    let k_flat = block.k_proj.forward(mut ctx, mut tape, h)?
-    let v_flat = block.v_proj.forward(mut ctx, mut tape, h)?
+    let (q_flat, k_flat, v_flat) = block.project_mixer(mut ctx, mut tape, x3)?
 
     let q_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, q_flat, [batch, seq, block.heads, block.head_dim])?
     let k_4d = marrow_autograd.ag_reshape(mut ctx, mut tape, k_flat, [batch, seq, block.kv_heads, block.head_dim])?
@@ -588,16 +598,7 @@ pub fn TransformerBlock.forward_with_options(
     let attn = marrow_autograd.ag_sdpa(mut ctx, mut tape, q, k_rep, v_rep, attn_mask, is_causal, scale)?
     let attn_t = marrow_autograd.ag_permute(mut ctx, mut tape, attn, [0i64, 2i64, 1i64, 3i64])?
     let attn_cat = marrow_autograd.ag_reshape(mut ctx, mut tape, attn_t, [batch, seq, q_dim])?
-    let proj_out = block.o_proj.forward(mut ctx, mut tape, attn_cat)?
-    let x1 = marrow_autograd.ag_add(mut ctx, mut tape, x3, proj_out)?
-
-    let h2 = block.norm2.forward(mut ctx, mut tape, x1)?
-    let gate_lin = block.gate_proj.forward(mut ctx, mut tape, h2)?
-    let gate = if block.use_gelu { marrow_autograd.ag_gelu(mut ctx, mut tape, gate_lin, true)? } else { marrow_autograd.ag_silu(mut ctx, mut tape, gate_lin)? }
-    let up = block.up_proj.forward(mut ctx, mut tape, h2)?
-    let gated = marrow_autograd.ag_mul(mut ctx, mut tape, gate, up)?
-    let ffn = block.down_proj.forward(mut ctx, mut tape, gated)?
-    let out3 = marrow_autograd.ag_add(mut ctx, mut tape, x1, ffn)?
+    let out3 = block.finish_mixer(mut ctx, mut tape, x3, attn_cat)?
     if was_2d {
         return marrow_autograd.ag_squeeze(mut ctx, mut tape, out3, 0i64)?
     }

@@ -29,6 +29,9 @@ jobs:
       BLOOD_VERSION: "0.0.25"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
       - name: Install Blood (Linux/macOS)
         if: runner.os != 'Windows'
@@ -81,41 +84,58 @@ jobs:
             python tests/regression_guard.py
           fi
 
-      - name: Verify and build release binary
+      - name: Build and test both release binaries
         shell: bash
         run: |
           set -euo pipefail
           blood pkg fetch
-          blood check
-          blood test
+          blood check --frozen
+          blood test --frozen
           mkdir -p dist
           OUT="dist/marrow_run-${{ matrix.target }}${{ matrix.ext }}"
-          blood build marrow_run.main --release -o "$OUT"
+          HUB="dist/marrow_hub-${{ matrix.target }}${{ matrix.ext }}"
+          blood build marrow_run.main --frozen --release -o "$OUT"
+          blood build marrow_hub_bin.main --frozen --release -o "$HUB"
+          VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' pkg/marrow_core/package.blood | tr -d '\r')"
+          test -n "$VERSION"
+          test "$("$OUT" --version | tr -d '\r')" = "marrow_run $VERSION"
+          test "$("$HUB" --version | tr -d '\r')" = "marrow_hub $VERSION"
+          "$OUT" --help >/dev/null
+          "$HUB" --help >/dev/null
           PYTHON=python3
           if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
           "$PYTHON" tests/train_cli_regression.py "$OUT"
+          "$PYTHON" tests/hub_cli.py --hub "$HUB"
           "$PYTHON" tests/new_project.py
-          VER="$("$OUT" --version | tr -d '\r')"
-          echo "$VER"
-          VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' pkg/marrow_core/package.blood)"
-          test -n "$VERSION"
-          test "$VER" = "marrow_run $VERSION"
+          "$PYTHON" tests/ddp_processes.py
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            "$PYTHON" tests/hybrid25_consumer.py
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             test "$GITHUB_REF_NAME" = "v$VERSION"
           fi
           pushd dist >/dev/null
-          OUT="$(basename "$OUT")"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$OUT" > "${OUT}.sha256"
-          else
-            shasum -a 256 "$OUT" > "${OUT}.sha256"
-          fi
+          for file in "$(basename "$OUT")" "$(basename "$HUB")"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -b "$file" > "$file.sha256"
+            else
+              shasum -a 256 -b "$file" > "$file.sha256"
+            fi
+          done
           popd >/dev/null
 
-      - name: Run the Linux binary on stock Ubuntu 24.04
+      - name: Run both Linux binaries on stock Ubuntu 24.04
         if: runner.os == 'Linux'
         shell: bash
-        run: bash tests/linux_binary_compat.sh dist/marrow_run-${{ matrix.target }}
+        run: bash tests/linux_binary_compat.sh dist/marrow_run-${{ matrix.target }} dist/marrow_hub-${{ matrix.target }}
+
+      - name: Compare Linux ONNX inference with NumPy
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0
+          python tests/onnx_axis_gate.py --runner dist/marrow_run-${{ matrix.target }}
 
       - name: Compile CUDA with spaces in Windows temporary paths
         if: runner.os == 'Windows'
@@ -127,6 +147,7 @@ jobs:
         with:
           name: marrow_run-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
           retention-days: 1
 
   publish:
@@ -141,7 +162,22 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Check every downloaded executable and checksum
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for target in linux-x86_64 macos-arm64 windows-x86_64.exe; do
+            for tool in marrow_run marrow_hub; do
+              file="$tool-$target"
+              test -s "$file"
+              sha256sum -b "$file" | cmp - "$file.sha256"
+            done
+          done
+          test "$(find . -type f | wc -l)" -eq 12
+
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

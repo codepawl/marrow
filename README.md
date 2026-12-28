@@ -32,7 +32,7 @@ All 7 pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow
 
 ## Install
 
-Download [marrow_run v0.3.3](https://github.com/codepawl/marrow/releases/tag/v0.3.3) for Windows x64, Linux x64 or macOS arm64. Verify the executable against its `.sha256` file. Run `marrow_run --version` after renaming the download to `marrow_run` or `marrow_run.exe`.
+Download [v0.3.4](https://github.com/codepawl/marrow/releases/tag/v0.3.4) for Windows x64, Linux x64 or macOS arm64. Choose `marrow_run` for training and inference or [`marrow_hub`](docs/model-hub.md) to download and inspect weights. Each executable has a matching `.sha256` file. [Verify and install a download](docs/getting-started.md#run-a-prebuilt-executable).
 
 The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
@@ -45,7 +45,7 @@ The installer now supports Windows temporary folders with spaces in their names.
 macOS / Linux:
 
 ```bash
-git clone --branch v0.3.3 --depth 1 https://github.com/codepawl/marrow.git
+git clone --branch v0.3.4 --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 ./scripts/install.sh
 ```
@@ -53,7 +53,7 @@ cd marrow
 Windows (PowerShell 5.1+):
 
 ```powershell
-git clone --branch v0.3.3 --depth 1 https://github.com/codepawl/marrow.git
+git clone --branch v0.3.4 --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```
@@ -73,7 +73,7 @@ marrow_run chat qwen3.5-35b-a3b --no-think
 
 ### Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.3`. If you import the six core packages individually, pin each one to `--tag=v0.3.3`.
+Use Blood `0.0.25` with marrow `v0.3.4`. If you import the six core packages individually, pin each one to `--tag=v0.3.4`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -85,9 +85,18 @@ The script copies the six core packages and their manifests into an empty projec
 
 To train a CNN on handwritten digits, pass `--example digits` with a different destination and follow [the digits guide](examples/digits/README.md). It includes the data preparation script and a PyTorch check of the reloaded model.
 
+## Train and deploy
+
+These examples ship with the source archive. The [verification checklist](docs/verification.md) lists tested devices, reproduction steps and open checks.
+
+- [Train a 25M hybrid model](examples/hybrid25/README.md) and [resume with its optimizer and token position](examples/hybrid25/README.md#continue-training).
+- [Compile a graph or debug a gradient](docs/custom-training.md) and [train across processes](examples/ddp/README.md).
+- [Import a Keras model](docs/keras.md), [inspect a model from the Hub](docs/model-hub.md) or [load paired images and audio](docs/paired-media.md).
+- Export a trained network to [WebGPU](examples/webgpu/README.md) or [freestanding C and Android JNI](examples/edge/README.md).
+
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `246` passing tests.
+1. Run the test suite in the repository root. It prints `378` passing tests.
 
 ```bash
 blood test
@@ -285,6 +294,6 @@ Company sponsorships start at $100/month across all active CodePawl repos and 30
 - [GPU and Backends](docs/gpu-and-backends.md): `DeviceTransfer`, graph sessions, native GPU training, and AMP FP16.
 - [Benchmarks](docs/benchmarks.md): full verified tables, reproduction commands, and known caveats.
 - [Benchmark Methodology](docs/benchmark-methodology.md): fairness rules, accuracy gates, and dual timers.
-- [Changelog](CHANGELOG.md): release notes for `v0.3.3` and earlier versions.
+- [Changelog](CHANGELOG.md): release notes for `v0.3.4` and earlier versions.
 - [Roadmap](ROADMAP.md): milestone history and long-term upgrade triggers.
 - [License](LICENSE): MIT.

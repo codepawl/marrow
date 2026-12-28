@@ -1,0 +1,83 @@
+/// Two local minibatches or one equivalent full batch.
+namespace marrow_ddp
+
+fn train(device: marrow_core.Device) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(42u64)
+    ctx.strict_device = true
+    let outer = ctx.begin_scope()
+    defer ctx.end_scope_backend(outer)
+    let tape = marrow_autograd.Tape.new()
+    let rank = marrow_core.Collective.rank().to_u64()
+    let world = marrow_core.Collective.world_size().to_u64()
+    let batch = 4u64 / world
+    let begin = rank * batch
+    let end = begin + batch
+    let xs = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 1.0f32, 0.0f32, -1.0f32]
+    let ys = [2.0f32, -1.0f32, 3.0f32, 1.0f32]
+    let x = ctx.to_device_backend(ctx.from_f32_slice(xs[begin * 2u64..end * 2u64], [batch, 2u64], false)?, device)?
+    let y = ctx.to_device_backend(ctx.from_f32_slice(ys[begin..end], [batch, 1u64], false)?, device)?
+    let w = ctx.to_device_backend(ctx.zeros([1u64, 2u64], .F32, false)?, device)?
+    let b = ctx.to_device_backend(ctx.zeros([1u64], .F32, false)?, device)?
+    ctx.set_requires_grad(w, true)?
+    ctx.set_requires_grad(b, true)?
+    let params = [w, b]
+    let opt = marrow_optim.SGD.new(params, 0.125f32, 0.0f32, 0.0f32, 0.0f32, false)
+    let base = ctx.live_counts()
+    for step in 0u64..8u64 {
+        let mark = ctx.begin_scope()
+        let pred = marrow_autograd.ag_linear(mut ctx, mut tape, x, w, .Some(b))?
+        let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y)?
+        tape.backward(mut ctx, loss, .None, false)?
+        tape.clear()
+        marrow_nn.ddp_sync_grads(mut ctx, params)?
+        opt.step(mut ctx)?
+        opt.zero_grad_backend(mut ctx)?
+        let weight = ctx.to_f32_vec(ctx.to_device_backend(w, .Cpu)?)?
+        let bias = ctx.to_f32_vec(ctx.to_device_backend(b, .Cpu)?)?
+        ctx.end_scope_backend(mark)
+        if ctx.live_counts() != base {
+            fail marrow_core.MarrowError.Io { detail: "live tensor count changed at step ${step}" }
+        }
+        std.sys.Stdio.write_out("${rank} ${step} ${weight[0u64]} ${weight[1u64]} ${bias[0u64]}\n") catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "cannot report weights" }
+        }
+    }
+    marrow_core.Collective.barrier() catch { err => fail err }
+}
+
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if args.len() == 1u64 && (args[0u64] == "adam" || args[0u64] == "shard-local") {
+        provide { marrow_core.Collective.Local } {
+            sharded_train(.Cpu, args[0u64] == "adam")?
+        }
+        return ()
+    }
+    if args.len() == 1u64 && args[0u64] == "reference" {
+        provide { marrow_core.Collective.Local } {
+            train(.Cpu)?
+        }
+        return ()
+    }
+    if args.len() < 2u64 {
+        fail marrow_core.MarrowError.Io { detail: "usage: marrow_ddp <empty-shared-dir> <rank 0 or 1> | reference" }
+    }
+    let rank = std.num.parse_u32(args[1u64]) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "invalid rank" }
+    }
+    let mode = if args.len() > 2u64 { args[2u64].clone() } else { "train" }
+    if mode == "solo" || mode == "scale" {
+        scale_workers(.Cpu, args[0u64], rank, mode)?
+        return ()
+    }
+    let timeout = if mode == "timeout" { 100u32 } else { 5000u32 }
+    let size = if mode == "trio" || (mode == "world" && rank == 1u32) { 3u32 } else { 2u32 }
+    provide { marrow_dist.Collective.Files(args[0u64], rank, size, timeout) } {
+        if mode == "shard" {
+            sharded_train(.Cpu, false)?
+        } else if mode == "train" {
+            train(.Cpu)?
+        } else {
+            checks(mode)?
+        }
+    }
+}

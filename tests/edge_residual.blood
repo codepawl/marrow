@@ -1,0 +1,75 @@
+/// An extra deployment parity case covering branches, pooling and optional bias.
+namespace marrow_digits
+
+fn save_edge(path: str, data: [u8]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.write_atomic(path, data) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot write edge test fixture" }
+    }
+}
+
+fn save_fixture(
+    name: str, mut m: marrow_nn.ModelCtx, g: marrow_nn.GraphBuilder, dims: [u64], input: marrow_core.Tensor,
+) needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    m.eval()
+    let header = marrow_nn.export_edge_c(m, g, dims)?
+    save_edge("data/${name}.h", header.view_of())?
+    let model = marrow_nn.export_webgpu(m, g, dims)?
+    save_edge("data/${name}.model.json", model.manifest.view_of())?
+    save_edge("data/${name}.model.wgsl", model.shader.view_of())?
+    save_edge("data/${name}.weights.bin", model.weights.view_of())?
+    let z = g.forward(mut m, input)?
+    let named = Map.new<str, marrow_core.Tensor>()
+    named.insert("inputs", input)
+    named.insert("logits", z)
+    let bytes = marrow_io.write_safetensors(m.ctx, named)?
+    save_edge("data/${name}.safetensors", bytes.view_of())?
+}
+
+fn cancellation() needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = marrow_nn.ModelCtx.new(33u64, "cancellation")
+    let g = marrow_nn.GraphBuilder.new()
+    let a = g.conv2d(mut m, "conv", g.input(), 2u64, 2u64, 1u64, 1i64, 0i64, true)?
+    let b = g.flatten(a, 1i64, -1i64)
+    let _head = g.linear(mut m, "head", b, 2u64, 2u64, true)?
+    // Adding bias first loses it when the large products cancel.
+    let p = m.params()
+    m.ctx.write_f32_inplace(p[0], [1.0e8f32, -1.0e8f32, 1.0e8f32, -1.0e8f32])?
+    m.ctx.write_f32_inplace(p[1], [1.0f32, 1.0f32])?
+    m.ctx.write_f32_inplace(p[2], [1.0e8f32, -1.0e8f32, 0.0f32, 1.0f32])?
+    m.ctx.write_f32_inplace(p[3], [1.0f32, 0.5f32])?
+    let dims = [1u64, 2u64, 1u64, 1u64]
+    let input = m.ctx.from_f32_slice([1.0f32, 1.0f32], dims, false)?
+    save_fixture("cancellation", mut m, g, dims, input)?
+}
+
+fn residual() needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = marrow_nn.ModelCtx.new(491u64, "residual")
+    let g = marrow_nn.GraphBuilder.new()
+    let x = g.input()
+    let a = g.conv2d(mut m, "conv", x, 2u64, 2u64, 3u64, 1i64, 1i64, false)?
+    let b = g.add(a, x)
+    let c = g.mul(b, a)
+    let p = g.max_pool2d(c, 3u64, 2u64, 1u64)
+    let h = g.flatten(p, -3i64, -1i64)
+    let _head = g.linear(mut m, "head", h, 12u64, 4u64, false)?
+    let dims = [1u64, 2u64, 3u64, 5u64]
+    let v = Vec.new<f32>()
+    for i in 0u64..210u64 {
+        v.push(((i * 7u64) % 31u64).to_f32() / 16.0f32 - 1.0f32)
+    }
+    let input = m.ctx.from_f32_slice(v.view_of(), [7u64, 2u64, 3u64, 5u64], false)?
+    save_fixture("residual", mut m, g, dims, input)?
+    cancellation()?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        residual() catch {
+            err => {
+                std.sys.Stdio.eprintln(std.text.show(err))
+                return 1u8
+            }
+        }
+    }
+    0u8
+}

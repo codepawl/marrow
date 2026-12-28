@@ -1,0 +1,167 @@
+/// Inclusive recurrence with a zero initial state, independent across batches and channels.
+namespace marrow_autograd
+
+fn check_scan_input(
+    meta: marrow_core.TensorMeta, device: marrow_core.Device
+) fails { marrow_core.MarrowError } {
+    if meta.dtype != marrow_core.DType.F32 && meta.dtype != marrow_core.DType.F16 && meta.dtype != marrow_core.DType.Bf16 {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: marrow_core.DType.F32, got: meta.dtype }
+    }
+    if meta.device != device {
+        fail marrow_core.MarrowError.DeviceMismatch { expected: device, got: meta.device }
+    }
+    if meta.rank != 3u8 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "affine_scan requires rank 3 [batch, time, channels]" }
+    }
+}
+
+/// Computes state[t] = decay[t] * state[t-1] + drive[t] over time axis 1.
+/// Drive and output have shape [N,T,D]. Decay can be [N,T,D] or [N,T,1].
+/// Both inputs must have the same floating dtype. Accumulate in F32 on device.
+pub fn ag_affine_scan(
+    mut ctx: marrow_core.Context, mut tape: Tape,
+    decay: marrow_core.Tensor, drive: marrow_core.Tensor
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(decay)?
+    let bm = ctx.resolve_meta(drive)?
+    check_scan_input(am, bm.device)?
+    check_scan_input(bm, bm.device)?
+    if am.shape[0] != bm.shape[0] || am.shape[1] != bm.shape[1] ||
+        (am.shape[2] != bm.shape[2] && am.shape[2] != 1u64) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "affine_scan expects decay [N,T,1] or [N,T,D] matching drive [N,T,D]" }
+    }
+    if am.dtype != bm.dtype {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: bm.dtype, got: am.dtype }
+    }
+    if bm.dtype != marrow_core.DType.F32 {
+        let a = ag_to_dtype(mut ctx, mut tape, decay, marrow_core.DType.F32)?
+        let b = ag_to_dtype(mut ctx, mut tape, drive, marrow_core.DType.F32)?
+        let y = scan_f32(mut ctx, mut tape, a, b)?
+        return ag_to_dtype(mut ctx, mut tape, y, bm.dtype)?
+    }
+    scan_f32(mut ctx, mut tape, decay, drive)?
+}
+
+fn scan_f32(
+    mut ctx: marrow_core.Context, mut tape: Tape,
+    decay: marrow_core.Tensor, drive: marrow_core.Tensor
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let am = ctx.resolve_meta(decay)?
+    let bm = ctx.resolve_meta(drive)?
+    let state = match bm.device {
+        marrow_core.Device.Cpu => scan_cpu(mut ctx, decay, drive, am, bm)?
+        marrow_core.Device.Cuda { .. } => scan_device(mut ctx, decay, drive, am, bm)?
+        _ => fail marrow_core.MarrowError.UnsupportedOp { name: "affine_scan requires CPU or CUDA" }
+    }
+    if !tape.grad_enabled || !(am.requires_grad || bm.requires_grad) { return state }
+    let _a = tape.ensure_leaf_node(mut ctx, decay)?
+    let _b = tape.ensure_leaf_node(mut ctx, drive)?
+    mark_output_grad(mut ctx, mut tape, state, GradNode.AffineScan {
+        decay: save_tensor(ctx, decay)?,
+        drive: save_tensor(ctx, drive)?,
+        state: save_tensor(ctx, state)?,
+    })?
+}
+
+fn scan_cpu(
+    mut ctx: marrow_core.Context, decay: marrow_core.Tensor, drive: marrow_core.Tensor,
+    am: marrow_core.TensorMeta, bm: marrow_core.TensorMeta
+) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    let a = ctx.to_f32_vec(decay)?
+    let b = ctx.to_f32_vec(drive)?
+    let (state, bucket) = ctx.pop_f32_buf(b.len())
+    let time = bm.shape[1]
+    let width = bm.shape[2]
+    let stride = am.shape[2]
+    for n in 0u64..bm.shape[0] {
+        for t in 0u64..time {
+            let row = n * time + t
+            for c in 0u64..width {
+                let i = row * width + c
+                let k = row * stride + if stride == 1u64 { 0u64 } else { c }
+                state[i] = if t == 0u64 { b[i] } else { a[k] * state[i - width] + b[i] }
+            }
+        }
+    }
+    ctx.register_f32_tensor(move state, bucket, bm.shape, bm.rank, false)
+}
+
+fn scan_device(
+    mut ctx: marrow_core.Context, decay: marrow_core.Tensor, drive: marrow_core.Tensor,
+    am: marrow_core.TensorMeta, bm: marrow_core.TensorMeta
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let state = ctx.alloc_device_tensor(bm.shape, bm.rank, bm.dtype, bm.device, false)?
+    if marrow_core.compute_numel(bm.shape, bm.rank) == 0u64 { return state }
+    let (a, _ad, _am) = ctx.dev_ptr_contig(decay)?
+    let (b, _bd, _bm) = ctx.dev_ptr_contig(drive)?
+    let (s, _sd, _sm) = ctx.dev_tensor_ptr(state)?
+    let dims = [bm.shape[0].to_i64(), bm.shape[1].to_i64(), bm.shape[2].to_i64(), am.shape[2].to_i64()]
+    match marrow_core.Backend.dev_exec(bm.device, marrow_core.DEV_OP_AFFINE_SCAN_FWD, bm.dtype, [a, b, s], dims, []) {
+        .Ok(_) => state
+        .Err(err) => fail err
+    }
+}
+
+fn backward_affine_scan(
+    mut ctx: marrow_core.Context, decay: SavedTensor, state: SavedTensor, grad: marrow_core.Tensor
+) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let sm = state.meta
+    let gm = ctx.resolve_meta(grad)?
+    check_scan_input(gm, sm.device)?
+    if !marrow_core.shape_eq(gm.shape, gm.rank, sm.shape, sm.rank) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "affine_scan upstream gradient shape must match the output" }
+    }
+    if sm.device != marrow_core.Device.Cpu {
+        return scan_device_backward(mut ctx, decay, state, grad)?
+    }
+    let a = ctx.to_f32_vec(decay.tensor)?
+    let s = ctx.to_f32_vec(state.tensor)?
+    let g = ctx.to_f32_vec(grad)?
+    let (da, a_bucket) = ctx.pop_f32_buf(a.len())
+    let (db, b_bucket) = ctx.pop_f32_buf(s.len())
+    let time = sm.shape[1]
+    let width = sm.shape[2]
+    let stride = decay.meta.shape[2]
+    for n in 0u64..sm.shape[0] {
+        for c in 0u64..width {
+            let carry = 0.0f32
+            for rev in 0u64..time {
+                let t = time - 1u64 - rev
+                let row = n * time + t
+                let i = row * width + c
+                let k = row * stride + if stride == 1u64 { 0u64 } else { c }
+                db[i] = g[i] + carry
+                if t > 0u64 {
+                    da[k] += db[i] * s[i - width]
+                    carry = a[k] * db[i]
+                }
+            }
+        }
+    }
+    let ga = ctx.register_f32_tensor(move da, a_bucket, decay.meta.shape, sm.rank, false)
+    let gb = ctx.register_f32_tensor(move db, b_bucket, sm.shape, sm.rank, false)
+    (ga, gb)
+}
+
+fn scan_device_backward(
+    mut ctx: marrow_core.Context, decay: SavedTensor, state: SavedTensor, grad: marrow_core.Tensor
+) -> (marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let sm = state.meta
+    let am = decay.meta
+    let gb = ctx.alloc_device_tensor(sm.shape, sm.rank, sm.dtype, sm.device, false)?
+    if marrow_core.compute_numel(sm.shape, sm.rank) == 0u64 {
+        let zeros = ctx.full_on_device(am.shape[0u64..3u64], 0.0f32, am.dtype, am.device, false)?
+        return (zeros, gb)
+    }
+    let ga = ctx.alloc_device_tensor(am.shape, am.rank, am.dtype, am.device, false)?
+    let (a, _ad, _am) = ctx.dev_ptr_contig(decay.tensor)?
+    let (s, _sd, _sm) = ctx.dev_ptr_contig(state.tensor)?
+    let (g, _gd, _gm) = ctx.dev_ptr_contig(grad)?
+    let (da, _dad, _dam) = ctx.dev_tensor_ptr(ga)?
+    let (db, _dbd, _dbm) = ctx.dev_tensor_ptr(gb)?
+    let dims = [sm.shape[0].to_i64(), sm.shape[1].to_i64(), sm.shape[2].to_i64(), am.shape[2].to_i64()]
+    match marrow_core.Backend.dev_exec(sm.device, marrow_core.DEV_OP_AFFINE_SCAN_BWD, sm.dtype, [a, s, g, da, db], dims, []) {
+        .Ok(_) => (ga, gb)
+        .Err(err) => fail err
+    }
+}

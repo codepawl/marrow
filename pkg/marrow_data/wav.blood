@@ -1,0 +1,114 @@
+/// RIFF/WAVE integer PCM. Chunk sizes exclude the alignment byte.
+namespace marrow_data
+
+@derive(Copy)
+struct WaveInfo {
+    channels: u64
+    rate: u64
+    step: u64
+    offset: u64
+    frames: u64
+}
+
+fn pcm16_format(fmt: [u8]) -> bool {
+    if fmt.len() < 16u64 || std.bytes.load_u16_le(fmt, 14u64) != 16u16 { return false }
+    let tag = std.bytes.load_u16_le(fmt, 0u64)
+    if tag == 1u16 { return true }
+    if tag != 0xfffeu16 || fmt.len() < 40u64 { return false }
+    let extension = std.bytes.load_u16_le(fmt, 16u64).to_u64()
+    // WAVEFORMATEXTENSIBLE stores the actual subtype as a GUID in little-endian layout.
+    extension >= 22u64 && extension + 18u64 <= fmt.len() &&
+        std.bytes.load_u16_le(fmt, 18u64) == 16u16 &&
+        std.bytes.load_u64_be(fmt, 24u64) == 0x0100000000001000u64 &&
+        std.bytes.load_u64_be(fmt, 32u64) == 0x800000aa00389b71u64
+}
+
+fn wave_info(data: [u8]) -> WaveInfo fails { marrow_core.MarrowError } {
+    if data.len() < 12u64 || data.len() > 67108864u64 ||
+        std.bytes.load_u32_be(data, 0u64) != 0x52494646u32 ||
+        std.bytes.load_u32_be(data, 8u64) != 0x57415645u32 ||
+        std.bytes.load_u32_le(data, 4u64).to_u64() + 8u64 != data.len() {
+        fail media_error("expected RIFF/WAVE up to 64 MiB")
+    }
+    let info = WaveInfo { channels: 0u64, rate: 0u64, step: 0u64, offset: 0u64, frames: 0u64 }
+    let at = 12u64
+    while at + 8u64 <= data.len() {
+        let kind = std.bytes.load_u32_be(data, at)
+        let size = std.bytes.load_u32_le(data, at + 4u64).to_u64()
+        let pos = at + 8u64
+        at = pos + size + size % 2u64
+        if at > data.len() { fail media_error("truncated WAV chunk") }
+        if kind == 0x666d7420u32 {
+            if info.step != 0u64 || !pcm16_format(data[pos..(pos + size)]) {
+                fail media_error("expected one 16-bit PCM WAV format chunk")
+            }
+            info.channels = std.bytes.load_u16_le(data, pos + 2u64).to_u64()
+            info.rate = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+            info.step = info.channels * 2u64
+            if info.channels < 1u64 || info.channels > 2u64 || info.rate == 0u64 || info.rate > 768000u64 ||
+                std.bytes.load_u32_le(data, pos + 8u64).to_u64() != info.rate * info.step ||
+                std.bytes.load_u16_le(data, pos + 12u64).to_u64() != info.step {
+                fail media_error("expected mono or stereo PCM with a consistent byte rate and block size")
+            }
+        } else if kind == 0x64617461u32 {
+            if info.step == 0u64 || info.frames != 0u64 || size == 0u64 || size % info.step != 0u64 {
+                fail media_error("expected one nonempty WAV data chunk aligned to PCM frames after fmt")
+            }
+            info.offset = pos
+            info.frames = size / info.step
+        }
+    }
+    if at != data.len() || info.frames == 0u64 { fail media_error("invalid WAV chunk layout") }
+    info
+}
+
+fn wave_sample(data: [u8], info: WaveInfo, index: u64) -> f32 {
+    let pos = info.offset + index * info.step
+    let left = std.bytes.load_i16_le(data, pos).to_f32()
+    if info.channels == 1u64 { return left / 32768.0f32 }
+    let right = std.bytes.load_i16_le(data, pos + 2u64).to_f32()
+    (left + right) / 65536.0f32
+}
+
+// Count time in integer ticks. One source frame covers target_rate ticks.
+fn resample_one(data: [u8], info: WaveInfo, start: u64, target_rate: u64) -> f32 {
+    let i = start / target_rate
+    if info.rate <= target_rate {
+        let a = wave_sample(data, info, i)
+        let rem = start % target_rate
+        if rem == 0u64 || i + 1u64 == info.frames { return a }
+        let b = wave_sample(data, info, i + 1u64)
+        return a + (b - a) * rem.to_f32() / target_rate.to_f32()
+    }
+    let end = std.num.min(start + info.rate, info.frames * target_rate)
+    let sum = 0.0f64
+    let at = start
+    while at < end {
+        let k = at / target_rate
+        let stop = std.num.min(end, (k + 1u64) * target_rate)
+        sum += wave_sample(data, info, k).to_f64() * (stop - at).to_f64()
+        at = stop
+    }
+    (sum / (end - start).to_f64()).to_f32()
+}
+
+fn append_wave(mut out: Vec<f32>, data: [u8], cfg: AudioTransform) -> u64 fails { marrow_core.MarrowError } {
+    let info = wave_info(data)?
+    let rate = cfg.sample_rate.to_u64()
+    let length = std.num.min(cfg.samples, (info.frames * rate + info.rate - 1u64) / info.rate)
+    for i in 0u64..length {
+        out.push(resample_one(data, info, i * info.rate, rate))
+    }
+    for _i in length..cfg.samples { out.push(0.0f32) }
+    length
+}
+
+/// Decode mono or stereo PCM16 into a fixed mono waveform and its valid length.
+/// Uses linear interpolation to upsample and area averaging to downsample.
+/// The output starts at frame zero, with trailing silence for shorter clips.
+pub fn decode_wav(data: [u8], cfg: AudioTransform) -> (Vec<f32>, u64) fails { marrow_core.MarrowError } {
+    let count = audio_len(cfg)?
+    let out = Vec.with_capacity<f32>(count)
+    let length = append_wave(mut out, data, cfg)?
+    (move out, length)
+}

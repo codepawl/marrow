@@ -1,0 +1,222 @@
+/// Exercised by tests/ddp_processes.py under two independent providers.
+namespace marrow_ddp
+
+fn expect(
+    ctx: marrow_core.Context, t: marrow_core.Tensor, dims: [u64], expected: [f32],
+) fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(t)?
+    let (shape, rank) = marrow_core.shape_from_slice(dims)?
+    let actual = ctx.to_f32_vec(t)?
+    if !marrow_core.shape_eq(m.shape, m.rank, shape, rank) || actual.len() != expected.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unexpected collective result size" }
+    }
+    for i in 0u64..expected.len() {
+        if actual[i] != expected[i] {
+            fail marrow_core.MarrowError.Io { detail: "index ${i} expected ${expected[i]} got ${actual[i]}" }
+        }
+    }
+}
+
+fn check_unused(mut ctx: marrow_core.Context, rank: u32) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let p = ctx.zeros([2u64], .F32, false)?
+    let q = ctx.zeros([2u64], .F32, false)?
+    let unused = ctx.zeros([2u64], .F32, false)?
+    let mark = ctx.begin_scope()
+    let grad = ctx.from_f32_slice([2.0f32, 6.0f32], [2u64], false)?
+    if rank == 0u32 {
+        ctx.set_grad(p, grad)?
+    } else {
+        ctx.set_grad(q, grad)?
+    }
+    marrow_nn.ddp_sync_grads(mut ctx, [p, q, unused])?
+    ctx.end_scope_backend(mark)
+    for t in [p, q] {
+        let .Some(g) = ctx.get_grad(t)? else {
+            fail marrow_core.MarrowError.Io { detail: "missing averaged gradient" }
+        }
+        expect(ctx, g, [2u64], [1.0f32, 3.0f32])?
+        ctx.zero_grad_backend(t)?
+    }
+    if ctx.get_grad(unused)? is .Some(_) {
+        fail marrow_core.MarrowError.Io { detail: "globally unused gradient was materialized" }
+    }
+}
+
+fn check_collectives(
+    mut ctx: marrow_core.Context, x: marrow_core.Tensor,
+) needs { marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let gathered = marrow_core.Collective.all_gather_f32(mut ctx, x, -1i64) catch { err => fail err }
+    expect(ctx, gathered, [2u64, 2u64], [1.0f32, 3.0f32, 4.0f32, 2.0f32])?
+    let src = marrow_core.Collective.broadcast_f32(mut ctx, x, 1u32) catch { err => fail err }
+    expect(ctx, src, [2u64, 1u64], [3.0f32, 2.0f32])?
+    let sum = marrow_core.Collective.all_reduce_f32(mut ctx, x, .Sum) catch { err => fail err }
+    expect(ctx, sum, [2u64, 1u64], [4.0f32, 6.0f32])?
+    let min = marrow_core.Collective.all_reduce_f32(mut ctx, x, .Min) catch { err => fail err }
+    expect(ctx, min, [2u64, 1u64], [1.0f32, 2.0f32])?
+    let max = marrow_core.Collective.all_reduce_f32(mut ctx, x, .Max) catch { err => fail err }
+    expect(ctx, max, [2u64, 1u64], [3.0f32, 4.0f32])?
+}
+
+fn check_large_mean(mut ctx: marrow_core.Context) needs { marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let big = std.f32.from_bits(2139095039u32)
+    let tiny = std.f32.from_bits(1u32)
+    let values = [big, tiny, -big, -tiny]
+    let t = ctx.from_f32_slice(values, [4u64], false)?
+    let y = marrow_core.Collective.all_reduce_f32(mut ctx, t, .Mean) catch { err => fail err }
+    expect(ctx, y, [4u64], values)?
+    let z = marrow_core.Collective.reduce_scatter_mean_f32(mut ctx, t) catch { err => fail err }
+    let start = marrow_core.Collective.rank().to_u64() * 2u64
+    expect(ctx, z, [2u64], values[start..start + 2u64])?
+}
+
+fn check_accumulation(
+    mut ctx: marrow_core.Context, x: marrow_core.Tensor, rank: u32,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let src = ctx.zeros([2u64, 1u64], .F32, false)?
+    let p = marrow_nn.ShardedParameter.new(mut ctx, src)?
+    for pass in 0u64..3u64 {
+        let mark = ctx.begin_scope()
+        let w = p.materialize(mut ctx)?
+        if pass == 0u64 {
+            // A second outstanding forward must not invalidate the first one.
+            let _other = p.materialize(mut ctx)?
+        }
+        if pass == 0u64 || (pass == 1u64 && rank == 0u32) {
+            ctx.set_grad(w, ctx.clone_tensor(x)?)?
+        }
+        p.reduce_grad(mut ctx, w)?
+        ctx.end_scope_backend(mark)
+        let .Some(grad) = ctx.get_grad(p.local)? else {
+            fail marrow_core.MarrowError.Io { detail: "missing accumulated shard gradient" }
+        }
+        let expected = if pass == 0u64 { [2.0f32, 3.0f32] } else { [2.5f32, 5.0f32] }
+        expect(ctx, grad, [1u64], [expected[rank.to_u64()]])?
+    }
+    ctx.zero_grad_backend(p.local)?
+    let unused = p.materialize(mut ctx)?
+    p.reduce_grad(mut ctx, unused)?
+    if ctx.get_grad(p.local)? is .Some(_) {
+        fail marrow_core.MarrowError.Io { detail: "globally unused shard acquired a gradient" }
+    }
+    p.release(mut ctx)?
+}
+
+// Public release now rejects live gradients. Reattach the retired key only
+// in this fault-injection test so peers still see a genuine stale handle.
+fn inject_stale_gradient(mut ctx: marrow_core.Context, param: marrow_core.Tensor) fails { marrow_core.MarrowError } {
+    let .Some(g) = ctx.get_grad(param)? else {
+        fail marrow_core.MarrowError.Io { detail: "expected a gradient before fault injection" }
+    }
+    ctx.zero_grad(param)?
+    let retired = try {
+        let _m = ctx.resolve_meta(g)?
+        false
+    } catch { marrow_core.MarrowError.StaleHandle { .. } => true, _ => false }
+    if !retired { fail marrow_core.MarrowError.Io { detail: "gradient was not retired" } }
+    let .Some(key) = std.SlotMap.Key.from_raw<marrow_core.TensorMeta>(param.key_raw) else {
+        fail marrow_core.MarrowError.StaleHandle { key_raw: param.key_raw }
+    }
+    let .Some(slot) = ctx.metas.index_of(key) else {
+        fail marrow_core.MarrowError.StaleHandle { key_raw: param.key_raw }
+    }
+    let metas = ctx.metas.values_mut()
+    metas[slot].grad_key_raw = g.key_raw
+}
+
+fn check_shard_errors(
+    mode: str, mut ctx: marrow_core.Context, x: marrow_core.Tensor, rank: u32,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let dtype: marrow_core.DType = if mode == "shard-dtype" && rank == 0u32 { .F16 } else { .F32 }
+    let dims = if mode == "shard-shape" && rank == 1u32 { [1u64, 2u64] } else { [2u64, 1u64] }
+    let src = ctx.zeros(dims, dtype, false)?
+    let p = marrow_nn.ShardedParameter.new(mut ctx, src)?
+    let w = p.materialize(mut ctx)?
+    if mode == "shard-mixed" {
+        if rank == 0u32 {
+            marrow_nn.ddp_sync_grads(mut ctx, [w])?
+        } else {
+            p.reduce_grad(mut ctx, w)?
+        }
+    }
+    if mode == "shard-prev" || mode == "shard-prev-stale" {
+        ctx.set_grad(w, ctx.clone_tensor(x)?)?
+        if rank == 1u32 {
+            let invalid = ctx.clone_tensor(x)?
+            ctx.set_grad(p.local, invalid)?
+            if mode == "shard-prev-stale" { inject_stale_gradient(mut ctx, p.local)? }
+        }
+        p.reduce_grad(mut ctx, w)?
+    }
+    if mode == "shard-reuse" {
+        p.release(mut ctx)?
+        let replacement = marrow_nn.ShardedParameter.new(mut ctx, src)?
+        replacement.reduce_grad(mut ctx, w)?
+        replacement.release(mut ctx)?
+        return
+    }
+    if mode == "shard-owner" || mode == "shard-wrong" {
+        let other = marrow_nn.ShardedParameter.new(mut ctx, src)?
+        let v = other.materialize(mut ctx)?
+        let target = if rank == 0u32 { w } else if mode == "shard-wrong" { ctx.view(x, [2u64])? } else { v }
+        ctx.set_grad(target, ctx.clone_tensor(target)?)?
+        p.reduce_grad(mut ctx, target)?
+        other.release(mut ctx)?
+    }
+    p.release(mut ctx)?
+}
+
+fn exercise(mode: str, mut ctx: marrow_core.Context) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let rank = marrow_core.Collective.rank()
+    let vals = if rank == 0u32 { [1.0f32, 4.0f32] } else { [3.0f32, 2.0f32] }
+    let dims = if rank == 1u32 && (mode == "shape" || mode == "params") { [1u64, 2u64] } else { [2u64, 1u64] }
+    let x = ctx.from_f32_slice(vals, dims, false)?
+    if mode == "check" {
+        check_collectives(mut ctx, x)?
+        check_unused(mut ctx, rank)?
+        check_large_mean(mut ctx)?
+        check_accumulation(mut ctx, x, rank)?
+    } else if mode == "stale" || mode == "stale-grad" {
+        let grad = ctx.clone_tensor(x)?
+        ctx.set_grad(x, grad)?
+        if rank == 1u32 {
+            if mode == "stale" { ctx.unpin_and_release(x)? }
+            else { inject_stale_gradient(mut ctx, x)? }
+        }
+        marrow_nn.ddp_sync_grads(mut ctx, [x])?
+    } else if mode == "shard-mixed" || mode == "shard-shape" || mode == "shard-dtype" || mode == "shard-reuse" ||
+        mode == "shard-owner" || mode == "shard-wrong" || mode == "shard-prev" || mode == "shard-prev-stale" {
+        check_shard_errors(mode, mut ctx, x, rank)?
+    } else if mode == "trio" {
+        let y = marrow_core.Collective.all_reduce_f32(mut ctx, x, .Sum) catch { err => fail err }
+        expect(ctx, y, [2u64, 1u64], [7.0f32, 8.0f32])?
+        let z = marrow_core.Collective.all_gather_f32(mut ctx, x, 1i64) catch { err => fail err }
+        expect(ctx, z, [2u64, 3u64], [1.0f32, 3.0f32, 3.0f32, 4.0f32, 2.0f32, 2.0f32])?
+    } else if mode == "params" {
+        marrow_nn.ddp_sync_grads(mut ctx, [x])?
+    } else if mode == "count" {
+        if rank == 0u32 {
+            marrow_nn.ddp_sync_grads(mut ctx, [])?
+        } else {
+            marrow_nn.ddp_sync_grads(mut ctx, [x])?
+        }
+    } else if mode == "source" {
+        let _y = marrow_core.Collective.broadcast_f32(mut ctx, x, rank) catch { err => fail err }
+    } else if mode == "dtype" && rank == 1u32 {
+        let y = ctx.to_dtype(x, .F64)?
+        let _z = marrow_core.Collective.all_reduce_f32(mut ctx, y, .Sum) catch { err => fail err }
+    } else {
+        let op: marrow_core.ReduceOp = if mode == "op" && rank == 1u32 { .Max } else { .Sum }
+        let _y = marrow_core.Collective.all_reduce_f32(mut ctx, x, op) catch { err => fail err }
+    }
+    marrow_core.Collective.barrier() catch { err => fail err }
+}
+
+fn checks(mode: str) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(0u64)
+    let mark = ctx.begin_scope()
+    exercise(mode, mut ctx)?
+    ctx.end_scope_backend(mark)
+    if ctx.live_counts() != (0u64, 0u64) {
+        fail marrow_core.MarrowError.Io { detail: "leaked tensor after collective checks" }
+    }
+}

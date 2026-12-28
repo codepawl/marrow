@@ -1,0 +1,163 @@
+/// Emit one freestanding C99 inference function with no external calls.
+namespace marrow_nn
+
+// A binary32 significand has at most six hex digits. The integer hex form
+// preserves signed zero, subnormals and all finite parameter bits exactly.
+fn edge_literal(mut out: std.bytes.Bytes, x: f32) fails { marrow_core.MarrowError } {
+    let bits = x.to_bits()
+    let exp = ((bits >> 23u32) & 255u32).to_u64()
+    if exp == 255u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "edge weights must be finite" }
+    }
+    let fraction = bits & 0x007fffffu32
+    let digits = if exp == 0u64 { fraction } else { fraction | 0x00800000u32 }
+    if (bits >> 31u32) != 0u32 { out.push_byte(45u8) }
+    out.push_str("0x")
+    for j in 0u32..6u32 {
+        let d = ((digits >> ((5u32 - j) * 4u32)) & 15u32).to_u8()
+        out.push_byte(if d < 10u8 { d + 48u8 } else { d + 87u8 })
+    }
+    if exp >= 150u64 {
+        out.push_str("p")
+        out.push_u64(exp - 150u64)
+    } else {
+        out.push_str("p-")
+        out.push_u64(if exp == 0u64 { 149u64 } else { 150u64 - exp })
+    }
+    out.push_str("f,")
+}
+
+fn edge_array(
+    mut out: std.bytes.Bytes, ctx: marrow_core.Context, weight: marrow_core.Tensor, name: str,
+) fails { marrow_core.MarrowError } {
+    let values = ctx.to_f32_vec(weight)?
+    out.push_str("    static const float ${name}[] = {\n")
+    for i in 0u64..values.len() {
+        edge_literal(mut out, values[i])?
+        if i % 8u64 == 7u64 { out.push_byte(10u8) }
+    }
+    out.push_str("\n    };\n")
+}
+
+fn edge_weights(
+    mut out: std.bytes.Bytes, ctx: marrow_core.Context,
+    weight: marrow_core.Tensor, bias: Option<marrow_core.Tensor>,
+) -> str fails { marrow_core.MarrowError } {
+    edge_array(mut out, ctx, weight, "w")?
+    if bias is .Some(b) {
+        edge_array(mut out, ctx, b, "b")?
+        return " + b[o]"
+    }
+    ""
+}
+
+fn edge_emit_linear(
+    mut out: std.bytes.Bytes, ctx: marrow_core.Context, layer: Linear, x: EdgeTensor, y: EdgeTensor,
+) fails { marrow_core.MarrowError } {
+    let bias = edge_weights(mut out, ctx, layer.weight, layer.bias)?
+    out.push_str("    for (unsigned o = 0; o < ${y.len}; ++o) {\n")
+    out.push_str("        float sum = 0.0f;\n")
+    out.push_str("        for (unsigned i = 0; i < ${x.len}; ++i) {\n")
+    out.push_str("            sum += a[${x.offset} + i] * w[o * ${x.len} + i];\n")
+    out.push_str("        }\n")
+    out.push_str("        a[${y.offset} + o] = sum${bias};\n")
+    out.push_str("    }\n")
+}
+
+fn edge_window(
+    mut out: std.bytes.Bytes, x: EdgeTensor, y: EdgeTensor,
+    kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64, pool: bool, bias: str,
+) {
+    let cin = x.shape[1]
+    let h = x.shape[2]
+    let w = x.shape[3]
+    let oh = y.shape[2]
+    let ow = y.shape[3]
+    out.push_str("    for (unsigned o = 0; o < ${y.shape[1]}; ++o) {\n")
+    out.push_str("    for (unsigned r = 0; r < ${oh}; ++r) {\n")
+    out.push_str("    for (unsigned s = 0; s < ${ow}; ++s) {\n")
+    out.push_str("        float v = 0.0f;\n")
+    if pool {
+        out.push_str("        int first = 1;\n")
+        out.push_str("        unsigned c = o;\n")
+    } else {
+        out.push_str("        for (unsigned c = 0; c < ${cin}; ++c) {\n")
+    }
+    out.push_str("        for (unsigned u = 0; u < ${kh}; ++u) {\n")
+    out.push_str("            unsigned iy = r * ${sh} + u - ${ph};\n")
+    out.push_str("            if (iy >= ${h}) continue;\n")
+    out.push_str("            for (unsigned j = 0; j < ${kw}; ++j) {\n")
+    out.push_str("                unsigned ix = s * ${sw} + j - ${pw};\n")
+    out.push_str("                if (ix >= ${w}) continue;\n")
+    out.push_str("                float t = a[${x.offset} + (c * ${h} + iy) * ${w} + ix];\n")
+    if pool {
+        out.push_str("                if (first || t > v) v = t;\n")
+        out.push_str("                first = 0;\n")
+    } else {
+        out.push_str("                v += t * w[((o * ${cin} + c) * ${kh} + u) * ${kw} + j];\n")
+    }
+    out.push_str("            }\n        }\n")
+    if !pool { out.push_str("        }\n") }
+    out.push_str("        a[${y.offset} + (o * ${oh} + r) * ${ow} + s] = v${bias};\n")
+    out.push_str("    }\n    }\n    }\n")
+}
+
+fn edge_loop(mut out: std.bytes.Bytes, y: EdgeTensor, expr: str) {
+    out.push_str("    for (unsigned i = 0; i < ${y.len}; ++i) {\n")
+    out.push_str("        a[${y.offset} + i] = ${expr};\n")
+    out.push_str("    }\n")
+}
+
+fn edge_emit(
+    mut out: std.bytes.Bytes, ctx: marrow_core.Context, op: GraphOp, nodes: [EdgeTensor], y: EdgeTensor,
+) fails { marrow_core.MarrowError } {
+    match op {
+        GraphOp.LinearNode { src, layer } => edge_emit_linear(mut out, ctx, layer, nodes[src.idx], y)?
+        GraphOp.Conv2dNode { src, layer } => {
+            let weight = ctx.resolve_meta(layer.weight)?
+            let bias = edge_weights(mut out, ctx, layer.weight, layer.bias)?
+            edge_window(mut out, nodes[src.idx], y, weight.shape[2], weight.shape[3],
+                layer.stride_h.to_u64(), layer.stride_w.to_u64(),
+                layer.pad_h.to_u64(), layer.pad_w.to_u64(), false, bias)
+        }
+        GraphOp.MaxPool2dNode { src, kh, kw, sh, sw, ph, pw } => {
+            edge_window(mut out, nodes[src.idx], y, kh, kw, sh, sw, ph, pw, true, "")
+        }
+        GraphOp.FlattenNode { src, .. } => edge_loop(mut out, y, "a[${nodes[src.idx].offset} + i]")
+        GraphOp.ReluNode { src } => {
+            let pos = nodes[src.idx].offset
+            edge_loop(mut out, y, "a[${pos} + i] > 0.0f ? a[${pos} + i] : 0.0f")
+        }
+        GraphOp.AddNode { lhs, rhs } => edge_loop(mut out, y, "a[${nodes[lhs.idx].offset} + i] + a[${nodes[rhs.idx].offset} + i]")
+        GraphOp.MulNode { lhs, rhs } => edge_loop(mut out, y, "a[${nodes[lhs.idx].offset} + i] * a[${nodes[rhs.idx].offset} + i]")
+        _ => fail marrow_core.MarrowError.UnsupportedOp { name: "unsupported edge C operator" }
+    }
+}
+
+/// Export eval-mode graph weights as an ASCII header for C99 or C++17.
+/// The caller owns non-overlapping input, output and workspace buffers.
+pub fn export_edge_c(m: ModelCtx, g: GraphBuilder, input: [u64]) -> Vec<u8> fails { marrow_core.MarrowError } {
+    let plan = edge_plan(m, g, input)?
+    let x = plan.nodes[0u64]
+    let y = plan.nodes[plan.nodes.len() - 1u64]
+    let out = std.bytes.Bytes.new()
+    out.push_str("#ifndef MARROW_EDGE_MODEL_H\n#define MARROW_EDGE_MODEL_H\n")
+    out.push_str("#define MARROW_EDGE_INPUT ${x.len}u\n")
+    out.push_str("#define MARROW_EDGE_OUTPUT ${y.len}u\n")
+    out.push_str("#define MARROW_EDGE_SCRATCH ${plan.scratch}u\n")
+    out.push_str("typedef char marrow_edge_word_size[(sizeof(unsigned) >= 4 && sizeof(float) == 4) ? 1 : -1];\n")
+    out.push_str("static inline int marrow_edge_predict(const float *input, unsigned ni,\n")
+    out.push_str("    float *output, unsigned no, float *a, unsigned na) {\n")
+    out.push_str("    if (!input || !output || !a || ni != MARROW_EDGE_INPUT ||\n")
+    out.push_str("        no < MARROW_EDGE_OUTPUT || na < MARROW_EDGE_SCRATCH) return -1;\n")
+    edge_loop(mut out, x, "input[i]")
+    for i in 1u64..g.ops.len() {
+        out.push_str("    {\n")
+        edge_emit(mut out, m.ctx, g.ops[i], plan.nodes.view_of(), plan.nodes[i])?
+        out.push_str("    }\n")
+    }
+    out.push_str("    for (unsigned i = 0; i < MARROW_EDGE_OUTPUT; ++i) {\n")
+    out.push_str("        output[i] = a[${y.offset} + i];\n")
+    out.push_str("    }\n    return 0;\n}\n#endif\n")
+    std.bytes.Bytes.into_vec(move out)
+}

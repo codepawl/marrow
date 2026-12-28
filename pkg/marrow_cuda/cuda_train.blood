@@ -307,7 +307,18 @@ pub fn LlamaModelGpu.collect_params(model: LlamaModelGpu) -> Vec<GpuParam> {
     }
     out.push(model.rms_final)
     out.push(model.lm_head)
-    out
+    // Tied embeddings and recurrent blocks reuse the same GpuParam. Backward
+    // accumulates into its shared gradient, but AdamW and free must run once.
+    let seen = Map.new<u64, bool>()
+    let unique = Vec.with_capacity<GpuParam>(out.len())
+    for i in 0u64..out.len() {
+        let param = out[i]
+        if !seen.contains(param.p) {
+            seen.insert(param.p, true)
+            unique.push(param)
+        }
+    }
+    unique
 }
 
 pub fn LlamaModelGpu.free(model: LlamaModelGpu) needs { CudaTrainSys } {

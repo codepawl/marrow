@@ -161,6 +161,52 @@ pub struct JsonlDataset {
     pub samples: Vec<Sample>
 }
 
+// Parse integer IDs before any conversion to a floating-point training target.
+priv fn numeric_label(raw: [u8]) -> (i64, f32) fails { marrow_core.MarrowError } {
+    let id = std.num.parse_i64_bytes(raw) catch {
+        std.Overflow => fail marrow_core.MarrowError.InvalidArchive { detail: "label exceeds i64 range" }
+        _ => {
+            let value = std.num.parse_f64_bytes(raw) catch {
+                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "expected a numeric label" }
+            }
+            if !(value >= -9223372036854775808.0f64 && value < 9223372036854775808.0f64) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "label exceeds i64 range" }
+            }
+            return (value.to_i64(), value.to_f32())
+        }
+    }
+    (id, id.to_f32())
+}
+
+priv fn json_number(node: std.json.DocNode) -> f32 fails { marrow_core.MarrowError } {
+    let .Some(value) = node.as_f64() else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected a numeric JSONL element" }
+    }
+    value.to_f32()
+}
+
+priv fn json_features(array: std.json.DocNode, mut values: Vec<f32>) fails { marrow_core.MarrowError } {
+    if !array.is_array() { fail marrow_core.MarrowError.InvalidArchive { detail: "expected a JSONL feature array" } }
+    let it = array.elems()
+    while it.next(array) is .Some(el) { values.push(json_number(el)?) }
+}
+
+priv fn json_target(node: std.json.DocNode, mut values: Vec<f32>) -> i64 fails { marrow_core.MarrowError } {
+    if !node.is_array() {
+        let (id, value) = numeric_label(node.raw_bytes())?
+        values.push(value)
+        return id
+    }
+    let it = node.elems()
+    let .Some(first) = it.next(node) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected a nonempty JSONL target array" }
+    }
+    let (id, value) = numeric_label(first.raw_bytes())?
+    values.push(value)
+    while it.next(node) is .Some(el) { values.push(json_number(el)?) }
+    id
+}
+
 pub fn JsonlDataset.from_bytes(data: [u8]) -> JsonlDataset fails { marrow_core.MarrowError } {
     let samples = Vec.new<Sample>()
     let len = data.len()
@@ -174,33 +220,20 @@ pub fn JsonlDataset.from_bytes(data: [u8]) -> JsonlDataset fails { marrow_core.M
                 _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid jsonl line" }
             }
             let root = doc.root()
+            if !root.is_object() { fail marrow_core.MarrowError.InvalidArchive { detail: "expected a JSONL object" } }
             let feat = Vec.new<f32>()
             let tgt = Vec.new<f32>()
-            let tid: i64 = 0i64
             if root.get("features") is .Some(arr) {
-                let it = arr.elems()
-                while it.next(arr) is .Some(el) {
-                    if el.as_f64() is .Some(v) { feat.push(v.to_f32()) }
-                }
+                json_features(arr, mut feat)?
             } else if root.get("tokens") is .Some(arr) {
-                let it = arr.elems()
-                while it.next(arr) is .Some(el) {
-                    if el.as_f64() is .Some(v) { feat.push(v.to_f32()) }
-                }
+                json_features(arr, mut feat)?
             }
-            if root.get("target") is .Some(tn) {
-                if tn.is_array() {
-                    let it = tn.elems()
-                    while it.next(tn) is .Some(el) {
-                        if el.as_f64() is .Some(v) { tgt.push(v.to_f32()) }
-                    }
-                    if !tgt.is_empty() { tid = tgt[0u64].to_i64() }
-                } else if tn.as_f64() is .Some(v) {
-                    tgt.push(v.to_f32())
-                    tid = v.to_i64()
-                }
+            let tid = if root.get("target") is .Some(tn) {
+                json_target(tn, mut tgt)?
+            } else {
+                tgt.push(0.0f32)
+                0i64
             }
-            if tgt.is_empty() { tgt.push(0.0f32) }
             let fl = feat.len()
             let tl = tgt.len()
             samples.push(Sample {
@@ -251,8 +284,31 @@ pub fn random_split(base: TensorDataset, lengths: [u64], seed: u64) -> Vec<Subse
     out
 }
 
+priv fn numeric_csv_row(rec: csv.OwnedRecord, label_col: u64) -> Sample fails { marrow_core.MarrowError } {
+    if label_col >= rec.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing CSV label column" }
+    }
+    let (id, target) = numeric_label(rec.field(label_col))?
+    let n = rec.len() - 1u64
+    let features = Vec.with_capacity<f32>(n)
+    for col in 0u64..rec.len() {
+        if col == label_col { continue }
+        let val = std.num.parse_f32_bytes(rec.field(col)) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid CSV numeric feature" }
+        }
+        features.push(val)
+    }
+    Sample {
+        features: move features,
+        feature_shape: [n],
+        target: [target],
+        target_shape: [1u64],
+        target_id: id,
+    }
+}
+
 pub fn csv_dataset_from_bytes(data: [u8], has_header: bool, label_col: u64) -> TensorDataset fails { marrow_core.MarrowError } {
-    let cursor = csv.Cursor.new(0u64, 1u64)
+    let cursor = csv.Cursor.new(csv.bom_len(data), 1u64)
     let opts = csv.Options.rfc4180()
     let rec = csv.OwnedRecord.new()
     let samples = Vec.new<Sample>()
@@ -267,36 +323,8 @@ pub fn csv_dataset_from_bytes(data: [u8], has_header: bool, label_col: u64) -> T
             continue
         }
         is_first = false
-        let nfields = rec.len()
-        if nfields == 0u64 {
-            continue
-        }
-        let features = Vec.new<f32>()
-        let target = Vec.new<f32>()
-        let target_id: i64 = 0i64
-        for col in 0u64..nfields {
-            let field_bytes = rec.field(col)
-            if col == label_col {
-                let parsed_id = std.num.parse_f32_bytes(field_bytes) catch {
-                    _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid csv label value" }
-                }
-                target_id = parsed_id.to_i64()
-                target.push(parsed_id)
-            } else {
-                let val = std.num.parse_f32_bytes(field_bytes) catch {
-                    _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid csv numeric feature" }
-                }
-                features.push(val)
-            }
-        }
-        let feat_len = features.len()
-        samples.push(Sample {
-            features: features,
-            feature_shape: [feat_len],
-            target: target,
-            target_shape: [1u64],
-            target_id: target_id,
-        })
+        if rec.len() == 0u64 { continue }
+        samples.push(numeric_csv_row(rec, label_col)?)
     }
     TensorDataset { samples: samples }
 }
@@ -317,9 +345,10 @@ pub struct IterableSampleStream {
 }
 
 pub fn IterableSampleStream.new(move data: Vec<u8>, has_header: bool, label_col: u64) -> IterableSampleStream {
+    let start = csv.bom_len(data.view_of())
     IterableSampleStream {
         data: move data,
-        cursor: csv.Cursor.new(0u64, 1u64),
+        cursor: csv.Cursor.new(start, 1u64),
         has_header: has_header,
         skipped_header: false,
         label_col: label_col,
@@ -339,31 +368,8 @@ pub fn IterableSampleStream.next(mut stream: IterableSampleStream) -> Option<Sam
             continue
         }
         stream.skipped_header = true
-        let nfields = rec.len()
-        if nfields == 0u64 { continue }
-        let features = Vec.new<f32>()
-        let target = Vec.new<f32>()
-        let target_id: i64 = 0i64
-        for col in 0u64..nfields {
-            let field_bytes = rec.field(col)
-            let val = std.num.parse_f32_bytes(field_bytes) catch {
-                _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid stream numeric value" }
-            }
-            if col == stream.label_col {
-                target_id = val.to_i64()
-                target.push(val)
-            } else {
-                features.push(val)
-            }
-        }
-        let flen = features.len()
-        return .Some(Sample {
-            features: features,
-            feature_shape: [flen],
-            target: target,
-            target_shape: [1u64],
-            target_id: target_id,
-        })
+        if rec.len() == 0u64 { continue }
+        return .Some(numeric_csv_row(rec, stream.label_col)?)
     }
     .None
 }

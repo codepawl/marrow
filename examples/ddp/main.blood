@@ -1,0 +1,13 @@
+namespace marrow_ddp
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    provide { marrow_core.Backend.CpuSimd } {
+        run(std.os.args()) catch {
+            err => {
+                std.sys.Stdio.eprintln("DDP failed: ${std.text.show(err)}")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}

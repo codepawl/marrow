@@ -47,6 +47,39 @@ test "qa_reg #5 ag_group_norm rejects 1D input, groups=0, and indivisible channe
     }
 }
 
+test "reduction backward rejects incompatible gradient seeds without consuming the tape" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(764u64)
+        let tape = Tape.new()
+        let x = ctx.from_f32_slice([-1.0f32, 0.0f32, 1.0f32], [3u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(x, true) catch { _ => { assert(false); return } }
+        let power = ag_pow_scalar(mut ctx, mut tape, x, 0.0f32) catch { _ => { assert(false); return } }
+        let bad_shape = ctx.ones_f32([1u64, 3u64], false) catch { _ => { assert(false); return } }
+        let shape_error = try {
+            tape.backward(mut ctx, power, .Some(bad_shape), false)?
+            false
+        } catch {
+            marrow_core.MarrowError.ShapeMismatch { .. } => true
+            _ => false
+        }
+        assert(shape_error && tape.grad_enabled)
+        let bad_dtype = ctx.zeros([3u64], marrow_core.DType.F16, false) catch { _ => { assert(false); return } }
+        let dtype_error = try {
+            tape.backward(mut ctx, power, .Some(bad_dtype), false)?
+            false
+        } catch {
+            marrow_core.MarrowError.DTypeMismatch { .. } => true
+            _ => false
+        }
+        assert(dtype_error && tape.grad_enabled)
+        tape.backward(mut ctx, power, .None, false) catch { _ => { assert(false); return } }
+        let .Some(grad) = (ctx.get_grad(x) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let values = ctx.to_f32_vec(grad) catch { _ => { assert(false); return } }
+        assert(values.len() == 3u64)
+        for i in 0u64..values.len() { assert(values[i] == 0.0f32) }
+    }
+}
+
 test "qa_reg #12 ag_checkpoint and Tape.backward errors restore tape.grad_enabled" {
     provide { marrow_core.Backend.CpuSimd } {
         let ctx = marrow_core.Context.default(212u64)

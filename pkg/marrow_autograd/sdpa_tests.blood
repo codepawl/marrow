@@ -1,0 +1,53 @@
+namespace marrow_autograd
+
+test "sdpa broadcasts a boolean mask across GQA heads and zeros fully masked queries" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(117u64)
+        let tape = Tape.new()
+        let q = ctx.ones_f32([2u64, 2u64, 1u64], true) catch { _ => { assert(false); return } }
+        let k = ctx.ones_f32([1u64, 2u64, 1u64], true) catch { _ => { assert(false); return } }
+        let v = ctx.from_f32_slice([1.0f32, 3.0], [1u64, 2u64, 1u64], true) catch { _ => { assert(false); return } }
+        let mask = ctx.from_raw_bytes([1u8, 1u8, 0u8, 0u8], [2u64, 2u64], marrow_core.DType.Bool, false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(q, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(k, true) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(v, true) catch { _ => { assert(false); return } }
+        let y = ag_sdpa(mut ctx, mut tape, q, k, v, .Some(mask), false, 1.0f32) catch { _ => { assert(false); return } }
+        let ym = ctx.resolve_meta(y) catch { _ => { assert(false); return } }
+        assert(ym.rank == 3u8)
+        let out = ctx.to_f32_vec(y) catch { _ => { assert(false); return } }
+        assert(out[0u64] == 2.0f32 && out[1u64] == 0.0f32)
+        assert(out[2u64] == 2.0f32 && out[3u64] == 0.0f32)
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        tape.backward(mut ctx, loss, .None, false) catch { _ => { assert(false); return } }
+        let .Some(dq) = (ctx.get_grad(q) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let .Some(dk) = (ctx.get_grad(k) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let .Some(dv) = (ctx.get_grad(v) catch { _ => { assert(false); return } }) else { assert(false); return }
+        let qg = ctx.to_f32_vec(dq) catch { _ => { assert(false); return } }
+        let kg = ctx.to_f32_vec(dk) catch { _ => { assert(false); return } }
+        let vg = ctx.to_f32_vec(dv) catch { _ => { assert(false); return } }
+        for i in 0u64..4u64 { assert(qg[i] == 0.0f32) }
+        assert(kg[0u64] == -1.0f32 && kg[1u64] == 1.0f32)
+        assert(vg[0u64] == 1.0f32 && vg[1u64] == 1.0f32)
+    }
+}
+
+test "sdpa rejects a mask modified between forward and backward" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(118u64)
+        let tape = Tape.new()
+        let q = ctx.ones_f32([1u64, 1u64, 2u64, 1u64], true) catch { _ => { assert(false); return } }
+        let mask = ctx.ones_f32([2u64], false) catch { _ => { assert(false); return } }
+        ctx.set_requires_grad(q, true) catch { _ => { assert(false); return } }
+        let y = ag_sdpa(mut ctx, mut tape, q, q, q, .Some(mask), true, 0.0f32) catch { _ => { assert(false); return } }
+        let loss = ag_sum_all(mut ctx, mut tape, y) catch { _ => { assert(false); return } }
+        ctx.write_f32_inplace(mask, [1.0f32, 2.0]) catch { _ => { assert(false); return } }
+        let conflict = try {
+            tape.backward(mut ctx, loss, .None, false)?
+            false
+        } catch {
+            marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+            _ => false
+        }
+        assert(conflict)
+    }
+}

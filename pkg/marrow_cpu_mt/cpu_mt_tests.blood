@@ -1,0 +1,116 @@
+namespace marrow_cpu_mt
+
+test "wave_e3 CpuMt M=1 parallel GEMM and quantized I8/I4 parity" {
+    let n: u64 = 128u64
+    let k: u64 = 512u64
+    let x = Vec.with_capacity<f32>(k)
+    let w = Vec.with_capacity<f32>(n * k)
+    for i in 0u64..k { x.push(((i % 13u64).to_f32() - 6.0f32) * 0.1f32) }
+    for i in 0u64..(n * k) { w.push(((i % 17u64).to_f32() - 8.0f32) * 0.05f32) }
+    let out_mt = Vec.with_capacity<f32>(n)
+    let out_ref = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out_mt.push(0.0f32); out_ref.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        gemm_f32_mt(false, true, 1u64, n, k, 1.0f32, x.view_of(), k, w.view_of(), k, 0.0f32, mut out_mt.view_of_mut(), n)
+    }
+    let max_e: f32 = 0.0f32
+    for row in 0u64..n {
+        let s: f32 = 0.0f32
+        for kk in 0u64..k { s += x[kk] * w[row * k + kk] }
+        out_ref[row] = s
+        let e = std.f32.abs(out_mt[row] - s)
+        if e > max_e { max_e = e }
+    }
+    assert(max_e < 1.0e-3f32)
+
+    let q8 = marrow_core.quantize_int8_per_channel(w.view_of(), n, k) catch { _ => { assert(false); return } }
+    let out_q8 = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out_q8.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_i8_per_channel_f32_mt(q8.qdata.view_of(), q8.scales.view_of(), x.view_of(), 1u64, n, k, mut out_q8.view_of_mut())
+    }
+    for row in 0u64..n { assert(std.f32.abs(out_q8[row] - out_ref[row]) < 0.25f32) }
+
+    let q4 = marrow_core.quantize_int4_groupwise(w.view_of(), n, k, 64u64) catch { _ => { assert(false); return } }
+    let out_q4 = Vec.with_capacity<f32>(n)
+    for _i in 0u64..n { out_q4.push(0.0f32) }
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_q4_groupwise_f32_mt(q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), x.view_of(), 1u64, n, k, 64u64, mut out_q4.view_of_mut())
+    }
+    for row in 0u64..n { assert(std.f32.abs(out_q4[row] - out_ref[row]) < 0.5f32) }
+}
+
+test "signed block GEMV and prefill match scalar products across partial tiles" {
+    let n = 67u64
+    let k = 64u64
+    let m = 5u64
+    let x = Vec.with_capacity<f32>(m * k)
+    let q = Vec.with_capacity<u8>(n * k)
+    for j in 0u64..(m * k) { x.push((j % 17u64).to_f32() - 8.0f32) }
+    for j in 0u64..(n * k) { q.push(((j * 29u64 + 3u64) % 256u64).to_u8()) }
+    for width in [16u64, 32u64] {
+        let scales = Vec.new<f32>()
+        let zeros = Vec.new<f32>()
+        for g in 0u64..(n * k / width) {
+            scales.push((g % 7u64).to_f32() - 3.0f32)
+            if width == 32u64 { zeros.push((g % 5u64).to_f32() - 2.0f32) }
+        }
+        let prompt = Vec.filled<f32>(m * n, 0.0f32)
+        let single = Vec.filled<f32>(n + 1u64, 123.0f32)
+        provide { std.tasks.PoolTasks } {
+            quant_gemm_blocks_f32_mt(true, q.view_of(), scales.view_of(), zeros.view_of(), x.view_of(), m, n, k, width, mut prompt.view_of_mut())
+            quant_gemm_blocks_f32_mt(true, q.view_of(), scales.view_of(), zeros.view_of(), x.view_of(), 1u64, n, k, width, mut single.view_of_mut())
+        }
+        for token in 0u64..m {
+            for row in 0u64..n {
+                let expected = 0.0f32
+                for col in 0u64..k {
+                    let j = row * k + col
+                    let bias = if zeros.is_empty() { 0.0f32 } else { zeros[j / width] }
+                    expected += x[token * k + col] * (q[j].to_i8().to_f32() * scales[j / width] + bias)
+                }
+                assert(prompt[token * n + row] == expected)
+                if token == 0u64 { assert(single[row] == expected) }
+            }
+        }
+        assert(single[n] == 123.0f32)
+    }
+}
+
+test "block GEMM uses each signed scale and unsigned offset for all prompt rows" {
+    let n = 65u64
+    let k = 32u64
+    let x = Vec.with_capacity<f32>(2u64 * k)
+    let q = Vec.with_capacity<u8>(n * k)
+    let scales = Vec.with_capacity<f32>(2u64 * n)
+    let zeros = Vec.with_capacity<f32>(2u64 * n)
+    let result = Vec.with_capacity<f32>(2u64 * n)
+    for _i in 0u64..k { x.push(1.0f32) }
+    for i in 0u64..k { x.push(if i < 16u64 { 2.0f32 } else { -1.0f32 }) }
+    for _i in 0u64..(n * k) { q.push(254u8) }
+    for row in 0u64..n {
+        scales.push(1.0f32)
+        scales.push(row.to_f32())
+        zeros.push(-1.0f32)
+        zeros.push(2.0f32)
+        result.push(0.0f32)
+        result.push(0.0f32)
+    }
+    let no_zeros = Vec.new<f32>()
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_blocks_f32_mt(true, q.view_of(), scales.view_of(), no_zeros.view_of(), x.view_of(), 2u64, n, k, 16u64, mut result.view_of_mut())
+    }
+    for row in 0u64..n {
+        assert(result[row] == -32.0f32 * (1.0f32 + row.to_f32()))
+        assert(result[n + row] == -32.0f32 * (2.0f32 - row.to_f32()))
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        quant_gemm_blocks_f32_mt(false, q.view_of(), scales.view_of(), zeros.view_of(), x.view_of(), 2u64, n, k, 16u64, mut result.view_of_mut())
+    }
+    for row in 0u64..n {
+        let first = 16.0f32 * (14.5f32 - 1.0f32)
+        let second = 16.0f32 * (14.5f32 * row.to_f32() + 2.0f32)
+        assert(result[row] == first + second)
+        assert(result[n + row] == 2.0f32 * first - second)
+    }
+}

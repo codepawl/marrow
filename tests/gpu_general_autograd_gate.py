@@ -7,6 +7,7 @@ Verifies:
   2. Finite-difference gradcheck on GPU F32 (max_diff < 1e-4) across core ops (Linear+LN+Gelu, Conv2d+Relu+MaxPool, RMSNorm, SDPA, RoPE, CrossEntropy).
   3. strict_device=true rejects CPU-only op (fft_r2c) with UnsupportedOp; strict_device=false succeeds via CPU fallback.
   4. Zero leaked GPU buffers (live_allocs == base_live) after teardown and drain_external_frees_backend().
+  5. Broadcast, gate and reduction adjoints across F32, F16 and Bf16, with malformed tensor and empty-axis cases.
 """
 import json
 import os
@@ -106,6 +107,31 @@ def build_driver(blood_bin: str, backend: str) -> Path:
 
     app_dir = ws_dir / "app"
     app_dir.mkdir(parents=True, exist_ok=True)
+    for fixture in ("gpu_reduction_grad", "gpu_shape_autograd", "gpu_device_contracts", "gpu_loss_edges", "gpu_index_contracts"):
+        shutil.copy2(REPO_ROOT / "tests" / f"{fixture}.blood", app_dir)
+    scan_test = ""
+    if backend == "cuda":
+        shutil.copy2(REPO_ROOT / "tests" / "gpu_affine_scan.blood", app_dir)
+        shutil.copy2(REPO_ROOT / "tests" / "gpu_sdpa.blood", app_dir)
+        shutil.copy2(REPO_ROOT / "tests" / "gpu_spatial.blood", app_dir)
+        scan_test = """run_scan_suite() catch {
+            err => {
+                say("ERR scan: ${err}")
+                return 34u8
+            }
+        }
+        run_spatial_suite() catch {
+            err => {
+                say("ERR spatial: ${err}")
+                return 38u8
+            }
+        }
+        run_attention_suite() catch {
+            err => {
+                say("ERR attention: ${err}")
+                return 36u8
+            }
+        }"""
     (app_dir / "package.blood").write_text(
         f'/// Phase A2 {backend} general autograd verification driver.\n'
         'Package {\n'
@@ -760,6 +786,26 @@ pub fn main() -> u8 needs {{ std.sys.Stdio, std.sys.Env }} {{
 
         let gc_ok = run_gpu_gradcheck(dev) catch {{ err => {{ say("ERR gradcheck: ${{err}}"); return 30u8 }} }}
         if !gc_ok {{ all_ok = false }}
+        let reductions_ok = check_reductions(dev) catch {{ err => {{ say("ERR reductions: ${{err}}"); return 32u8 }} }}
+        if !reductions_ok {{ all_ok = false }}
+        run_shape_suite(dev) catch {{ err => {{ say("ERR shapes: ${{err}}"); return 33u8 }} }}
+        {scan_test}
+        for destination in [marrow_core.Device.Cpu, dev] {{
+            check_index_edges(destination) catch {{
+                err => {{
+                    say("ERR indexing: ${{err}}")
+                    return 38u8
+                }}
+            }}
+            check_loss_edges(destination) catch {{
+                err => {{
+                    say("ERR loss/optimizer: ${{err}}")
+                    return 37u8
+                }}
+            }}
+        }}
+        say("PASS CPU/GPU broadcast losses and atomic gradient rejection")
+        check_device_contracts(dev) catch {{ err => {{ say("ERR device contract: ${{err}}"); return 35u8 }} }}
         let sd_ok = run_strict_device_test(dev) catch {{ err => {{ say("ERR strict_device: ${{err}}"); return 31u8 }} }}
         if !sd_ok {{ all_ok = false }}
 

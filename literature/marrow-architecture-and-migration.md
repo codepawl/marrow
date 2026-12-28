@@ -137,7 +137,7 @@ Use this path during Phases 0 to 4 to verify every op against real PyTorch witho
 
 1. Compile `marrow_py` with `blood build --emit cdylib --emit-header marrow.h`.
 2. Pass tensors across the C boundary using DLPack structs (`DLManagedTensor`) with zero copy.
-3. Run automated forward and backward parity suites comparing `marrow` outputs and gradients against `torch 2.16.0+cpu` (already cached via `uv` on `an-2`) across shapes, non-contiguous strides, broadcasts, and NaN/Inf edges.
+3. Compare `marrow` outputs and gradients against `torch 2.16.0+cpu` across shapes, non-contiguous strides, broadcasts and NaN/Inf inputs.
 
 ## 4. PyTorch-to-Blood Gap and Blocker Matrix
 
@@ -162,5 +162,5 @@ Use this path during Phases 0 to 4 to verify every op against real PyTorch witho
 | `torch.fft` / `special` / `distributions` | Scalar `std.math` only | Phase 2 to 3 subset (`rfft`/`irfft`, `erf`/`gammaln`/`logsumexp`, core dists) |
 | `torch.nn.utils` / `random` | No `clip_grad_norm_` or Philox | Add `nn.utils` helpers + `Philox4x32-10` replayable RNG |
 | CUDA `CachingAllocator` / Graphs / FlexAttn | No native GPU runtime (`#267`) | Build in Phase 4 inside `marrow_cuda` |
-| Toolchain on Windows (`an-2`) | Verified working (`D:\tools\blood-0.0.22` + `D:\tools\llvm-21.1.8\bin`) | Complete. Add Mac `v0.0.22` install when running Tier-1 macOS parity |
-| Windows LP64 OpenBLAS | Not installed in standard Windows paths on `an-2` | Decide prebuilt OpenBLAS vs pure-Blood AVX2 + CUDA `cublasLt` |
+| Windows toolchain | Verified Blood `0.0.22` with LLVM `21.1.8` | Complete. Install `v0.0.22` for Tier-1 macOS parity |
+| Windows LP64 OpenBLAS | Missing from standard installation directories | Decide prebuilt OpenBLAS vs pure-Blood AVX2 + CUDA `cublasLt` |

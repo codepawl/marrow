@@ -5,10 +5,12 @@ import contextlib
 import http.client
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -141,6 +143,21 @@ def run_suite(exe: Path, model: Path) -> None:
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=10)
+
+
+    # A working CUDA host with no cubin should receive a module diagnostic.
+    if sys.platform != "darwin":
+        with tempfile.TemporaryDirectory(prefix="marrow isolated ") as tmp:
+            isolated = Path(tmp) / "bin"
+            isolated.mkdir()
+            binary = shutil.copy2(exe, isolated)
+            env = dict(os.environ)
+            env.pop("MARROW_CUDA_CUBIN", None)
+            missing = subprocess.run([str(binary), *command[1:]], cwd=isolated, env=env,
+                                     timeout=20, text=True, capture_output=True)
+            assert missing.returncode == 4, missing
+            assert "MARROW_CUDA_CUBIN" in missing.stderr, missing.stderr
+            print("PASS missing CUDA module diagnostic")
 
 
 if __name__ == "__main__":

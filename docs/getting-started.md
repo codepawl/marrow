@@ -24,19 +24,29 @@ No source rewrite is needed.
 
 The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
-1. Download your platform's executable and its matching `.sha256` file from [v0.3.3](https://github.com/codepawl/marrow/releases/tag/v0.3.3).
+1. Download your platform's executable and its matching `.sha256` file from [v0.3.4](https://github.com/codepawl/marrow/releases/tag/v0.3.4).
 2. Verify the SHA-256 digest before running the executable.
 3. On macOS or Linux, mark the file executable with `chmod +x`.
-4. Run the executable with `--version`. It prints `marrow_run 0.3.3`.
+4. Rename the executable to `marrow_run` or `marrow_hub`. Keep the `.exe` suffix on Windows.
+5. Run it with `--version`. It prints `marrow_run 0.3.4` or `marrow_hub 0.3.4`.
 
-The release includes the standalone runner. Build from source for CUDA kernels, the HTTP server, the model hub, MCP or benchmarking.
+Use [Hub](model-hub.md) to download a pinned checkpoint or inspect a local safetensors file.
+Build from source for CUDA kernels, the HTTP server, MCP or benchmarking.
+
+### Try a training checkpoint
+
+1. Run `marrow_run train --demo --steps 1 --save-ckpt first-run` in a fresh directory.
+2. Inspect the saved weights with `marrow_hub inspect first-run/model-1-of-1.safetensors`.
+3. Run `marrow_run train --demo --steps 1 --resume first-run`. The trainer reaches step 2.
+
+The demo saves training state. Text generation needs a supported language model with a compatible tokenizer.
 
 ## Build from source
 
 1. Clone the release tag.
 
 ```bash
-git clone --branch v0.3.3 --depth 1 https://github.com/codepawl/marrow.git
+git clone --branch v0.3.4 --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
@@ -70,7 +80,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.3`. If you import the six core packages individually, pin each one to `--tag=v0.3.3`.
+Use Blood `0.0.25` with marrow `v0.3.4`. If you import the six core packages individually, pin each one to `--tag=v0.3.4`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model

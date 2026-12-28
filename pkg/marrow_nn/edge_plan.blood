@@ -1,0 +1,186 @@
+/// Static single-sample inference for GraphBuilder. All sizes and offsets count F32 values.
+namespace marrow_nn
+
+@derive(Copy)
+pub struct EdgeTensor {
+    pub shape: [u64; 8]
+    pub rank: u8
+    pub len: u64
+    pub offset: u64
+}
+
+pub struct EdgePlan {
+    pub nodes: Vec<EdgeTensor>
+    pub scratch: u64
+}
+
+// Leave room for byte offsets and padded indices on 32-bit targets.
+const EDGE_LIMIT: u64 = 268435455u64
+
+fn edge_tensor(dims: [u64]) -> EdgeTensor fails { marrow_core.MarrowError } {
+    let (shape, rank) = marrow_core.shape_from_slice(dims)?
+    let len = 1u64
+    for i in 0u64..dims.len() {
+        if dims[i] == 0u64 || dims[i] > EDGE_LIMIT / len {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid or oversized edge tensor" }
+        }
+        len *= dims[i]
+    }
+    EdgeTensor { shape: shape, rank: rank, len: len, offset: 0u64 }
+}
+
+fn edge_param(ctx: marrow_core.Context, t: marrow_core.Tensor, rank: u8) -> EdgeTensor fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.device != .Cpu {
+        fail marrow_core.MarrowError.DeviceMismatch { expected: .Cpu, got: meta.device }
+    }
+    if meta.dtype != .F32 {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: .F32, got: meta.dtype }
+    }
+    if meta.rank != rank {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "wrong parameter rank for edge layer" }
+    }
+    edge_tensor(meta.shape[0u64..rank.to_u64()])?
+}
+
+fn edge_check_bias(ctx: marrow_core.Context, bias: Option<marrow_core.Tensor>, dim: u64) fails { marrow_core.MarrowError } {
+    if bias is .Some(b) {
+        let check = edge_param(ctx, b, 1u8)?
+        if check.len != dim {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "wrong bias size for edge layer" }
+        }
+    }
+}
+
+fn edge_spatial(size: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { marrow_core.MarrowError } {
+    if stride == 0u64 || stride > EDGE_LIMIT || pad > EDGE_LIMIT || kernel == 0u64 ||
+        kernel > EDGE_LIMIT || kernel > size + 2u64 * pad {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid edge kernel, stride or padding" }
+    }
+    (size + 2u64 * pad - kernel) / stride + 1u64
+}
+
+fn edge_read(
+    nodes: [EdgeTensor], mut last: Vec<u64>, src: NodeId,
+) -> EdgeTensor fails { marrow_core.MarrowError } {
+    if src.idx >= nodes.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: src.idx.to_i64(), size: nodes.len() }
+    }
+    last[src.idx] = nodes.len()
+    nodes[src.idx]
+}
+
+fn edge_pair(
+    nodes: [EdgeTensor], mut last: Vec<u64>, lhs: NodeId, rhs: NodeId,
+) -> EdgeTensor fails { marrow_core.MarrowError } {
+    let a = edge_read(nodes, mut last, lhs)?
+    let b = edge_read(nodes, mut last, rhs)?
+    if a.rank != b.rank || a.shape != b.shape {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "edge elementwise inputs need the same shape" }
+    }
+    a
+}
+
+fn edge_conv(ctx: marrow_core.Context, x: EdgeTensor, layer: Conv2d) -> EdgeTensor fails { marrow_core.MarrowError } {
+    let w = edge_param(ctx, layer.weight, 4u8)?
+    if x.rank != 4u8 || layer.groups != 1i64 || layer.dil_h != 1i64 || layer.dil_w != 1i64 ||
+        layer.pad_h < 0i64 || layer.pad_w < 0i64 || layer.stride_h < 1i64 || layer.stride_w < 1i64 ||
+        x.shape[1] != w.shape[1] {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected matching ungrouped NCHW convolution with dilation one" }
+    }
+    edge_check_bias(ctx, layer.bias, w.shape[0])?
+    let h = edge_spatial(x.shape[2], w.shape[2], layer.stride_h.to_u64(), layer.pad_h.to_u64())?
+    let width = edge_spatial(x.shape[3], w.shape[3], layer.stride_w.to_u64(), layer.pad_w.to_u64())?
+    edge_tensor([1u64, w.shape[0], h, width])?
+}
+
+fn edge_node(
+    ctx: marrow_core.Context, op: GraphOp, nodes: [EdgeTensor], mut last: Vec<u64>,
+) -> EdgeTensor fails { marrow_core.MarrowError } {
+    match op {
+        GraphOp.LinearNode { src, layer } => {
+            let x = edge_read(nodes, mut last, src)?
+            let w = edge_param(ctx, layer.weight, 2u8)?
+            if x.rank != 2u8 || x.len != w.shape[1] {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "expected [1, in_features] for edge linear" }
+            }
+            edge_check_bias(ctx, layer.bias, w.shape[0])?
+            edge_tensor([1u64, w.shape[0]])?
+        }
+        GraphOp.Conv2dNode { src, layer } => edge_conv(ctx, edge_read(nodes, mut last, src)?, layer)?
+        GraphOp.MaxPool2dNode { src, kh, kw, sh, sw, ph, pw } => {
+            let x = edge_read(nodes, mut last, src)?
+            if x.rank != 4u8 || ph >= kh || pw >= kw {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "expected NCHW pooling with nonempty windows" }
+            }
+            let h = edge_spatial(x.shape[2], kh, sh, ph)?
+            let w = edge_spatial(x.shape[3], kw, sw, pw)?
+            edge_tensor([1u64, x.shape[1], h, w])?
+        }
+        GraphOp.FlattenNode { src, start_dim, end_dim } => {
+            let x = edge_read(nodes, mut last, src)?
+            let rank = x.rank.to_i64()
+            let start = if start_dim < 0i64 { start_dim + rank } else { start_dim }
+            let end = if end_dim < 0i64 { end_dim + rank } else { end_dim }
+            if start != 1i64 || end != rank - 1i64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "edge flatten requires dimensions 1 through the last dimension" }
+            }
+            edge_tensor([1u64, x.len])?
+        }
+        GraphOp.ReluNode { src } => edge_read(nodes, mut last, src)?
+        GraphOp.AddNode { lhs, rhs } => edge_pair(nodes, mut last, lhs, rhs)?
+        GraphOp.MulNode { lhs, rhs } => edge_pair(nodes, mut last, lhs, rhs)?
+        _ => fail marrow_core.MarrowError.UnsupportedOp { name: "unsupported edge operator at node ${nodes.len()}" }
+    }
+}
+
+// Best-fit reuse after the final consumer. Read and write ranges never overlap.
+fn edge_place(mut nodes: Vec<EdgeTensor>, last: [u64]) -> u64 fails { marrow_core.MarrowError } {
+    let slots = Vec.new<EdgeTensor>()
+    let until = Vec.new<u64>()
+    let total = 0u64
+    for i in 0u64..nodes.len() {
+        let selected = slots.len()
+        let n = nodes[i].len
+        for j in 0u64..slots.len() {
+            if until[j] < i && slots[j].len >= n && (selected == slots.len() || slots[j].len < slots[selected].len) {
+                selected = j
+            }
+        }
+        if selected == slots.len() {
+            if total > EDGE_LIMIT - n {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "edge scratch exceeds the target index range" }
+            }
+            nodes[i].offset = total
+            slots.push(nodes[i])
+            until.push(last[i])
+            total += n
+        } else {
+            nodes[i].offset = slots[selected].offset
+            until[selected] = last[i]
+        }
+    }
+    total
+}
+
+/// Copy one contiguous input to nodes[0].offset. Read the final node after execution.
+pub fn edge_plan(m: ModelCtx, g: GraphBuilder, input: [u64]) -> EdgePlan fails { marrow_core.MarrowError } {
+    if m.reg.is_training(m.root_id) || m.device != .Cpu {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "call eval and move the model to CPU before edge export" }
+    }
+    if g.ops.is_empty() || !(g.ops[0u64] is GraphOp.Input) ||
+        (input.len() != 2u64 && input.len() != 4u64) || input[0] != 1u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "edge graphs require one [1,F] or [1,C,H,W] input" }
+    }
+    let nodes = Vec.with_capacity<EdgeTensor>(g.ops.len())
+    let last = Vec.with_capacity<u64>(g.ops.len())
+    nodes.push(edge_tensor(input)?)
+    last.push(0u64)
+    for i in 1u64..g.ops.len() {
+        let y = edge_node(m.ctx, g.ops[i], nodes.view_of(), mut last)?
+        nodes.push(y)
+        last.push(i)
+    }
+    let scratch = edge_place(mut nodes, last.view_of())?
+    EdgePlan { nodes: move nodes, scratch: scratch }
+}

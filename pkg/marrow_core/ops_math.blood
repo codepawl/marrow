@@ -243,12 +243,14 @@ pub fn Context.sum_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) -> 
     check_cpu_f32(meta)?
     let d = normalize_dim(dim, meta.rank)?
     let axis_len = meta.shape[d]
-    let numel = compute_numel(meta.shape, meta.rank)
+    let outer = 1u64
+    for ax in 0u64..d {
+        outer = outer * meta.shape[ax]
+    }
     let inner: u64 = 1u64
     for ax in (d + 1u64)..meta.rank.to_u64() {
         inner = inner * meta.shape[ax]
     }
-    let outer = if axis_len * inner == 0u64 { 0u64 } else { numel / (axis_len * inner) }
     let out_numel = outer * inner
     let out_shape = zero_shape()
     let out_rank: u64 = 0u64
@@ -303,8 +305,17 @@ pub fn Context.mean_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool) ->
 pub fn Context.sum_to_size(mut ctx: Context, grad: Tensor, target_shape: [u64; 8], target_rank: u8) -> Tensor needs { Backend } fails { MarrowError } {
     let cur = grad
     let meta = ctx.resolve_meta(cur)?
+    if target_rank > meta.rank {
+        fail MarrowError.ShapeMismatch { detail: "sum_to_size cannot increase rank" }
+    }
     if shape_eq(meta.shape, meta.rank, target_shape, target_rank) {
         return cur
+    }
+    let offset = meta.rank.to_u64() - target_rank.to_u64()
+    for d in 0u64..target_rank.to_u64() {
+        if target_shape[d] != 1u64 && target_shape[d] != meta.shape[offset + d] {
+            fail MarrowError.ShapeMismatch { detail: "sum_to_size target does not broadcast to input" }
+        }
     }
     // Sum leading extra dimensions first.
     while meta.rank > target_rank {
@@ -367,31 +378,40 @@ pub fn Context.log_softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor 
     ctx.register_f32_tensor(move out_data, bucket, x_meta.shape, x_meta.rank, false)
 }
 
-pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
+fn Context.cat_layout(ctx: Context, tensors: [Tensor], dim: i64) -> (TensorMeta, u64, u64) fails { MarrowError } {
     if tensors.len() == 0u64 {
         fail MarrowError.ShapeMismatch { detail: "cat expects at least one tensor" }
     }
-    let first_meta = ctx.resolve_meta(tensors[0u64])?
-    if dev_is_gpu(first_meta.device) {
-        return ctx.dev_cat(tensors, dim)?
-    }
-    check_cpu_f32(first_meta)?
-    let d = normalize_dim(dim, first_meta.rank)?
-    let out_shape = first_meta.shape
-    let total_dim: u64 = 0u64
-    for i in 0u64..tensors.len() {
+    let first = ctx.resolve_meta(tensors[0u64])?
+    let d = normalize_dim(dim, first.rank)?
+    let total_dim = first.shape[d]
+    for i in 1u64..tensors.len() {
         let m = ctx.resolve_meta(tensors[i])?
-        check_cpu_f32(m)?
-        if m.rank != first_meta.rank {
+        if m.device != first.device {
+            fail MarrowError.DeviceMismatch { expected: first.device, got: m.device }
+        }
+        if m.dtype != first.dtype {
+            fail MarrowError.DTypeMismatch { expected: first.dtype, got: m.dtype }
+        }
+        if m.rank != first.rank {
             fail MarrowError.ShapeMismatch { detail: "cat rank mismatch" }
         }
         for ax in 0u64..m.rank.to_u64() {
-            if ax != d && m.shape[ax] != first_meta.shape[ax] {
+            if ax != d && m.shape[ax] != first.shape[ax] {
                 fail MarrowError.ShapeMismatch { detail: "cat shape mismatch on non-cat dim" }
             }
         }
         total_dim += m.shape[d]
     }
+    (first, d, total_dim)
+}
+
+pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    let (first_meta, d, total_dim) = ctx.cat_layout(tensors, dim)?
+    if dev_is_gpu(first_meta.device) {
+        return ctx.dev_cat_checked(tensors, first_meta, d, total_dim)?
+    }
+    let out_shape = first_meta.shape
     out_shape[d] = total_dim
     let inner: u64 = 1u64
     for ax in (d + 1u64)..first_meta.rank.to_u64() {
@@ -399,6 +419,18 @@ pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor need
     }
     let total_numel = compute_numel(out_shape, first_meta.rank)
     let outer = if total_dim * inner == 0u64 { 0u64 } else { total_numel / (total_dim * inner) }
+    if first_meta.dtype != DType.F32 {
+        let width = first_meta.dtype.byte_size()
+        let (bytes, byte_bucket) = ctx.pop_byte_buf(total_numel * width)
+        let off = 0i64
+        for i in 0u64..tensors.len() {
+            let count = ctx.resolve_meta(tensors[i])?.shape[d]
+            let source = ctx.to_raw_bytes(tensors[i])?
+            copy_axis_chunks(mut bytes.view_of_mut(), source.view_of(), total_dim, count, off, 1i64, inner * width)
+            off += count.to_i64()
+        }
+        return ctx.register_byte_tensor(move bytes, byte_bucket, out_shape, first_meta.rank, first_meta.dtype, false)
+    }
     let (out_data, bucket) = ctx.pop_f32_buf(total_numel)
     let dim_off: u64 = 0u64
     for i in 0u64..tensors.len() {
@@ -428,7 +460,7 @@ pub fn Context.cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor need
 
 /// Inverted dropout returning `(output, mask_f32)` using deterministic `Philox4x32-10`.
 pub fn Context.dropout(mut ctx: Context, input: Tensor, p: f32, training: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
-    if p < 0.0f32 || p >= 1.0f32 {
+    if !(p >= 0.0f32 && p < 1.0f32) {
         fail MarrowError.InvalidStride { detail: "dropout probability p must be in [0, 1)" }
     }
     let meta = ctx.resolve_meta(input)?
@@ -506,18 +538,13 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     if dev_is_gpu(xm0.device) {
         return ctx.dev_conv2d_fwd(input, weight, bias, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups)?
     }
+    let out_shape = ctx.conv2d_shape(input, weight, bias, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, false, 0i64, 0i64, .None)?
     let x_c = ctx.contiguous(input)?
     let w_c = ctx.contiguous(weight)?
     let xm = ctx.resolve_meta(x_c)?
     let wm = ctx.resolve_meta(w_c)?
     check_cpu_f32(xm)?
     check_cpu_f32(wm)?
-    if xm.rank != 4u8 || wm.rank != 4u8 {
-        fail MarrowError.ShapeMismatch { detail: "conv2d expects 4D NCHW input and weight" }
-    }
-    if groups <= 0i64 || stride_h <= 0i64 || stride_w <= 0i64 || dil_h <= 0i64 || dil_w <= 0i64 || pad_h < 0i64 || pad_w < 0i64 {
-        fail MarrowError.ShapeMismatch { detail: "conv2d invalid stride/padding/dilation/groups" }
-    }
     let n = xm.shape[0u64]
     let c_in = xm.shape[1u64]
     let h_in = xm.shape[2u64]
@@ -526,18 +553,9 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     let kh = wm.shape[2u64]
     let kw = wm.shape[3u64]
     let g_u = groups.to_u64()
-    if c_in == 0u64 || c_out == 0u64 || kh == 0u64 || kw == 0u64 || c_in % g_u != 0u64 || c_out % g_u != 0u64 || wm.shape[1u64] * g_u != c_in {
-        fail MarrowError.ShapeMismatch { detail: "conv2d channel or kernel shape mismatch" }
-    }
-    let h_num = h_in.to_i64() + 2i64 * pad_h - dil_h * (kh.to_i64() - 1i64) - 1i64
-    let w_num = w_in.to_i64() + 2i64 * pad_w - dil_w * (kw.to_i64() - 1i64) - 1i64
-    if h_num < 0i64 || w_num < 0i64 {
-        fail MarrowError.ShapeMismatch { detail: "conv2d output spatial size must be positive" }
-    }
-    let h_out = (h_num / stride_h + 1i64).to_u64()
-    let w_out = (w_num / stride_w + 1i64).to_u64()
+    let h_out = out_shape[2]
+    let w_out = out_shape[3]
     let cfg = [n.to_i64(), c_in.to_i64(), h_in.to_i64(), w_in.to_i64(), c_out.to_i64(), kh.to_i64(), kw.to_i64(), stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups]
-    let out_shape = [n, c_out, h_out, w_out, 0u64, 0u64, 0u64, 0u64]
     let has_b = bias.is_some()
     let b_idx: u64 = 0u64
     let b_off: u64 = 0u64
@@ -545,9 +563,6 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
         let b_c = ctx.contiguous(b_t)?
         let bm = ctx.resolve_meta(b_c)?
         check_cpu_f32(bm)?
-        if bm.rank != 1u8 || bm.shape[0u64] != c_out {
-            fail MarrowError.ShapeMismatch { detail: "conv2d bias shape mismatch" }
-        }
         b_idx = ctx.storage_index(bm.storage_key_raw)?
         b_off = bm.storage_offset.to_u64()
     }
@@ -667,11 +682,10 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
 pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal: bool, scale: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let qm0 = ctx.resolve_meta(q)?
     if dev_is_gpu(qm0.device) {
-        let hd = qm0.shape[qm0.rank.to_u64() - 1u64]
-        let eff_sc = if scale > 0.0f32 { scale } else { (1.0f64 / std.f64.sqrt(hd.to_f64())).to_f32() }
-        let (out, _lse) = ctx.dev_sdpa(q, k, v, .None, is_causal, eff_sc)?
+        let (out, _lse) = ctx.dev_sdpa(q, k, v, .None, is_causal, scale)?
         return out
     }
+    let args = ctx.sdpa_args(q, k, v, .None, is_causal)?
     let qc = ctx.contiguous(q)?
     let kc = ctx.contiguous(k)?
     let vc = ctx.contiguous(v)?
@@ -681,15 +695,12 @@ pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal
     check_cpu_f32(qm)?
     check_cpu_f32(km)?
     check_cpu_f32(vm)?
-    if qm.rank != 4u8 || km.rank != 4u8 || vm.rank != 4u8 {
-        fail MarrowError.ShapeMismatch { detail: "sdpa expects 4D [B, H, S, D] tensors" }
-    }
-    let batch = qm.shape[0u64]
-    let heads = qm.shape[1u64]
-    let seq_q = qm.shape[2u64]
-    let head_dim = qm.shape[3u64]
-    let kv_heads = km.shape[1u64]
-    let seq_k = km.shape[2u64]
+    let batch = args[0u64].to_u64()
+    let heads = args[1u64].to_u64()
+    let kv_heads = args[2u64].to_u64()
+    let seq_q = args[3u64].to_u64()
+    let seq_k = args[4u64].to_u64()
+    let head_dim = args[5u64].to_u64()
     let eff_scale = if scale > 0.0f32 { scale } else { (1.0f64 / std.f64.sqrt(head_dim.to_f64())).to_f32() }
     let q_stride = heads * seq_q * head_dim
     let kv_stride = kv_heads * seq_k * head_dim
@@ -735,5 +746,5 @@ pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal
         }
         _ => {}
     }
-    ctx.register_f32_tensor(move out_data, bucket, qm.shape, 4u8, false)
+    ctx.register_f32_tensor(move out_data, bucket, qm.shape, qm.rank, false)
 }

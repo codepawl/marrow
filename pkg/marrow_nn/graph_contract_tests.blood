@@ -1,0 +1,145 @@
+namespace marrow_nn
+
+test "graph contracts check eager identity for stale handles" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(109u64, "identity")
+        let g = GraphBuilder.new()
+        let mark = m.begin_step()
+        let x = m.ctx.ones_f32([3u64], false) catch { _ => { assert(false); return } }
+        m.end_step(mark)
+        let rejected = try {
+            let _bad = g.forward(mut m, x)?
+            false
+        } catch {
+            marrow_core.MarrowError.StaleHandle { .. } => true
+            _ => false
+        }
+        assert(rejected)
+    }
+}
+
+test "graph contracts reject NaN dropout probabilities" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(108u64, "dropout")
+        let g = GraphBuilder.new()
+        let _out = g.dropout(mut m, "drop", g.input(), std.f32.from_bits(0x7fc00000u32))
+        let x = m.ctx.ones_f32([3u64], false) catch { _ => { assert(false); return } }
+        let rejected = try {
+            let _bad = g.forward(mut m, x)?
+            false
+        } catch { _ => true }
+        assert(rejected)
+    }
+}
+
+priv fn recovery_graph() -> GraphBuilder {
+    let g = GraphBuilder.new()
+    let act = g.relu(g.input())
+    let _out = g.reshape(act, [2u64])
+    g
+}
+
+fn check_failed_shape(compiled: bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ModelCtx.new(110u64, "model")
+    let g = recovery_graph()
+    let other = recovery_graph()
+    let plan = CompiledGraph.new(move other, NodeId { idx: 2u64 })?
+    let x = m.ctx.ones_f32([3u64], false)?
+    m.ctx.set_requires_grad(x, true)?
+    let square = marrow_autograd.ag_mul(mut m.ctx, mut m.tape, x, x)?
+    let loss = marrow_autograd.ag_sum_all(mut m.ctx, mut m.tape, square)?
+    let count = m.ctx.live_counts()
+    let before = m.tape.nodes.len()
+    for grad in [true, false] {
+        m.tape.set_grad_enabled(grad)
+        let failed = try {
+            let _bad = if compiled { plan.forward(mut m, x)? } else { g.forward(mut m, x)? }
+            false
+        } catch { _ => true }
+        assert(failed)
+        assert(m.ctx.live_counts() == count)
+        assert(m.tape.nodes.len() == before)
+    }
+    m.tape.set_grad_enabled(true)
+    let valid = m.ctx.ones_f32([1u64, 2u64], false)?
+    let ok = if compiled { plan.forward(mut m, valid)? } else { g.forward(mut m, valid)? }
+    assert(m.ctx.to_f32_vec(ok)?[1] == 1.0f32)
+    m.tape.backward(mut m.ctx, loss, .None, false)?
+    let .Some(dx) = m.ctx.get_grad(x)? else {
+        assert(false)
+        return
+    }
+    assert(m.ctx.to_f32_vec(dx)?[1] == 2.0f32)
+}
+
+test "graph contracts eager shape errors preserve earlier tape branches" {
+    provide { marrow_core.Backend.CpuSimd } {
+        check_failed_shape(false) catch { _ => assert(false) }
+    }
+}
+
+test "graph contracts compiled shape errors preserve earlier tape branches" {
+    provide { marrow_core.Backend.CpuSimd } {
+        check_failed_shape(true) catch { _ => assert(false) }
+    }
+}
+
+priv fn switched_graph(mut m: ModelCtx) -> (GraphBuilder, NodeId) {
+    let g = GraphBuilder.new()
+    let src = g.input()
+    let s = g.sigmoid(src)
+    let product = g.mul(s, src)
+    let kept = g.dropout(mut m, "drop", product, 0.25f32)
+    let out = g.add(kept, src)
+    (move g, out)
+}
+
+fn check_switched_graph() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let eager = ModelCtx.new(114u64, "eager")
+    let compact = ModelCtx.new(114u64, "compiled")
+    let (g, _result) = switched_graph(mut eager)
+    let (other, last) = switched_graph(mut compact)
+    let plan = CompiledGraph.new(move other, last)?
+    assert(plan.fusion_count() == 1u64)
+    for i in 0u64..6u64 {
+        if i % 2u64 == 0u64 {
+            compact.train()
+            eager.train()
+        } else {
+            compact.eval()
+            eager.eval()
+        }
+        let track = i % 3u64 != 0u64
+        compact.tape.set_grad_enabled(track)
+        eager.tape.set_grad_enabled(track)
+        let left = eager.begin_step()
+        let right = compact.begin_step()
+        let x = eager.ctx.randn_f32([1u64 + i, 3u64], false)?
+        let y = compact.ctx.randn_f32([1u64 + i, 3u64], false)?
+        eager.ctx.set_requires_grad(x, true)?
+        compact.ctx.set_requires_grad(y, true)?
+        let a = g.forward(mut eager, x)?
+        let b = plan.forward(mut compact, y)?
+        graph_assert_close(eager.ctx.to_f32_vec(a)?, compact.ctx.to_f32_vec(b)?)
+        if track {
+            let sa = marrow_autograd.ag_sum_all(mut eager.ctx, mut eager.tape, a)?
+            let sb = marrow_autograd.ag_sum_all(mut compact.ctx, mut compact.tape, b)?
+            eager.tape.backward(mut eager.ctx, sa, .None, false)?
+            compact.tape.backward(mut compact.ctx, sb, .None, false)?
+            let .Some(dx) = eager.ctx.get_grad(x)? else { fail marrow_core.MarrowError.Io { detail: "eager grad missing" } }
+            let .Some(dy) = compact.ctx.get_grad(y)? else { fail marrow_core.MarrowError.Io { detail: "compiled grad missing" } }
+            graph_assert_close(eager.ctx.to_f32_vec(dx)?, compact.ctx.to_f32_vec(dy)?)
+            assert(tensor_stats(mut eager.ctx, dx)?.first_nonfinite is .None)
+            assert(tensor_stats(mut compact.ctx, dy)?.first_nonfinite is .None)
+        }
+        eager.end_step(left)
+        compact.end_step(right)
+        assert(compact.ctx.live_counts().0 == 0u64 && eager.ctx.live_counts().0 == 0u64)
+    }
+}
+
+test "graph contracts fused residuals preserve dropout and gradients across mode switches" {
+    provide { marrow_core.Backend.CpuSimd } {
+        check_switched_graph() catch { _ => assert(false) }
+    }
+}

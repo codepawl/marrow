@@ -101,6 +101,9 @@ pub fn Context.embedding_bag(mut ctx: Context, weight: Tensor, indices: Tensor, 
 
 pub fn Context.native_layer_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, eps: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let meta0 = ctx.resolve_meta(x)?
+    let width = norm_width(meta0)?
+    check_channel_vector(ctx, weight, meta0, width)?
+    check_channel_vector(ctx, bias, meta0, width)?
     if dev_is_gpu(meta0.device) {
         let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
         let cols = xm.shape[xm.rank.to_u64() - 1u64]
@@ -226,6 +229,14 @@ pub fn Context.native_layer_norm(mut ctx: Context, x: Tensor, weight: Option<Ten
 
 pub fn Context.native_group_norm(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, batch: u64, channels: u64, spatial: u64, groups: u64, eps: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(x)?
+    if meta.rank < 2u8 || meta.shape[0] != batch || meta.shape[1] != channels ||
+        batch == 0u64 || channels == 0u64 || spatial == 0u64 || groups == 0u64 ||
+        channels % groups != 0u64 || compute_numel(meta.shape, meta.rank) / batch / channels != spatial {
+        fail MarrowError.ShapeMismatch { detail: "invalid group norm geometry" }
+    }
+    check_device_float(meta.dtype)?
+    check_channel_vector(ctx, weight, meta, channels)?
+    check_channel_vector(ctx, bias, meta, channels)?
     if dev_is_gpu(meta.device) {
         let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
         let has_w = if weight.is_some() { 1i64 } else { 0i64 }
@@ -297,6 +308,25 @@ pub fn Context.native_batch_norm(mut ctx: Context, x: Tensor, weight: Option<Ten
 
 pub fn Context.native_batch_norm_with_momentum(mut ctx: Context, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, running_mean: Option<Tensor>, running_var: Option<Tensor>, training: bool, eps: f32, momentum: f32) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let xm0 = ctx.resolve_meta(x)?
+    if xm0.rank < 2u8 || compute_numel(xm0.shape, xm0.rank) == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "batch norm needs non-empty batch and channel dimensions" }
+    }
+    if running_mean.is_some() != running_var.is_some() {
+        fail MarrowError.ShapeMismatch { detail: "supply both batch norm running statistics or neither" }
+    }
+    check_device_float(xm0.dtype)?
+    let width = xm0.shape[1]
+    check_channel_vector(ctx, weight, xm0, width)?
+    check_channel_vector(ctx, bias, xm0, width)?
+    // Both device kernels address the running state as F32 even for half activations.
+    let stats = xm0
+    stats.dtype = DType.F32
+    check_channel_vector(ctx, running_mean, stats, width)?
+    check_channel_vector(ctx, running_var, stats, width)?
+    if training && dev_is_gpu(xm0.device) {
+        if running_mean is .Some(mean) { check_dense_destination(ctx.resolve_meta(mean)?)? }
+        if running_var is .Some(variance) { check_dense_destination(ctx.resolve_meta(variance)?)? }
+    }
     if dev_is_gpu(xm0.device) {
         let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
         let batch = xm.shape[0u64]
@@ -320,6 +350,10 @@ pub fn Context.native_batch_norm_with_momentum(mut ctx: Context, x: Tensor, weig
         match Backend.dev_exec(dev, DEV_OP_BATCHNORM2D_FWD, xm.dtype, [xptr, wptr, bptr, rmp, rvp, yp, mp, rp], [batch.to_i64(), channels.to_i64(), hw.to_i64(), has_w, has_b, has_rm, tr_i], [eps, momentum]) {
             .Ok(_) => {}
             .Err(err) => fail err
+        }
+        if training {
+            if running_mean is .Some(mean) { ctx.bump_version(mean)? }
+            if running_var is .Some(variance) { ctx.bump_version(variance)? }
         }
         return (y_t, m_t, r_t)
     }
@@ -397,6 +431,12 @@ pub fn Context.native_batch_norm_with_momentum(mut ctx: Context, x: Tensor, weig
             }
         }
         let var = vs / count.to_f64()
+        if !rm.is_empty() {
+            let mom = momentum.to_f64()
+            let unbiased = if count > 1u64 { vs / (count - 1u64).to_f64() } else { var }
+            rm[c] = ((1.0f64 - mom) * rm[c].to_f64() + mom * mean).to_f32()
+            rv[c] = ((1.0f64 - mom) * rv[c].to_f64() + mom * unbiased).to_f32()
+        }
         let rstd = 1.0f64 / std.f64.sqrt(var + eps.to_f64())
         save_mean.push(mean.to_f32())
         save_rstd.push(rstd.to_f32())
@@ -409,6 +449,8 @@ pub fn Context.native_batch_norm_with_momentum(mut ctx: Context, x: Tensor, weig
             }
         }
     }
+    if running_mean is .Some(mean) { ctx.write_f32_inplace(mean, rm)? }
+    if running_var is .Some(variance) { ctx.write_f32_inplace(variance, rv)? }
     let y_t = ctx.register_f32_tensor(move y_out, y_bucket, meta.shape, meta.rank, false)
     let m_t = ctx.from_f32_slice(save_mean.view_of(), [channels], false)?
     let r_t = ctx.from_f32_slice(save_rstd.view_of(), [channels], false)?
@@ -417,10 +459,12 @@ pub fn Context.native_batch_norm_with_momentum(mut ctx: Context, x: Tensor, weig
 
 pub fn Context.avg_pool1d(mut ctx: Context, x: Tensor, kernel: u64, stride: u64, pad: u64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 3u8)?
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let in_l = m.shape[2u64]
-    let out_l = (in_l + 2u64 * pad - kernel) / stride + 1u64
+    let out_l = pool_axis(in_l, kernel, stride, pad)?
+    check_spatial_size([m.shape[0], m.shape[1], out_l])?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * out_l)
     for n in 0u64..batch {
@@ -448,8 +492,10 @@ pub fn Context.avg_pool1d(mut ctx: Context, x: Tensor, kernel: u64, stride: u64,
 
 pub fn Context.avg_pool2d(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
-    let out_h = (m.shape[2u64] + 2u64 * ph - kh) / sh + 1u64
-    let out_w = (m.shape[3u64] + 2u64 * pw - kw) / sw + 1u64
+    check_pool_input(m, 4u8)?
+    let out_h = pool_axis(m.shape[2], kh, sh, ph)?
+    let out_w = pool_axis(m.shape[3], kw, sw, pw)?
+    check_spatial_size([m.shape[0], m.shape[1], out_h, out_w])?
     if dev_is_gpu(m.device) {
         let (yt, _it) = ctx.dev_pool2d_fwd(x, DEV_POOL_AVG, out_h, out_w, kh, kw, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64())?
         return yt
@@ -491,6 +537,10 @@ pub fn Context.avg_pool2d(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64
 
 pub fn Context.avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
+    check_pool_input(gm, 4u8)?
+    check_spatial_size([gm.shape[0], gm.shape[1], in_h, in_w])?
+    let _h = spatial_axis(in_h, kh, sh.to_i64(), ph.to_i64(), 1i64, false, 0i64, .Some(gm.shape[2]))?
+    let _w = spatial_axis(in_w, kw, sw.to_i64(), pw.to_i64(), 1i64, false, 0i64, .Some(gm.shape[3]))?
     if dev_is_gpu(gm.device) {
         return ctx.dev_pool2d_bwd(grad_out, .None, DEV_POOL_AVG, in_h, in_w, kh, kw, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64())?
     }
@@ -543,6 +593,8 @@ pub fn Context.avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64
 
 pub fn Context.adaptive_avg_pool2d(mut ctx: Context, x: Tensor, out_h: u64, out_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 4u8)?
+    check_spatial_size([m.shape[0], m.shape[1], out_h, out_w])?
     if dev_is_gpu(m.device) {
         let (yt, _it) = ctx.dev_pool2d_fwd(x, DEV_POOL_ADAPTIVE_AVG, out_h, out_w, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64)?
         return yt
@@ -584,8 +636,10 @@ pub fn Context.adaptive_avg_pool2d(mut ctx: Context, x: Tensor, out_h: u64, out_
 
 pub fn Context.max_pool2d_with_indices(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
-    let out_h = (m.shape[2u64] + 2u64 * ph - kh) / sh + 1u64
-    let out_w = (m.shape[3u64] + 2u64 * pw - kw) / sw + 1u64
+    check_pool_input(m, 4u8)?
+    let out_h = pool_axis(m.shape[2], kh, sh, ph)?
+    let out_w = pool_axis(m.shape[3], kw, sw, pw)?
+    check_spatial_size([m.shape[0], m.shape[1], out_h, out_w])?
     if dev_is_gpu(m.device) {
         return ctx.dev_pool2d_fwd(x, DEV_POOL_MAX, out_h, out_w, kh, kw, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64())?
     }
@@ -638,7 +692,11 @@ pub fn Context.max_pool2d_with_indices(mut ctx: Context, x: Tensor, kh: u64, kw:
 
 pub fn Context.max_pool2d_with_indices_backward(mut ctx: Context, grad_out: Tensor, indices: Tensor, in_h: u64, in_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
+    check_pool_input(gm, 4u8)?
+    check_spatial_size([gm.shape[0], gm.shape[1], in_h, in_w])?
+    check_pool_indices(gm, ctx.resolve_meta(indices)?)?
     if dev_is_gpu(gm.device) {
+        let _count = checked_classes(mut ctx, indices, indices, compute_numel(gm.shape, gm.rank), in_h * in_w, .None)?
         return ctx.dev_pool2d_bwd(grad_out, .Some(indices), DEV_POOL_MAX, in_h, in_w, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64)?
     }
     let batch = gm.shape[0u64]
@@ -654,7 +712,11 @@ pub fn Context.max_pool2d_with_indices_backward(mut ctx: Context, grad_out: Tens
             let in_base = (n * channels + c) * in_h * in_w
             let out_base = (n * channels + c) * out_hw
             for o in 0u64..out_hw {
-                let target = in_base + iv[out_base + o].to_u64()
+                let index = iv[out_base + o]
+                if index < 0i64 || index.to_u64() >= in_h * in_w {
+                    fail MarrowError.OutOfBounds { index: index, size: in_h * in_w }
+                }
+                let target = in_base + index.to_u64()
                 out_data[target] = out_data[target] + gv[out_base + o]
             }
         }
@@ -667,11 +729,33 @@ pub fn Context.max_pool2d_with_indices_backward(mut ctx: Context, grad_out: Tens
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
+// 0 constant, 1 reflection, 2 replication. Negative pads crop the input.
+fn padded_axis(size: u64, left: i64, right: i64, kind: u8) -> u64 fails { MarrowError } {
+    if size > std.i64.MAX.to_u64() || (kind != 0u8 && size == 0u64) {
+        fail MarrowError.ShapeMismatch { detail: "invalid padding input size" }
+    }
+    let n = size.to_i64()
+    if kind == 1u8 && (left >= n || right >= n) {
+        fail MarrowError.ShapeMismatch { detail: "reflection padding must be smaller than the input dimension" }
+    }
+    if left < -n || right < -n || (left > 0i64 && left > std.i64.MAX - n) {
+        fail MarrowError.ShapeMismatch { detail: "invalid padding or crop" }
+    }
+    let first = n + left
+    if right < -first || right > std.i64.MAX - first || (kind != 0u8 && right == -first) {
+        fail MarrowError.ShapeMismatch { detail: "invalid padded size" }
+    }
+    (first + right).to_u64()
+}
+
 pub fn Context.constant_pad_nd(mut ctx: Context, x: Tensor, pad: [i64], value: f32) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
     let r = m.rank.to_u64()
     let pad_left = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
     let pad_right = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    if pad.len() % 2u64 != 0u64 || pad.len() > r * 2u64 {
+        fail MarrowError.ShapeMismatch { detail: "padding needs one pair per padded dimension" }
+    }
     let pairs = pad.len() / 2u64
     for p in 0u64..pairs {
         let ax = r - 1u64 - p
@@ -680,7 +764,7 @@ pub fn Context.constant_pad_nd(mut ctx: Context, x: Tensor, pad: [i64], value: f
     }
     let out_shape = zero_shape()
     for ax in 0u64..r {
-        out_shape[ax] = (m.shape[ax].to_i64() + pad_left[ax] + pad_right[ax]).to_u64()
+        out_shape[ax] = padded_axis(m.shape[ax], pad_left[ax], pad_right[ax], 0u8)?
     }
     let out_numel = compute_numel(out_shape, m.rank)
     let in_strides = contiguous_strides(m.shape, m.rank)
@@ -722,12 +806,13 @@ fn clamp_coord(coord: i64, size: i64) -> u64 {
 
 pub fn Context.reflection_pad2d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64, pad_t: i64, pad_b: i64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 4u8 { fail MarrowError.ShapeMismatch { detail: "expected batch, channels and 2 spatial axes" } }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let ih = m.shape[2u64]
     let iw = m.shape[3u64]
-    let oh = (ih.to_i64() + pad_t + pad_b).to_u64()
-    let ow = (iw.to_i64() + pad_l + pad_r).to_u64()
+    let oh = padded_axis(ih, pad_t, pad_b, 1u8)?
+    let ow = padded_axis(iw, pad_l, pad_r, 1u8)?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * oh * ow)
     for n in 0u64..batch {
@@ -751,12 +836,13 @@ pub fn Context.reflection_pad2d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: 
 
 pub fn Context.replication_pad2d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64, pad_t: i64, pad_b: i64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 4u8 { fail MarrowError.ShapeMismatch { detail: "expected batch, channels and 2 spatial axes" } }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let ih = m.shape[2u64]
     let iw = m.shape[3u64]
-    let oh = (ih.to_i64() + pad_t + pad_b).to_u64()
-    let ow = (iw.to_i64() + pad_l + pad_r).to_u64()
+    let oh = padded_axis(ih, pad_t, pad_b, 2u8)?
+    let ow = padded_axis(iw, pad_l, pad_r, 2u8)?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * oh * ow)
     for n in 0u64..batch {

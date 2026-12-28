@@ -3,6 +3,7 @@ namespace marrow_io
 
 pub struct OnnxAttr {
     pub name: str
+    pub s_val: str = ""
     pub i_val: i64
     pub f_val: f32
     pub ints: Vec<i64>
@@ -45,6 +46,7 @@ fn pb_read_varint(mut c: PbCursor) -> u64 fails { marrow_core.MarrowError } {
     while c.pos < c.end && shift < 70u64 {
         let b = c.data[c.pos]
         c.pos += 1u64
+        if shift == 63u64 && b > 1u8 { fail marrow_core.MarrowError.InvalidArchive { detail: "oversize protobuf varint" } }
         result = result | (((b & 0x7Fu8).to_u64()) << shift)
         if (b & 0x80u8) == 0u8 { return result }
         shift += 7u64
@@ -72,7 +74,7 @@ fn pb_read_fixed64(mut c: PbCursor) -> u64 fails { marrow_core.MarrowError } {
 
 fn pb_read_len_span(mut c: PbCursor) -> (u64, u64) fails { marrow_core.MarrowError } {
     let len = pb_read_varint(mut c)?
-    if c.pos + len > c.end {
+    if len > c.end - c.pos {
         fail marrow_core.MarrowError.InvalidArchive { detail: "truncated protobuf length-delimited field" }
     }
     let start = c.pos
@@ -119,6 +121,9 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
             f_vals.push(std.f32.from_bits(pb_read_fixed32(mut c)?))
         } else if field == 4u64 && wire == 2u64 {
             let (s, e) = pb_read_len_span(mut c)?
+            if (e - s) % 4u64 != 0u64 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX truncated packed floats" }
+            }
             let pos = s
             while pos + 4u64 <= e {
                 f_vals.push(std.f32.from_bits(std.bytes.load_u32_le(data, pos)))
@@ -147,7 +152,11 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
             pb_skip(mut c, wire)?
         }
     }
-    if f_vals.is_empty() && i_vals.is_empty() && raw_end > raw_start {
+    if raw_end > raw_start {
+        let width = if data_type == 7i64 { 8u64 } else if data_type == 10i64 || data_type == 16i64 { 2u64 } else { 4u64 }
+        if !f_vals.is_empty() || !i_vals.is_empty() || (raw_end - raw_start) % width != 0u64 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX mixed or truncated raw initializer" }
+        }
         if data_type == 1i64 {
             let pos = raw_start
             while pos + 4u64 <= raw_end {
@@ -180,6 +189,21 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
             }
         }
     }
+    if data_type == 10i64 || data_type == 16i64 {
+        for j in 0u64..i_vals.len() {
+            let bits = i_vals[j].to_u16()
+            if data_type == 10i64 { f_vals.push(std.f16.to_f32(std.f16.from_bits(bits))) }
+            else { f_vals.push(marrow_core.Bf16.to_f32(marrow_core.Bf16 { bits: bits })) }
+        }
+        i_vals.clear()
+    }
+    if data_type == 6i64 || data_type == 7i64 {
+        onnx_check_size(dims.view_of(), i_vals.len())?
+    } else if data_type == 1i64 || data_type == 10i64 || data_type == 16i64 {
+        onnx_check_size(dims.view_of(), f_vals.len())?
+    } else {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX initializer type ${data_type}" }
+    }
     (OnnxTensor { name: name, dims: move dims, data: move f_vals }, move i_vals)
 }
 
@@ -199,6 +223,9 @@ fn parse_onnx_attr(data: [u8], start: u64, end: u64) -> OnnxAttr fails { marrow_
         } else if field == 3u64 && wire == 0u64 {
             a.i_val = pb_read_varint(mut c)?.to_i64()
             a.has_i = true
+        } else if field == 4u64 && wire == 2u64 {
+            let (s, e) = pb_read_len_span(mut c)?
+            a.s_val = pb_slice_str(data, s, e)
         } else if field == 8u64 && wire == 0u64 {
             a.ints.push(pb_read_varint(mut c)?.to_i64())
         } else if field == 8u64 && wire == 2u64 {
@@ -421,6 +448,17 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
     prog
 }
 
+fn onnx_gelu_tanh(node: view OnnxNode) -> bool fails { marrow_core.MarrowError } {
+    for i in 0u64..node.attrs.len() {
+        if node.attrs[i].name != "approximate" { continue }
+        if node.attrs[i].s_val == "tanh" { return true }
+        if node.attrs[i].s_val != "none" {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Gelu approximation" }
+        }
+    }
+    false
+}
+
 fn attr_i(node: view OnnxNode, name: str, fallback: i64) -> i64 {
     for i in 0u64..node.attrs.len() {
         if node.attrs[i].name == name && node.attrs[i].has_i { return node.attrs[i].i_val }
@@ -548,6 +586,88 @@ fn onnx_lookup(
     prog.initializers.get_view_str(key)
 }
 
+// Per-feature coefficients can be fused into the row kernel. Other shapes
+// follow ONNX's one-way broadcasting rule, which must never expand the input.
+fn onnx_norm_fused(x: view OnnxTensor, p: view OnnxTensor, axis: u64, cols: u64) -> bool fails { marrow_core.MarrowError } {
+    if p.dims.len() > x.dims.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm coefficient rank" }
+    }
+    let offset = x.dims.len() - p.dims.len()
+    let expected = 1u64
+    let row_shared = true
+    for i in 0u64..p.dims.len() {
+        let dim = p.dims[i]
+        if dim != 1u64 && dim != x.dims[offset + i] {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm coefficient shape" }
+        }
+        if offset + i < axis && dim != 1u64 { row_shared = false }
+        if dim == 0u64 || expected > p.data.len() / dim {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm invalid coefficient size" }
+        }
+        expected *= dim
+    }
+    if expected != p.data.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm coefficient data length" }
+    }
+    row_shared && expected == cols
+}
+
+fn onnx_normalize_f32(
+    prog: view OnnxProgram, inputs: [OnnxTensor], env: view Map<str, OnnxTensor>, node: view OnnxNode,
+) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if node.inputs.len() < 2u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX norm needs input and scale" }
+    }
+    let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing norm input" } }
+    let .Some(w) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing norm weight" } }
+    let rank = x.dims.len().to_i64()
+    let raw = attr_i(node, "axis", -1i64)
+    let axis = if raw < 0i64 { raw + rank } else { raw }
+    if axis < 0i64 || axis >= rank {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm axis" }
+    }
+    let cols = 1u64
+    let rows = 1u64
+    for i in 0u64..x.dims.len() {
+        let dim = x.dims[i]
+        if dim == 0u64 || rows * cols > x.data.len() / dim {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm invalid input shape" }
+        }
+        if i < axis.to_u64() { rows *= dim } else { cols *= dim }
+    }
+    if rows * cols != x.data.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX norm input data length" }
+    }
+    let eps = attr_f(node, "epsilon", 1.0e-5f32)
+    let ctx = marrow_core.Context.default(0u64)
+    let input = ctx.from_f32_slice(x.data.view_of(), [rows, cols], false)?
+    let weight: Option<marrow_core.Tensor> = .None
+    let bias: Option<marrow_core.Tensor> = .None
+    let has_bias = node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty()
+    if onnx_norm_fused(x, w, axis.to_u64(), cols)? {
+        weight = .Some(ctx.from_f32_slice(w.data.view_of(), [cols], false)?)
+    }
+    if has_bias {
+        let .Some(b) = onnx_lookup(env, prog, inputs, node.inputs[2u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing LN bias" } }
+        if onnx_norm_fused(x, b, axis.to_u64(), cols)? && weight.is_some() {
+            bias = .Some(ctx.from_f32_slice(b.data.view_of(), [cols], false)?)
+        }
+    }
+    // LayerNorm's backend kernel accepts one row. Context dispatches all rows.
+    let y = if node.op_type == "RMSNormalization" {
+        ctx.rms_norm(input, weight, eps)?
+    } else {
+        ctx.layer_norm(input, weight, bias, eps)?
+    }
+    let out = OnnxTensor { name: "", dims: onnx_shape_to_u64(x.dims.view_of()), data: ctx.to_f32_vec(y)? }
+    if !weight.is_some() { out = onnx_compute_broadcast_f32(out, w, "Mul")? }
+    if has_bias && !bias.is_some() {
+        let .Some(b) = onnx_lookup(env, prog, inputs, node.inputs[2u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing LN bias" } }
+        out = onnx_compute_broadcast_f32(out, b, "Add")?
+    }
+    out
+}
+
 fn onnx_eval_node_ext(
     prog: view OnnxProgram,
     inputs: [OnnxTensor],
@@ -571,18 +691,9 @@ fn onnx_eval_node_ext(
     if op == "Conv" {
         let .Some(x_in) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv X" } }
         let .Some(w_in) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv W" } }
-        let strides = attr_ints(node, "strides")
-        let pads = attr_ints(node, "pads")
-        let dilations = attr_ints(node, "dilations")
-        let sh = if strides.len() >= 1u64 { strides[0u64] } else { 1i64 }
-        let sw = if strides.len() >= 2u64 { strides[1u64] } else { sh }
-        let ph = if pads.len() >= 1u64 { pads[0u64] } else { 0i64 }
-        let pw = if pads.len() >= 2u64 { pads[1u64] } else { ph }
-        let dh = if dilations.len() >= 1u64 { dilations[0u64] } else { 1i64 }
-        let dw = if dilations.len() >= 2u64 { dilations[1u64] } else { dh }
         let groups = attr_i(node, "group", 1i64)
         let ctx = marrow_core.Context.default(0u64)
-        let x_t = ctx.from_f32_slice(x_in.data.view_of(), x_in.dims.view_of(), false)?
+        let (x_t, h, w) = onnx_conv_input(mut ctx, node, x_in, w_in)?
         let w_t = ctx.from_f32_slice(w_in.data.view_of(), w_in.dims.view_of(), false)?
         let b_opt: Option<marrow_core.Tensor> = if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
             let .Some(bv) = onnx_lookup(env, prog, inputs, node.inputs[2u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv bias" } }
@@ -590,7 +701,7 @@ fn onnx_eval_node_ext(
         } else {
             .None
         }
-        let y_t = ctx.conv2d(x_t, w_t, b_opt, sh, sw, ph, pw, dh, dw, groups)?
+        let y_t = ctx.conv2d(x_t, w_t, b_opt, h.stride, w.stride, h.before, w.before, h.dilation, w.dilation, groups)?
         env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, y_t)?)
         return true
     }
@@ -601,9 +712,18 @@ fn onnx_eval_node_ext(
         let .Some(mean) = onnx_lookup(env, prog, inputs, node.inputs[3u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing BN mean" } }
         let .Some(var_t) = onnx_lookup(env, prog, inputs, node.inputs[4u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing BN var" } }
         let eps = attr_f(node, "epsilon", 1.0e-5f32)
+        if x.dims.len() < 2u64 || attr_i(node, "training_mode", 0i64) != 0i64 {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX BatchNormalization expects inference with a channel axis" }
+        }
         let batch = x.dims[0u64]
         let chans = x.dims[1u64]
-        let hw = x.data.len() / (batch * chans)
+        for slot in 1u64..5u64 {
+            let .Some(arg) = onnx_lookup(env, prog, inputs, node.inputs[slot]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing BatchNormalization parameter" } }
+            if arg.dims.len() != 1u64 || arg.dims[0u64] != chans || arg.data.len() != chans {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX BatchNormalization coefficient count" }
+            }
+        }
+        let hw = if batch == 0u64 || chans == 0u64 { 0u64 } else { x.data.len() / (batch * chans) }
         let out_d = Vec.with_capacity<f32>(x.data.len())
         for bi in 0u64..batch {
             for ci in 0u64..chans {
@@ -622,18 +742,14 @@ fn onnx_eval_node_ext(
     }
     if op == "MaxPool" || op == "AveragePool" {
         let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Pool X" } }
-        let ksh = attr_ints(node, "kernel_shape")
-        let st = attr_ints(node, "strides")
-        let pd = attr_ints(node, "pads")
-        let kh = if ksh.len() >= 1u64 { ksh[0u64].to_u64() } else { 2u64 }
-        let kw = if ksh.len() >= 2u64 { ksh[1u64].to_u64() } else { kh }
-        let sh = if st.len() >= 1u64 { st[0u64] } else { 1i64 }
-        let sw = if st.len() >= 2u64 { st[1u64] } else { sh }
-        let ph = if pd.len() >= 1u64 { pd[0u64] } else { 0i64 }
-        let pw = if pd.len() >= 2u64 { pd[1u64] } else { ph }
-        let b = x.dims[0u64]; let ch = x.dims[1u64]; let hi = x.dims[2u64]; let wi = x.dims[3u64]
-        let ho = ((hi.to_i64() + 2i64 * ph - kh.to_i64()) / sh + 1i64).to_u64()
-        let wo = ((wi.to_i64() + 2i64 * pw - kw.to_i64()) / sw + 1i64).to_u64()
+        let (h, w) = onnx_spatial(node, x, .None)?
+        let include = attr_i(node, "count_include_pad", 0i64) == 1i64
+        let b = x.dims[0]
+        let ch = x.dims[1]
+        let hi = x.dims[2]
+        let wi = x.dims[3]
+        let ho = h.extent
+        let wo = w.extent
         let out_d = Vec.with_capacity<f32>(b * ch * ho * wo)
         let is_max = op == "MaxPool"
         for bi in 0u64..b {
@@ -642,15 +758,20 @@ fn onnx_eval_node_ext(
                     for ow in 0u64..wo {
                         let acc: f32 = if is_max { -3.4028235e38f32 } else { 0.0f32 }
                         let cnt: u64 = 0u64
-                        for dy in 0u64..kh {
-                            for dx in 0u64..kw {
-                                let ih = oh.to_i64() * sh - ph + dy.to_i64()
-                                let iw = ow.to_i64() * sw - pw + dx.to_i64()
+                        for dy in 0u64..h.kernel {
+                            for dx in 0u64..w.kernel {
+                                let ih = oh.to_i64() * h.stride - h.before + dy.to_i64() * h.dilation
+                                let iw = ow.to_i64() * w.stride - w.before + dx.to_i64() * w.dilation
                                 if ih >= 0i64 && ih < hi.to_i64() && iw >= 0i64 && iw < wi.to_i64() {
                                     let idx = ((bi * ch + ci) * hi + ih.to_u64()) * wi + iw.to_u64()
                                     let val = x.data[idx]
                                     if is_max { if val > acc { acc = val } }
-                                    else { acc += val; cnt += 1u64 }
+                                    else {
+                                        acc += val
+                                        cnt += 1u64
+                                    }
+                                } else if include && ih < hi.to_i64() + h.after && iw < wi.to_i64() + w.after {
+                                    cnt += 1u64
                                 }
                             }
                         }
@@ -663,28 +784,11 @@ fn onnx_eval_node_ext(
         env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
         return true
     }
-    if op == "GlobalAveragePool" {
-        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing GAP X" } }
-        let b = x.dims[0u64]; let ch = x.dims[1u64]
-        let hw = x.data.len() / (b * ch)
-        let out_d = Vec.with_capacity<f32>(b * ch)
-        for bi in 0u64..b {
-            for ci in 0u64..ch {
-                let sum: f32 = 0.0f32
-                let base = (bi * ch + ci) * hw
-                for p in 0u64..hw { sum += x.data[base + p] }
-                out_d.push(if hw > 0u64 { sum / hw.to_f32() } else { 0.0f32 })
-            }
-        }
-        let dims = Vec.new<u64>(); dims.push(b); dims.push(ch); dims.push(1u64); dims.push(1u64)
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
-        return true
-    }
     if op == "Concat" {
         let axis_raw = attr_i(node, "axis", 0i64)
         let .Some(first) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Concat input" } }
         let rk = first.dims.len()
-        let axis = (if axis_raw < 0i64 { axis_raw + rk.to_i64() } else { axis_raw }).to_u64()
+        let axis = onnx_axis(axis_raw, rk)?
         let outer: u64 = 1u64; let inner: u64 = 1u64
         for ax in 0u64..axis { outer = outer * first.dims[ax] }
         for ax in (axis + 1u64)..rk { inner = inner * first.dims[ax] }
@@ -692,6 +796,12 @@ fn onnx_eval_node_ext(
         let parts = Vec.with_capacity<OnnxTensor>(node.inputs.len())
         for ii in 0u64..node.inputs.len() {
             let .Some(t) = onnx_lookup(env, prog, inputs, node.inputs[ii]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Concat part" } }
+            if t.dims.len() != rk { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Concat rank" } }
+            for ax in 0u64..rk {
+                if ax != axis && t.dims[ax] != first.dims[ax] {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Concat dimensions outside axis" }
+                }
+            }
             total_ax += t.dims[axis]
             parts.push(clone_onnx_tensor(t))
         }
@@ -709,143 +819,81 @@ fn onnx_eval_node_ext(
         env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
         return true
     }
-    if op == "Slice" {
-        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Slice X" } }
-        let rk = x.dims.len()
-        let starts_v = prog.i64_initializers.lookup(node.inputs[1u64].clone()) ?? Vec.new<i64>()
-        let ends_v = prog.i64_initializers.lookup(node.inputs[2u64].clone()) ?? Vec.new<i64>()
-        let axes_v = if node.inputs.len() >= 4u64 { prog.i64_initializers.lookup(node.inputs[3u64].clone()) ?? Vec.new<i64>() } else { Vec.new<i64>() }
-        let start_by_ax = Vec.with_capacity<u64>(rk)
-        let end_by_ax = Vec.with_capacity<u64>(rk)
-        for ax in 0u64..rk { start_by_ax.push(0u64); end_by_ax.push(x.dims[ax]) }
-        for si in 0u64..starts_v.len() {
-            let ax_raw = if si < axes_v.len() { axes_v[si] } else { si.to_i64() }
-            let ax = (if ax_raw < 0i64 { ax_raw + rk.to_i64() } else { ax_raw }).to_u64()
-            let dim_i = x.dims[ax].to_i64()
-            let st_i = if starts_v[si] < 0i64 { starts_v[si] + dim_i } else { starts_v[si] }
-            let en_i = if ends_v[si] < 0i64 { ends_v[si] + dim_i } else { ends_v[si] }
-            if st_i < 0i64 { st_i = 0i64 }
-            if en_i > dim_i { en_i = dim_i }
-            if en_i < st_i { en_i = st_i }
-            start_by_ax[ax] = st_i.to_u64()
-            end_by_ax[ax] = en_i.to_u64()
-        }
-        let out_dims = Vec.with_capacity<u64>(rk)
-        let total: u64 = 1u64
-        for ax in 0u64..rk { let d = end_by_ax[ax] - start_by_ax[ax]; out_dims.push(d); total = total * d }
-        let in_st = Vec.with_capacity<u64>(rk)
-        for _i in 0u64..rk { in_st.push(0u64) }
-        let acc_s: u64 = 1u64
-        let ir = rk
-        while ir > 0u64 { ir -= 1u64; in_st[ir] = acc_s; acc_s = acc_s * x.dims[ir] }
-        let out_d = Vec.with_capacity<f32>(total)
-        for oi in 0u64..total {
-            let rem = oi; let src_i: u64 = 0u64; let pr = rk
-            while pr > 0u64 {
-                pr -= 1u64
-                let coord = rem % out_dims[pr]
-                rem = rem / out_dims[pr]
-                src_i += (coord + start_by_ax[pr]) * in_st[pr]
+    if op == "Slice" || op == "ReduceMean" || op == "GlobalAveragePool" || op == "Transpose" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} input" } }
+        let ctx = marrow_core.Context.default(0u64)
+        let t = ctx.from_f32_slice(x.data.view_of(), x.dims.view_of(), false)?
+        let rank = x.dims.len()
+        let result = t
+        if op == "Slice" {
+            result = onnx_apply_slice(mut ctx, t, node, prog)?
+        } else if op == "GlobalAveragePool" {
+            if rank < 3u64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX GlobalAveragePool needs spatial axes" } }
+            let spatial = Vec.new<i64>()
+            for i in 2u64..rank { spatial.push(i.to_i64()) }
+            result = ctx.mean_dims(t, spatial.view_of(), true)?
+        } else if op == "ReduceMean" {
+            let axes = if node.inputs.len() > 1u64 { onnx_vector(prog, node, 1u64)? } else { attr_ints(node, "axes") }
+            let _mask = onnx_axes_mask(axes.view_of(), rank)?
+            if !axes.is_empty() || attr_i(node, "noop_with_empty_axes", 0i64) == 0i64 {
+                result = ctx.mean_dims(t, axes.view_of(), attr_i(node, "keepdims", 1i64) != 0i64)?
             }
-            out_d.push(x.data[src_i])
+        } else {
+            let perm = attr_ints(node, "perm")
+            if perm.is_empty() {
+                for i in 0u64..rank { perm.push((rank - i - 1u64).to_i64()) }
+            }
+            for i in 0u64..perm.len() {
+                if perm[i] < 0i64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Transpose negative axis" } }
+            }
+            result = ctx.permute(t, perm.view_of())?
         }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move out_dims, data: move out_d })
+        env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, result)?)
         return true
     }
     if op == "Gather" {
         let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Gather X" } }
         let idx_name = node.inputs[1u64].clone()
         let ids = Vec.new<i64>()
+        let dims = Vec.new<u64>()
+        let idx = onnx_lookup(env, prog, inputs, idx_name.clone())
         if prog.i64_initializers.lookup(idx_name.clone()) is .Some(iv) {
-            for k in 0u64..iv.len() { ids.push(iv[k]) }
-        } else if onnx_lookup(env, prog, inputs, idx_name) is .Some(it) {
-            for k in 0u64..it.data.len() { ids.push(it.data[k].to_i64()) }
+            ids = move iv
+        } else if idx is .Some(it) {
+            for k in 0u64..it.data.len() {
+                let v = it.data[k]
+                if !(v >= -9223372036854775808.0f32 && v < 9223372036854775808.0f32) || v.to_i64().to_f32() != v {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Gather requires integer indices" }
+                }
+                ids.push(v.to_i64())
+            }
         } else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Gather indices" }
         }
-        let rows = x.dims[0u64]
-        let row_sz = if rows > 0u64 { x.data.len() / rows } else { 0u64 }
-        let out_d = Vec.with_capacity<f32>(ids.len() * row_sz)
-        for ii in 0u64..ids.len() {
-            let r_raw = if ids[ii] < 0i64 { ids[ii] + rows.to_i64() } else { ids[ii] }
-            let base = r_raw.to_u64() * row_sz
-            for c in 0u64..row_sz { out_d.push(x.data[base + c]) }
-        }
-        let dims = Vec.new<u64>(); dims.push(ids.len())
-        for ax in 1u64..x.dims.len() { dims.push(x.dims[ax]) }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+        if idx is .Some(it) { dims = onnx_shape_to_u64(it.dims.view_of()) }
+        else { dims.push(ids.len()) }
+        let y = onnx_gather(x, attr_i(node, "axis", 0i64), ids.view_of(), dims.view_of(), out_name.clone())?
+        env.insert(out_name.clone(), move y)
         return true
     }
-    if op == "ReduceMean" {
-        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ReduceMean X" } }
-        let axes_a = attr_ints(node, "axes")
-        let keepdims = attr_i(node, "keepdims", 1i64) != 0i64
-        let rk = x.dims.len()
-        if axes_a.is_empty() && node.inputs.len() >= 2u64 {
-            if prog.i64_initializers.lookup(node.inputs[1u64].clone()) is .Some(av) {
-                for k in 0u64..av.len() { axes_a.push(av[k]) }
+    if op == "Squeeze" || op == "Unsqueeze" || op == "Reshape" || op == "Flatten" || op == "Identity" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} input" } }
+        let y = clone_onnx_tensor(x)
+        y.name = out_name.clone()
+        if op == "Flatten" {
+            y.dims = onnx_flatten(x, attr_i(node, "axis", 1i64))?
+        } else if op == "Reshape" {
+            let shape = onnx_vector(prog, node, 1u64)?
+            y.dims = onnx_reshape(x, shape.view_of(), attr_i(node, "allowzero", 0i64) != 0i64)?
+        } else if op != "Identity" {
+            let supplied = node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty()
+            let axes = if supplied { onnx_vector(prog, node, 1u64)? } else { attr_ints(node, "axes") }
+            if op == "Unsqueeze" && !supplied && axes.is_empty() {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Unsqueeze needs axes" }
             }
+            y.dims = onnx_change_rank(x, axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
         }
-        let ax_raw = if !axes_a.is_empty() { axes_a[0u64] } else { rk.to_i64() - 1i64 }
-        let ax = (if ax_raw < 0i64 { ax_raw + rk.to_i64() } else { ax_raw }).to_u64()
-        let outer: u64 = 1u64; let mid = x.dims[ax]; let inner: u64 = 1u64
-        for i in 0u64..ax { outer = outer * x.dims[i] }
-        for i in (ax + 1u64)..rk { inner = inner * x.dims[i] }
-        let out_d = Vec.with_capacity<f32>(outer * inner)
-        for o in 0u64..outer {
-            for inn in 0u64..inner {
-                let acc: f32 = 0.0f32
-                for m in 0u64..mid { acc += x.data[(o * mid + m) * inner + inn] }
-                out_d.push(if mid > 0u64 { acc / mid.to_f32() } else { 0.0f32 })
-            }
-        }
-        let dims = Vec.new<u64>()
-        for i in 0u64..rk {
-            if i == ax { if keepdims { dims.push(1u64) } }
-            else { dims.push(x.dims[i]) }
-        }
-        if dims.is_empty() { dims.push(1u64) }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
-        return true
-    }
-    if op == "Squeeze" || op == "Unsqueeze" {
-        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} X" } }
-        let axes_a = attr_ints(node, "axes")
-        if axes_a.is_empty() && node.inputs.len() >= 2u64 {
-            if prog.i64_initializers.lookup(node.inputs[1u64].clone()) is .Some(av) {
-                for k in 0u64..av.len() { axes_a.push(av[k]) }
-            }
-        }
-        let dims = Vec.new<u64>()
-        if op == "Squeeze" {
-            for i in 0u64..x.dims.len() {
-                let drop_it = false
-                if axes_a.is_empty() {
-                    if x.dims[i] == 1u64 { drop_it = true }
-                } else {
-                    for k in 0u64..axes_a.len() {
-                        let a_i = if axes_a[k] < 0i64 { axes_a[k] + x.dims.len().to_i64() } else { axes_a[k] }
-                        if a_i == i.to_i64() && x.dims[i] == 1u64 { drop_it = true }
-                    }
-                }
-                if !drop_it { dims.push(x.dims[i]) }
-            }
-        } else {
-            let new_rk = x.dims.len() + axes_a.len()
-            let src_i: u64 = 0u64
-            for i in 0u64..new_rk {
-                let is_one = false
-                for k in 0u64..axes_a.len() {
-                    let a_i = if axes_a[k] < 0i64 { axes_a[k] + new_rk.to_i64() } else { axes_a[k] }
-                    if a_i == i.to_i64() { is_one = true }
-                }
-                if is_one { dims.push(1u64) }
-                else if src_i < x.dims.len() { dims.push(x.dims[src_i]); src_i += 1u64 }
-            }
-        }
-        let out_d = Vec.with_capacity<f32>(x.data.len())
-        for i in 0u64..x.data.len() { out_d.push(x.data[i]) }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+        env.insert(out_name.clone(), move y)
         return true
     }
     false
@@ -872,7 +920,7 @@ pub fn check_onnx_cpu_ops(prog: view OnnxProgram) fails { marrow_core.MarrowErro
             if op == "MaxPool" || op == "AveragePool" || op == "GlobalAveragePool" { continue }
             if op == "BatchNormalization" || op == "RMSNormalization" || op == "LayerNormalization" { continue }
             if op == "Concat" || op == "Slice" || op == "Gather" || op == "ReduceMean" { continue }
-            if op == "Transpose" || op == "Squeeze" || op == "Unsqueeze" { continue }
+            if op == "Identity" || op == "Transpose" || op == "Squeeze" || op == "Unsqueeze" { continue }
             fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX node ${i}: ${op}" }
         }
     }
@@ -884,6 +932,7 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
 
     for ni in 0u64..prog.nodes.len() {
         let node = prog.nodes[ni]
+        onnx_check_arity(node)?
         let op = node.op_type.clone()
         let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
         if op == "Gemm" || op == "MatMul" {
@@ -955,6 +1004,7 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
             env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move res.dims, data: move res.data })
         } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "HardSwish" || op == "HardSigmoid" {
             let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing activation input" } }
+            let tanh_gelu = op == "Gelu" && onnx_gelu_tanh(node)?
             let alpha = if op == "HardSwish" { 1.0f32 / 6.0f32 } else { attr_f(node, "alpha", 0.2f32) }
             let beta = if op == "HardSwish" { 0.5f32 } else { attr_f(node, "beta", 0.5f32) }
             let out_d = Vec.with_capacity<f32>(a.data.len())
@@ -968,6 +1018,7 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
                 }
                 else if op == "Sigmoid" { out_d.push(1.0f32 / (1.0f32 + std.f32.exp(-x))) }
                 else if op == "Silu" { out_d.push(x / (1.0f32 + std.f32.exp(-x))) }
+                else if !tanh_gelu { out_d.push(0.5f32 * x * (1.0f32 + std.f32.erf(x * 0.7071067811865475f32))) }
                 else {
                     let inner = 0.7978845608f32 * (x + 0.044715f32 * x * x * x)
                     out_d.push(0.5f32 * x * (1.0f32 + std.f32.tanh(inner)))
@@ -978,126 +1029,14 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
             env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
         } else if op == "Softmax" {
             let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Softmax input" } }
-            let cols = a.dims[a.dims.len() - 1u64]
-            let rows = a.data.len() / cols
-            let out_d = Vec.with_capacity<f32>(a.data.len())
-            for _i in 0u64..a.data.len() { out_d.push(0.0f32) }
-            marrow_core.Backend.softmax_f32(a.data.view_of(), rows, cols, mut out_d.view_of_mut())
-            let dims = Vec.new<u64>()
-            for di in 0u64..a.dims.len() { dims.push(a.dims[di]) }
-            env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+            let axis = onnx_axis(attr_i(node, "axis", -1i64), a.dims.len())?
+            let ctx = marrow_core.Context.default(0u64)
+            let t = ctx.from_f32_slice(a.data.view_of(), a.dims.view_of(), false)?
+            let y = if a.data.is_empty() { t } else { ctx.softmax(t, axis.to_i64())? }
+            env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, y)?)
         } else if op == "RMSNormalization" || op == "LayerNormalization" {
-            let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing norm input" } }
-            let .Some(w) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing norm weight" } }
-            let eps = attr_f(node, "epsilon", 1.0e-5f32)
-            let cols = w.data.len()
-            let rows = a.data.len() / cols
-            let out_d = Vec.with_capacity<f32>(a.data.len())
-            for _i in 0u64..a.data.len() { out_d.push(0.0f32) }
-            if op == "RMSNormalization" {
-                marrow_core.Backend.rmsnorm_f32(a.data.view_of(), w.data.view_of(), eps, mut out_d.view_of_mut())
-            } else {
-                let b_zero = Vec.with_capacity<f32>(cols)
-                if node.inputs.len() >= 3u64 {
-                    let .Some(bv) = onnx_lookup(env, prog, inputs, node.inputs[2u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing LN bias" } }
-                    for j in 0u64..cols { b_zero.push(bv.data[j]) }
-                } else {
-                    for _j in 0u64..cols { b_zero.push(0.0f32) }
-                }
-                let mean_tmp = Vec.with_capacity<f32>(rows); for _r in 0u64..rows { mean_tmp.push(0.0f32) }
-                let rstd_tmp = Vec.with_capacity<f32>(rows); for _r in 0u64..rows { rstd_tmp.push(0.0f32) }
-                marrow_core.Backend.layernorm_f32(a.data.view_of(), w.data.view_of(), b_zero.view_of(), eps, mut out_d.view_of_mut(), mut mean_tmp.view_of_mut(), mut rstd_tmp.view_of_mut())
-            }
-            let dims = Vec.new<u64>()
-            for di in 0u64..a.dims.len() { dims.push(a.dims[di]) }
-            env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
-        } else if op == "Flatten" || op == "Reshape" {
-            let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing reshape input" } }
-            let out_d = Vec.with_capacity<f32>(a.data.len())
-            for i in 0u64..a.data.len() { out_d.push(a.data[i]) }
-            let dims = Vec.new<u64>()
-            if op == "Flatten" {
-                let b0 = if !a.dims.is_empty() { a.dims[0u64] } else { 1u64 }
-                dims.push(b0)
-                dims.push(a.data.len() / b0)
-            } else if node.inputs.len() >= 2u64 {
-                let sname = node.inputs[1u64].clone()
-                let total = a.data.len()
-                let req_shape = Vec.new<i64>()
-                if prog.i64_initializers.lookup(sname.clone()) is .Some(iv) {
-                    for si in 0u64..iv.len() { req_shape.push(iv[si]) }
-                } else if onnx_lookup(env, prog, inputs, sname) is .Some(st) {
-                    for si in 0u64..st.data.len() { req_shape.push(st.data[si].to_i64()) }
-                }
-                if req_shape.is_empty() {
-                    for di in 0u64..a.dims.len() { dims.push(a.dims[di]) }
-                } else {
-                    let infer_idx: i64 = -1i64
-                    let known_prod: u64 = 1u64
-                    for si in 0u64..req_shape.len() {
-                        let v = req_shape[si]
-                        if v == -1i64 {
-                            infer_idx = si.to_i64()
-                            dims.push(1u64)
-                        } else if v == 0i64 {
-                            let d0 = if si < a.dims.len() { a.dims[si] } else { 1u64 }
-                            dims.push(d0)
-                            known_prod = known_prod * d0
-                        } else {
-                            dims.push(v.to_u64())
-                            known_prod = known_prod * v.to_u64()
-                        }
-                    }
-                    if infer_idx >= 0i64 && known_prod > 0u64 {
-                        dims[infer_idx.to_u64()] = total / known_prod
-                    }
-                }
-            } else {
-                for di in 0u64..a.dims.len() { dims.push(a.dims[di]) }
-            }
-            env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
-        } else if op == "Transpose" && node.inputs.len() >= 1u64 {
-            let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing transpose input" } }
-            let rk = a.dims.len()
-            let perm = Vec.with_capacity<u64>(rk)
-            let found_perm = false
-            for ai in 0u64..node.attrs.len() {
-                if node.attrs[ai].name == "perm" && node.attrs[ai].ints.len() == rk {
-                    for pi in 0u64..rk { perm.push(node.attrs[ai].ints[pi].to_u64()) }
-                    found_perm = true
-                    break
-                }
-            }
-            if !found_perm {
-                let rr = rk
-                while rr > 0u64 { rr -= 1u64; perm.push(rr) }
-            }
-            let in_st = Vec.with_capacity<u64>(rk)
-            for _i in 0u64..rk { in_st.push(0u64) }
-            let st_acc: u64 = 1u64
-            let ir = rk
-            while ir > 0u64 {
-                ir -= 1u64
-                in_st[ir] = st_acc
-                st_acc = st_acc * a.dims[ir]
-            }
-            let dims = Vec.with_capacity<u64>(rk)
-            for pi in 0u64..rk { dims.push(a.dims[perm[pi]]) }
-            let total = a.data.len()
-            let out_d = Vec.with_capacity<f32>(total)
-            for oi in 0u64..total {
-                let rem = oi
-                let src_i: u64 = 0u64
-                let pr = rk
-                while pr > 0u64 {
-                    pr -= 1u64
-                    let coord = rem % dims[pr]
-                    rem = rem / dims[pr]
-                    src_i += coord * in_st[perm[pr]]
-                }
-                out_d.push(a.data[src_i])
-            }
-            env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+            let y = onnx_normalize_f32(prog, inputs, env, node)?
+            env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move y.dims, data: move y.data })
         } else if onnx_eval_node_ext(prog, inputs, mut env, node, out_name)? {
             // handled by Wave E5 extension op set
         } else {
@@ -1138,6 +1077,7 @@ pub fn run_onnx_device(
 
     for ni in 0u64..prog.nodes.len() {
         let node = prog.nodes[ni]
+        onnx_check_arity(node)?
         let op = node.op_type.clone()
         let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
         if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" {
@@ -1146,7 +1086,7 @@ pub fn run_onnx_device(
             let ty = if op == "Relu" { ctx.relu(ta)? }
                 else if op == "Sigmoid" { ctx.sigmoid(ta)? }
                 else if op == "Silu" { ctx.silu(ta)? }
-                else if op == "Gelu" { ctx.gelu(ta, true)? }
+                else if op == "Gelu" { ctx.gelu(ta, onnx_gelu_tanh(node)?)? }
                 else if op == "Tanh" { ctx.tanh(ta)? }
                 else if op == "Erf" { ctx.erf(ta)? }
                 else { ctx.sqrt(ta)? }
@@ -1182,17 +1122,9 @@ pub fn run_onnx_device(
         } else if op == "Conv" {
             let x_in = env.get(node.inputs[0u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv X" } }
             let w_in = env.get(node.inputs[1u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv W" } }
-            let strides = attr_ints(node, "strides")
-            let pads = attr_ints(node, "pads")
-            let dilations = attr_ints(node, "dilations")
-            let sh = if strides.len() >= 1u64 { strides[0u64] } else { 1i64 }
-            let sw = if strides.len() >= 2u64 { strides[1u64] } else { sh }
-            let ph = if pads.len() >= 1u64 { pads[0u64] } else { 0i64 }
-            let pw = if pads.len() >= 2u64 { pads[1u64] } else { ph }
-            let dh = if dilations.len() >= 1u64 { dilations[0u64] } else { 1i64 }
-            let dw = if dilations.len() >= 2u64 { dilations[1u64] } else { dh }
             let groups = attr_i(node, "group", 1i64)
-            let tx = ctx.to_device_backend(ctx.from_f32_slice(x_in.data.view_of(), x_in.dims.view_of(), false)?, target)?
+            let (source, h, w) = onnx_conv_input(mut ctx, node, x_in, w_in)?
+            let tx = ctx.to_device_backend(source, target)?
             let tw = ctx.to_device_backend(ctx.from_f32_slice(w_in.data.view_of(), w_in.dims.view_of(), false)?, target)?
             let b_opt: Option<marrow_core.Tensor> = if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
                 let bv = env.get(node.inputs[2u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Conv bias" } }
@@ -1200,13 +1132,14 @@ pub fn run_onnx_device(
             } else {
                 .None
             }
-            let ty = ctx.conv2d(tx, tw, b_opt, sh, sw, ph, pw, dh, dw, groups)?
+            let ty = ctx.conv2d(tx, tw, b_opt, h.stride, w.stride, h.before, w.before, h.dilation, w.dilation, groups)?
             let host_y = ctx.to_device_backend(ty, marrow_core.Device.Cpu)?
             env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, host_y)?)
         } else if op == "Softmax" {
             let a = env.get(node.inputs[0u64].clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Softmax input" } }
             let ta = ctx.to_device_backend(ctx.from_f32_slice(a.data.view_of(), a.dims.view_of(), false)?, target)?
-            let ty = ctx.softmax(ta, -1i64)?
+            let axis = onnx_axis(attr_i(node, "axis", -1i64), a.dims.len())?
+            let ty = if a.data.is_empty() { ta } else { ctx.softmax(ta, axis.to_i64())? }
             let host_y = ctx.to_device_backend(ty, marrow_core.Device.Cpu)?
             env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, host_y)?)
         } else if !onnx_eval_node_ext(prog, inputs, mut env, node, out_name.clone())? {
@@ -1246,6 +1179,75 @@ fn onnx_test_product(op: str, operands: [OnnxTensor]) -> Vec<OnnxTensor> needs {
         initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: nodes
     }
     run_onnx_f32(prog, operands)?
+}
+
+test "onnx normalization isolates rows and applies each feature weight" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let x = onnx_test_operand("x", [2u64, 2u64], [1.0f32, 3.0f32, 9.0f32, 7.0f32])
+        let w = onnx_test_operand("w", [2u64], [1.0f32, 2.0f32])
+        let b = onnx_test_operand("b", [2u64], [1.0f32, -1.0f32])
+        let ln = onnx_test_product("LayerNormalization", [clone_onnx_tensor(x), clone_onnx_tensor(w), b]) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let expected = [0.0f32, 1.0f32, 2.0f32, -3.0f32]
+        for i in 0u64..4u64 { assert(std.f32.abs(ln[0u64].data[i] - expected[i]) < 0.0001f32) }
+        let rms = onnx_test_product("RMSNormalization", [clone_onnx_tensor(x), clone_onnx_tensor(w)]) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        for i in 0u64..4u64 {
+            let mean_sq = if i < 2u64 { 5.0f32 } else { 65.0f32 }
+            let want = x.data[i] * w.data[i % 2u64] / std.f32.sqrt(mean_sq + 0.00001f32)
+            assert(std.f32.abs(rms[0u64].data[i] - want) < 0.0001f32)
+        }
+    }
+}
+
+test "onnx normalization broadcasts scalar coefficients after computing row statistics" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let x = onnx_test_operand("x", [2u64, 2u64], [1.0f32, 3.0f32, 9.0f32, 7.0f32])
+        let w = onnx_test_operand("w", [1u64], [2.0f32])
+        let b = onnx_test_operand("b", [2u64, 1u64], [-1.0f32, 1.0f32])
+        let ln = onnx_test_product("LayerNormalization", [x, w, b]) catch {
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        let expected = [-3.0f32, 1.0f32, 3.0f32, -1.0f32]
+        for i in 0u64..4u64 { assert(std.f32.abs(ln[0u64].data[i] - expected[i]) < 0.0001f32) }
+    }
+}
+
+test "onnx normalization rejects mismatched width and malformed bias" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let x = onnx_test_operand("x", [2u64, 2u64], [1.0f32, 3.0f32, 9.0f32, 7.0f32])
+        let w = onnx_test_operand("w", [2u64], [1.0f32, 2.0f32])
+        let b = onnx_test_operand("b", [3u64], [1.0f32, 1.0f32, 1.0f32])
+        let _rms = onnx_test_product("RMSNormalization", [clone_onnx_tensor(x), clone_onnx_tensor(b)]) catch {
+            marrow_core.MarrowError.ShapeMismatch { detail } => {
+                let _ln = onnx_test_product("LayerNormalization", [x, w, b]) catch {
+                    marrow_core.MarrowError.ShapeMismatch { detail } => return
+                    _ => {
+                        assert(false)
+                        return
+                    }
+                }
+                assert(false)
+                return
+            }
+            _ => {
+                assert(false)
+                return
+            }
+        }
+        assert(false)
+    }
 }
 
 test "onnx Gemm broadcasts each row bias across its columns" {

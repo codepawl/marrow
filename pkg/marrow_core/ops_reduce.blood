@@ -106,10 +106,15 @@ pub fn Context.sum_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool)
 
 pub fn Context.mean_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
+    for d in 0u64..meta.rank.to_u64() {
+        if flags[d] && meta.shape[d] == 0u64 {
+            fail MarrowError.ShapeMismatch { detail: "mean_dims on zero-size axis" }
+        }
+    }
     if dev_is_gpu(meta.device) {
         return dev_reduce_dims(mut ctx, a, dims, keepdim, DEV_REDUCE_MEAN)?
     }
-    let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
     let out_numel = compute_numel(out_shape, out_rank)
     let out_strides = contiguous_strides(out_shape, out_rank)
     let src = ctx.to_f32_vec(a)?
@@ -225,6 +230,9 @@ priv fn minmax_dim_helper(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, 
         return ctx.dev_minmax_dim(a, dim, keepdim, pick_max)?
     }
     let d = normalize_dim(dim, meta.rank)?
+    if meta.shape[d] == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "min/max needs a nonempty axis" }
+    }
     let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, [d.to_i64()], keepdim)?
     let out_numel = compute_numel(out_shape, out_rank)
     let out_strides = contiguous_strides(out_shape, out_rank)
@@ -279,6 +287,9 @@ pub fn Context.argmax(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim
         return idx_t
     }
     let src = ctx.to_f32_vec(a)?
+    if src.is_empty() {
+        fail MarrowError.ShapeMismatch { detail: "argmax needs a nonempty tensor" }
+    }
     let best_idx: i64 = 0i64
     let best_val = src[0u64]
     for i in 1u64..src.len() {
@@ -303,6 +314,9 @@ pub fn Context.argmin(mut ctx: Context, a: Tensor, dim_opt: Option<i64>, keepdim
         return idx_t
     }
     let src = ctx.to_f32_vec(a)?
+    if src.is_empty() {
+        fail MarrowError.ShapeMismatch { detail: "argmin needs a nonempty tensor" }
+    }
     let best_idx: i64 = 0i64
     let best_val = src[0u64]
     for i in 1u64..src.len() {
@@ -369,7 +383,7 @@ pub fn Context.cumsum(mut ctx: Context, a: Tensor, dim: i64) -> Tensor fails { M
     let strides = contiguous_strides(meta.shape, meta.rank)
     let inner = strides[d].to_u64()
     let dim_len = meta.shape[d]
-    let outer = numel / (dim_len * inner)
+    let outer = if numel == 0u64 { 0u64 } else { numel / (dim_len * inner) }
     for o in 0u64..outer {
         for inn in 0u64..inner {
             let acc: f64 = 0.0f64
@@ -394,7 +408,7 @@ pub fn Context.sort_dim(mut ctx: Context, a: Tensor, dim: i64, descending: bool)
     let strides = contiguous_strides(meta.shape, meta.rank)
     let inner = strides[d].to_u64()
     let dim_len = meta.shape[d]
-    let outer = numel / (dim_len * inner)
+    let outer = if numel == 0u64 { 0u64 } else { numel / (dim_len * inner) }
     for o in 0u64..outer {
         for inn in 0u64..inner {
             let lane_vals = Vec.with_capacity<f32>(dim_len)

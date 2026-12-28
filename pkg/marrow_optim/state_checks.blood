@@ -1,0 +1,114 @@
+namespace marrow_optim
+
+fn check_state_names(count: u64, names: [str]) fails { marrow_core.MarrowError } {
+    if names.len() != count {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected one checkpoint name per optimizer parameter" }
+    }
+    let seen = Map.new<str, bool>()
+    for i in 0u64..names.len() {
+        if seen.contains(names[i].clone()) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "duplicate optimizer checkpoint name" }
+        }
+        seen.insert(names[i].clone(), true)
+    }
+}
+
+/// Validate the complete checkpoint before replacing any live moments.
+fn check_moments(
+    ctx: marrow_core.Context, params: [marrow_core.Tensor], names: [str],
+    state: Map<str, marrow_core.Tensor>, fields: [str], master_f32: bool,
+) fails { marrow_core.MarrowError } {
+    check_state_names(params.len(), names)?
+    for i in 0u64..params.len() {
+        let p = ctx.resolve_meta(params[i])?
+        let name = names[i].clone()
+        let adam = fields.len() == 2u64 && fields[0u64] == "m" && fields[1u64] == "v"
+        if adam && state.contains("${name}.m") != state.contains("${name}.v") {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "AdamW needs both moments for each restored parameter" }
+        }
+        for j in 0u64..fields.len() {
+            let field = fields[j].clone()
+            let .Some(t) = state.lookup("${name}.${field}") else { continue }
+            let m = ctx.resolve_meta(t)?
+            let expected = if master_f32 { marrow_core.DType.F32 } else { p.dtype }
+            if m.dtype != expected { fail marrow_core.MarrowError.DTypeMismatch { expected: expected, got: m.dtype } }
+            if m.device != .Cpu { fail marrow_core.MarrowError.DeviceMismatch { expected: .Cpu, got: m.device } }
+            let matches = marrow_core.shape_eq(m.shape, m.rank, p.shape, p.rank)
+            if field == "rf" || field == "cf" {
+                let axis = if field == "rf" { 0u64 } else { 1u64 }
+                if p.rank == 2u8 {
+                    matches = m.rank == 1u8 && m.shape[0u64] == p.shape[axis]
+                } else {
+                    let len = if axis == 0u64 { marrow_core.compute_numel(p.shape, p.rank) } else { 1u64 }
+                    matches = m.rank == 1u8 && m.shape[0u64] == len
+                    if axis == 0u64 && marrow_core.dev_is_gpu(p.device) {
+                        matches = marrow_core.shape_eq(m.shape, m.rank, p.shape, p.rank)
+                    }
+                }
+            }
+            if !matches { fail marrow_core.MarrowError.ShapeMismatch { detail: "optimizer moment has the wrong shape" } }
+            let nonnegative = (adam && field == "v") || field == "sq" || field == "sum" || field == "rf" || field == "cf"
+            let values = ctx.to_f32_vec(t)?
+            for x in values {
+                if !(std.f32.abs(x) <= 3.402823466e38f32) || (nonnegative && x < 0.0f32) {
+                    fail marrow_core.MarrowError.UnsupportedOp { name: "invalid optimizer moment value" }
+                }
+            }
+        }
+    }
+}
+
+fn initial_steps(count: u64) -> Vec<u64> {
+    let steps = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { steps.push(0u64) }
+    steps
+}
+
+fn checkpoint_step(ctx: marrow_core.Context, t: marrow_core.Tensor) -> u64 fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(t)?
+    if m.dtype != .F32 { fail marrow_core.MarrowError.DTypeMismatch { expected: .F32, got: m.dtype } }
+    if m.rank != 1u8 || m.shape[0u64] != 1u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "optimizer step must have shape [1]" }
+    }
+    let v = ctx.to_f32_vec(t)?[0u64]
+    if !(v >= 0.0f32 && v <= 16777216.0f32 && v == v.to_u64().to_f32()) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "optimizer step must be a nonnegative integer in the exact F32 range" }
+    }
+    v.to_u64()
+}
+
+/// Old checkpoints only have a global counter. Preserve that format unless a
+/// parameter skipped a step, as can happen with optional branches and experts.
+fn export_steps(
+    mut ctx: marrow_core.Context, mut state: Map<str, marrow_core.Tensor>,
+    names: [str], step: u64, steps: [u64],
+) fails { marrow_core.MarrowError } {
+    if step > 16777216u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "optimizer step exceeds the exact F32 checkpoint range" }
+    }
+    state.insert("__step__", ctx.from_f32_slice([step.to_f32()], [1u64], false)?)
+    for i in 0u64..steps.len() {
+        if steps[i] == step { continue }
+        let name = names[i].clone()
+        state.insert("${name}.step", ctx.from_f32_slice([steps[i].to_f32()], [1u64], false)?)
+    }
+}
+
+fn restore_steps(
+    ctx: marrow_core.Context, state: Map<str, marrow_core.Tensor>, names: [str],
+    step: u64, steps: [u64],
+) -> (u64, Vec<u64>) fails { marrow_core.MarrowError } {
+    let global = state.lookup("__step__")
+    let current = match global { .Some(t) => checkpoint_step(ctx, t)?, .None => step }
+    let restored = Vec.with_capacity<u64>(names.len())
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        let n = match state.lookup("${name}.step") {
+            .Some(t) => checkpoint_step(ctx, t)?
+            .None => if global.is_some() { current } else { steps[i] }
+        }
+        if n > current { fail marrow_core.MarrowError.ShapeMismatch { detail: "parameter step exceeds optimizer step" } }
+        restored.push(n)
+    }
+    (current, move restored)
+}

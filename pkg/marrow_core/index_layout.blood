@@ -1,0 +1,94 @@
+namespace marrow_core
+
+fn check_index_layout(shape: [u64; 8], rank: u8, im: TensorMeta, d: u64, gather: bool) fails { MarrowError } {
+    check_index_type(im)?
+    if !gather {
+        if im.rank > 1u8 { fail MarrowError.ShapeMismatch { detail: "index_select requires a scalar or vector index" } }
+        return
+    }
+    if rank != im.rank { fail MarrowError.ShapeMismatch { detail: "index and destination ranks differ" } }
+    for ax in 0u64..rank.to_u64() {
+        if ax != d && im.shape[ax] > shape[ax] {
+            fail MarrowError.ShapeMismatch { detail: "index exceeds an unselected axis" }
+        }
+    }
+}
+
+fn check_scatter_source(sm: TensorMeta, im: TensorMeta) fails { MarrowError } {
+    if sm.rank != im.rank { fail MarrowError.ShapeMismatch { detail: "scatter source and index ranks differ" } }
+    for ax in 0u64..im.rank.to_u64() {
+        if im.shape[ax] > sm.shape[ax] {
+            fail MarrowError.ShapeMismatch { detail: "scatter source must cover the index" }
+        }
+    }
+}
+
+fn index_prefix(mut ctx: Context, x: Tensor, shape: [u64; 8]) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    let result = x
+    for ax in 0u64..m.rank.to_u64() {
+        if shape[ax] < m.shape[ax] {
+            result = ctx.slice_dim(result, ax.to_i64(), 0i64, shape[ax].to_i64(), 1i64)?
+        }
+    }
+    result
+}
+
+/// Only the prefix covered by the index participates in the forward operation.
+pub fn Context.pad_index_gradient(mut ctx: Context, grad: Tensor, shape: [u64; 8], rank: u8) -> Tensor needs { Backend } fails { MarrowError } {
+    let m = ctx.resolve_meta(grad)?
+    if m.rank != rank { fail MarrowError.ShapeMismatch { detail: "index gradient rank mismatch" } }
+    let dims = m.shape
+    let result = grad
+    for ax in 0u64..rank.to_u64() {
+        if dims[ax] == shape[ax] { continue }
+        if dims[ax] > shape[ax] { fail MarrowError.ShapeMismatch { detail: "index gradient too large" } }
+        dims[ax] = shape[ax]
+        let zero = if dev_is_gpu(m.device) {
+            ctx.full_on_device(dims[0u64..rank.to_u64()], 0.0f32, m.dtype, m.device, false)?
+        } else {
+            ctx.zeros(dims[0u64..rank.to_u64()], m.dtype, false)?
+        }
+        result = if compute_numel(m.shape, rank) == 0u64 { zero } else {
+            ctx.slice_scatter(zero, result, ax.to_i64(), 0i64, m.shape[ax].to_i64(), 1i64)?
+        }
+    }
+    result
+}
+
+fn checked_index(k: i64, size: u64) -> u64 fails { MarrowError } {
+    if k < 0i64 || k.to_u64() >= size { fail MarrowError.OutOfBounds { index: k, size: size } }
+    k.to_u64()
+}
+
+fn read_index_cpu(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, gather: bool) -> Tensor fails { MarrowError } {
+    let m = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, m.rank)?
+    check_index_layout(m.shape, m.rank, im, d, gather)?
+    let ids = ctx.to_i64_vec(index)?
+    let shape = if gather { im.shape } else { m.shape }
+    if !gather { shape[d] = ids.len() }
+    let strides = contiguous_strides(m.shape, m.rank)
+    let inner = contiguous_strides(shape, m.rank)[d].to_u64()
+    strides[d] = 0i64
+    let n = compute_numel(shape, m.rank)
+    let float = m.dtype == DType.F32
+    let src = if float { ctx.to_f32_vec(a)? } else { Vec.new<f32>() }
+    let bytes = if float { Vec.new<u8>() } else { ctx.to_raw_bytes(a)? }
+    let (out, bucket) = if float { ctx.pop_f32_buf(n) } else { (Vec.new<f32>(), 0u64) }
+    let width = m.dtype.byte_size()
+    let raw = Vec.with_capacity<u8>(if float { 0u64 } else { n * width })
+    let step = contiguous_strides(m.shape, m.rank)[d].to_u64()
+    for i in 0u64..n {
+        let slot = if gather { i } else { (i / inner) % shape[d] }
+        let k = checked_index(ids[slot], m.shape[d])?
+        let offset = flat_index(0i64, shape, strides, m.rank, i) + k * step
+        if float { out[i] = src[offset] }
+        else {
+            for b in 0u64..width { raw.push(bytes[offset * width + b]) }
+        }
+    }
+    if float { return ctx.register_f32_tensor(move out, bucket, shape, m.rank, false) }
+    ctx.from_raw_bytes(raw.view_of(), shape[0u64..m.rank.to_u64()], m.dtype, false)?
+}

@@ -1,0 +1,114 @@
+namespace marrow_autograd
+
+fn repeat_forward_backward() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(43u64)
+    let tape = Tape.new()
+    let x = ctx.from_f32_slice([2.0f32], [1u64], true)?
+    ctx.set_requires_grad(x, true)?
+    for i in 1u64..9u64 {
+        let scaled = ag_mul_scalar(mut ctx, mut tape, x, i.to_f32())?
+        let loss = ag_sum_all(mut ctx, mut tape, scaled)?
+        tape.backward(mut ctx, loss, .None, false)?
+        let .Some(grad) = ctx.get_grad(x)? else {
+            assert(false)
+            return
+        }
+        assert(ctx.to_f32_vec(grad)?[0u64] == i.to_f32())
+        ctx.zero_grad_backend(x)?
+        let rejected = try {
+            tape.backward(mut ctx, loss, .None, false)?
+            false
+        } catch {
+            marrow_core.MarrowError.UnsupportedOp { .. } => true
+            _ => false
+        }
+        assert(rejected)
+    }
+    let y = ag_mul_scalar(mut ctx, mut tape, x, 5.0f32)?
+    tape.backward(mut ctx, y, .None, true)?
+    tape.backward(mut ctx, y, .None, false)?
+    let .Some(accum) = ctx.get_grad(x)? else {
+        assert(false)
+        return
+    }
+    assert(ctx.to_f32_vec(accum)?[0u64] == 10.0f32)
+}
+
+test "reuse tape with new forwards after consuming gradients" {
+    provide { marrow_core.Backend.CpuSimd } {
+        repeat_forward_backward() catch { _ => assert(false) }
+    }
+}
+
+fn independent_branches() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(17u64)
+    let tape = Tape.new()
+    let other = Tape.new()
+    let x = ctx.from_f32_slice([1.0f32], [1u64], true)?
+    let z = ctx.from_f32_slice([2.0f32], [1u64], true)?
+    ctx.set_requires_grad(x, true)?
+    ctx.set_requires_grad(z, true)?
+    let a = ag_mul_scalar(mut ctx, mut tape, x, 2.0f32)?
+    let b = ag_mul_scalar(mut ctx, mut tape, x, 3.0f32)?
+    let _unused = ag_mul_scalar(mut ctx, mut other, z, 8.0f32)?
+    let foreign = try {
+        other.backward(mut ctx, a, .None, false)?
+        false
+    } catch { _ => true }
+    assert(foreign)
+    assert(ctx.get_grad(z)? is .None)
+    tape.backward(mut ctx, a, .None, false)?
+    tape.backward(mut ctx, b, .None, false)?
+    let .Some(dx) = ctx.get_grad(x)? else {
+        assert(false)
+        return
+    }
+    assert(ctx.to_f32_vec(dx)?[0u64] == 5.0f32)
+    let f = ag_mul_scalar(mut ctx, mut tape, x, 11.0f32)?
+    let g = ag_mul_scalar(mut ctx, mut tape, f, 3.0f32)?
+    let h = ag_mul_scalar(mut ctx, mut tape, f, 4.0f32)?
+    tape.backward(mut ctx, g, .None, false)?
+    ctx.zero_grad_backend(x)?
+    let consumed = try {
+        tape.backward(mut ctx, h, .None, false)?
+        false
+    } catch { _ => true }
+    assert(consumed)
+    assert(ctx.get_grad(x)? is .None)
+}
+
+test "reuse independent leaves across branches and reject mismatched or consumed graphs" {
+    provide { marrow_core.Backend.CpuSimd } {
+        independent_branches() catch { _ => assert(false) }
+    }
+}
+
+fn reject_changed_labels() needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(17u64)
+    let tape = Tape.new()
+    let x = ctx.from_f32_slice([0.0f32, 0.0f32], [1u64, 2u64], true)?
+    let w = ctx.from_f32_slice([1.0f32, 2.0f32], [2u64, 1u64], true)?
+    let y = ctx.from_i64_slice([0i64], [1u64], false)?
+    let y1 = ctx.from_i64_slice([1i64], [1u64], false)?
+    ctx.set_requires_grad(x, true)?
+    ctx.set_requires_grad(w, true)?
+    let loss = ag_cross_entropy(mut ctx, mut tape, x, y, -100i64, 0.0f32)?
+    let emb = ag_embedding(mut ctx, mut tape, w, y)?
+    ctx.copy_tensor_data_inplace(y, y1)?
+    for out in [loss, emb] {
+        let rejected = try {
+            tape.backward(mut ctx, out, .None, false)?
+            false
+        } catch {
+            marrow_core.MarrowError.InplaceVersionConflict { .. } => true
+            _ => false
+        }
+        assert(rejected)
+    }
+}
+
+test "reuse refuses labels changed after embedding or cross entropy" {
+    provide { marrow_core.Backend.CpuSimd } {
+        reject_changed_labels() catch { _ => assert(false) }
+    }
+}

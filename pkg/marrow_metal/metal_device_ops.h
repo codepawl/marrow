@@ -129,9 +129,9 @@ static NSString *const kMarrowDevOpsMsl = @
 "        case 17: return x * clamp(x+3.0f, 0.0f, 6.0f) * (1.0f/6.0f);\n"
 "        case 18: return clamp((x+3.0f)*(1.0f/6.0f), 0.0f, 1.0f);\n"
 "        case 19: return x * tanh(log(1.0f + exp(x)));\n"
-"        case 20: { float bx=x*p0; return bx>20.0f ? x : log(1.0f+exp(bx))/p0; }\n"
+"        case 20: { float bx=x*p0; return bx>p1 ? x : (max(bx,0.0f)+log(1.0f+exp(-fabs(bx))))/p0; }\n"
 "        case 21: return pow(x, p0); case 22: return x+p0; case 23: return x*p0;\n"
-"        case 24: return clamp(x, p0, p1); case 25: return 1.0f/x;\n"
+"        case 24: case 31: return clamp(x, p0, p1); case 25: return 1.0f/x;\n"
 "        case 26: return exp(x)-1.0f; case 27: return log(1.0f+x); case 28: return d_erf(x);\n"
 "        case 29: return x>0.0f ? 1.0f : (x<0.0f ? -1.0f : 0.0f);\n"
 "        case 30: return x>0.0f ? 1.0f : 0.0f;\n"
@@ -152,9 +152,10 @@ static NSString *const kMarrowDevOpsMsl = @
 "        case 17: return x<=-3.0f ? 0.0f : (x>=3.0f ? g : g*(2.0f*x+3.0f)*(1.0f/6.0f));\n"
 "        case 18: return (x>-3.0f && x<3.0f) ? g*(1.0f/6.0f) : 0.0f;\n"
 "        case 19: { float t=tanh(log(1.0f+exp(x))); return g*(t+x*(1.0f-t*t)*d_sig(x)); }\n"
-"        case 20: { float bx=x*p0; return g*(bx>20.0f ? 1.0f : d_sig(bx)); }\n"
-"        case 21: return g*p0*pow(x, p0-1.0f); case 22: return g; case 23: return g*p0;\n"
+"        case 20: { float bx=x*p0; return g*(bx>p1 ? 1.0f : d_sig(bx)); }\n"
+"        case 21: return p0 == 0.0f ? 0.0f : g*p0*pow(x, p0-1.0f); case 22: return g; case 23: return g*p0;\n"
 "        case 24: return (x>=p0 && x<=p1) ? g : 0.0f; case 25: return -g/(x*x);\n"
+"        case 31: return (x>p0 && x<p1) ? g : 0.0f;\n"
 "        case 26: return g*exp(x); case 27: return g/(1.0f+x);\n"
 "        case 28: return g*1.1283791670955126f*exp(-x*x);\n"
 "        default: return 0.0f;\n"
@@ -174,17 +175,28 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (ulong(i) < p.n) d_store_any(dst, ulong(i), p.p0, p.dt);\n"
 "}\n"
 "kernel void md_cast(device const void* src [[buffer(0)]], device void* dst [[buffer(1)]], constant ScalarP& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
-"    if (ulong(i) < p.n) d_store_any(dst, ulong(i), d_load_any(src, ulong(i), p.dt), p.dt2);\n"
+"    if (ulong(i) >= p.n) return;\n"
+"    if (p.dt >= 3 && p.dt <= 7 && p.dt2 >= 3 && p.dt2 <= 7) {\n"
+"        long v = p.dt == 3 ? ((device const long*)src)[i] : p.dt == 4 ? long(((device const int*)src)[i]) : p.dt == 5 ? long(((device const uint*)src)[i]) : long(((device const uchar*)src)[i]);\n"
+"        if (p.dt2 == 3) ((device long*)dst)[i] = v;\n"
+"        else if (p.dt2 == 4) ((device int*)dst)[i] = int(v);\n"
+"        else if (p.dt2 == 5) ((device uint*)dst)[i] = uint(v);\n"
+"        else ((device uchar*)dst)[i] = p.dt2 == 7 ? uchar(v != 0) : uchar(v);\n"
+"        return;\n"
+"    }\n"
+"    d_store_any(dst, ulong(i), d_load_any(src, ulong(i), p.dt), p.dt2);\n"
+"}\n"
+"static inline void d_copy_element(device const void* src, ulong si, device void* dst, ulong di, int dt) {\n"
+"    if (dt == 0 || dt == 4 || dt == 5) ((device uint*)dst)[di] = ((device const uint*)src)[si];\n"
+"    else if (dt == 1 || dt == 2) ((device ushort*)dst)[di] = ((device const ushort*)src)[si];\n"
+"    else if (dt == 3 || dt == 8) ((device ulong*)dst)[di] = ((device const ulong*)src)[si];\n"
+"    else ((device uchar*)dst)[di] = ((device const uchar*)src)[si];\n"
 "}\n"
 "kernel void md_copy_contig(device const void* src [[buffer(0)]], device void* dst [[buffer(1)]], constant StridedP& p [[buffer(2)]], constant int& dt [[buffer(3)]], uint lin [[thread_position_in_grid]]) {\n"
 "    if (ulong(lin) >= p.numel) return;\n"
 "    long rem = long(lin); long off = p.off_a;\n"
 "    for (long d = p.rank - 1; d >= 0; --d) { long s = p.shape[d]; long idx = rem % s; rem /= s; off += idx * p.st_a[d]; }\n"
-"    if (dt == 0) ((device float*)dst)[lin] = ((device const float*)src)[off];\n"
-"    else if (dt == 1 || dt == 2) ((device ushort*)dst)[lin] = ((device const ushort*)src)[off];\n"
-"    else if (dt == 3 || dt == 8) ((device ulong*)dst)[lin] = ((device const ulong*)src)[off];\n"
-"    else if (dt == 4 || dt == 5) ((device uint*)dst)[lin] = ((device const uint*)src)[off];\n"
-"    else ((device uchar*)dst)[lin] = ((device const uchar*)src)[off];\n"
+"    d_copy_element(src, ulong(off), dst, ulong(lin), dt);\n"
 "}\n"
 "kernel void md_unary_fwd(device const void* src [[buffer(0)]], device void* dst [[buffer(1)]], constant ScalarP& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) < p.n) d_store_f(dst, ulong(i), d_unary_fwd(p.op, d_load_f(src, ulong(i), p.dt), p.p0, p.p1), p.dt);\n"
@@ -425,7 +437,13 @@ static NSString *const kMarrowDevOpsMsl = @
 "    float x0 = d_load_f(x, bs+d, p.dt); float x1 = d_load_f(x, bs+d+half_d, p.dt);\n"
 "    d_store_f(y, bs+d, x0*cs - x1*sn, p.dt); d_store_f(y, bs+d+half_d, x0*sn + x1*cs, p.dt);\n"
 "}\n"
-"struct SdpaP { ulong batch, heads, kvh, sq, sk, hd; int causal, has_mask, write_lse, dt; float scale; };\n"
+"struct SdpaP { ulong batch, heads, kvh, sq, sk, hd; int causal, has_mask, write_lse, dt; float scale; int mask_dt; ulong sb, sh, si, sj; };\n"
+"static inline float md_sdpa_score(float score, device const void* m, constant SdpaP& p, ulong b, ulong h, ulong i, ulong j) {\n"
+"    if (!p.has_mask) return score;\n"
+"    float bias = d_load_any(m, b*p.sb + h*p.sh + i*p.si + j*p.sj, p.mask_dt);\n"
+"    if (p.mask_dt == 7) return bias != 0.0f ? score : -3.4028235e38f;\n"
+"    return score + bias;\n"
+"}\n"
 "kernel void md_sdpa_fwd(device const void* q [[buffer(0)]], device const void* k [[buffer(1)]], device const void* v [[buffer(2)]], device const void* m [[buffer(3)]], device void* out [[buffer(4)]], device float* lse [[buffer(5)]], constant SdpaP& p [[buffer(6)]], uint row [[thread_position_in_grid]]) {\n"
 "    if (ulong(row) >= p.batch * p.heads * p.sq) return;\n"
 "    ulong sq = ulong(row) % p.sq; ulong bh = ulong(row) / p.sq; ulong h = bh % p.heads; ulong b = bh / p.heads;\n"
@@ -434,21 +452,23 @@ static NSString *const kMarrowDevOpsMsl = @
 "    float mx = -3.4028235e38f;\n"
 "    for (ulong sk = 0; sk < mk; ++sk) {\n"
 "        float dot = 0.0f; for (ulong d = 0; d < p.hd; ++d) dot += d_load_f(q, qo+d, p.dt) * d_load_f(k, kvb+sk*p.hd+d, p.dt);\n"
-"        float sc = dot * p.scale + ((p.has_mask > 0) ? d_load_f(m, sq*p.sk+sk, p.dt) : 0.0f);\n"
+"        float sc = md_sdpa_score(dot * p.scale, m, p, b, h, sq, sk);\n"
+"        if (p.has_mask && sc < -1.0e30f) continue;\n"
 "        if (sc > mx) mx = sc;\n"
 "    }\n"
 "    float den = 0.0f; for (ulong d = 0; d < p.hd; ++d) d_store_f(out, qo+d, 0.0f, p.dt);\n"
 "    for (ulong sk = 0; sk < mk; ++sk) {\n"
 "        float dot = 0.0f; for (ulong d = 0; d < p.hd; ++d) dot += d_load_f(q, qo+d, p.dt) * d_load_f(k, kvb+sk*p.hd+d, p.dt);\n"
-"        float sc = dot * p.scale + ((p.has_mask > 0) ? d_load_f(m, sq*p.sk+sk, p.dt) : 0.0f);\n"
+"        float sc = md_sdpa_score(dot * p.scale, m, p, b, h, sq, sk);\n"
+"        if (p.has_mask && sc < -1.0e30f) continue;\n"
 "        float pr = exp(sc - mx); den += pr;\n"
 "        for (ulong d = 0; d < p.hd; ++d) d_store_f(out, qo+d, d_load_f(out, qo+d, p.dt) + pr*d_load_f(v, kvb+sk*p.hd+d, p.dt), p.dt);\n"
 "    }\n"
 "    float inv = den > 0.0f ? 1.0f/den : 0.0f;\n"
 "    for (ulong d = 0; d < p.hd; ++d) d_store_f(out, qo+d, d_load_f(out, qo+d, p.dt)*inv, p.dt);\n"
-"    if (p.write_lse != 0) lse[row] = mx + log(den);\n"
+"    if (p.write_lse != 0) lse[row] = den > 0.0f ? mx + log(den) : mx;\n"
 "}\n"
-"kernel void md_sdpa_bwd(device const void* dout [[buffer(0)]], device const void* out [[buffer(1)]], device const void* q [[buffer(2)]], device const void* k [[buffer(3)]], device const void* v [[buffer(4)]], device const float* lse [[buffer(5)]], device float* dq [[buffer(6)]], device atomic_float* dk [[buffer(7)]], device atomic_float* dv [[buffer(8)]], constant SdpaP& p [[buffer(9)]], uint row [[thread_position_in_grid]]) {\n"
+"kernel void md_sdpa_bwd(device const void* dout [[buffer(0)]], device const void* out [[buffer(1)]], device const void* q [[buffer(2)]], device const void* k [[buffer(3)]], device const void* v [[buffer(4)]], device const float* lse [[buffer(5)]], device float* dq [[buffer(6)]], device atomic_float* dk [[buffer(7)]], device atomic_float* dv [[buffer(8)]], constant SdpaP& p [[buffer(9)]], device const void* m [[buffer(10)]], uint row [[thread_position_in_grid]]) {\n"
 "    if (ulong(row) >= p.batch * p.heads * p.sq) return;\n"
 "    ulong sq = ulong(row) % p.sq; ulong bh = ulong(row) / p.sq; ulong h = bh % p.heads; ulong b = bh / p.heads;\n"
 "    ulong kvh = h / (p.heads / p.kvh); ulong qo = ulong(row) * p.hd; ulong kvb = (b*p.kvh + kvh)*p.sk*p.hd;\n"
@@ -457,7 +477,9 @@ static NSString *const kMarrowDevOpsMsl = @
 "    for (ulong d = 0; d < p.hd; ++d) dq[qo+d] = 0.0f;\n"
 "    for (ulong sk = 0; sk < mk; ++sk) {\n"
 "        float dot = 0.0f; for (ulong d = 0; d < p.hd; ++d) dot += d_load_f(q,qo+d,p.dt)*d_load_f(k,kvb+sk*p.hd+d,p.dt);\n"
-"        float pr = exp(dot*p.scale - l);\n"
+"        float sc = md_sdpa_score(dot * p.scale, m, p, b, h, sq, sk);\n"
+"        if (p.has_mask && sc < -1.0e30f) continue;\n"
+"        float pr = exp(sc - l);\n"
 "        float dp = 0.0f; for (ulong d = 0; d < p.hd; ++d) dp += d_load_f(dout,qo+d,p.dt)*d_load_f(v,kvb+sk*p.hd+d,p.dt);\n"
 "        float ds = pr * (dp - delta) * p.scale;\n"
 "        for (ulong d = 0; d < p.hd; ++d) {\n"
@@ -564,7 +586,10 @@ static NSString *const kMarrowDevOpsMsl = @
 "    if (ulong(i) >= p.b*p.ch*p.ho*p.wo) return;\n"
 "    ulong ow=ulong(i)%p.wo; ulong t=ulong(i)/p.wo; ulong oh=t%p.ho; t/=p.ho; ulong c=t%p.ch; ulong n=t/p.ch; ulong bs=(n*p.ch+c)*p.hi*p.wi;\n"
 "    float g = d_load_f(dy, ulong(i), p.dt);\n"
-"    if (p.kind==0) { atomic_add_f(&dx[bs+ulong(idx[i])], g); return; }\n"
+"    if (p.kind==0) {\n"
+"        if (ulong(idx[i]) < p.hi*p.wi) atomic_add_f(&dx[bs+ulong(idx[i])], g);\n"
+"        return;\n"
+"    }\n"
 "    if (p.kind==2) {\n"
 "        ulong h0=(oh*p.hi)/p.ho, h1=((oh+1)*p.hi+p.ho-1)/p.ho, w0=(ow*p.wi)/p.wo, w1=((ow+1)*p.wi+p.wo-1)/p.wo;\n"
 "        float sh=g/float(max(1ul,(h1-h0)*(w1-w0))); for (ulong ih=h0; ih<h1; ++ih) for (ulong iw=w0; iw<w1; ++iw) atomic_add_f(&dx[bs+ih*p.wi+iw], sh); return;\n"
@@ -618,27 +643,23 @@ static NSString *const kMarrowDevOpsMsl = @
 "kernel void md_cat_slice(device const void* src [[buffer(0)]], device void* dst [[buffer(1)]], constant CopySliceP& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.outer*p.d0*p.inner) return;\n"
 "    ulong inn=ulong(i)%p.inner, t=ulong(i)/p.inner, sd=t%p.d0, o=t/p.d0, di=(o*p.d1+p.off+sd)*p.inner+inn;\n"
-"    if (p.dt==0||p.dt==4||p.dt==5) ((device uint*)dst)[di]=((device const uint*)src)[i];\n"
-"    else if (p.dt==1||p.dt==2) ((device ushort*)dst)[di]=((device const ushort*)src)[i];\n"
-"    else if (p.dt==3||p.dt==8) ((device ulong*)dst)[di]=((device const ulong*)src)[i];\n"
-"    else ((device uchar*)dst)[di]=((device const uchar*)src)[i];\n"
+"    d_copy_element(src, ulong(i), dst, di, p.dt);\n"
 "}\n"
 "kernel void md_slice_copy(device const void* src [[buffer(0)]], device void* dst [[buffer(1)]], constant CopySliceP& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.outer*p.d1*p.inner) return;\n"
 "    ulong inn=ulong(i)%p.inner, t=ulong(i)/p.inner, sd=t%p.d1, o=t/p.d1; long fd=p.start+long(sd)*p.step;\n"
 "    if (fd<0 || fd>=long(p.d0)) return; ulong fi=(o*p.d0+ulong(fd))*p.inner+inn;\n"
-"    if (p.mode==0) d_store_f(dst, ulong(i), d_load_f(src, fi, p.dt), p.dt);\n"
-"    else d_store_f(dst, fi, d_load_f(src, ulong(i), p.dt), p.dt);\n"
+"    d_copy_element(src, p.mode == 0 ? fi : ulong(i), dst, p.mode == 0 ? ulong(i) : fi, p.dt);\n"
 "}\n"
 "kernel void md_gather(device const void* inp [[buffer(0)]], device const long* idx [[buffer(1)]], device void* out [[buffer(2)]], constant CopySliceP& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.outer*p.d1*p.inner) return;\n"
 "    ulong inn=ulong(i)%p.inner, t=ulong(i)/p.inner, o=t/p.d1; long k=idx[i];\n"
-"    d_store_f(out, ulong(i), (k>=0 && ulong(k)<p.d0) ? d_load_f(inp,(o*p.d0+ulong(k))*p.inner+inn,p.dt) : 0.0f, p.dt);\n"
+"    if (k>=0 && ulong(k)<p.d0) d_copy_element(inp,(o*p.d0+ulong(k))*p.inner+inn,out,ulong(i),p.dt);\n"
 "}\n"
 "kernel void md_index_select(device const void* inp [[buffer(0)]], device const long* idx [[buffer(1)]], device void* out [[buffer(2)]], constant CopySliceP& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.outer*p.d1*p.inner) return;\n"
 "    ulong inn=ulong(i)%p.inner, t=ulong(i)/p.inner, d=t%p.d1, o=t/p.d1; long k=idx[d];\n"
-"    d_store_f(out, ulong(i), (k>=0 && ulong(k)<p.d0) ? d_load_f(inp,(o*p.d0+ulong(k))*p.inner+inn,p.dt) : 0.0f, p.dt);\n"
+"    if (k>=0 && ulong(k)<p.d0) d_copy_element(inp,(o*p.d0+ulong(k))*p.inner+inn,out,ulong(i),p.dt);\n"
 "}\n"
 "kernel void md_scatter_add(device const void* src [[buffer(0)]], device const long* idx [[buffer(1)]], device atomic_float* dst [[buffer(2)]], constant CopySliceP& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.outer*p.d1*p.inner) return;\n"
@@ -866,7 +887,19 @@ typedef struct { uint64_t outer, dim_size, inner, k; int32_t kind, dt; } MDevAxi
 typedef struct { uint64_t rows, vocab; int64_t ignore_idx; int32_t need_dl, dt; float ls, lscale, valid_cnt; } MDevCeP;
 typedef struct { uint64_t n_ids, dim, vocab; int32_t dt; } MDevEmbP;
 typedef struct { uint64_t total_rows, seq_len, head_dim; int64_t pos_off; int32_t bwd, dt; float theta; } MDevRopeP;
-typedef struct { uint64_t batch, heads, kvh, sq, sk, hd; int32_t causal, has_mask, write_lse, dt; float scale; } MDevSdpaP;
+typedef struct { uint64_t batch, heads, kvh, sq, sk, hd; int32_t causal, has_mask, write_lse, dt; float scale; int32_t mask_dt; uint64_t sb, sh, si, sj; } MDevSdpaP;
+
+static MDevSdpaP mdev_sdpa_params(const int64_t* ints, uint64_t n, int32_t dtype, float scale, int write_lse) {
+    MDevSdpaP p = {
+        (uint64_t)ints[0], (uint64_t)ints[1], (uint64_t)ints[2],
+        (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5],
+        (int32_t)ints[6], n > 7 ? (int32_t)ints[7] : 0, write_lse, dtype, scale,
+        n >= 13 ? (int32_t)ints[8] : dtype, n >= 13 ? (uint64_t)ints[9] : 0,
+        n >= 13 ? (uint64_t)ints[10] : 0, n >= 13 ? (uint64_t)ints[11] : (uint64_t)ints[4],
+        n >= 13 ? (uint64_t)ints[12] : 1
+    };
+    return p;
+}
 typedef struct { uint64_t b, ci, hi, wi, co, ho, wo, kh, kw, groups; int64_t sh, sw, ph, pw, dh, dw; int32_t has_b, need_dx, need_dw, need_db, dt; } MDevConvP;
 typedef struct { int32_t kind, dt, ac, pad; uint64_t b, ch, hi, wi, ho, wo, kh, kw; int64_t sh, sw, ph, pw; } MDevPoolP;
 typedef struct { uint64_t outer, d0, d1, off, inner; int64_t start, step; int32_t mode, dt; } MDevCopySliceP;
@@ -1379,7 +1412,7 @@ int32_t marrow_metal_dev_exec(
             }
             case 28: { /* SDPA_FWD */
                 id<MTLComputeCommandEncoder> e = mt_enc();
-                MDevSdpaP p = { (uint64_t)ints[0], (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (int32_t)ints[6], (int32_t)ints[7], ptrs[5] ? 1 : 0, dtype_code, floats[0] };
+                MDevSdpaP p = mdev_sdpa_params(ints, n_ints, dtype_code, floats[0], ptrs[5] ? 1 : 0);
                 id<MTLBuffer> lse_b = ptrs[5] ? mt_buf(ptrs[5]) : mdev_scratch_ensure(p.batch * p.heads * p.sq * 4u + 256u);
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
@@ -1392,13 +1425,14 @@ int32_t marrow_metal_dev_exec(
                 return 0;
             }
             case 29: { /* SDPA_BWD */
+                MDevSdpaP p = mdev_sdpa_params(ints, n_ints, dtype_code, floats[0], 1);
+                if (p.has_mask && n_ptrs < 10) return -1;
                 uint64_t b=(uint64_t)ints[0], h=(uint64_t)ints[1], kvh=(uint64_t)ints[2], sq=(uint64_t)ints[3], sk=(uint64_t)ints[4], hd=(uint64_t)ints[5];
                 uint64_t qn = b*h*sq*hd, kvn = b*kvh*sk*hd;
                 id<MTLBuffer> sc_buf = mdev_scratch_ensure((qn + kvn * 2u) * 4u + 1024u);
                 size_t odq = mdev_scratch_alloc(qn * 4u), odk = mdev_scratch_alloc(kvn * 4u), odv = mdev_scratch_alloc(kvn * 4u);
                 id<MTLComputeCommandEncoder> e = mt_enc();
                 mdev_zero_f32(e, sc_buf, odk, kvn); mdev_zero_f32(e, sc_buf, odv, kvn);
-                MDevSdpaP p = { b, h, kvh, sq, sk, hd, (int32_t)ints[6], 0, 1, dtype_code, floats[0] };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
                 [e setBuffer:mt_buf(ptrs[2]) offset:0 atIndex:2];
@@ -1409,6 +1443,7 @@ int32_t marrow_metal_dev_exec(
                 [e setBuffer:sc_buf offset:odk atIndex:7];
                 [e setBuffer:sc_buf offset:odv atIndex:8];
                 [e setBytes:&p length:sizeof(p) atIndex:9];
+                [e setBuffer:mdev_buf_or_zero(p.has_mask ? ptrs[9] : 0) offset:0 atIndex:10];
                 mt_disp_1d(e, g_mpso_sdpa_bwd, b * h * sq);
                 if (ptrs[6]) mdev_cast_buf(e, sc_buf, odq, mt_buf(ptrs[6]), 0, qn, 0, dtype_code);
                 if (ptrs[7]) mdev_cast_buf(e, sc_buf, odk, mt_buf(ptrs[7]), 0, kvn, 0, dtype_code);
@@ -1460,8 +1495,8 @@ int32_t marrow_metal_dev_exec(
             case 32: { /* CONV_TRANSPOSE2D_FWD */
                 uint64_t b=(uint64_t)ints[0], ci=(uint64_t)ints[1], hi=(uint64_t)ints[2], wi=(uint64_t)ints[3], co=(uint64_t)ints[4], kh=(uint64_t)ints[5], kw=(uint64_t)ints[6];
                 int64_t sh=ints[7], sw=ints[8], ph=ints[9], pw=ints[10], dh=ints[11], dw=ints[12];
-                uint64_t ho = (uint64_t)(((int64_t)hi-1)*sh - 2*ph + dh*((int64_t)kh-1) + 1);
-                uint64_t wo = (uint64_t)(((int64_t)wi-1)*sw - 2*pw + dw*((int64_t)kw-1) + 1);
+                uint64_t ho = n_ints >= 17 ? (uint64_t)ints[15] : (uint64_t)(((int64_t)hi-1)*sh - 2*ph + dh*((int64_t)kh-1) + 1);
+                uint64_t wo = n_ints >= 17 ? (uint64_t)ints[16] : (uint64_t)(((int64_t)wi-1)*sw - 2*pw + dw*((int64_t)kw-1) + 1);
                 uint64_t yn = b*co*ho*wo;
                 id<MTLBuffer> sc_buf = mdev_scratch_ensure(yn * 4u + 256u);
                 size_t oy = mdev_scratch_alloc(yn * 4u);
@@ -1487,8 +1522,8 @@ int32_t marrow_metal_dev_exec(
                 uint64_t b=(uint64_t)ints[0], ci=(uint64_t)ints[1], hi=(uint64_t)ints[2], wi=(uint64_t)ints[3], co=(uint64_t)ints[4], kh=(uint64_t)ints[5], kw=(uint64_t)ints[6];
                 int64_t sh=ints[7], sw=ints[8], ph=ints[9], pw=ints[10], dh=ints[11], dw=ints[12];
                 uint64_t gr=(uint64_t)ints[13];
-                uint64_t ho = (uint64_t)(((int64_t)hi-1)*sh - 2*ph + dh*((int64_t)kh-1) + 1);
-                uint64_t wo = (uint64_t)(((int64_t)wi-1)*sw - 2*pw + dw*((int64_t)kw-1) + 1);
+                uint64_t ho = n_ints >= 19 ? (uint64_t)ints[17] : (uint64_t)(((int64_t)hi-1)*sh - 2*ph + dh*((int64_t)kh-1) + 1);
+                uint64_t wo = n_ints >= 19 ? (uint64_t)ints[18] : (uint64_t)(((int64_t)wi-1)*sw - 2*pw + dw*((int64_t)kw-1) + 1);
                 uint64_t xn=b*ci*hi*wi, wn=ci*(co/gr)*kh*kw;
                 id<MTLBuffer> sc_buf = mdev_scratch_ensure((xn + wn + co) * 4u + 1024u);
                 size_t odx=mdev_scratch_alloc(xn*4u), odw=mdev_scratch_alloc(wn*4u), odb=mdev_scratch_alloc(co*4u);

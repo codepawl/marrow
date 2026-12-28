@@ -1,0 +1,82 @@
+namespace hybrid25
+
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    std.sys.Fs.read(path.clone()) catch { _ => fail marrow_core.MarrowError.Io { detail: "read ${path}" } }
+}
+
+fn transfer(
+    src: Map<str, marrow_core.Tensor>, mut dst: Map<str, marrow_core.Tensor>,
+    name: str, hf: str, exporting: bool,
+) fails { marrow_core.MarrowError } {
+    let key = if exporting { name.clone() } else { hf.clone() }
+    let weight = src.get(key.clone()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing ${key}" }
+    }
+    dst.insert(if exporting { hf.clone() } else { name.clone() }, weight)
+}
+
+fn map_names(
+    src: Map<str, marrow_core.Tensor>, depth: u64, exporting: bool,
+) -> Map<str, marrow_core.Tensor> fails { marrow_core.MarrowError } {
+    let out = Map.new<str, marrow_core.Tensor>()
+    transfer(src, mut out, "tok_emb.weight", "model.embed_tokens.weight", exporting)?
+    transfer(src, mut out, "norm.weight", "model.norm.weight", exporting)?
+    let local = ["norm1","q_proj","k_proj","v_proj","o_proj","norm2","gate_proj","up_proj","down_proj"]
+    let names = ["input_layernorm","self_attn.q_proj","self_attn.k_proj","self_attn.v_proj","self_attn.o_proj","post_attention_layernorm","mlp.gate_proj","mlp.up_proj","mlp.down_proj"]
+    for i in 0u64..depth {
+        for j in 0u64..names.len() {
+            let tag = names[j]
+            let key = local[j]
+            transfer(src, mut out, "layer${i}.${key}.weight", "model.layers.${i}.${tag}.weight", exporting)?
+        }
+    }
+    out
+}
+
+fn load_weights(
+    mut ctx: marrow_core.Context, reg: marrow_nn.ModuleRegistry,
+    model: marrow_nn.CausalLM, src: Map<str, marrow_core.Tensor>,
+) fails { marrow_core.MarrowError } {
+    let params = map_names(src, model.blocks.len(), false)?
+    if src.len() != params.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unexpected tensors in checkpoint. Use weights from the same hybrid layout" }
+    }
+    reg.load_state_dict(mut ctx, model.mod_id, params, true)?
+}
+
+fn initialize(
+    mut ctx: marrow_core.Context, mut reg: marrow_nn.ModuleRegistry,
+    model: marrow_nn.CausalLM, path: str,
+) needs { marrow_core.Backend, std.sys.Fs } fails { marrow_core.MarrowError } {
+    if path != "-" {
+        let blob = read(path)?
+        let src = marrow_io.read_safetensors(mut ctx, blob.view_of(), false)?
+        load_weights(mut ctx, reg, model, src)?
+        return ()
+    }
+    let residual = 0.02f32 / std.f32.sqrt(2.0f32 * model.blocks.len().to_f32())
+    marrow_nn.normal_(mut ctx, model.tok_emb.weight, 0.0f32, 0.02f32)?
+    for i in 0u64..model.blocks.len() {
+        let b = model.blocks[i]
+        let base = [b.q_proj.weight, b.k_proj.weight, b.v_proj.weight, b.gate_proj.weight, b.up_proj.weight]
+        for j in 0u64..base.len() {
+            marrow_nn.normal_(mut ctx, base[j], 0.0f32, 0.02f32)?
+        }
+        marrow_nn.normal_(mut ctx, b.o_proj.weight, 0.0f32, residual)?
+        marrow_nn.normal_(mut ctx, b.down_proj.weight, 0.0f32, residual)?
+    }
+}
+
+fn write_checkpoint(path: str, buffer: [u8]) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    check_output(path.clone())?
+    std.sys.Fs.write_atomic(path.clone(), buffer) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "write ${path}" }
+    }
+}
+
+fn check_output(path: str) needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let exists = std.sys.Fs.exists(path.clone()) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot check output path ${path}" }
+    }
+    if exists { fail marrow_core.MarrowError.Io { detail: "output exists. Choose a new path for ${path}" } }
+}

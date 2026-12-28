@@ -1,0 +1,131 @@
+namespace a2_gate
+
+fn check_values(
+    mut ctx: marrow_core.Context, t: marrow_core.Tensor, expected: [f32]
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(t)?
+    assert(m.device == marrow_core.Device.Cuda { index: 0u8 })
+    let host = ctx.to_device_backend(t, marrow_core.Device.Cpu)?
+    let values = ctx.to_f32_vec(host)?
+    assert(values.len() == expected.len())
+    let worst = 0.0f32
+    for i in 0u64..values.len() {
+        let diff = std.f32.abs(values[i] - expected[i])
+        assert(diff <= 0.0003f32 + 0.00001f32 * std.f32.abs(expected[i]))
+        if diff > worst { worst = diff }
+    }
+    worst
+}
+
+fn test_scan(
+    n: u64, time: u64, width: u64, stride: u64
+) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(112u64)
+    ctx.strict_device = true
+    let tape = marrow_autograd.Tape.new()
+    let device = marrow_core.Device.Cuda { index: 0u8 }
+    let mark = ctx.begin_scope()
+    let av = Vec.with_capacity<f32>(n * time * stride)
+    let bv = Vec.with_capacity<f32>(n * time * width)
+    let gv = Vec.with_capacity<f32>(n * time * width)
+    let y = Vec.with_capacity<f32>(n * time * width)
+    let da = Vec.with_capacity<f32>(n * time * stride)
+    let db = Vec.with_capacity<f32>(n * time * width)
+    for i in 0u64..(n * time * stride) {
+        av.push(((i * 811u64) % 991u64).to_f32() * 0.001f32)
+        da.push(0.0f32)
+    }
+    for i in 0u64..(n * time * width) {
+        bv.push(((i * 701u64) % 991u64).to_f32() * 0.001f32 - 0.5f32)
+        gv.push(((i * 317u64) % 1013u64).to_f32() * 0.001f32 - 0.5f32)
+        y.push(0.0f32)
+        db.push(0.0f32)
+    }
+    for batch in 0u64..n {
+        for c in 0u64..width {
+            let s = 0.0f64
+            let adj = 0.0f64
+            for t in 0u64..time {
+                let row = batch * time + t
+                let i = row * width + c
+                let k = row * stride + c % stride
+                s = av[k].to_f64() * s + bv[i].to_f64()
+                y[i] = s.to_f32()
+            }
+            for j in 0u64..time {
+                let t = time - 1u64 - j
+                let row = batch * time + t
+                let i = row * width + c
+                let k = row * stride + c % stride
+                adj += gv[i].to_f64()
+                db[i] = adj.to_f32()
+                if t != 0u64 { da[k] += db[i] * y[i - width] }
+                adj = adj * av[k].to_f64()
+            }
+        }
+    }
+    let h1 = ctx.from_f32_slice(av.view_of(), [n, time, stride], false)?
+    let h2 = ctx.from_f32_slice(bv.view_of(), [n, time, width], false)?
+    let h3 = ctx.from_f32_slice(gv.view_of(), [n, time, width], false)?
+    let a = ctx.to_device_backend(h1, device)?
+    let b = ctx.to_device_backend(h2, device)?
+    let g = ctx.to_device_backend(h3, device)?
+    ctx.set_requires_grad(a, true)?
+    ctx.set_requires_grad(b, true)?
+    let out = marrow_autograd.ag_affine_scan(mut ctx, mut tape, a, b)?
+    tape.backward(mut ctx, out, .Some(g), false)?
+    let .Some(ga) = ctx.get_grad(a)? else { assert(false); return }
+    let .Some(gb) = ctx.get_grad(b)? else { assert(false); return }
+    let err_y = check_values(mut ctx, out, y.view_of())?
+    let err_a = check_values(mut ctx, ga, da.view_of())?
+    let err_b = check_values(mut ctx, gb, db.view_of())?
+    ctx.zero_grad_backend(a)?
+    ctx.zero_grad_backend(b)?
+    ctx.end_scope_backend(mark)
+    std.sys.Stdio.eprintln("PASS scan [${n},${time},${width}] decay width=${stride} max_abs y=${err_y} da=${err_a} db=${err_b}")
+}
+
+fn scan_low_precision(dtype: marrow_core.DType) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(121u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let device = marrow_core.Device.Cuda { index: 0u8 }
+    let a = ctx.full_on_device([1u64, 3u64, 1u64], 0.5f32, dtype, device, false)?
+    let b = ctx.full_on_device([1u64, 3u64, 2u64], 1.0f32, dtype, device, false)?
+    let g = ctx.full_on_device([1u64, 3u64, 2u64], 1.0f32, dtype, device, false)?
+    ctx.set_requires_grad(a, true)?
+    ctx.set_requires_grad(b, true)?
+    let out = marrow_autograd.ag_affine_scan(mut ctx, mut tape, a, b)?
+    tape.backward(mut ctx, out, .Some(g), false)?
+    let .Some(ga) = ctx.get_grad(a)? else {
+        assert(false)
+        return
+    }
+    let .Some(gb) = ctx.get_grad(b)? else {
+        assert(false)
+        return
+    }
+    for t in [out, ga, gb] {
+        let m = ctx.resolve_meta(t)?
+        assert(m.dtype == dtype)
+    }
+    let y = check_values(mut ctx, out, [1.0f32, 1.0f32, 1.5f32, 1.5f32, 1.75f32, 1.75f32])?
+    let da = check_values(mut ctx, ga, [0.0f32, 3.0f32, 3.0f32])?
+    let db = check_values(mut ctx, gb, [1.75f32, 1.75f32, 1.5f32, 1.5f32, 1.0f32, 1.0f32])?
+    assert(y + da + db == 0.0f32)
+    ctx.zero_grad_backend(a)?
+    ctx.zero_grad_backend(b)?
+    ctx.end_scope_backend(mark)
+    std.sys.Stdio.eprintln("PASS low precision scan ${dtype}")
+}
+
+fn run_scan_suite() needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    scan_low_precision(marrow_core.DType.F16)?
+    scan_low_precision(marrow_core.DType.Bf16)?
+    test_scan(2u64, 1u64, 1u64, 1u64)?
+    test_scan(2u64, 1u64, 7u64, 1u64)?
+    test_scan(3u64, 11u64, 67u64, 67u64)?
+    test_scan(3u64, 11u64, 67u64, 1u64)?
+    test_scan(8u64, 128u64, 960u64, 1u64)?
+}

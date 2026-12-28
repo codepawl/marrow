@@ -358,3 +358,50 @@ test "wave_e2 NF4 quantize and dequantize roundtrip error" {
     }
     assert(max_err < 0.15f32)
 }
+
+test "reduction empty axis respects sum identity and rejects undefined mean and extrema" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(762u64)
+        let empty = ctx.zeros([2u64, 0u64, 4u64], DType.F32, false) catch { _ => { assert(false); return } }
+        let total = ctx.sum_dim(empty, -2i64, true) catch { _ => { assert(false); return } }
+        let meta = ctx.resolve_meta(total) catch { _ => { assert(false); return } }
+        assert(meta.rank == 3u8 && meta.shape[0u64] == 2u64 && meta.shape[1u64] == 1u64 && meta.shape[2u64] == 4u64)
+        let data = ctx.to_f32_vec(total) catch { _ => { assert(false); return } }
+        assert(data.len() == 8u64)
+        for i in 0u64..data.len() { assert(data[i] == 0.0f32) }
+        assert(expect_shape_mismatch(try { ctx.mean_dims(empty, [0i64, 1i64], false)? }))
+        assert(expect_shape_mismatch(try { ctx.argmax(empty, .None, false)? }))
+        assert(expect_shape_mismatch(try { ctx.argmin(empty, .None, false)? }))
+        assert(expect_shape_mismatch(try { ctx.argmax(empty, .Some(1i64), false)? }))
+        assert(expect_shape_mismatch(try { ctx.argmin(empty, .Some(1i64), false)? }))
+        let (v, i) = ctx.topk(empty, 0u64, 1i64, false, true) catch { _ => { assert(false); return } }
+        assert((ctx.to_f32_vec(v) catch { _ => { assert(false); return } }).is_empty())
+        assert((ctx.to_i64_vec(i) catch { _ => { assert(false); return } }).is_empty())
+    }
+}
+
+test "reduction gates use a stable softplus when threshold exceeds f32 exponential range" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(765u64)
+        let x = ctx.from_f32_slice([-20.0f32, 0.5f32, 100.0f32], [3u64], false) catch { _ => { assert(false); return } }
+        let a = ctx.softplus(x, 1.0f32, 200.0f32) catch { _ => { assert(false); return } }
+        let values = ctx.to_f32_vec(a) catch { _ => { assert(false); return } }
+        assert(values[0u64] > 0.0f32 && values[0u64] < 1e-8f32)
+        assert(values[1u64] > 0.97f32 && values[1u64] < 0.98f32)
+        assert(values[2u64] == 100.0f32)
+    }
+}
+
+test "reduction sum_to_size rejects incompatible target extents and higher rank" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(763u64)
+        let x = ctx.ones_f32([4u64, 3u64, 2u64], false) catch { _ => { assert(false); return } }
+        let (target, rank) = shape_from_slice([1u64, 2u64]) catch { _ => { assert(false); return } }
+        let y = ctx.sum_to_size(x, target, rank) catch { _ => { assert(false); return } }
+        let vals = ctx.to_f32_vec(y) catch { _ => { assert(false); return } }
+        assert(vals.len() == 2u64 && vals[0u64] == 12.0f32 && vals[1u64] == 12.0f32)
+        let (wrong, r) = shape_from_slice([2u64, 2u64]) catch { _ => { assert(false); return } }
+        assert(expect_shape_mismatch(try { ctx.sum_to_size(x, wrong, r)? }))
+        assert(expect_shape_mismatch(try { ctx.sum_to_size(x, target, 4u8)? }))
+    }
+}

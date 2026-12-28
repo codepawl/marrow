@@ -1,0 +1,31 @@
+namespace marrow_autograd
+
+fn difference_grad(
+    mut ctx: marrow_core.Context, pred: SavedTensor, target: SavedTensor,
+    upstream: marrow_core.Tensor, squared: bool,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.check_version(pred.meta)?
+    ctx.check_version(target.meta)?
+    let diff = ctx.sub(pred.tensor, target.tensor)?
+    let result = ctx.resolve_meta(diff)?
+    let count = marrow_core.compute_numel(result.shape, result.rank)
+    if count == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "mean loss over zero elements" }
+    }
+    let slope = if squared { diff } else { ctx.sign(diff)? }
+    let scale = if squared { 2.0f32 } else { 1.0f32 }
+    ctx.mul(ctx.mul_scalar(slope, scale / count.to_f32())?, upstream)?
+}
+
+fn validate_bce_inputs(pred: marrow_core.TensorMeta, target: marrow_core.TensorMeta) fails { marrow_core.MarrowError } {
+    if !marrow_core.shape_eq(pred.shape, pred.rank, target.shape, target.rank) ||
+        marrow_core.compute_numel(pred.shape, pred.rank) == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "binary cross entropy expects equal, non-empty shapes" }
+    }
+    if target.device != pred.device {
+        fail marrow_core.MarrowError.DeviceMismatch { expected: pred.device, got: target.device }
+    }
+    if target.dtype != pred.dtype || !pred.dtype.is_float() {
+        fail marrow_core.MarrowError.DTypeMismatch { expected: pred.dtype, got: target.dtype }
+    }
+}

@@ -1,0 +1,46 @@
+/// Parameter enumeration is independent of device availability.
+namespace marrow_metal
+
+fn tied_test_param(i: u64) -> MtGpuParam {
+    MtGpuParam { p: i, g: i + 20u64, m: i + 40u64, v: i + 60u64, n: 1u64 }
+}
+
+fn tied_test_block() -> MtLlamaLayerGpu {
+    MtLlamaLayerGpu {
+        rms_att: tied_test_param(2u64), wq: tied_test_param(3u64), wk: tied_test_param(4u64),
+        wv: tied_test_param(5u64), wo: tied_test_param(6u64), rms_ffn: tied_test_param(7u64),
+        w_gate: tied_test_param(8u64), w_up: tied_test_param(9u64), w_down: tied_test_param(10u64),
+    }
+}
+
+fn tied_test_model(repeat_block: bool, head: u64) -> MtLlamaModelGpu {
+    let layers = Vec.new<MtLlamaLayerGpu>()
+    layers.push(tied_test_block())
+    if repeat_block { layers.push(tied_test_block()) }
+    let cfg = MtLlamaTrainConfig {
+        n_layers: layers.len(), batch: 1u64, seq_len: 1u64, dim: 1u64, heads: 1u64, kv_heads: 1u64,
+        head_dim: 1u64, hidden_dim: 1u64, vocab: 1u64, eps: 1e-5f32, rope_theta: 10000.0f32,
+    }
+    MtLlamaModelGpu {
+        cfg: cfg, tok_emb: tied_test_param(1u64), layers: move layers, rms_final: tied_test_param(11u64),
+        lm_head: tied_test_param(head), step: 0u64,
+    }
+}
+
+test "Metal decoder visits shared blocks and tied embedding once in first-use order" {
+    let model = tied_test_model(true, 1u64)
+    let params = model.collect_params()
+    assert(params.len() == 11u64)
+    for i in 0u64..params.len() {
+        assert(params[i].p == i + 1u64)
+    }
+}
+
+test "Metal decoder preserves graph parameter slots for untied weights" {
+    let model = tied_test_model(false, 12u64)
+    let params = model.collect_params()
+    assert(params.len() == 3u64 + 9u64 * model.cfg.n_layers)
+    for i in 0u64..params.len() {
+        assert(params[i].p == i + 1u64)
+    }
+}

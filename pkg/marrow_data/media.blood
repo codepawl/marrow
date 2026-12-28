@@ -1,0 +1,193 @@
+/// Lazy paired PNG and PCM-WAVE loading. Use DataLoader.plan_epoch to select row IDs.
+namespace marrow_data
+
+/// RGB channels use (pixel / 255 - mean) / stddev after nearest-neighbor resizing.
+@derive(Copy)
+pub struct ImageTransform {
+    pub width: u64
+    pub height: u64
+    pub mean: [f32; 3]
+    pub stddev: [f32; 3]
+    pub flip_horizontal: bool
+}
+
+pub fn ImageTransform.rgb(width: u64, height: u64) -> ImageTransform {
+    ImageTransform {
+        width: width, height: height,
+        mean: [0.0f32, 0.0f32, 0.0f32],
+        stddev: [1.0f32, 1.0f32, 1.0f32],
+        flip_horizontal: false,
+    }
+}
+
+@derive(Copy)
+pub struct AudioTransform {
+    pub sample_rate: u32
+    pub samples: u64
+}
+
+pub struct MediaPair {
+    pub image_path: str
+    pub audio_path: str
+    pub target_id: i64
+}
+
+pub struct MediaDataset {
+    pub pairs: Vec<MediaPair>
+}
+
+@derive(Copy)
+pub struct MediaBatch {
+    /// Float32 [batch, 3, height, width].
+    pub images: marrow_core.Tensor
+    /// Float32 [batch, 1, samples]. Right padding is zero.
+    pub waveforms: marrow_core.Tensor
+    /// Int64 [batch] with the number of valid, resampled audio frames.
+    pub audio_lengths: marrow_core.Tensor
+    /// Int64 [batch] with class IDs in sampler order.
+    pub target_ids: marrow_core.Tensor
+}
+
+pub fn MediaDataset.len(ds: MediaDataset) -> u64 { ds.pairs.len() }
+
+fn media_error(move msg: str) -> marrow_core.MarrowError {
+    marrow_core.MarrowError.InvalidArchive { detail: move msg }
+}
+
+fn image_len(cfg: ImageTransform) -> u64 fails { marrow_core.MarrowError } {
+    if cfg.width == 0u64 || cfg.height == 0u64 || cfg.width > 16777216u64 / cfg.height {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected 1 to 16777216 output pixels" }
+    }
+    for c in 0u64..3u64 {
+        let s = cfg.stddev[c]
+        let m = cfg.mean[c]
+        if !(s > 0.0f32) || !std.f32.is_finite(s) || !std.f32.is_finite(m / s) || !std.f32.is_finite((1.0f32 - m) / s) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "expected finite RGB normalization and positive stddev" }
+        }
+    }
+    cfg.width * cfg.height * 3u64
+}
+
+fn audio_len(cfg: AudioTransform) -> u64 fails { marrow_core.MarrowError } {
+    if cfg.samples == 0u64 || cfg.samples > 16777216u64 || cfg.sample_rate == 0u32 || cfg.sample_rate > 768000u32 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected 1 to 16777216 samples at 1 to 768000 Hz" }
+    }
+    cfg.samples
+}
+
+fn image_or_audio_path(raw: [u8]) -> str fails { marrow_core.MarrowError } {
+    if raw.is_empty() { fail media_error("expected a media file path") }
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 { fail media_error("media path contains a null byte") }
+    }
+    std.text.from_utf8_slice(raw) catch { _ => fail media_error("expected UTF-8 media path") }
+}
+
+/// Read a trusted CSV manifest with columns image_path,audio_path,target_id.
+/// Relative paths resolve against the caller's working directory.
+pub fn MediaDataset.from_csv(data: [u8], has_header: bool) -> MediaDataset fails { marrow_core.MarrowError } {
+    let cursor = csv.Cursor.new(csv.bom_len(data), 1u64)
+    let opts = csv.Options.rfc4180()
+    let rec = csv.OwnedRecord.new()
+    let pairs = Vec.new<MediaPair>()
+    let header = has_header
+    while true {
+        let row = cursor.next_record(data, opts, mut rec) catch {
+            _ => fail media_error("malformed media CSV row")
+        }
+        if row is .None { break }
+        if rec.len() != 3u64 { fail media_error("expected image_path,audio_path,target_id columns") }
+        if header {
+            header = false
+            continue
+        }
+        let target = std.num.parse_i64_bytes(rec.field(2u64)) catch {
+            _ => fail media_error("expected integer class ID")
+        }
+        if target < 0i64 { fail media_error("expected nonnegative class ID") }
+        pairs.push(MediaPair {
+            image_path: image_or_audio_path(rec.field(0u64))?,
+            audio_path: image_or_audio_path(rec.field(1u64))?,
+            target_id: target,
+        })
+    }
+    MediaDataset { pairs: move pairs }
+}
+
+fn media_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot open ${path}" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot size ${path}" }
+    }
+    if size == 0u64 || size > 67108864u64 {
+        fail media_error("expected a nonempty media file up to 64 MiB at ${path}")
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let n = std.sys.Fs.read_at(fd, 0u64, size, mut out) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot read ${path}" }
+    }
+    if n != size || out.len() != size {
+        fail marrow_core.MarrowError.Io { detail: "short read at ${path}" }
+    }
+    out
+}
+
+fn append_pair(
+    pair: MediaPair, image: ImageTransform, audio: AudioTransform,
+    mut pixels: Vec<f32>, mut samples: Vec<f32>,
+) -> u64 needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let png_bytes = media_file(pair.image_path)?
+    let png = decode_png_rows(png_bytes.view_of()) catch {
+        marrow_core.MarrowError.InvalidArchive { detail } => fail media_error("${pair.image_path} ${detail}")
+        _ => fail media_error("cannot decode ${pair.image_path}")
+    }
+    append_rgb(mut pixels, png, image)
+    let wave_bytes = media_file(pair.audio_path)?
+    append_wave(mut samples, wave_bytes.view_of(), audio) catch {
+        marrow_core.MarrowError.InvalidArchive { detail } => fail media_error("${pair.audio_path} ${detail}")
+        _ => fail media_error("cannot decode ${pair.audio_path}")
+    }
+}
+
+/// Decode only the requested rows into CPU tensors. Each batch keeps at most
+/// 128 million Float32 values. Share one sampler across both modalities.
+pub fn MediaDataset.load_batch(
+    ds: MediaDataset, mut ctx: marrow_core.Context, indices: [u64],
+    image: ImageTransform, audio: AudioTransform, pinned: bool,
+) -> MediaBatch needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let n = indices.len()
+    let ni = image_len(image)?
+    let na = audio_len(audio)?
+    if n == 0u64 || n > 134217728u64 / (ni + na) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected nonempty media batch up to 512 MiB of float data" }
+    }
+    for i in 0u64..n {
+        if indices[i] >= ds.len() {
+            fail marrow_core.MarrowError.OutOfBounds { index: indices[i].to_i64(), size: ds.len() }
+        }
+        if ds.pairs[indices[i]].target_id < 0i64 { fail media_error("expected nonnegative class ID") }
+    }
+    let (pixels, pixel_bucket) = ctx.pop_f32_buf(ni * n)
+    let (samples, sample_bucket) = ctx.pop_f32_buf(na * n)
+    pixels.clear()
+    samples.clear()
+    let lengths = Vec.with_capacity<i64>(n)
+    let targets = Vec.with_capacity<i64>(n)
+    for i in 0u64..n {
+        let item = ds.pairs[indices[i]]
+        let length = append_pair(item, image, audio, mut pixels, mut samples)?
+        lengths.push(length.to_i64())
+        targets.push(item.target_id)
+    }
+    let dims = [n, 3u64, image.height, image.width, 0u64, 0u64, 0u64, 0u64]
+    let audio_dims = [n, 1u64, na, 0u64, 0u64, 0u64, 0u64, 0u64]
+    MediaBatch {
+        images: ctx.register_f32_tensor(move pixels, pixel_bucket, dims, 4u8, pinned),
+        waveforms: ctx.register_f32_tensor(move samples, sample_bucket, audio_dims, 3u8, pinned),
+        audio_lengths: ctx.from_i64_slice(lengths.view_of(), [n], pinned)?,
+        target_ids: ctx.from_i64_slice(targets.view_of(), [n], pinned)?,
+    }
+}

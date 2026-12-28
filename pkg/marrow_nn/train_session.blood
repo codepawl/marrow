@@ -1,0 +1,100 @@
+/// AdamW training for arbitrary graphs recorded by the caller.
+/// The registry owns parameters, the trainer owns moments and one batch scope.
+namespace marrow_nn
+
+pub struct AdamWTrainer {
+    pub tape: marrow_autograd.Tape
+    pub optimizer: marrow_optim.AdamW
+    pub device: marrow_core.Device
+    mark: Option<marrow_core.ScopeMark>
+    closed: bool
+}
+
+/// Move a registered module tree to the selected backend before allocating moments.
+/// Register and freeze parameters before constructing the trainer.
+pub fn AdamWTrainer.new(
+    mut ctx: marrow_core.Context,
+    mut reg: ModuleRegistry,
+    root: u32,
+    device: marrow_core.Device,
+    lr: f32,
+) -> AdamWTrainer needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if root.to_u64() >= reg.modules.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "unknown training module" }
+    }
+    if !(lr > 0.0f32 && lr <= 3.402823466e38f32) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected a finite positive learning rate" }
+    }
+    let params = reg.trainable_parameters(ctx, root)?
+    if params.is_empty() {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "training needs at least one trainable parameter" }
+    }
+    reg.to_device_backend(mut ctx, root, device)?
+    let opt = marrow_optim.AdamW.with_lr(ctx, params.view_of(), lr)?
+    AdamWTrainer {
+        tape: marrow_autograd.Tape.new(),
+        optimizer: move opt,
+        device: device,
+        mark: .None,
+        closed: false,
+    }
+}
+
+/// Start before constructing inputs. Step and abort both reclaim batch temporaries.
+pub fn AdamWTrainer.begin(mut trainer: AdamWTrainer, ctx: marrow_core.Context) fails { marrow_core.MarrowError } {
+    if trainer.closed {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "trainer is closed" }
+    }
+    if trainer.mark is .Some(_) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "finish or abort the current batch first" }
+    }
+    trainer.tape.set_grad_enabled(true)
+    trainer.mark = .Some(ctx.begin_scope())
+}
+
+/// Explicitly discard a partially computed graph, for example after a forward error.
+pub fn AdamWTrainer.abort(mut trainer: AdamWTrainer, mut ctx: marrow_core.Context) needs { marrow_core.Backend } {
+    if trainer.mark is .Some(mark) {
+        trainer.tape.clear()
+        for p in trainer.optimizer.params { ctx.zero_grad_backend(p) catch { _ => {} } }
+        ctx.end_scope_backend(mark)
+        trainer.mark = .None
+    }
+}
+
+/// Backpropagate one scalar loss, update shared parameters once and return its value.
+pub fn AdamWTrainer.step(
+    mut trainer: AdamWTrainer,
+    mut ctx: marrow_core.Context,
+    loss: marrow_core.Tensor,
+) -> f32 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = match trainer.mark {
+        .Some(m) => m
+        .None => fail marrow_core.MarrowError.UnsupportedOp { name: "call trainer.begin(ctx) before recording the batch" }
+    }
+    let value = try {
+        let meta = ctx.resolve_meta(loss)?
+        if meta.device != trainer.device {
+            fail marrow_core.MarrowError.DeviceMismatch { expected: trainer.device, got: meta.device }
+        }
+        trainer.optimizer.backward_step(mut ctx, mut trainer.tape, loss)?
+    } catch {
+        err => {
+            trainer.abort(mut ctx)
+            fail marrow_autograd.clone_marrow_error(err)
+        }
+    }
+    ctx.end_scope_backend(mark)
+    trainer.mark = .None
+    value
+}
+
+/// Keep the trained parameters where they are. The caller can move them back
+/// through reg.to_device_backend or continue with inference on the same device.
+pub fn AdamWTrainer.close(mut trainer: AdamWTrainer, mut ctx: marrow_core.Context) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if trainer.closed { return () }
+    trainer.abort(mut ctx)
+    trainer.optimizer.zero_grad_backend(mut ctx)?
+    trainer.optimizer.release_device_state(mut ctx)?
+    trainer.closed = true
+}

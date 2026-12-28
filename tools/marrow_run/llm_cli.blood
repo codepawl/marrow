@@ -846,9 +846,10 @@ fn run_perplexity_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         .Err(msg) => { emit_error_with_fix(json_mode, 3u8, msg, "run marrow_run models"); return 3u8 }
     }
     if stride == 0u64 { emit_error(json_mode, 2u8, "--stride must be positive"); return 2u8 }
-    let has_cuda = RunGpuSys.gpu_init(1i32) == 0i32
+    let cuda_status = RunGpuSys.gpu_init(1i32)
+    let has_cuda = cuda_status == 0i32
     if !has_cuda && RunGpuSys.gpu_init(2i32) != 0i32 {
-        emit_error(json_mode, 4u8, "no CUDA or Metal GPU available for perplexity")
+        emit_error(json_mode, 4u8, marrow_nn.gpu_init_message(cuda_status))
         return 4u8
     }
     let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
@@ -1222,7 +1223,11 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     if req_gl == 0i64 && (device_req == "auto" || device_req == "cuda" || device_req == "metal") {
         active_dev_name = "cpu"
     } else if device_req == "cuda" {
-        if RunGpuSys.gpu_init(1i32) != 0i32 { emit_error(json_mode, 4u8, "CUDA unavailable"); return 4u8 }
+        let status = RunGpuSys.gpu_init(1i32)
+        if status != 0i32 {
+            emit_error(json_mode, 4u8, marrow_nn.gpu_init_message(status))
+            return 4u8
+        }
         active_dev_name = "cuda"
     } else if device_req == "metal" {
         if RunGpuSys.gpu_init(2i32) != 0i32 { emit_error(json_mode, 4u8, "Metal unavailable"); return 4u8 }

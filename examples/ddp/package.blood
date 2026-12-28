@@ -1,0 +1,14 @@
+/// Small two-process DDP training example.
+Package {
+    name: "marrow_ddp"
+    version: "0.3.4"
+    entry: "marrow_ddp.main"
+    caps: [.Fs, .Clock, .Stdio, .Env]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_autograd" }
+        Dep { name: "marrow_nn" }
+        Dep { name: "marrow_optim" }
+        Dep { name: "marrow_dist", caps: [.Fs, .Clock] }
+    ]
+}

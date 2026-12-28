@@ -2,6 +2,31 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
+## Unreleased
+
+## [0.3.4] - 2026-12-29
+
+- Download `marrow_hub` alongside `marrow_run` on Windows, Linux and macOS. Both tools report their version and include SHA-256 checksums.
+- Resume [Hybrid 25M](examples/hybrid25/README.md) from a `.mckpt` file with AdamW moments, parameter counters, scheduler position, random state and token offset.
+- Compare full-batch and two-rank training with `tests/gpu_ddp.py --scale`. The check compares gradients, final weights and validation loss before reporting throughput.
+- Test each release with a new project, distributed training and Hub inspection. The Linux checks also cover inference and resuming a checkpoint on Ubuntu 24.04.
+
+- Train user-defined graphs with `AdamWTrainer` and a differentiable affine recurrence on CPU or CUDA. The Hybrid 25M example keeps the architecture in the application.
+- Fix reused tapes, stale labels, broadcast loss gradients, masked attention, integer views, CPU half casts and transposed convolution output padding. Reject invalid shapes and non-finite training gradients before an update.
+- Compile GraphBuilder plans, inspect training statistics and run DDP or sharded training with a shared directory.
+- Import supported Keras 3 inference graphs through ONNX. Fix batched ONNX normalization. Pin Hub downloads and inspect local safetensors.
+- Load paired PNG and PCM WAV samples. Export static classifiers for WebGPU or freestanding C, with an Android JNI example.
+- Preserve shared gradients until the last parameter releases them. Count AdamW and Adagrad updates per parameter so intermittent branches resume at the correct step.
+- Keep 64-bit IDs intact during indexing and CSV loading. Handle partial gather and scatter shapes on CPU and CUDA, including repeated indices in backward.
+- Check safetensors headers and shard assignments before inference. Preserve existing Hybrid 25M checkpoints if another process writes to the same path.
+- Match CPU bias order in C and WebGPU exports. Re-export existing WebGPU bundles together so the loader can check the shader against its manifest.
+
+- Update and free shared decoder weights once per allocation on CUDA and Metal. This covers tied embeddings and blocks used at multiple depths.
+- Load tied Llama weights saved under either `model.embed_tokens.weight` or `lm_head.weight`. Reject incomplete untied checkpoints during evaluation and fine-tuning.
+- Handle literal replacements and byte fallback in tokenizer decoder sequences. Split Unicode punctuation separately from words in byte-level BPE.
+- Accept `response` as an alias for `completion` in prompt pairs. Skip SFT rows that have no target after truncation and report an error if none remain.
+- Keep test-only scheduler bindings out of the `marrow_cpu_mt` dependency when Blood fetches it from Git.
+
 ## [0.3.3] - 2026-12-28
 
 - Build the Linux x86-64 runner on Ubuntu 24.04. Check its glibc requirements and run a training step in a clean Ubuntu 24.04 container before publishing.

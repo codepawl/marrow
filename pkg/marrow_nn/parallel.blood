@@ -134,7 +134,133 @@ pub fn RowParallelLinear.forward(
     reduced
 }
 
-/// Synchronizes parameter gradients across all ranks using `Collective.all_reduce_f32(Mean)`.
+@derive(Copy, Eq)
+enum GradPlan {
+    Ddp
+    ShardSource
+    ShardWeight
+    WrongShard
+    InvalidShardGrad
+}
+
+// Send invalid handles as part of the plan too. A local early return would
+// leave the other workers waiting for a metadata packet that never arrives.
+fn grad_status(ctx: marrow_core.Context, meta: marrow_core.TensorMeta) -> f32 {
+    if meta.grad_key_raw == 0u64 { return 0.0f32 }
+    let grad = marrow_core.Tensor { key_raw: meta.grad_key_raw }
+    let gm = ctx.resolve_meta(grad) catch { _ => return -2.0f32 }
+    let valid = gm.device == meta.device && gm.dtype == meta.dtype &&
+        marrow_core.shape_eq(meta.shape, meta.rank, gm.shape, gm.rank)
+    if valid { 1.0f32 } else { -1.0f32 }
+}
+
+// One all-gather before reducing gradients keeps the collective sequence
+// identical on every rank. Encode dimensions in exact 16-bit pieces.
+fn ddp_grad_plan(
+    mut ctx: marrow_core.Context, params: [marrow_core.Tensor], plan: GradPlan,
+) -> Vec<bool> needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let width = 3u64 + 4u64 * marrow_core.MAX_RANK
+    let row = Vec.with_capacity<f32>(1u64 + params.len() * width)
+    row.push(match plan {
+        .Ddp => 1.0f32
+        .ShardSource => 2.0f32
+        .ShardWeight => 3.0f32
+        .WrongShard => -1.0f32
+        .InvalidShardGrad => -2.0f32
+    })
+    for p in params {
+        let meta = ctx.resolve_meta(p) catch {
+            _ => {
+                for _j in 0u64..width { row.push(-2.0f32) }
+                continue
+            }
+        }
+        row.push(if plan == .ShardSource { 0.0f32 } else { grad_status(ctx, meta) })
+        row.push(match meta.dtype {
+            .F32 => 1.0f32
+            .F16 => 2.0f32
+            .Bf16 => 3.0f32
+            _ => -1.0f32
+        })
+        row.push(meta.rank.to_f32())
+        for d in 0u64..marrow_core.MAX_RANK {
+            let size = if d < meta.rank.to_u64() { meta.shape[d] } else { 0u64 }
+            for limb in 0u64..4u64 {
+                row.push(((size >> (limb * 16u64)) & 65535u64).to_f32())
+            }
+        }
+    }
+    let t = ctx.from_f32_slice(row.view_of(), [1u64, row.len()], false)?
+    let gathered = marrow_core.Collective.all_gather_f32(mut ctx, t, 0i64) catch { err => fail err }
+    let all = ctx.to_f32_vec(gathered)?
+    let world = marrow_core.Collective.world_size().to_u64()
+    if all.len() != world * row.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "DDP parameter count mismatch" }
+    }
+    for peer in 0u64..world {
+        let code = all[peer * row.len()]
+        if code == -2.0f32 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "rank ${peer} has a stale or mismatched accumulated shard gradient" }
+        }
+        if code < 0.0f32 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "rank ${peer} expected the materialized parameter for this shard" }
+        }
+        if code != all[0u64] {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "rank ${peer} requested a different gradient operation" }
+        }
+    }
+    let active = Vec.with_capacity<bool>(params.len())
+    for i in 0u64..params.len() {
+        let off = 1u64 + i * width
+        let used = false
+        for peer in 0u64..world {
+            let base = peer * row.len() + off
+            if all[base] == -2.0f32 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "DDP rank ${peer} parameter ${i} or its gradient is stale" }
+            }
+            if plan == .ShardSource && all[base + 1u64] != 1.0f32 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "rank ${peer} requires an F32 shard source" }
+            }
+            if all[base] < 0.0f32 || all[base + 1u64] < 0.0f32 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "DDP rank ${peer} parameter ${i} requires matching floating gradient shape, dtype and device" }
+            }
+            for j in 1u64..width {
+                if all[base + j] != all[off + j] {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "DDP parameter ${i} shape or dtype differs on rank ${peer}" }
+                }
+            }
+            used = used || all[base] > 0.0f32
+        }
+        active.push(used)
+    }
+    active
+}
+
+fn ddp_average_grad(
+    mut ctx: marrow_core.Context, p: marrow_core.Tensor,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let meta = ctx.resolve_meta(p)?
+    let dims = meta.shape[0u64..meta.rank.to_u64()]
+    let local = if ctx.get_grad(p)? is .Some(g) {
+        if meta.dtype == .F32 { g } else { ctx.to_dtype(g, .F32)? }
+    } else if meta.device == .Cpu {
+        ctx.zeros(dims, .F32, false)?
+    } else {
+        ctx.full_on_device(dims, 0.0f32, .F32, meta.device, false)?
+    }
+    let avg = marrow_core.Collective.all_reduce_f32(mut ctx, local, .Mean) catch { err => fail err }
+    let grad = if meta.dtype == .F32 { avg } else { ctx.to_dtype(avg, meta.dtype)? }
+    ctx.pin(grad)?
+    ctx.set_grad(p, grad)?
+}
+
+/// Average gradients over equal local batches. Pass the same parameters
+/// in the same order on every rank. Unused local gradients count as zero.
+/// Parameters unused everywhere retain None, avoiding weight decay on them.
 pub fn ddp_sync_grads(
     mut ctx: marrow_core.Context,
     params: [marrow_core.Tensor],
@@ -142,13 +268,10 @@ pub fn ddp_sync_grads(
     if marrow_core.Collective.world_size() <= 1u32 {
         return ()
     }
+    let active = ddp_grad_plan(mut ctx, params, .Ddp)?
     for i in 0u64..params.len() {
-        let p = params[i]
-        if ctx.get_grad(p)? is .Some(gt) {
-            let avg = marrow_core.Collective.all_reduce_f32(mut ctx, gt, marrow_core.ReduceOp.Mean) catch {
-                err => fail err
-            }
-            ctx.set_grad(p, avg)?
+        if active[i] {
+            ddp_average_grad(mut ctx, params[i])?
         }
     }
 }

@@ -1,0 +1,50 @@
+namespace marrow_io
+
+test "onnx shape transforms reject duplicate axes and preserve scalar dimensions" {
+    let x = onnx_test_operand("x", [1u64,2u64,2u64], [1.0f32,2.0f32,3.0f32,4.0f32])
+    try {
+        let flat = onnx_flatten(x, -1i64)?
+        assert(flat.len() == 2u64 && flat[0] == 2u64 && flat[1] == 2u64)
+        let scalar = onnx_test_operand("s", [1u64], [7.0f32])
+        let dims = onnx_reshape(scalar, [], false)?
+        assert(dims.is_empty())
+        let duplicate = try {
+            let _dupe = onnx_change_rank(x, [1i64,-4i64], true, true)?
+            false
+        } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+        assert(duplicate)
+        let two_inferred = try {
+            let _out = onnx_reshape(x, [-1i64,-1i64], false)?
+            false
+        } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+        assert(two_inferred)
+    } catch { _ => assert(false) }
+}
+
+test "onnx gather keeps index rank and rejects an out of bounds row" {
+    let x = onnx_test_operand("x", [2u64,2u64], [1.0f32,2.0f32,3.0f32,4.0f32])
+    try {
+        let y = onnx_gather(x, -1i64, [-1i64,0i64], [1u64,2u64], "y")?
+        assert(y.dims.len() == 3u64 && y.dims[0] == 2u64 && y.dims[1] == 1u64 && y.dims[2] == 2u64)
+        assert(y.data[0] == 2.0f32 && y.data[3] == 3.0f32)
+        let rejected = try {
+            let _g = onnx_gather(x, 0i64, [-3i64], [], "bad")?
+            false
+        } catch { marrow_core.MarrowError.OutOfBounds { .. } => true, _ => false }
+        assert(rejected)
+    } catch { _ => assert(false) }
+}
+
+test "onnx windows preserve asymmetric pads and check stride before division" {
+    try {
+        let lower = onnx_window(3u64, 2i64, 1i64, 1i64, 0i64, 0i64, "SAME_LOWER", false)?
+        assert(lower.before == 1i64 && lower.after == 0i64 && lower.extent == 3u64)
+        let upper = onnx_window(3u64, 2i64, 2i64, 1i64, 0i64, 0i64, "SAME_UPPER", false)?
+        assert(upper.before == 0i64 && upper.after == 1i64 && upper.extent == 2u64)
+        let bad = try {
+            let _w = onnx_window(3u64, 2i64, 0i64, 1i64, 1i64, 0i64, "", false)?
+            false
+        } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+        assert(bad)
+    } catch { _ => assert(false) }
+}

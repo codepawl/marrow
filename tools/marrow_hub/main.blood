@@ -1,38 +1,84 @@
-/// CLI wrapper for `marrow_hub`: `marrow_hub pull hf://org/repo:file` (`zero unsafe`).
+/// Resolve a Hub URL, pull a single file, or inspect local safetensors.
 namespace marrow_hub_bin
+
+const HELP: str = "marrow_hub resolve hf://org/repo[:file] [--revision COMMIT]\nmarrow_hub pull hf://org/repo[:file] [--revision COMMIT] [--offline]\nmarrow_hub inspect hf://org/repo[:file] [--revision COMMIT]\nmarrow_hub inspect FILE.safetensors\n"
+
+fn run(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
+    let action = args[0u64]
+    let uri = ""
+    let revision = "main"
+    let pinned = false
+    let offline = false
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--revision" && !pinned && i + 1u64 < args.len() {
+            i += 1u64
+            revision = args[i].clone()
+            pinned = true
+        } else if arg == "--offline" && action == "pull" && !offline {
+            offline = true
+        } else if !std.text.starts_with(arg.clone(), "-") && uri.is_empty() {
+            uri = arg.clone()
+        } else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid argument ${arg}. Run marrow_hub --help." }
+        }
+        i += 1u64
+    }
+    if uri.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected a URI or local file. Run marrow_hub --help." }
+    }
+    if action == "inspect" && !std.text.starts_with(uri.clone(), "hf://") {
+        if pinned {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "--revision applies to a Hub URI only" }
+        }
+        return inspect(uri)?
+    }
+    let loc = marrow_hub.resolve_hf_file(uri, revision)?
+    if action == "inspect" {
+        marrow_hub.check_cache_spelling(loc.path)?
+        return inspect(loc.path)?
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"revision\":\"${loc.revision}\",")
+    if action == "resolve" {
+        out.push_str("\"cache_path\":\"")
+        marrow_core.push_json_escaped(mut out, loc.path)
+        out.push_str("\",\"url\":\"")
+        marrow_core.push_json_escaped(mut out, loc.url)
+        out.push_str("\"}\n")
+    } else {
+        let (path, hit) = marrow_hub.pull_hf_file_at(uri, loc.revision, offline)?
+        let size = marrow_hub.cached_size(path)?
+        out.push_str("\"path\":\"")
+        marrow_core.push_json_escaped(mut out, path)
+        out.push_str("\",\"cache_hit\":${hit},\"bytes\":${size}}\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let args = std.os.args()
     if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" {
-        std.sys.Stdio.write_out("usage: marrow_hub pull <hf://org/repo[:filename]>\n") catch { _ => {} }
+        std.sys.Stdio.write_out(HELP) catch { _ => return 1u8 }
         return 0u8
     }
-    if args[0u64] == "resolve" && args.len() >= 2u64 {
-        let r = marrow_hub.parse_hf_uri(args[1u64].clone()) catch {
-            err => { std.sys.Stdio.write_err_bytes("error: ${std.text.show(err)}\n") catch { _ => {} }; return 2u8 }
+    let action = args[0u64]
+    if action == "--version" {
+        std.sys.Stdio.write_out("marrow_hub 0.3.4\n") catch { _ => return 1u8 }
+        return 0u8
+    }
+    if action != "pull" && action != "resolve" && action != "inspect" {
+        std.sys.Stdio.eprintln(HELP)
+        return 2u8
+    }
+    let result = run(args) catch {
+        err => {
+            std.sys.Stdio.eprintln("marrow_hub: ${std.text.show(err)}")
+            if action == "pull" { return 5u8 }
+            return 2u8
         }
-        let path = marrow_hub.resolve_cache_path(r)
-        let url = marrow_hub.hf_download_url(r)
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"status\":\"ok\",\"cache_path\":\"")
-        marrow_core.push_json_escaped(mut out, path)
-        out.push_str("\",\"url\":\"")
-        marrow_core.push_json_escaped(mut out, url)
-        out.push_str("\"}\n")
-        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
-        return 0u8
     }
-    if args[0u64] == "pull" && args.len() >= 2u64 {
-        let (path, hit) = marrow_hub.pull_hf_file(args[1u64].clone()) catch {
-            err => { std.sys.Stdio.write_err_bytes("error: ${std.text.show(err)}\n") catch { _ => {} }; return 5u8 }
-        }
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"status\":\"ok\",\"path\":\"")
-        marrow_core.push_json_escaped(mut out, path)
-        out.push_str("\",\"cache_hit\":${hit}}\n")
-        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out)) catch { _ => {} }
-        return 0u8
-    }
-    std.sys.Stdio.write_err_bytes("usage: marrow_hub pull|resolve <hf://org/repo[:filename]>\n") catch { _ => {} }
-    2u8
+    std.sys.Stdio.write_out(result) catch { _ => return 1u8 }
+    0u8
 }

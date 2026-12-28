@@ -148,6 +148,36 @@ pub fn Context.convolution(
     if groups <= 0i64 {
         fail MarrowError.ShapeMismatch { detail: "convolution groups must be positive" }
     }
+    if im.rank < 3u8 || im.rank > 5u8 {
+        fail MarrowError.ShapeMismatch { detail: "convolution expects NCW, NCHW or NCDHW input" }
+    }
+    let ndim = im.rank.to_u64() - 2u64
+    if stride.len() > ndim || padding.len() > ndim || dilation.len() > ndim || output_padding.len() > ndim {
+        fail MarrowError.ShapeMismatch { detail: "too many convolution spatial arguments" }
+    }
+    if !transposed {
+        for pad in output_padding {
+            if pad != 0i64 { fail MarrowError.ShapeMismatch { detail: "output padding requires a transposed convolution" } }
+        }
+    }
+    if im.rank == 3u8 && dev_is_gpu(im.device) {
+        if wm.rank != 3u8 { fail MarrowError.ShapeMismatch { detail: "conv1d expects NCW input and 3D weight" } }
+        let sl = if stride.is_empty() { 1i64 } else { stride[0] }
+        let pl = if padding.is_empty() { 0i64 } else { padding[0] }
+        let dl = if dilation.is_empty() { 1i64 } else { dilation[0] }
+        let opl = if output_padding.is_empty() { 0i64 } else { output_padding[0] }
+        let x4 = ctx.unsqueeze(input, 2i64)?
+        let w4 = ctx.unsqueeze(weight, 2i64)?
+        let y4 = if transposed {
+            ctx.dev_conv_tr2d_padded(x4, w4, bias, 1i64, sl, 0i64, pl, 1i64, dl, groups, 0i64, opl)?
+        } else {
+            ctx.dev_conv2d_fwd(x4, w4, bias, 1i64, sl, 0i64, pl, 1i64, dl, groups)?
+        }
+        return ctx.squeeze(y4, 2i64)?
+    }
+    if im.rank == 5u8 && dev_is_gpu(im.device) {
+        fail MarrowError.UnsupportedOp { name: "3D convolution requires a CPU backend" }
+    }
     if im.rank == 4u8 && !transposed {
         let sh = if !stride.is_empty() { stride[0u64] } else { 1i64 }
         let sw = if stride.len() > 1u64 { stride[1u64] } else { sh }
@@ -164,7 +194,9 @@ pub fn Context.convolution(
         let pw = if padding.len() > 1u64 { padding[1u64] } else { ph }
         let dh = if !dilation.is_empty() { dilation[0u64] } else { 1i64 }
         let dw = if dilation.len() > 1u64 { dilation[1u64] } else { dh }
-        return ctx.dev_conv_tr2d_fwd(input, weight, bias, sh, sw, ph, pw, dh, dw, groups)?
+        let oph = if !output_padding.is_empty() { output_padding[0] } else { 0i64 }
+        let opw = if output_padding.len() > 1u64 { output_padding[1] } else { oph }
+        return ctx.dev_conv_tr2d_padded(input, weight, bias, sh, sw, ph, pw, dh, dw, groups, oph, opw)?
     }
     let iv = ctx.to_f32_vec(input)?
     let wv = ctx.to_f32_vec(weight)?
@@ -206,16 +238,8 @@ pub fn Context.convolution(
         let sl = sl_i.to_u64()
         let pl = pl_i.to_u64()
         let dl = dl_i.to_u64()
-        let out_l = if transposed {
-            if in_l == 0u64 { fail MarrowError.ShapeMismatch { detail: "conv_transpose1d empty input" } }
-            let ol_i = (in_l.to_i64() - 1i64) * sl_i + dl_i * (k_l.to_i64() - 1i64) + opl_i + 1i64 - 2i64 * pl_i
-            if ol_i <= 0i64 { fail MarrowError.ShapeMismatch { detail: "conv_transpose1d output length must be positive" } }
-            ol_i.to_u64()
-        } else {
-            let il_num = in_l.to_i64() + 2i64 * pl_i - dl_i * (k_l.to_i64() - 1i64) - 1i64
-            if il_num < 0i64 { fail MarrowError.ShapeMismatch { detail: "conv1d output length must be positive" } }
-            (il_num / sl_i + 1i64).to_u64()
-        }
+        let out_l = spatial_axis(in_l, k_l, sl_i, pl_i, dl_i, transposed, opl_i, .None)?
+        check_spatial_size([batch, c_out, out_l])?
         let c_in_g = c_in / g_u
         let c_out_g = c_out / g_u
         let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * out_l)
@@ -278,7 +302,6 @@ pub fn Context.convolution(
         let c_in = im.shape[1u64]
         let ih = im.shape[2u64]
         let iw = im.shape[3u64]
-        let c_out = wm.shape[1u64] * g_u
         let kh = wm.shape[2u64]
         let kw = wm.shape[3u64]
         let sh_i = if !stride.is_empty() { stride[0u64] } else { 1i64 }
@@ -289,31 +312,16 @@ pub fn Context.convolution(
         let dw_i = if dilation.len() > 1u64 { dilation[1u64] } else { dh_i }
         let oph_i = if !output_padding.is_empty() { output_padding[0u64] } else { 0i64 }
         let opw_i = if output_padding.len() > 1u64 { output_padding[1u64] } else { oph_i }
-        if sh_i <= 0i64 || sw_i <= 0i64 || dh_i <= 0i64 || dw_i <= 0i64 || ph_i < 0i64 || pw_i < 0i64 || oph_i < 0i64 || opw_i < 0i64 {
-            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d invalid stride/padding/dilation" }
-        }
-        if c_in == 0u64 || c_out == 0u64 || kh == 0u64 || kw == 0u64 || ih == 0u64 || iw == 0u64 || c_in % g_u != 0u64 || wm.shape[0u64] != c_in {
-            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d channel or kernel shape mismatch" }
-        }
-        if bias is .Some(b_t) {
-            let bm = ctx.resolve_meta(b_t)?
-            if bm.rank != 1u8 || bm.shape[0u64] != c_out {
-                fail MarrowError.ShapeMismatch { detail: "conv_transpose2d bias shape mismatch" }
-            }
-        }
-        let oh_i = (ih.to_i64() - 1i64) * sh_i + dh_i * (kh.to_i64() - 1i64) + oph_i + 1i64 - 2i64 * ph_i
-        let ow_i = (iw.to_i64() - 1i64) * sw_i + dw_i * (kw.to_i64() - 1i64) + opw_i + 1i64 - 2i64 * pw_i
-        if oh_i <= 0i64 || ow_i <= 0i64 {
-            fail MarrowError.ShapeMismatch { detail: "conv_transpose2d output spatial size must be positive" }
-        }
+        let out = ctx.conv2d_shape(input, weight, bias, sh_i, sw_i, ph_i, pw_i, dh_i, dw_i, groups, true, oph_i, opw_i, .None)?
+        let c_out = out[1]
         let sh = sh_i.to_u64()
         let sw = sw_i.to_u64()
         let ph = ph_i.to_u64()
         let pw = pw_i.to_u64()
         let dh = dh_i.to_u64()
         let dw = dw_i.to_u64()
-        let oh = oh_i.to_u64()
-        let ow = ow_i.to_u64()
+        let oh = out[2]
+        let ow = out[3]
         let c_in_g = c_in / g_u
         let c_out_g = c_out / g_u
         let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * oh * ow)
@@ -384,6 +392,7 @@ pub fn Context.convolution_backward_2d(
     ph: u64,
     pw: u64,
 ) -> (Tensor, Tensor, Tensor) fails { MarrowError } {
+    let _shape = ctx.conv2d_shape(input, weight, .None, sh.to_i64(), sw.to_i64(), ph.to_i64(), pw.to_i64(), 1i64, 1i64, 1i64, false, 0i64, 0i64, .Some(grad_out))?
     let gm = ctx.resolve_meta(grad_out)?
     let im = ctx.resolve_meta(input)?
     let wm = ctx.resolve_meta(weight)?
@@ -439,14 +448,16 @@ pub fn Context.convolution_backward_2d(
 
 pub fn Context.avg_pool3d(mut ctx: Context, x: Tensor, kd: u64, kh: u64, kw: u64, sd: u64, sh: u64, sw: u64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 5u8)?
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let id = m.shape[2u64]
     let ih = m.shape[3u64]
     let iw = m.shape[4u64]
-    let od = (id - kd) / sd + 1u64
-    let oh = (ih - kh) / sh + 1u64
-    let ow = (iw - kw) / sw + 1u64
+    let od = pool_axis(id, kd, sd, 0u64)?
+    let oh = pool_axis(ih, kh, sh, 0u64)?
+    let ow = pool_axis(iw, kw, sw, 0u64)?
+    check_spatial_size([m.shape[0], m.shape[1], od, oh, ow])?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
     let win = (kd * kh * kw).to_f64()
@@ -481,6 +492,8 @@ pub fn Context.avg_pool3d(mut ctx: Context, x: Tensor, kd: u64, kh: u64, kw: u64
 
 pub fn Context.adaptive_avg_pool1d(mut ctx: Context, x: Tensor, out_l: u64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 3u8)?
+    check_spatial_size([m.shape[0], m.shape[1], out_l])?
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let in_l = m.shape[2u64]
@@ -506,6 +519,8 @@ pub fn Context.adaptive_avg_pool1d(mut ctx: Context, x: Tensor, out_l: u64) -> T
 
 pub fn Context.adaptive_avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
+    check_pool_input(gm, 4u8)?
+    check_spatial_size([gm.shape[0], gm.shape[1], in_h, in_w])?
     if dev_is_gpu(gm.device) {
         return ctx.dev_pool2d_bwd(grad_out, .None, DEV_POOL_ADAPTIVE_AVG, in_h, in_w, 1u64, 1u64, 1i64, 1i64, 0i64, 0i64)?
     }
@@ -547,6 +562,8 @@ pub fn Context.adaptive_avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, 
 
 pub fn Context.adaptive_avg_pool3d(mut ctx: Context, x: Tensor, od: u64, oh: u64, ow: u64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 5u8)?
+    check_spatial_size([m.shape[0], m.shape[1], od, oh, ow])?
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let id = m.shape[2u64]
@@ -591,14 +608,16 @@ pub fn Context.adaptive_avg_pool3d(mut ctx: Context, x: Tensor, od: u64, oh: u64
 
 pub fn Context.max_pool3d_with_indices(mut ctx: Context, x: Tensor, kd: u64, kh: u64, kw: u64, sd: u64, sh: u64, sw: u64) -> (Tensor, Tensor) fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 5u8)?
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let id = m.shape[2u64]
     let ih = m.shape[3u64]
     let iw = m.shape[4u64]
-    let od = (id - kd) / sd + 1u64
-    let oh = (ih - kh) / sh + 1u64
-    let ow = (iw - kw) / sw + 1u64
+    let od = pool_axis(id, kd, sd, 0u64)?
+    let oh = pool_axis(ih, kh, sh, 0u64)?
+    let ow = pool_axis(iw, kw, sw, 0u64)?
+    check_spatial_size([m.shape[0], m.shape[1], od, oh, ow])?
     let xv = ctx.to_f32_vec(x)?
     let out_n = batch * channels * od * oh * ow
     let (out_vals, bucket) = ctx.pop_f32_buf(out_n)
@@ -646,10 +665,11 @@ pub fn Context.max_pool3d_with_indices(mut ctx: Context, x: Tensor, kd: u64, kh:
 
 pub fn Context.reflection_pad1d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 3u8 { fail MarrowError.ShapeMismatch { detail: "expected batch, channels and 1 spatial axes" } }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let il = m.shape[2u64]
-    let ol = (il.to_i64() + pad_l + pad_r).to_u64()
+    let ol = padded_axis(il, pad_l, pad_r, 1u8)?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * ol)
     for n in 0u64..batch {
@@ -669,14 +689,15 @@ pub fn Context.reflection_pad1d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: 
 
 pub fn Context.reflection_pad3d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64, pad_t: i64, pad_b: i64, pad_f: i64, pad_bk: i64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 5u8 { fail MarrowError.ShapeMismatch { detail: "expected batch, channels and 3 spatial axes" } }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let id = m.shape[2u64]
     let ih = m.shape[3u64]
     let iw = m.shape[4u64]
-    let od = (id.to_i64() + pad_f + pad_bk).to_u64()
-    let oh = (ih.to_i64() + pad_t + pad_b).to_u64()
-    let ow = (iw.to_i64() + pad_l + pad_r).to_u64()
+    let od = padded_axis(id, pad_f, pad_bk, 1u8)?
+    let oh = padded_axis(ih, pad_t, pad_b, 1u8)?
+    let ow = padded_axis(iw, pad_l, pad_r, 1u8)?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
     for n in 0u64..batch {
@@ -704,14 +725,15 @@ pub fn Context.reflection_pad3d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: 
 
 pub fn Context.replication_pad3d(mut ctx: Context, x: Tensor, pad_l: i64, pad_r: i64, pad_t: i64, pad_b: i64, pad_f: i64, pad_bk: i64) -> Tensor fails { MarrowError } {
     let m = ctx.resolve_meta(x)?
+    if m.rank != 5u8 { fail MarrowError.ShapeMismatch { detail: "expected batch, channels and 3 spatial axes" } }
     let batch = m.shape[0u64]
     let channels = m.shape[1u64]
     let id = m.shape[2u64]
     let ih = m.shape[3u64]
     let iw = m.shape[4u64]
-    let od = (id.to_i64() + pad_f + pad_bk).to_u64()
-    let oh = (ih.to_i64() + pad_t + pad_b).to_u64()
-    let ow = (iw.to_i64() + pad_l + pad_r).to_u64()
+    let od = padded_axis(id, pad_f, pad_bk, 2u8)?
+    let oh = padded_axis(ih, pad_t, pad_b, 2u8)?
+    let ow = padded_axis(iw, pad_l, pad_r, 2u8)?
     let xv = ctx.to_f32_vec(x)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * od * oh * ow)
     for n in 0u64..batch {

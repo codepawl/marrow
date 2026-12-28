@@ -23,10 +23,10 @@ On Windows, `blood toolchain install` and `blood toolchain default` do not work 
 - **Emit modes**: `exe`, `cdylib` (supports `--emit-header out.h`), `staticlib`, `dylib`, `ir` (LLVM IR).
 - **GPU targets**: No native GPU target exists yet. NVPTX and AMDGCN support is tracked in `anomalyco/blood#267`.
 
-### Local Machine State (`an-2` and `ans-macbook-air`)
+### Test machines at the time of the audit
 
-- **Windows PC (`an-2`)**: CUDA `13.5` and `uv`-cached `torch 2.16.0+cpu` are installed. `blood.exe`, `clang.exe`, `lld-link.exe`, and `llc.exe` are currently **not** on `PATH`. No standard LP64 OpenBLAS install exists under `C:\vcpkg`, `C:\tools`, `C:\msys64`, or `C:\ProgramData\chocolatey`.
-- **Mac (`ans-macbook-air`)**: Previously ran Blood `0.0.19` for `blood-llm`. Upgrade to `0.0.22` in Phase 0.
+- The Windows PC had CUDA `13.5` and `torch 2.16.0+cpu` in the `uv` cache. `PATH` lacked `blood.exe`, `clang.exe`, `lld-link.exe` and `llc.exe`. The standard installation directories contained no LP64 OpenBLAS package.
+- The Mac previously ran Blood `0.0.19` for `blood-llm`. Phase 0 called for `0.0.22`.
 
 ## 2. Language Semantics Shaping `marrow`
 
@@ -290,6 +290,6 @@ Blood has no centralized PyPI or crates.io upload server. Distribution is Git-na
 | `anomalyco/blood-benchmarks` | `42` suites (`6` measured, `10` awaiting ingest, `26` pending) | Only `1/6` (`json`) is A/A-qualified. `564/887` rows are `NOISY` on the shared VM. `@derive(std.Json)` on `twitter.json` is `0.72x` vs `yyjson` (slower, inconclusive). **`0` ML suites** |
 | Local `research/blood-llm` (Apple M5 CPU) | Pure-Blood `caps: []` `0 unsafe` inference | `716.12` vs `484.79 tok/s` (`llama.cpp 1.2.0` 6T decode), `2148.9 tok/s` `pp512`, `116.83 ms` cold wall, `172.5 MiB` footprint |
 | Local `research/blood-llm` (Windows CPU) | Compute-bound prefill vs decode | `pp512`: `423.68` vs `2260.99 tok/s` (**`5.3x` slower** than `llama.cpp`). `tg128`: `205.45` vs `252.43 tok/s` |
-| Local `research/blood-llm` (RTX 3060 CUDA) | `results/bench-rtx3060.json` and `decisions.tsv` | `pure_blood_nvptx` (`280.02` vs `290.10`/`283.90 tok/s`) was **only measured under 92 to 100% SM contention** from `swage.exe` (idle `llama-bench` is `783.20 tok/s`). Experimental CUDA/NVPTX packages were later moved to `D:\cold\XOA-DI-2026-12-24\blood-llm-cleanup`. Custom SM 8.6 INT8 TC `pp512` trailed `llama-bench -fa1` by **`2.18x` on 135M** (`15,401` vs `33,499 tok/s`) and **`2.83x` on 1.7B** (`2,801` vs `7,918 tok/s`) |
+| Local `research/blood-llm` (RTX 3060 CUDA) | `results/bench-rtx3060.json` and `decisions.tsv` | `pure_blood_nvptx` (`280.02` vs `290.10`/`283.90 tok/s`) was **only measured under 92 to 100% SM contention** from `swage.exe` (idle `llama-bench` is `783.20 tok/s`). Experimental CUDA/NVPTX packages were later archived. Custom SM 8.6 INT8 TC `pp512` trailed `llama-bench -fa1` by **`2.18x` on 135M** (`15,401` vs `33,499 tok/s`) and **`2.83x` on 1.7B** (`2,801` vs `7,918 tok/s`) |
 
 **Takeaway**: Zero training, autograd, or tensor benchmarks exist in Blood today. Pure-Blood code excels at memory-bound decode and fused elementwise kernels, while training requires vendor GEMM and attention libraries (`cuBLAS`/`cublasLt`, `MPS`/Accelerate, OpenBLAS/BLIS).

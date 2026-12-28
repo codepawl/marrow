@@ -1,0 +1,69 @@
+namespace a2_gate
+
+fn check_loss_edges(dev: marrow_core.Device) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(19u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let x = ctx.to_device_backend(ctx.from_f32_slice([2.0f32], [1u64], false)?, dev)?
+    let y = ctx.to_device_backend(ctx.from_f32_slice([0.0f32, 1.0f32], [2u64], false)?, dev)?
+    ctx.set_requires_grad(x, true)?
+    ctx.set_requires_grad(y, true)?
+    for squared in [true, false] {
+        let loss = if squared {
+            marrow_autograd.ag_mse_loss(mut ctx, mut tape, x, y)?
+        } else {
+            marrow_autograd.ag_l1_loss(mut ctx, mut tape, x, y)?
+        }
+        tape.backward(mut ctx, loss, .None, false)?
+        let .Some(dx) = ctx.get_grad(x)? else { fail marrow_core.MarrowError.Io { detail: "missing dx" } }
+        let .Some(dy) = ctx.get_grad(y)? else { fail marrow_core.MarrowError.Io { detail: "missing dy" } }
+        let hx = ctx.to_device_backend(dx, .Cpu)?
+        let hy = ctx.to_device_backend(dy, .Cpu)?
+        let vx = ctx.to_f32_vec(hx)?
+        let vy = ctx.to_f32_vec(hy)?
+        if hx != dx { ctx.unpin(hx)? }
+        if hy != dy { ctx.unpin(hy)? }
+        assert(vx.len() == 1u64 && vy.len() == 2u64)
+        if squared {
+            assert(vx[0] == 3.0f32 && vy[0] == -2.0f32 && vy[1] == -1.0f32)
+        } else {
+            assert(vx[0] == 1.0f32 && vy[0] == -0.5f32 && vy[1] == -0.5f32)
+        }
+        ctx.zero_grad_backend(x)?
+        ctx.zero_grad_backend(y)?
+        tape.clear()
+    }
+    let bce = try {
+        let _bad = marrow_autograd.ag_bce_loss(mut ctx, mut tape, y, x)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    let logits = try {
+        let _bad = marrow_autograd.ag_bce_with_logits(mut ctx, mut tape, x, y)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(bce && logits)
+    let zero = ctx.to_device_backend(ctx.from_f32_slice([0.0f32], [1u64], false)?, dev)?
+    ctx.set_requires_grad(zero, true)?
+    let opt = marrow_optim.AdamW.with_lr(ctx, [x, zero], 0.01f32)?
+    let bad = marrow_autograd.ag_sqrt(mut ctx, mut tape, zero)?
+    let finite_loss = marrow_autograd.ag_add(mut ctx, mut tape, x, bad)?
+    let rejected = try {
+        let _value = opt.backward_step(mut ctx, mut tape, finite_loss)?
+        false
+    } catch {
+        marrow_core.MarrowError.UnsupportedOp { .. } => true
+        _ => false
+    }
+    assert(rejected && opt.step_count == 0u64)
+    assert(ctx.to_f32_vec(ctx.to_device_backend(zero, .Cpu)?)?[0] == 0.0f32)
+    assert(ctx.to_f32_vec(ctx.to_device_backend(x, .Cpu)?)?[0] == 2.0f32)
+    assert(ctx.get_grad(x)? is .None && ctx.get_grad(zero)? is .None)
+    ctx.end_scope_backend(mark)
+}

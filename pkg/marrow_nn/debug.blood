@@ -1,0 +1,91 @@
+/// Opt-in snapshots for debugging activations, model weights and gradients.
+namespace marrow_nn
+
+/// Translate the shared CLI shim's CUDA status without treating a missing module as missing hardware.
+pub fn gpu_init_message(cuda_status: i32) -> str {
+    if cuda_status == -3i32 {
+        return "CUDA initialized but could not load marrow_cuda_train_ops.cubin. Set MARROW_CUDA_CUBIN to a compatible file or place it beside the executable."
+    }
+    if cuda_status == -2i32 { return "CUDA initialization failed. Check the GPU and driver." }
+    "Requested GPU backend unavailable. Check the installed runtime and device."
+}
+
+@derive(Copy)
+pub struct TensorStats {
+    pub device: marrow_core.Device
+    pub dtype: marrow_core.DType
+    pub shape: [u64; 8]
+    pub rank: u8
+    pub elements: u64
+    pub zero_count: u64
+    pub nan_count: u64
+    pub inf_count: u64
+    pub first_nonfinite: Option<u64>
+    pub finite_l2: f64
+    pub finite_max_abs: f64
+}
+
+fn debug_measure(
+    ctx: marrow_core.Context, host: marrow_core.Tensor, source: marrow_core.TensorMeta,
+) -> TensorStats fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(host)?
+    let n = marrow_core.compute_numel(m.shape, m.rank)
+    let index = ctx.storage_index(m.storage_key_raw)?
+    let storage = ctx.storages.values_view()
+    let contiguous = marrow_core.is_contiguous(m.shape, m.strides, m.rank)
+    let zeros = 0u64
+    let nans = 0u64
+    let infs = 0u64
+    let first: Option<u64> = .None
+    let scale = 0.0f64
+    let squares = 0.0f64
+    for i in 0u64..n {
+        let offset = if contiguous {
+            m.storage_offset.to_u64() + i
+        } else {
+            marrow_core.flat_index(m.storage_offset, m.shape, m.strides, m.rank, i)
+        }
+        let value = marrow_core.Context.read_elem_as_f64_from_storage(storage[index], m.dtype, offset)?
+        let x = std.f64.abs(value)
+        if x == 0.0f64 {
+            zeros += 1u64
+        } else if !(x <= 1.7976931348623157e308f64) {
+            if first is .None { first = .Some(i) }
+            if x != x { nans += 1u64 } else { infs += 1u64 }
+        } else if x > scale {
+            // Keep the sum scaled to avoid overflow when squaring large values.
+            let ratio = scale / x
+            squares = 1.0f64 + squares * ratio * ratio
+            scale = x
+        } else {
+            let ratio = x / scale
+            squares += ratio * ratio
+        }
+    }
+    TensorStats {
+        device: source.device,
+        dtype: source.dtype,
+        shape: source.shape,
+        rank: source.rank,
+        elements: n,
+        zero_count: zeros,
+        nan_count: nans,
+        inf_count: infs,
+        first_nonfinite: first,
+        finite_l2: scale * std.f64.sqrt(squares),
+        finite_max_abs: scale,
+    }
+}
+
+/// Return detached scalar statistics. A device tensor incurs an explicit host read.
+pub fn tensor_stats(
+    mut ctx: marrow_core.Context, t: marrow_core.Tensor,
+) -> TensorStats needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let m = ctx.resolve_meta(t)?
+    if m.device == .Cpu { return debug_measure(ctx, t, m)? }
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let host = ctx.to_device_backend(t, .Cpu)?
+    if ctx.resolve_meta(host)?.pinned { ctx.unpin(host)? }
+    debug_measure(ctx, host, m)?
+}

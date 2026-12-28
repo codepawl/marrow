@@ -39,7 +39,6 @@ pub fn constant_(mut ctx: marrow_core.Context, t: marrow_core.Tensor, val: f32) 
     let meta = ctx.resolve_meta(t)?
     if marrow_core.dev_is_gpu(meta.device) {
         ctx.dev_fill_scalar(t, val)?
-        ctx.bump_version(t)?
         return ()
     }
     let numel = marrow_core.compute_numel(meta.shape, meta.rank)

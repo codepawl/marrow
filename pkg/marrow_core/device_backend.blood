@@ -58,6 +58,10 @@ pub const DEV_OP_DEQUANT_4BIT: u16 = 48u16
 pub const DEV_OP_MOE_TOPK_ROUTER: u16 = 53u16
 pub const DEV_OP_FP8_GEMV: u16 = 54u16
 pub const DEV_OP_SSM_STEP: u16 = 55u16
+pub const DEV_OP_AFFINE_SCAN_FWD: u16 = 56u16
+pub const DEV_OP_AFFINE_SCAN_BWD: u16 = 57u16
+pub const DEV_OP_CLASS_COUNT: u16 = 62u16
+pub const DEV_OP_FLAG_NONFINITE: u16 = 63u16
 
 // Unary sub-opcodes (`ints[0]` for `DEV_OP_UNARY` / `DEV_OP_UNARY_BWD`).
 pub const DEV_UNARY_NEG: i64 = 0i64
@@ -91,6 +95,7 @@ pub const DEV_UNARY_LOG1P: i64 = 27i64
 pub const DEV_UNARY_ERF: i64 = 28i64
 pub const DEV_UNARY_SIGN: i64 = 29i64
 pub const DEV_UNARY_GT_ZERO: i64 = 30i64
+pub const DEV_UNARY_HARDTANH: i64 = 31i64
 
 // Binary sub-opcodes (`ints[0]` for `DEV_OP_BINARY`).
 pub const DEV_BIN_ADD: i64 = 0i64
@@ -133,6 +138,16 @@ pub fn dtype_code_i64(dt: DType) -> i64 {
         DType.F64 => 8i64
         _ => 99i64
     }
+}
+
+/// Shape-only device kernels dispatch by storage width, including types
+/// with no arithmetic kernel such as complex64 and unsigned 64-bit IDs.
+fn copy_dtype(dt: DType) -> DType {
+    let size = dt.byte_size()
+    if size == 8u64 { return DType.I64 }
+    if size == 4u64 { return DType.I32 }
+    if size == 2u64 { return DType.F16 }
+    DType.U8
 }
 
 pub fn dev_is_gpu(dev: Device) -> bool {
@@ -290,14 +305,22 @@ pub fn Context.to_device_backend(mut ctx: Context, t: Tensor, target: Device) ->
 }
 
 /// Fills a contiguous device tensor with a scalar F32 value converted to its dtype.
+fn check_dense_destination(m: TensorMeta) fails { MarrowError } {
+    if m.storage_offset != 0i64 || !is_contiguous(m.shape, m.strides, m.rank) {
+        fail MarrowError.InvalidStride { detail: "in-place device writes require a contiguous destination at offset zero" }
+    }
+}
+
 pub fn Context.dev_fill_scalar(mut ctx: Context, t: Tensor, val: f32) needs { Backend } fails { MarrowError } {
-    let (ptr, dev, meta) = ctx.dev_ptr_contig(t)?
+    let (ptr, dev, meta) = ctx.dev_tensor_ptr(t)?
+    check_dense_destination(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     if numel == 0u64 { return () }
     match Backend.dev_exec(dev, DEV_OP_FILL, meta.dtype, [ptr], [numel.to_i64()], [val]) {
         .Ok(_) => {}
         .Err(err) => fail err
     }
+    ctx.bump_version(t)?
 }
 
 /// Casts a device tensor on-device to `target_dtype` (`F32`/`F16`/`Bf16`) with zero CPU roundtrip.
@@ -333,7 +356,7 @@ pub fn Context.dev_ensure_contiguous(mut ctx: Context, t: Tensor) -> Tensor need
     ints.push(meta.storage_offset)
     for d in 0u64..8u64 { ints.push(meta.shape[d].to_i64()) }
     for d in 0u64..8u64 { ints.push(meta.strides[d]) }
-    match Backend.dev_exec(dev, DEV_OP_COPY_CONTIGUOUS, meta.dtype, [base_ptr, optr], ints.view_of(), []) {
+    match Backend.dev_exec(dev, DEV_OP_COPY_CONTIGUOUS, copy_dtype(meta.dtype), [base_ptr, optr], ints.view_of(), []) {
         .Ok(_) => {}
         .Err(err) => fail err
     }
@@ -350,7 +373,11 @@ pub fn Context.full_on_device(mut ctx: Context, dims: [u64], val: f32, dtype: DT
 
 /// Clones a device tensor on GPU into a fresh contiguous allocation.
 pub fn Context.dev_clone_tensor(mut ctx: Context, t: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
-    let (sptr, dev, meta) = ctx.dev_ptr_contig(t)?
+    let (sptr, dev, meta) = ctx.dev_tensor_ptr(t)?
+    if meta.storage_offset != 0i64 || !is_contiguous(meta.shape, meta.strides, meta.rank) {
+        // Materialization already creates a new allocation for a strided view.
+        return ctx.dev_ensure_contiguous(t)?
+    }
     let numel = compute_numel(meta.shape, meta.rank)
     let byte_len = numel * meta.dtype.byte_size()
     let out = ctx.alloc_device_tensor(meta.shape, meta.rank, meta.dtype, dev, false)?
@@ -364,7 +391,37 @@ pub fn Context.dev_clone_tensor(mut ctx: Context, t: Tensor) -> Tensor needs { B
     out
 }
 
+// Elementwise arithmetic and reduction kernels share the same three floating
+// storage formats. Check before dispatch so an unsupported buffer cannot be
+// interpreted as a half precision tensor.
+fn check_device_float(dt: DType) fails { MarrowError } {
+    if dt != DType.F32 && dt != DType.F16 && dt != DType.Bf16 {
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: dt }
+    }
+}
+
+fn check_device_pair(first: TensorMeta, second: TensorMeta) fails { MarrowError } {
+    if first.device != second.device {
+        fail MarrowError.DeviceMismatch { expected: first.device, got: second.device }
+    }
+    if first.dtype != second.dtype {
+        fail MarrowError.DTypeMismatch { expected: first.dtype, got: second.dtype }
+    }
+    check_device_float(first.dtype)?
+}
+
+fn unary_saved_ptr(mut ctx: Context, saved: Option<Tensor>, grad: TensorMeta) -> u64 needs { Backend } fails { MarrowError } {
+    let .Some(t) = saved else { return 0u64 }
+    let meta = ctx.resolve_meta(t)?
+    check_device_pair(grad, meta)?
+    if !shape_eq(grad.shape, grad.rank, meta.shape, meta.rank) {
+        fail MarrowError.ShapeMismatch { detail: "unary gradient and saved tensor must have matching shapes" }
+    }
+    (ctx.dev_ptr_contig(t)?).0
+}
+
 pub fn Context.dev_unary(mut ctx: Context, a: Tensor, sub_op: i64, p0: f32, p1: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    check_device_float(ctx.resolve_meta(a)?.dtype)?
     let (aptr, dev, meta) = ctx.dev_ptr_contig(a)?
     let numel = compute_numel(meta.shape, meta.rank)
     let out = ctx.alloc_device_tensor(meta.shape, meta.rank, meta.dtype, dev, false)?
@@ -377,9 +434,10 @@ pub fn Context.dev_unary(mut ctx: Context, a: Tensor, sub_op: i64, p0: f32, p1: 
 }
 
 pub fn Context.dev_unary_bwd(mut ctx: Context, g: Tensor, x_opt: Option<Tensor>, y_opt: Option<Tensor>, sub_op: i64, p0: f32, p1: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    check_device_float(ctx.resolve_meta(g)?.dtype)?
     let (gptr, dev, gmeta) = ctx.dev_ptr_contig(g)?
-    let xptr = match x_opt { .Some(xt) => (ctx.dev_ptr_contig(xt)?).0, .None => 0u64 }
-    let yptr = match y_opt { .Some(yt) => (ctx.dev_ptr_contig(yt)?).0, .None => 0u64 }
+    let xptr = unary_saved_ptr(mut ctx, x_opt, gmeta)?
+    let yptr = unary_saved_ptr(mut ctx, y_opt, gmeta)?
     let numel = compute_numel(gmeta.shape, gmeta.rank)
     let out = ctx.alloc_device_tensor(gmeta.shape, gmeta.rank, gmeta.dtype, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
@@ -393,12 +451,7 @@ pub fn Context.dev_unary_bwd(mut ctx: Context, g: Tensor, x_opt: Option<Tensor>,
 pub fn Context.dev_binary(mut ctx: Context, a: Tensor, b: Tensor, sub_op: i64) -> Tensor needs { Backend } fails { MarrowError } {
     let a_meta = ctx.resolve_meta(a)?
     let b_meta = ctx.resolve_meta(b)?
-    if a_meta.device != b_meta.device {
-        fail MarrowError.DeviceMismatch { expected: a_meta.device, got: b_meta.device }
-    }
-    if a_meta.dtype != b_meta.dtype {
-        fail MarrowError.DTypeMismatch { expected: a_meta.dtype, got: b_meta.dtype }
-    }
+    check_device_pair(a_meta, b_meta)?
     let (out_shape, out_rank) = broadcast_shapes(a_meta.shape, a_meta.rank, b_meta.shape, b_meta.rank)?
     let numel = compute_numel(out_shape, out_rank)
     let same_contig = shape_eq(a_meta.shape, a_meta.rank, b_meta.shape, b_meta.rank)
@@ -417,16 +470,18 @@ pub fn Context.dev_binary(mut ctx: Context, a: Tensor, b: Tensor, sub_op: i64) -
         }
         return out
     }
-    let (aptr, _ad, am) = ctx.dev_ptr_contig(a)?
-    let (bptr, _bd, bm) = ctx.dev_ptr_contig(b)?
+    // The strided kernel takes offsets in elements. Rank zero selects the flat
+    // kernel, so a sliced scalar pair still needs zero-offset input buffers.
+    let (aptr, _ad, am) = if out_rank == 0u8 { ctx.dev_ptr_contig(a)? } else { ctx.dev_tensor_ptr(a)? }
+    let (bptr, _bd, bm) = if out_rank == 0u8 { ctx.dev_ptr_contig(b)? } else { ctx.dev_tensor_ptr(b)? }
     let a_bst = broadcast_strides(am.shape, am.strides, am.rank, out_shape, out_rank)
     let b_bst = broadcast_strides(bm.shape, bm.strides, bm.rank, out_shape, out_rank)
     let ints = Vec.with_capacity<i64>(29u64)
     ints.push(sub_op)
     ints.push(numel.to_i64())
     ints.push(out_rank.to_i64())
-    ints.push(0i64)
-    ints.push(0i64)
+    ints.push(am.storage_offset)
+    ints.push(bm.storage_offset)
     for d in 0u64..8u64 { ints.push(out_shape[d].to_i64()) }
     for d in 0u64..8u64 { ints.push(a_bst[d]) }
     for d in 0u64..8u64 { ints.push(b_bst[d]) }
@@ -440,13 +495,19 @@ pub fn Context.dev_binary(mut ctx: Context, a: Tensor, b: Tensor, sub_op: i64) -
 pub fn Context.dev_gemm(mut ctx: Context, a: Tensor, b: Tensor, ta: bool, tb: bool, alpha: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let a_m = ctx.resolve_meta(a)?
     let b_m = ctx.resolve_meta(b)?
-    if a_m.device != b_m.device { fail MarrowError.DeviceMismatch { expected: a_m.device, got: b_m.device } }
-    if a_m.dtype != b_m.dtype { fail MarrowError.DTypeMismatch { expected: a_m.dtype, got: b_m.dtype } }
+    check_device_pair(a_m, b_m)?
+    if a_m.rank != 2u8 || b_m.rank != 2u8 {
+        fail MarrowError.ShapeMismatch { detail: "gemm expects two matrices" }
+    }
     let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
     let (bptr, _bd, bm) = ctx.dev_ptr_contig(b)?
     let m = if ta { am.shape[1u64] } else { am.shape[0u64] }
     let k = if ta { am.shape[0u64] } else { am.shape[1u64] }
     let n = if tb { bm.shape[0u64] } else { bm.shape[1u64] }
+    let rhs_k = if tb { bm.shape[1] } else { bm.shape[0] }
+    if k != rhs_k {
+        fail MarrowError.ShapeMismatch { detail: "gemm contracting dimensions differ" }
+    }
     let out_shape = [m, n, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let out = ctx.alloc_device_tensor(out_shape, 2u8, am.dtype, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
@@ -462,8 +523,10 @@ pub fn Context.dev_gemm(mut ctx: Context, a: Tensor, b: Tensor, ta: bool, tb: bo
 pub fn Context.dev_bmm(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let a_m = ctx.resolve_meta(a)?
     let b_m = ctx.resolve_meta(b)?
-    if a_m.device != b_m.device { fail MarrowError.DeviceMismatch { expected: a_m.device, got: b_m.device } }
-    if a_m.dtype != b_m.dtype { fail MarrowError.DTypeMismatch { expected: a_m.dtype, got: b_m.dtype } }
+    check_device_pair(a_m, b_m)?
+    if a_m.rank != 3u8 || b_m.rank != 3u8 || a_m.shape[0] != b_m.shape[0] || a_m.shape[2] != b_m.shape[1] {
+        fail MarrowError.ShapeMismatch { detail: "bmm expects [B,M,K] and [B,K,N]" }
+    }
     let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
     let (bptr, _bd, bm) = ctx.dev_ptr_contig(b)?
     let batch = am.shape[0u64]
@@ -483,8 +546,11 @@ pub fn Context.dev_bmm(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs {
 pub fn Context.dev_linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>) -> Tensor needs { Backend } fails { MarrowError } {
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
     let (wptr, _wd, wm) = ctx.dev_ptr_contig(weight)?
-    if xm.device != wm.device { fail MarrowError.DeviceMismatch { expected: xm.device, got: wm.device } }
-    if xm.dtype != wm.dtype { fail MarrowError.DTypeMismatch { expected: xm.dtype, got: wm.dtype } }
+    check_device_pair(xm, wm)?
+    if xm.rank == 0u8 || wm.rank != 2u8 || xm.shape[xm.rank.to_u64() - 1u64] != wm.shape[1] {
+        fail MarrowError.ShapeMismatch { detail: "linear expects [...,in] and [out,in]" }
+    }
+    check_channel_vector(ctx, bias, xm, wm.shape[0])?
     let in_dim = xm.shape[xm.rank.to_u64() - 1u64]
     let out_dim = wm.shape[0u64]
     let numel_in = compute_numel(xm.shape, xm.rank)
@@ -509,6 +575,7 @@ pub fn Context.dev_linear(mut ctx: Context, input: Tensor, weight: Tensor, bias:
 
 pub fn Context.dev_softmax(mut ctx: Context, input: Tensor, dim: i64, log_mode: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
+    check_device_float(xm.dtype)?
     let d = normalize_dim(dim, xm.rank)?
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * xm.shape[ax] }
@@ -516,6 +583,7 @@ pub fn Context.dev_softmax(mut ctx: Context, input: Tensor, dim: i64, log_mode: 
     let inner: u64 = 1u64
     for ax in (d + 1u64)..xm.rank.to_u64() { inner = inner * xm.shape[ax] }
     let out = ctx.alloc_device_tensor(xm.shape, xm.rank, xm.dtype, dev, false)?
+    if compute_numel(xm.shape, xm.rank) == 0u64 { return out }
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
     let op_id = if log_mode { DEV_OP_LOG_SOFTMAX_FWD } else { DEV_OP_SOFTMAX_FWD }
     match Backend.dev_exec(dev, op_id, xm.dtype, [xptr, optr], [outer.to_i64(), dim_size.to_i64(), inner.to_i64()], []) {
@@ -525,9 +593,28 @@ pub fn Context.dev_softmax(mut ctx: Context, input: Tensor, dim: i64, log_mode: 
     out
 }
 
+fn check_channel_vector(ctx: Context, value: Option<Tensor>, input: TensorMeta, width: u64) fails { MarrowError } {
+    if value is .Some(t) {
+        let m = ctx.resolve_meta(t)?
+        check_device_pair(input, m)?
+        if m.rank != 1u8 || m.shape[0] != width {
+            fail MarrowError.ShapeMismatch { detail: "expected one parameter per channel" }
+        }
+    }
+}
+
+fn norm_width(input: TensorMeta) -> u64 fails { MarrowError } {
+    check_device_float(input.dtype)?
+    if input.rank == 0u8 || input.shape[input.rank.to_u64() - 1u64] == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "normalization needs a non-empty feature dimension" }
+    }
+    input.shape[input.rank.to_u64() - 1u64]
+}
+
 pub fn Context.dev_rmsnorm(mut ctx: Context, input: Tensor, weight: Option<Tensor>, eps: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
-    let cols = xm.shape[xm.rank.to_u64() - 1u64]
+    let cols = norm_width(xm)?
+    check_channel_vector(ctx, weight, xm, cols)?
     let rows = compute_numel(xm.shape, xm.rank) / cols
     let has_w = if weight.is_some() { 1i64 } else { 0i64 }
     let wptr = match weight { .Some(wt) => (ctx.dev_ptr_contig(wt)?).0, .None => 0u64 }
@@ -542,7 +629,9 @@ pub fn Context.dev_rmsnorm(mut ctx: Context, input: Tensor, weight: Option<Tenso
 
 pub fn Context.dev_layernorm(mut ctx: Context, input: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, eps: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
-    let cols = xm.shape[xm.rank.to_u64() - 1u64]
+    let cols = norm_width(xm)?
+    check_channel_vector(ctx, weight, xm, cols)?
+    check_channel_vector(ctx, bias, xm, cols)?
     let rows = compute_numel(xm.shape, xm.rank) / cols
     let has_w = if weight.is_some() { 1i64 } else { 0i64 }
     let has_b = if bias.is_some() { 1i64 } else { 0i64 }
@@ -558,8 +647,12 @@ pub fn Context.dev_layernorm(mut ctx: Context, input: Tensor, weight: Option<Ten
 }
 
 pub fn Context.dev_reduce_axis(mut ctx: Context, input: Tensor, dim: i64, keepdim: bool, kind: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    check_device_float(ctx.resolve_meta(input)?.dtype)?
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
     let d = normalize_dim(dim, xm.rank)?
+    if xm.shape[d] == 0u64 && kind != DEV_REDUCE_SUM {
+        fail MarrowError.ShapeMismatch { detail: "cannot reduce an empty axis without an identity" }
+    }
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * xm.shape[ax] }
     let dim_size = xm.shape[d]
@@ -588,12 +681,18 @@ pub fn Context.dev_reduce_axis(mut ctx: Context, input: Tensor, dim: i64, keepdi
 pub fn Context.dev_embedding(mut ctx: Context, weight: Tensor, indices: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     let (wptr, dev, wm) = ctx.dev_ptr_contig(weight)?
     let im_raw = ctx.resolve_meta(indices)?
+    if wm.rank != 2u8 || im_raw.rank.to_u64() >= MAX_RANK {
+        fail MarrowError.ShapeMismatch { detail: "embedding expects [vocabulary, width] and space for one more axis" }
+    }
+    check_index_type(im_raw)?
+    check_device_float(wm.dtype)?
     let idx_dev = if im_raw.device == dev { indices } else { ctx.to_device_backend(indices, dev)? }
     let idx_i64 = if im_raw.dtype == DType.I64 { idx_dev } else { ctx.dev_cast_dtype(idx_dev, DType.I64)? }
     let (iptr, _id, im) = ctx.dev_ptr_contig(idx_i64)?
     let vocab = wm.shape[0u64]
     let dim = wm.shape[1u64]
     let n_ids = compute_numel(im.shape, im.rank)
+    let _checked = checked_classes(mut ctx, indices, idx_i64, n_ids, vocab, .None)?
     let out_shape = zero_shape()
     for d in 0u64..im.rank.to_u64() { out_shape[d] = im.shape[d] }
     out_shape[im.rank.to_u64()] = dim
@@ -608,19 +707,17 @@ pub fn Context.dev_embedding(mut ctx: Context, weight: Tensor, indices: Tensor) 
 }
 
 pub fn Context.dev_cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
-    let m0 = ctx.resolve_meta(tensors[0u64])?
-    let d = normalize_dim(dim, m0.rank)?
+    let (m0, d, dst_d) = ctx.cat_layout(tensors, dim)?
+    ctx.dev_cat_checked(tensors, m0, d, dst_d)?
+}
+
+fn Context.dev_cat_checked(mut ctx: Context, tensors: [Tensor], m0: TensorMeta, d: u64, dst_d: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let dev = m0.device
     let dt = m0.dtype
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * m0.shape[ax] }
     let inner: u64 = 1u64
     for ax in (d + 1u64)..m0.rank.to_u64() { inner = inner * m0.shape[ax] }
-    let dst_d: u64 = 0u64
-    for ti in 0u64..tensors.len() {
-        let tm = ctx.resolve_meta(tensors[ti])?
-        dst_d += tm.shape[d]
-    }
     let out_shape = m0.shape
     out_shape[d] = dst_d
     let out = ctx.alloc_device_tensor(out_shape, m0.rank, dt, dev, false)?
@@ -629,7 +726,7 @@ pub fn Context.dev_cat(mut ctx: Context, tensors: [Tensor], dim: i64) -> Tensor 
     for ti in 0u64..tensors.len() {
         let (sptr, _sd, sm) = ctx.dev_ptr_contig(tensors[ti])?
         let src_d = sm.shape[d]
-        match Backend.dev_exec(dev, DEV_OP_CAT, dt, [sptr, optr], [outer.to_i64(), src_d.to_i64(), dst_d.to_i64(), cur_off.to_i64(), inner.to_i64()], []) {
+        match Backend.dev_exec(dev, DEV_OP_CAT, copy_dtype(dt), [sptr, optr], [outer.to_i64(), src_d.to_i64(), dst_d.to_i64(), cur_off.to_i64(), inner.to_i64()], []) {
             .Ok(_) => {}
             .Err(err) => fail err
         }
@@ -642,6 +739,10 @@ pub fn Context.dev_where(mut ctx: Context, cond: Tensor, a: Tensor, b: Tensor) -
     let cm0 = ctx.resolve_meta(cond)?
     let am0 = ctx.resolve_meta(a)?
     let bm0 = ctx.resolve_meta(b)?
+    check_device_pair(am0, bm0)?
+    if cm0.device != am0.device {
+        fail MarrowError.DeviceMismatch { expected: am0.device, got: cm0.device }
+    }
     let (s1, r1) = broadcast_shapes(am0.shape, am0.rank, bm0.shape, bm0.rank)?
     let (out_shape, out_rank) = broadcast_shapes(cm0.shape, cm0.rank, s1, r1)?
     let numel = compute_numel(out_shape, out_rank)
@@ -680,25 +781,72 @@ pub fn Context.dev_where(mut ctx: Context, cond: Tensor, a: Tensor, b: Tensor) -
     out
 }
 
+/// Validate [B,H,S,D] or unbatched [H,S,D] before indexing or preparing any buffers.
+/// The last five fields describe the contiguous mask's dtype and broadcast strides.
+pub fn Context.sdpa_args(ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask: Option<Tensor>, causal: bool) -> [i64; 13] fails { MarrowError } {
+    let qm = ctx.resolve_meta(q)?
+    let km = ctx.resolve_meta(k)?
+    let vm = ctx.resolve_meta(v)?
+    if qm.device != km.device { fail MarrowError.DeviceMismatch { expected: qm.device, got: km.device } }
+    if qm.device != vm.device { fail MarrowError.DeviceMismatch { expected: qm.device, got: vm.device } }
+    if qm.dtype != km.dtype { fail MarrowError.DTypeMismatch { expected: qm.dtype, got: km.dtype } }
+    if qm.dtype != vm.dtype { fail MarrowError.DTypeMismatch { expected: qm.dtype, got: vm.dtype } }
+    if dtype_code_i64(qm.dtype) > 2i64 { fail MarrowError.DTypeMismatch { expected: DType.F32, got: qm.dtype } }
+    if (qm.rank != 3u8 && qm.rank != 4u8) || km.rank != qm.rank || !shape_eq(km.shape, km.rank, vm.shape, vm.rank) {
+        fail MarrowError.ShapeMismatch { detail: "SDPA expects [B,H,S,D] or [H,S,D] with matching key and value shapes" }
+    }
+    let axis = qm.rank.to_u64() - 3u64
+    let b = if axis == 1u64 { qm.shape[0u64] } else { 1u64 }
+    let h = qm.shape[axis]
+    let kvh = km.shape[axis]
+    let sq = qm.shape[axis + 1u64]
+    let sk = km.shape[axis + 1u64]
+    let hd = qm.shape[axis + 2u64]
+    if (axis == 1u64 && km.shape[0u64] != b) || hd == 0u64 || km.shape[axis + 2u64] != hd {
+        fail MarrowError.ShapeMismatch { detail: "SDPA requires matching batches and matching nonzero head dimensions" }
+    }
+    if kvh == 0u64 || h == 0u64 || h % kvh != 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "SDPA query heads must be a positive multiple of key/value heads" }
+    }
+    let causal_i = if causal { 1i64 } else { 0i64 }
+    let args = [b.to_i64(), h.to_i64(), kvh.to_i64(), sq.to_i64(), sk.to_i64(), hd.to_i64(), causal_i, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    if mask is .Some(mt) {
+        let mm = ctx.resolve_meta(mt)?
+        if mm.device != qm.device { fail MarrowError.DeviceMismatch { expected: qm.device, got: mm.device } }
+        if mm.rank > 4u8 { fail MarrowError.ShapeMismatch { detail: "SDPA mask rank must be at most four" } }
+        args[7u64] = 1i64
+        args[8u64] = dtype_code_i64(mm.dtype)
+        if dev_is_gpu(qm.device) && args[8u64] > 8i64 { fail MarrowError.DTypeMismatch { expected: DType.F32, got: mm.dtype } }
+        if mm.dtype == DType.F64 && qm.device is Device.Metal { .. } {
+            fail MarrowError.UnsupportedOp { name: "Metal SDPA requires a mask representable by a Metal scalar type" }
+        }
+        let target = [b, h, sq, sk]
+        let stride = 1i64
+        for j in 0u64..mm.rank.to_u64() {
+            let size = mm.shape[mm.rank.to_u64() - 1u64 - j]
+            if size != 1u64 {
+                if size != target[3u64 - j] { fail MarrowError.ShapeMismatch { detail: "SDPA mask must broadcast to [B,H,Sq,Sk]" } }
+                args[12u64 - j] = stride
+                stride *= size.to_i64()
+            }
+        }
+    }
+    args
+}
+
 pub fn Context.dev_sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let args = ctx.sdpa_args(q, k, v, mask_opt, is_causal)?
+    let eff_scale = if scale > 0.0f32 { scale } else { 1.0f32 / std.f32.sqrt(args[5u64].to_f32()) }
     let (qptr, dev, qm) = ctx.dev_ptr_contig(q)?
-    let (kptr, _kd, km) = ctx.dev_ptr_contig(k)?
+    let (kptr, _kd, _km) = ctx.dev_ptr_contig(k)?
     let (vptr, _vd, _vm) = ctx.dev_ptr_contig(v)?
-    let b = if qm.rank == 4u8 { qm.shape[0u64] } else { 1u64 }
-    let h = if qm.rank == 4u8 { qm.shape[1u64] } else { qm.shape[0u64] }
-    let sq = if qm.rank == 4u8 { qm.shape[2u64] } else { qm.shape[1u64] }
-    let hd = if qm.rank == 4u8 { qm.shape[3u64] } else { qm.shape[2u64] }
-    let kvh = if km.rank == 4u8 { km.shape[1u64] } else { km.shape[0u64] }
-    let sk = if km.rank == 4u8 { km.shape[2u64] } else { km.shape[1u64] }
-    let has_m = if mask_opt.is_some() { 1i64 } else { 0i64 }
     let mptr = match mask_opt { .Some(mt) => (ctx.dev_ptr_contig(mt)?).0, .None => 0u64 }
     let out = ctx.alloc_device_tensor(qm.shape, qm.rank, qm.dtype, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-    let lse_shape = [b, h, sq, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let lse_shape = [args[0u64].to_u64(), args[1u64].to_u64(), args[3u64].to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64]
     let lse = ctx.alloc_device_tensor(lse_shape, 3u8, DType.F32, dev, false)?
     let (lptr, _ld, _lm) = ctx.dev_tensor_ptr(lse)?
-    let causal_i = if is_causal { 1i64 } else { 0i64 }
-    match Backend.dev_exec(dev, DEV_OP_SDPA_FWD, qm.dtype, [qptr, kptr, vptr, mptr, optr, lptr], [b.to_i64(), h.to_i64(), kvh.to_i64(), sq.to_i64(), sk.to_i64(), hd.to_i64(), causal_i, has_m], [scale]) {
+    match Backend.dev_exec(dev, DEV_OP_SDPA_FWD, qm.dtype, [qptr, kptr, vptr, mptr, optr, lptr], args, [eff_scale]) {
         .Ok(_) => {}
         .Err(err) => fail err
     }
@@ -720,6 +868,7 @@ pub fn Context.dev_rope(mut ctx: Context, input: Tensor, seq_len: u64, pos_offse
 }
 
 pub fn Context.dev_conv2d_fwd(mut ctx: Context, x: Tensor, w: Tensor, b_opt: Option<Tensor>, sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    let out_shape = ctx.conv2d_shape(x, w, b_opt, sh, sw, ph, pw, dh, dw, groups, false, 0i64, 0i64, .None)?
     let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
     let (wptr, _wd, wm) = ctx.dev_ptr_contig(w)?
     let has_b = if b_opt.is_some() { 1i64 } else { 0i64 }
@@ -731,9 +880,6 @@ pub fn Context.dev_conv2d_fwd(mut ctx: Context, x: Tensor, w: Tensor, b_opt: Opt
     let co = wm.shape[0u64]
     let kh = wm.shape[2u64]
     let kw = wm.shape[3u64]
-    let ho = ((hi.to_i64() + 2i64 * ph - dh * (kh.to_i64() - 1i64) - 1i64) / sh + 1i64).to_u64()
-    let wo = ((wi.to_i64() + 2i64 * pw - dw * (kw.to_i64() - 1i64) - 1i64) / sw + 1i64).to_u64()
-    let out_shape = [batch, co, ho, wo, 0u64, 0u64, 0u64, 0u64]
     let out = ctx.alloc_device_tensor(out_shape, 4u8, xm.dtype, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
     let ints = [batch.to_i64(), ci.to_i64(), hi.to_i64(), wi.to_i64(), co.to_i64(), kh.to_i64(), kw.to_i64(), sh, sw, ph, pw, dh, dw, groups, has_b]
@@ -745,6 +891,7 @@ pub fn Context.dev_conv2d_fwd(mut ctx: Context, x: Tensor, w: Tensor, b_opt: Opt
 }
 
 pub fn Context.dev_conv2d_bwd(mut ctx: Context, dy: Tensor, x: Tensor, w: Tensor, sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let _shape = ctx.conv2d_shape(x, w, .None, sh, sw, ph, pw, dh, dw, groups, false, 0i64, 0i64, .Some(dy))?
     let (dyptr, dev, _dym) = ctx.dev_ptr_contig(dy)?
     let (xptr, _xd, xm) = ctx.dev_ptr_contig(x)?
     let (wptr, _wd, wm) = ctx.dev_ptr_contig(w)?
@@ -764,6 +911,11 @@ pub fn Context.dev_conv2d_bwd(mut ctx: Context, dy: Tensor, x: Tensor, w: Tensor
 }
 
 pub fn Context.dev_conv_tr2d_fwd(mut ctx: Context, x: Tensor, w: Tensor, b_opt: Option<Tensor>, sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    ctx.dev_conv_tr2d_padded(x, w, b_opt, sh, sw, ph, pw, dh, dw, groups, 0i64, 0i64)?
+}
+
+fn Context.dev_conv_tr2d_padded(mut ctx: Context, x: Tensor, w: Tensor, b_opt: Option<Tensor>, sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64, oph: i64, opw: i64) -> Tensor needs { Backend } fails { MarrowError } {
+    let out_shape = ctx.conv2d_shape(x, w, b_opt, sh, sw, ph, pw, dh, dw, groups, true, oph, opw, .None)?
     let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
     let (wptr, _wd, wm) = ctx.dev_ptr_contig(w)?
     let has_b = if b_opt.is_some() { 1i64 } else { 0i64 }
@@ -775,12 +927,9 @@ pub fn Context.dev_conv_tr2d_fwd(mut ctx: Context, x: Tensor, w: Tensor, b_opt: 
     let co = wm.shape[1u64] * groups.to_u64()
     let kh = wm.shape[2u64]
     let kw = wm.shape[3u64]
-    let ho = ((hi.to_i64() - 1i64) * sh - 2i64 * ph + dh * (kh.to_i64() - 1i64) + 1i64).to_u64()
-    let wo = ((wi.to_i64() - 1i64) * sw - 2i64 * pw + dw * (kw.to_i64() - 1i64) + 1i64).to_u64()
-    let out_shape = [batch, co, ho, wo, 0u64, 0u64, 0u64, 0u64]
     let out = ctx.alloc_device_tensor(out_shape, 4u8, xm.dtype, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-    let ints = [batch.to_i64(), ci.to_i64(), hi.to_i64(), wi.to_i64(), co.to_i64(), kh.to_i64(), kw.to_i64(), sh, sw, ph, pw, dh, dw, groups, has_b]
+    let ints = [batch.to_i64(), ci.to_i64(), hi.to_i64(), wi.to_i64(), co.to_i64(), kh.to_i64(), kw.to_i64(), sh, sw, ph, pw, dh, dw, groups, has_b, out_shape[2].to_i64(), out_shape[3].to_i64()]
     match Backend.dev_exec(dev, DEV_OP_CONV_TRANSPOSE2D_FWD, xm.dtype, [xptr, wptr, bptr, optr], ints, []) {
         .Ok(_) => {}
         .Err(err) => fail err
@@ -789,6 +938,7 @@ pub fn Context.dev_conv_tr2d_fwd(mut ctx: Context, x: Tensor, w: Tensor, b_opt: 
 }
 
 pub fn Context.dev_conv_tr2d_bwd(mut ctx: Context, dy: Tensor, x: Tensor, w: Tensor, sh: i64, sw: i64, ph: i64, pw: i64, dh: i64, dw: i64, groups: i64) -> (Tensor, Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let shape = ctx.conv2d_shape(x, w, .None, sh, sw, ph, pw, dh, dw, groups, true, 0i64, 0i64, .Some(dy))?
     let (dyptr, dev, _dym) = ctx.dev_ptr_contig(dy)?
     let (xptr, _xd, xm) = ctx.dev_ptr_contig(x)?
     let (wptr, _wd, wm) = ctx.dev_ptr_contig(w)?
@@ -800,7 +950,7 @@ pub fn Context.dev_conv_tr2d_bwd(mut ctx: Context, dy: Tensor, x: Tensor, w: Ten
     let (dxp, _d1, _m1) = ctx.dev_tensor_ptr(dx)?
     let (dwp, _d2, _m2) = ctx.dev_tensor_ptr(dwt)?
     let (dbp, _d3, _m3) = ctx.dev_tensor_ptr(db)?
-    let ints = [xm.shape[0u64].to_i64(), xm.shape[1u64].to_i64(), xm.shape[2u64].to_i64(), xm.shape[3u64].to_i64(), co.to_i64(), wm.shape[2u64].to_i64(), wm.shape[3u64].to_i64(), sh, sw, ph, pw, dh, dw, groups, 1i64, 1i64, 1i64]
+    let ints = [xm.shape[0u64].to_i64(), xm.shape[1u64].to_i64(), xm.shape[2u64].to_i64(), xm.shape[3u64].to_i64(), co.to_i64(), wm.shape[2u64].to_i64(), wm.shape[3u64].to_i64(), sh, sw, ph, pw, dh, dw, groups, 1i64, 1i64, 1i64, shape[2].to_i64(), shape[3].to_i64()]
     match Backend.dev_exec(dev, DEV_OP_CONV_TRANSPOSE2D_BWD, xm.dtype, [dyptr, xptr, wptr, dxp, dwp, dbp], ints, []) {
         .Ok(_) => {}
         .Err(err) => fail err
@@ -881,38 +1031,12 @@ pub fn Context.move_tensor_inplace_backend(
     } else {
         ctx.to_device_backend(t, target_dev)?
     }
-    let converted = if dev_is_gpu(target_dev) {
-        if meta.dtype == target_dt {
-            if meta.device == target_dev { return () }
-            on_dev
-        } else {
-            ctx.dev_cast_dtype(on_dev, target_dt)?
-        }
-    } else if meta.dtype == target_dt {
+    let converted = if meta.dtype == target_dt {
         on_dev
+    } else if dev_is_gpu(target_dev) || target_dt == DType.F32 || target_dt == DType.Bf16 || target_dt == DType.F16 {
+        ctx.to_dtype(on_dev, target_dt)?
     } else {
-        // CPU cast
-        let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
-        for d in 0u64..meta.rank.to_u64() { dims.push(meta.shape[d]) }
-        let numel = compute_numel(meta.shape, meta.rank)
-        let fv = ctx.to_f32_vec(on_dev)?
-        if target_dt == DType.F32 {
-            ctx.from_f32_slice(fv.view_of(), dims.view_of(), meta.pinned)?
-        } else if target_dt == DType.Bf16 {
-            let bv = Vec.with_capacity<Bf16>(numel)
-            for i in 0u64..numel { bv.push(Bf16.from_f32_rne(fv[i])) }
-            ctx.from_bf16_slice(bv.view_of(), dims.view_of(), meta.pinned)?
-        } else if target_dt == DType.F16 {
-            let raw = Vec.with_capacity<u8>(numel * 2u64)
-            for i in 0u64..numel {
-                let h = std.f16.to_bits(fv[i].to_f16())
-                raw.push((h & 0xFFu16).to_u8())
-                raw.push((h >> 8u16).to_u8())
-            }
-            ctx.from_raw_bytes(raw.view_of(), dims.view_of(), DType.F16, meta.pinned)?
-        } else {
-            fail MarrowError.DTypeMismatch { expected: DType.F32, got: target_dt }
-        }
+        fail MarrowError.DTypeMismatch { expected: DType.F32, got: target_dt }
     }
     let c_meta = ctx.resolve_meta(converted)?
     let new_s_raw = c_meta.storage_key_raw
@@ -990,35 +1114,66 @@ pub fn Context.move_tensor_inplace_backend(
 }
 
 pub fn Context.dev_slice_copy(mut ctx: Context, a: Tensor, src: Tensor, mode: i64, dim: i64, start: i64, end_pos: i64, step: i64) -> Tensor needs { Backend } fails { MarrowError } {
-    let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
+    if mode != 0i64 && mode != 1i64 {
+        fail MarrowError.InvalidStride { detail: "slice copy expects gather or scatter mode" }
+    }
+    let am = ctx.resolve_meta(a)?
     let d = normalize_dim(dim, am.rank)?
+    let full_d = am.shape[d]
+    let (first, slice_d) = slice_extent(start, end_pos, step, full_d.to_i64())?
+    if mode == 1i64 { check_slice_source(am, ctx.resolve_meta(src)?, d, slice_d)? }
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * am.shape[ax] }
-    let full_d = am.shape[d]
     let inner: u64 = 1u64
     for ax in (d + 1u64)..am.rank.to_u64() { inner = inner * am.shape[ax] }
-    if mode == 0i64 {
-        let s0 = normalize_slice_bound(start, full_d.to_i64())
-        let s1 = normalize_slice_bound(end_pos, full_d.to_i64())
-        let slice_d = if s1 > s0 { ((s1 - s0 + step - 1i64) / step).to_u64() } else { 0u64 }
+    let out = if mode == 0i64 {
         let out_sh = am.shape
         out_sh[d] = slice_d
-        let out = ctx.alloc_device_tensor(out_sh, am.rank, am.dtype, dev, false)?
-        let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-        let ints = [0i64, outer.to_i64(), full_d.to_i64(), slice_d.to_i64(), s0, step, inner.to_i64()]
-        match Backend.dev_exec(dev, DEV_OP_SLICE_COPY, am.dtype, [aptr, optr], ints, []) {
-            .Ok(_) => {}
-            .Err(err) => fail err
-        }
-        return out
+        ctx.alloc_device_tensor(out_sh, am.rank, am.dtype, am.device, false)?
+    } else {
+        ctx.dev_clone_tensor(a)?
     }
-    let out = ctx.dev_clone_tensor(a)?
+    if slice_d == 0u64 || outer == 0u64 || inner == 0u64 { return out }
+    let input = if mode == 0i64 { a } else { src }
+    let (sptr, dev, _sm) = ctx.dev_ptr_contig(input)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-    let (sptr, _sd, sm) = ctx.dev_ptr_contig(src)?
-    let s0 = normalize_slice_bound(start, full_d.to_i64())
-    let slice_d = if sm.rank == am.rank { sm.shape[d] } else { 1u64 }
-    let ints = [1i64, outer.to_i64(), full_d.to_i64(), slice_d.to_i64(), s0, step, inner.to_i64()]
-    match Backend.dev_exec(dev, DEV_OP_SLICE_COPY, am.dtype, [sptr, optr], ints, []) {
+    let ints = [mode, outer.to_i64(), full_d.to_i64(), slice_d.to_i64(), first, step, inner.to_i64()]
+    match Backend.dev_exec(dev, DEV_OP_SLICE_COPY, copy_dtype(am.dtype), [sptr, optr], ints, []) {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+    out
+}
+
+fn device_indices(mut ctx: Context, index: Tensor, dev: Device, size: u64) -> u64 needs { Backend } fails { MarrowError } {
+    let im = ctx.resolve_meta(index)?
+    let ids = if im.device == dev { index } else { ctx.to_device_backend(index, dev)? }
+    let wide = if im.dtype == DType.I64 { ids } else { ctx.dev_cast_dtype(ids, DType.I64)? }
+    let contiguous = ctx.dev_ensure_contiguous(wide)?
+    let _ = checked_classes(mut ctx, index, contiguous, compute_numel(im.shape, im.rank), size, .None)?
+    (ctx.dev_tensor_ptr(contiguous)?).0
+}
+
+fn read_index_device(mut ctx: Context, a: Tensor, dim: i64, index: Tensor, gather: bool) -> Tensor needs { Backend } fails { MarrowError } {
+    let m = ctx.resolve_meta(a)?
+    let im = ctx.resolve_meta(index)?
+    let d = normalize_dim(dim, m.rank)?
+    check_index_layout(m.shape, m.rank, im, d, gather)?
+    let shape = if gather { im.shape } else { m.shape }
+    if !gather { shape[d] = compute_numel(im.shape, im.rank) }
+    let input_shape = shape
+    input_shape[d] = m.shape[d]
+    let iptr = device_indices(mut ctx, index, m.device, m.shape[d])?
+    let cropped = index_prefix(mut ctx, a, input_shape)?
+    let (aptr, dev, am) = ctx.dev_ptr_contig(cropped)?
+    let outer = 1u64
+    for ax in 0u64..d { outer *= shape[ax] }
+    let inner = contiguous_strides(shape, m.rank)[d].to_u64()
+    let out = ctx.alloc_device_tensor(shape, m.rank, m.dtype, dev, false)?
+    if compute_numel(shape, m.rank) == 0u64 { return out }
+    let optr = (ctx.dev_tensor_ptr(out)?).0
+    let op = if gather { DEV_OP_GATHER } else { DEV_OP_INDEX_SELECT }
+    match Backend.dev_exec(dev, op, copy_dtype(am.dtype), [aptr, iptr, optr], [outer.to_i64(), m.shape[d].to_i64(), shape[d].to_i64(), inner.to_i64()], []) {
         .Ok(_) => {}
         .Err(err) => fail err
     }
@@ -1026,77 +1181,61 @@ pub fn Context.dev_slice_copy(mut ctx: Context, a: Tensor, src: Tensor, mode: i6
 }
 
 pub fn Context.dev_gather(mut ctx: Context, a: Tensor, dim: i64, index: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
-    let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
-    let im0 = ctx.resolve_meta(index)?
-    let idx_dev = if im0.device == dev { index } else { ctx.to_device_backend(index, dev)? }
-    let idx_i64 = if im0.dtype == DType.I64 { idx_dev } else { ctx.dev_cast_dtype(idx_dev, DType.I64)? }
-    let (iptr, _id, im) = ctx.dev_ptr_contig(idx_i64)?
-    let d = normalize_dim(dim, am.rank)?
-    let outer: u64 = 1u64
-    for ax in 0u64..d { outer = outer * am.shape[ax] }
-    let inp_d = am.shape[d]
-    let idx_d = im.shape[d]
-    let inner: u64 = 1u64
-    for ax in (d + 1u64)..am.rank.to_u64() { inner = inner * am.shape[ax] }
-    let out = ctx.alloc_device_tensor(im.shape, im.rank, am.dtype, dev, false)?
-    let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-    match Backend.dev_exec(dev, DEV_OP_GATHER, am.dtype, [aptr, iptr, optr], [outer.to_i64(), inp_d.to_i64(), idx_d.to_i64(), inner.to_i64()], []) {
-        .Ok(_) => {}
-        .Err(err) => fail err
-    }
-    out
+    read_index_device(mut ctx, a, dim, index, true)?
 }
 
 pub fn Context.dev_index_select(mut ctx: Context, a: Tensor, dim: i64, index: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
-    let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
-    let im0 = ctx.resolve_meta(index)?
-    let idx_dev = if im0.device == dev { index } else { ctx.to_device_backend(index, dev)? }
-    let idx_i64 = if im0.dtype == DType.I64 { idx_dev } else { ctx.dev_cast_dtype(idx_dev, DType.I64)? }
-    let (iptr, _id, im) = ctx.dev_ptr_contig(idx_i64)?
-    let d = normalize_dim(dim, am.rank)?
-    let outer: u64 = 1u64
-    for ax in 0u64..d { outer = outer * am.shape[ax] }
-    let inp_d = am.shape[d]
-    let idx_len = compute_numel(im.shape, im.rank)
-    let inner: u64 = 1u64
-    for ax in (d + 1u64)..am.rank.to_u64() { inner = inner * am.shape[ax] }
-    let out_sh = am.shape
-    out_sh[d] = idx_len
-    let out = ctx.alloc_device_tensor(out_sh, am.rank, am.dtype, dev, false)?
-    let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-    match Backend.dev_exec(dev, DEV_OP_INDEX_SELECT, am.dtype, [aptr, iptr, optr], [outer.to_i64(), inp_d.to_i64(), idx_len.to_i64(), inner.to_i64()], []) {
-        .Ok(_) => {}
-        .Err(err) => fail err
-    }
-    out
+    read_index_device(mut ctx, a, dim, index, false)?
 }
 
 pub fn Context.dev_scatter_add(mut ctx: Context, src: Tensor, index: Tensor, target_shape: [u64; 8], target_rank: u8, dim: i64, gather_mode: bool) -> Tensor needs { Backend } fails { MarrowError } {
-    let (sptr, dev, sm) = ctx.dev_ptr_contig(src)?
-    let im0 = ctx.resolve_meta(index)?
-    let idx_dev = if im0.device == dev { index } else { ctx.to_device_backend(index, dev)? }
-    let idx_i64 = if im0.dtype == DType.I64 { idx_dev } else { ctx.dev_cast_dtype(idx_dev, DType.I64)? }
-    let (iptr, _id, _im) = ctx.dev_ptr_contig(idx_i64)?
+    let original = ctx.resolve_meta(src)?
+    check_device_float(original.dtype)?
+    let im = ctx.resolve_meta(index)?
+    if target_rank.to_u64() > MAX_RANK || target_rank != original.rank {
+        fail MarrowError.ShapeMismatch { detail: "scatter target and source ranks differ" }
+    }
     let d = normalize_dim(dim, target_rank)?
-    let outer: u64 = 1u64
-    for ax in 0u64..d { outer = outer * target_shape[ax] }
-    let dst_d = target_shape[d]
-    let idx_d = sm.shape[d]
-    let inner: u64 = 1u64
-    for ax in (d + 1u64)..target_rank.to_u64() { inner = inner * target_shape[ax] }
-    let dst = ctx.alloc_device_tensor(target_shape, target_rank, sm.dtype, dev, false)?
-    let (dptr, _dd, _dm) = ctx.dev_tensor_ptr(dst)?
+    check_index_layout(target_shape, target_rank, im, d, gather_mode)?
+    let compact = target_shape
+    let source = src
+    if gather_mode {
+        check_scatter_source(original, im)?
+        source = index_prefix(mut ctx, src, im.shape)?
+        compact = im.shape
+        compact[d] = target_shape[d]
+    } else {
+        let expected = target_shape
+        expected[d] = compute_numel(im.shape, im.rank)
+        if !shape_eq(expected, target_rank, original.shape, original.rank) {
+            fail MarrowError.ShapeMismatch { detail: "index_select gradient shape mismatch" }
+        }
+    }
+    let iptr = device_indices(mut ctx, index, original.device, target_shape[d])?
+    if compute_numel(im.shape, im.rank) == 0u64 {
+        return ctx.full_on_device(target_shape[0u64..target_rank.to_u64()], 0.0f32, original.dtype, original.device, false)?
+    }
+    let (sptr, dev, sm) = ctx.dev_ptr_contig(source)?
+    let outer = 1u64
+    for ax in 0u64..d { outer *= compact[ax] }
+    let inner = contiguous_strides(compact, target_rank)[d].to_u64()
+    let dst = ctx.alloc_device_tensor(compact, target_rank, sm.dtype, dev, false)?
+    let dptr = (ctx.dev_tensor_ptr(dst)?).0
     let mode_i = if gather_mode { 0i64 } else { 1i64 }
-    match Backend.dev_exec(dev, DEV_OP_SCATTER_ADD, sm.dtype, [sptr, iptr, dptr], [mode_i, outer.to_i64(), dst_d.to_i64(), idx_d.to_i64(), inner.to_i64()], []) {
+    match Backend.dev_exec(dev, DEV_OP_SCATTER_ADD, sm.dtype, [sptr, iptr, dptr], [mode_i, outer.to_i64(), compact[d].to_i64(), sm.shape[d].to_i64(), inner.to_i64()], []) {
         .Ok(_) => {}
         .Err(err) => fail err
     }
-    dst
+    ctx.pad_index_gradient(dst, target_shape, target_rank)?
 }
 
 pub fn Context.dev_topk(mut ctx: Context, a: Tensor, k: u64, dim: i64, largest: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    check_device_float(ctx.resolve_meta(a)?.dtype)?
     let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
     let d = normalize_dim(dim, am.rank)?
+    if k > am.shape[d] {
+        fail MarrowError.OutOfBounds { index: k.to_i64(), size: am.shape[d] }
+    }
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * am.shape[ax] }
     let dim_size = am.shape[d]
@@ -1117,8 +1256,12 @@ pub fn Context.dev_topk(mut ctx: Context, a: Tensor, k: u64, dim: i64, largest: 
 }
 
 pub fn Context.dev_minmax_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bool, pick_max: bool) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    check_device_float(ctx.resolve_meta(a)?.dtype)?
     let (aptr, dev, am) = ctx.dev_ptr_contig(a)?
     let d = normalize_dim(dim, am.rank)?
+    if am.shape[d] == 0u64 {
+        fail MarrowError.ShapeMismatch { detail: "min/max needs a nonempty axis" }
+    }
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * am.shape[ax] }
     let dim_size = am.shape[d]
@@ -1150,10 +1293,21 @@ pub fn Context.dev_minmax_dim(mut ctx: Context, a: Tensor, dim: i64, keepdim: bo
 pub fn Context.dev_emb_bwd(mut ctx: Context, grad_out: Tensor, indices: Tensor, vocab: u64, dim: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let (gptr, dev, gm) = ctx.dev_ptr_contig(grad_out)?
     let im0 = ctx.resolve_meta(indices)?
+    check_index_type(im0)?
+    check_device_float(gm.dtype)?
+    if im0.rank.to_u64() >= MAX_RANK || gm.rank.to_u64() != im0.rank.to_u64() + 1u64 || gm.shape[im0.rank.to_u64()] != dim {
+        fail MarrowError.ShapeMismatch { detail: "embedding gradient shape must match the index dimensions plus width" }
+    }
+    for d in 0u64..im0.rank.to_u64() {
+        if gm.shape[d] != im0.shape[d] {
+            fail MarrowError.ShapeMismatch { detail: "embedding index and gradient axes do not match" }
+        }
+    }
     let idx_dev = if im0.device == dev { indices } else { ctx.to_device_backend(indices, dev)? }
     let idx_i64 = if im0.dtype == DType.I64 { idx_dev } else { ctx.dev_cast_dtype(idx_dev, DType.I64)? }
     let (iptr, _id, im) = ctx.dev_ptr_contig(idx_i64)?
     let n_ids = compute_numel(im.shape, im.rank)
+    let _ = checked_classes(mut ctx, indices, idx_i64, n_ids, vocab, .None)?
     let dw_sh = [vocab, dim, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let dw = ctx.alloc_device_tensor(dw_sh, 2u8, gm.dtype, dev, false)?
     let (dwp, _dd, _dm) = ctx.dev_tensor_ptr(dw)?
@@ -1167,6 +1321,11 @@ pub fn Context.dev_emb_bwd(mut ctx: Context, grad_out: Tensor, indices: Tensor, 
 pub fn Context.dev_ce_fwd_bwd(mut ctx: Context, logits: Tensor, targets: Tensor, ignore_index: i64, label_smoothing: f32, need_dlogits: bool, loss_scale: f32) -> (Tensor, Option<Tensor>) needs { Backend } fails { MarrowError } {
     let (lptr, dev, lm) = ctx.dev_ptr_contig(logits)?
     let tm0 = ctx.resolve_meta(targets)?
+    check_index_type(tm0)?
+    check_device_float(lm.dtype)?
+    if lm.rank != 2u8 || lm.shape[1] == 0u64 || compute_numel(tm0.shape, tm0.rank) != lm.shape[0] {
+        fail MarrowError.ShapeMismatch { detail: "cross entropy expects [rows, classes] and one label per row" }
+    }
     let tgt_dev = if tm0.device == dev { targets } else { ctx.to_device_backend(targets, dev)? }
     let tgt_i64 = if tm0.dtype == DType.I64 { tgt_dev } else { ctx.dev_cast_dtype(tgt_dev, DType.I64)? }
     let (tptr, _td, _tm) = ctx.dev_ptr_contig(tgt_i64)?
@@ -1177,15 +1336,7 @@ pub fn Context.dev_ce_fwd_bwd(mut ctx: Context, logits: Tensor, targets: Tensor,
     let dl_opt: Option<Tensor> = if need_dlogits { .Some(ctx.alloc_device_tensor(lm.shape, 2u8, lm.dtype, dev, false)?) } else { .None }
     let dlp = match dl_opt { .Some(dt) => (ctx.dev_tensor_ptr(dt)?).0, .None => 0u64 }
     let ndl_i = if need_dlogits { 1i64 } else { 0i64 }
-    let valid_cnt = rows.to_f32()
-    {
-        let tv = ctx.to_i64_vec(if tm0.device == Device.Cpu { targets } else { ctx.to_device_backend(tgt_i64, Device.Cpu)? })?
-        let c: u64 = 0u64
-        for i in 0u64..tv.len() {
-            if tv[i] != ignore_index && tv[i] >= 0i64 && tv[i].to_u64() < vocab { c += 1u64 }
-        }
-        valid_cnt = c.to_f32()
-    }
+    let valid_cnt = checked_classes(mut ctx, targets, tgt_i64, rows, vocab, .Some(ignore_index))?.to_f32()
     match Backend.dev_exec(dev, DEV_OP_CROSS_ENTROPY_FWD_BWD, lm.dtype, [lptr, tptr, dlp, loss_p], [rows.to_i64(), vocab.to_i64(), ignore_index, ndl_i], [label_smoothing, loss_scale, valid_cnt]) {
         .Ok(_) => {}
         .Err(err) => fail err
@@ -1214,8 +1365,10 @@ pub fn Context.dev_sum_rows(mut ctx: Context, a: Tensor) -> Tensor needs { Backe
 pub fn Context.dev_softmax_bwd(mut ctx: Context, grad_out: Tensor, saved_out: Tensor, dim: i64) -> Tensor needs { Backend } fails { MarrowError } {
     let (dy_ptr, dev, gm) = ctx.dev_ptr_contig(grad_out)?
     let (y_ptr, _yd, ym) = ctx.dev_ptr_contig(saved_out)?
-    if gm.device != ym.device { fail MarrowError.DeviceMismatch { expected: gm.device, got: ym.device } }
-    if gm.dtype != ym.dtype { fail MarrowError.DTypeMismatch { expected: gm.dtype, got: ym.dtype } }
+    check_device_pair(gm, ym)?
+    if !shape_eq(gm.shape, gm.rank, ym.shape, ym.rank) {
+        fail MarrowError.ShapeMismatch { detail: "softmax gradient and saved output must have matching shapes" }
+    }
     let d = normalize_dim(dim, ym.rank)?
     let outer: u64 = 1u64
     for ax in 0u64..d { outer = outer * ym.shape[ax] }
@@ -1223,6 +1376,7 @@ pub fn Context.dev_softmax_bwd(mut ctx: Context, grad_out: Tensor, saved_out: Te
     let inner: u64 = 1u64
     for ax in (d + 1u64)..ym.rank.to_u64() { inner = inner * ym.shape[ax] }
     let out = ctx.alloc_device_tensor(ym.shape, ym.rank, ym.dtype, dev, false)?
+    if compute_numel(ym.shape, ym.rank) == 0u64 { return out }
     let (dx_ptr, _dd, _dm) = ctx.dev_tensor_ptr(out)?
     match Backend.dev_exec(dev, DEV_OP_SOFTMAX_BWD, ym.dtype, [dy_ptr, y_ptr, dx_ptr], [outer.to_i64(), dim_size.to_i64(), inner.to_i64()], []) {
         .Ok(_) => {}
@@ -1275,6 +1429,10 @@ pub fn Context.dev_copy_into_inplace(mut ctx: Context, dst: Tensor, src: Tensor)
     let (dptr, ddev, dm) = ctx.dev_tensor_ptr(dst)?
     if sdev != ddev { fail MarrowError.DeviceMismatch { expected: ddev, got: sdev } }
     if sm.dtype != dm.dtype { fail MarrowError.DTypeMismatch { expected: dm.dtype, got: sm.dtype } }
+    check_dense_destination(dm)?
+    if !shape_eq(dm.shape, dm.rank, sm.shape, sm.rank) {
+        fail MarrowError.ShapeMismatch { detail: "device copy requires matching source and destination shapes" }
+    }
     let byte_len = compute_numel(dm.shape, dm.rank) * dm.dtype.byte_size()
     let empty_in = Vec.new<u8>()
     let empty_out = Vec.new<u8>()

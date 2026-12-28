@@ -8,7 +8,8 @@ pub struct ChatSftSample {
 
 /// Parses JSONL lines containing `{"text":...}`, `{"prompt":...,"completion":...}`,
 /// or `{"messages":[{"role":...,"content":...}]}` into shifted `(input_ids, targets)` pairs.
-/// Prompt / non-assistant labels are masked with `-100i64`.
+/// Accepts `response` when `completion` is absent. Masks prompt and non-assistant
+/// labels with `-100i64` and skips rows with no target left after truncation.
 pub fn parse_sft_jsonl_samples(
     data: [u8],
     tok: marrow_tokenizer.Tokenizer,
@@ -49,7 +50,7 @@ pub fn parse_sft_jsonl_samples(
                         labels.push(-100i64)
                     }
                     let c_ids = tok.encode(content, false)
-                    let is_asst = role == "assistant"
+                    let is_asst = role == "assistant" && !c_ids.is_empty()
                     for ci in 0u64..c_ids.len() {
                         seq.push(c_ids[ci].to_i64())
                         labels.push(if is_asst { c_ids[ci].to_i64() } else { -100i64 })
@@ -64,7 +65,10 @@ pub fn parse_sft_jsonl_samples(
                 let prompt = match pn.as_str() { .Some(ps) => ps, .None => "" }
                 let completion = match root.get("completion") {
                     .Some(cn) => match cn.as_str() { .Some(cs) => cs, .None => "" }
-                    .None => ""
+                    .None => match root.get("response") {
+                        .Some(rn) => match rn.as_str() { .Some(rs) => rs, .None => "" }
+                        .None => ""
+                    }
                 }
                 let p_ids = tok.encode(prompt, false)
                 for pi in 0u64..p_ids.len() {
@@ -76,7 +80,7 @@ pub fn parse_sft_jsonl_samples(
                     seq.push(c_ids[ci].to_i64())
                     labels.push(c_ids[ci].to_i64())
                 }
-                if add_eos && eos_id >= 0i64 {
+                if !c_ids.is_empty() && add_eos && eos_id >= 0i64 {
                     seq.push(eos_id)
                     labels.push(eos_id)
                 }
@@ -96,11 +100,16 @@ pub fn parse_sft_jsonl_samples(
                 let max_t = if seq.len() > cap + 1u64 { cap + 1u64 } else { seq.len() }
                 let inp = Vec.with_capacity<i64>(max_t - 1u64)
                 let tgt = Vec.with_capacity<i64>(max_t - 1u64)
+                let has_target = false
                 for i in 0u64..(max_t - 1u64) {
                     inp.push(seq[i])
-                    tgt.push(labels[i + 1u64])
+                    let label = labels[i + 1u64]
+                    if label != -100i64 { has_target = true }
+                    tgt.push(label)
                 }
-                samples.push(ChatSftSample { input_ids: move inp, targets: move tgt })
+                if has_target {
+                    samples.push(ChatSftSample { input_ids: move inp, targets: move tgt })
+                }
             }
         }
         while pos < len && (data[pos] == 10u8 || data[pos] == 13u8) { pos += 1u64 }

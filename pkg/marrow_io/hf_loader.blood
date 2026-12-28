@@ -192,20 +192,8 @@ pub fn parse_hf_config_json(json_bytes: [u8]) -> HfConfig fails { marrow_core.Ma
 
 /// Parses a sharded Hugging Face `model.safetensors.index.json` `weight_map` (`tensor_name -> shard_filename`).
 pub fn parse_safetensors_index_json(json_bytes: [u8]) -> Map<str, str> fails { marrow_core.MarrowError } {
-    let doc = std.json.Doc.parse_bytes(json_bytes) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors index json" }
-    }
-    let out = Map.new<str, str>()
-    let .Some(wm) = doc.root().get("weight_map") else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors index missing weight_map" }
-    }
-    let it = wm.fields()
-    while it.next(wm) is .Some(field) {
-        if field.value.as_str() is .Some(shard_name) {
-            out.insert(field.key_str(), shard_name)
-        }
-    }
-    out
+    let index = parse_safetensors_index(json_bytes)?
+    move index.weight_map
 }
 
 /// Reads only the JSON header prefix of a safetensors file via `ByteSource` (zero full-file RAM load).
@@ -230,73 +218,8 @@ pub fn inspect_safetensors_streaming(file_path: str) -> (Vec<SafeTensorEntry>, u
     if !ByteSource.pread_bytes(file_path, 8u64, mut header_bytes.view_of_mut()) {
         fail marrow_core.MarrowError.Io { detail: "failed reading safetensors header json" }
     }
-    let doc = std.json.Doc.parse_bytes(header_bytes.view_of()) catch {
-        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid safetensors header json" }
-    }
-    let root = doc.root()
-    let entries = Vec.new<SafeTensorEntry>()
-    let fields_it = root.fields()
-    while fields_it.next(root) is .Some(field) {
-        if field.key_eq("__metadata__") { continue }
-        let val = field.value
-        let .Some(dt_node) = val.get("dtype") else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "missing dtype in safetensors entry" }
-        }
-        let .Some(dt_str) = dt_node.as_str() else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "dtype must be string" }
-        }
-        let .Some(dt) = marrow_core.DType.from_safetensors_name(dt_str) else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported safetensors dtype" }
-        }
-        let .Some(sh_node) = val.get("shape") else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "missing shape in safetensors entry" }
-        }
-        let shape = marrow_core.zero_shape()
-        let rank: u64 = 0u64
-        let sh_it = sh_node.elems()
-        while sh_it.next(sh_node) is .Some(dim_node) {
-            if rank >= marrow_core.MAX_RANK {
-                fail marrow_core.MarrowError.ShapeMismatch { detail: "safetensors rank exceeds MAX_RANK" }
-            }
-            let .Some(dim_val) = dim_node.as_u64() else {
-                fail marrow_core.MarrowError.InvalidArchive { detail: "shape dimension must be u64" }
-            }
-            shape[rank] = dim_val
-            rank += 1u64
-        }
-        let .Some(off_node) = val.get("data_offsets") else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "missing data_offsets in safetensors entry" }
-        }
-        let off_it = off_node.elems()
-        let .Some(b_node) = off_it.next(off_node) else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing begin" }
-        }
-        let .Some(e_node) = off_it.next(off_node) else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets missing end" }
-        }
-        let .Some(begin) = b_node.as_u64() else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets begin must be u64" }
-        }
-        let .Some(end) = e_node.as_u64() else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "data_offsets end must be u64" }
-        }
-        if begin > end || end > payload_len {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors data_offsets out of bounds" }
-        }
-        let expected_bytes = marrow_core.compute_numel(shape, rank.to_u8()) * dt.byte_size()
-        if end - begin != expected_bytes {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "safetensors byte length mismatch" }
-        }
-        entries.push(SafeTensorEntry {
-            name: field.key_str(),
-            dtype: dt,
-            shape: shape,
-            rank: rank.to_u8(),
-            begin: begin,
-            end: end,
-        })
-    }
-    (entries, data_start)
+    let entries = parse_safetensors_fields(header_bytes.view_of(), payload_len)?
+    (move entries, data_start)
 }
 
 /// Streams a single tensor's raw bytes directly from disk at `data_start + entry.begin`.

@@ -267,49 +267,108 @@ pub fn GraphBuilder.cat(mut g: GraphBuilder, lhs: NodeId, rhs: NodeId, dim: i64)
     push_op(mut g, GraphOp.CatNode { lhs: lhs, rhs: rhs, dim: dim })
 }
 
+// Slot zero holds the caller's input, including the unused operand of unary ops.
+priv fn graph_inputs(op: GraphOp, i: u64) -> (u64, u64) fails { marrow_core.MarrowError } {
+    let (a, b) = match op {
+        GraphOp.Input => {
+            if i != 0u64 {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "GraphBuilder expects one input at node zero" }
+            }
+            return (0u64, 0u64)
+        }
+        GraphOp.LinearNode { src, .. } => (src.idx, 0u64)
+        GraphOp.Conv2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.ConvTr2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.Bn2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.GnNode { src, .. } => (src.idx, 0u64)
+        GraphOp.LnNode { src, .. } => (src.idx, 0u64)
+        GraphOp.RmsNode { src, .. } => (src.idx, 0u64)
+        GraphOp.EmbNode { src, .. } => (src.idx, 0u64)
+        GraphOp.CausalNode { src, .. } => (src.idx, 0u64)
+        GraphOp.DropoutNode { src, .. } => (src.idx, 0u64)
+        GraphOp.ReluNode { src } => (src.idx, 0u64)
+        GraphOp.GeluNode { src } => (src.idx, 0u64)
+        GraphOp.SiluNode { src } => (src.idx, 0u64)
+        GraphOp.SigmoidNode { src } => (src.idx, 0u64)
+        GraphOp.TanhNode { src } => (src.idx, 0u64)
+        GraphOp.MaxPool2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.AvgPool2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.AdaptiveAvgPool2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.UpsampleNearest2dNode { src, .. } => (src.idx, 0u64)
+        GraphOp.FlattenNode { src, .. } => (src.idx, 0u64)
+        GraphOp.ReshapeNode { src, .. } => (src.idx, 0u64)
+        GraphOp.MeanDimNode { src, .. } => (src.idx, 0u64)
+        GraphOp.AddNode { lhs, rhs } => (lhs.idx, rhs.idx)
+        GraphOp.MulNode { lhs, rhs } => (lhs.idx, rhs.idx)
+        GraphOp.CatNode { lhs, rhs, .. } => (lhs.idx, rhs.idx)
+    }
+    if a >= i || b >= i {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "GraphBuilder operands must reference earlier nodes" }
+    }
+    (a, b)
+}
+
+priv fn apply_graph_op(op: GraphOp, mut m: ModelCtx, first: marrow_core.Tensor, second: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    match op {
+        GraphOp.Input => first
+        GraphOp.LinearNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.Conv2dNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.ConvTr2dNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.Bn2dNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, m.reg, first)?
+        GraphOp.GnNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.LnNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.RmsNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.EmbNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, first)?
+        GraphOp.CausalNode { src: _, layer, theta } => layer.forward_with_options(mut m.ctx, mut m.tape, first, .None, true, true, theta)?
+        GraphOp.DropoutNode { src: _, layer } => layer.forward(mut m.ctx, mut m.tape, m.reg, first)?
+        GraphOp.ReluNode { src: _ } => marrow_autograd.ag_relu(mut m.ctx, mut m.tape, first)?
+        GraphOp.GeluNode { src: _ } => marrow_autograd.ag_gelu(mut m.ctx, mut m.tape, first, true)?
+        GraphOp.SiluNode { src: _ } => marrow_autograd.ag_silu(mut m.ctx, mut m.tape, first)?
+        GraphOp.SigmoidNode { src: _ } => marrow_autograd.ag_sigmoid(mut m.ctx, mut m.tape, first)?
+        GraphOp.TanhNode { src: _ } => marrow_autograd.ag_tanh(mut m.ctx, mut m.tape, first)?
+        GraphOp.MaxPool2dNode { src: _, kh, kw, sh, sw, ph, pw } => marrow_autograd.ag_max_pool2d(mut m.ctx, mut m.tape, first, kh, kw, sh, sw, ph, pw)?
+        GraphOp.AvgPool2dNode { src: _, kh, kw, sh, sw, ph, pw } => marrow_autograd.ag_avg_pool2d(mut m.ctx, mut m.tape, first, kh, kw, sh, sw, ph, pw)?
+        GraphOp.AdaptiveAvgPool2dNode { src: _, out_h, out_w } => marrow_autograd.ag_adaptive_avg_pool2d(mut m.ctx, mut m.tape, first, out_h, out_w)?
+        GraphOp.UpsampleNearest2dNode { src: _, out_h, out_w } => marrow_autograd.ag_upsample_nearest2d(mut m.ctx, mut m.tape, first, out_h, out_w)?
+        GraphOp.FlattenNode { src: _, start_dim, end_dim } => {
+            let fl = Flatten.new(start_dim, end_dim)
+            fl.forward(mut m.ctx, mut m.tape, first)?
+        }
+        GraphOp.ReshapeNode { src: _, dims } => marrow_autograd.ag_reshape(mut m.ctx, mut m.tape, first, dims.view_of())?
+        GraphOp.MeanDimNode { src: _, dim, keepdim } => marrow_autograd.ag_mean_dim(mut m.ctx, mut m.tape, first, dim, keepdim)?
+        GraphOp.AddNode { lhs: _, rhs: _ } => marrow_autograd.ag_add(mut m.ctx, mut m.tape, first, second)?
+        GraphOp.MulNode { lhs: _, rhs: _ } => marrow_autograd.ag_mul(mut m.ctx, mut m.tape, first, second)?
+        GraphOp.CatNode { lhs: _, rhs: _, dim } => marrow_autograd.ag_cat(mut m.ctx, mut m.tape, [first, second], dim)?
+    }
+}
+
 pub fn GraphBuilder.forward_node(g: GraphBuilder, mut m: ModelCtx, x: marrow_core.Tensor, out_node: NodeId) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if out_node.idx >= g.ops.len() {
         fail marrow_core.MarrowError.OutOfBounds { index: out_node.idx.to_i64(), size: g.ops.len() }
     }
-    let vals = Vec.with_capacity<marrow_core.Tensor>(out_node.idx + 1u64)
-    for i in 0u64..(out_node.idx + 1u64) {
-        let res = match g.ops.get_view(i) {
-            .Some(op) => match op {
-                GraphOp.Input => x
-                GraphOp.LinearNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.Conv2dNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.ConvTr2dNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.Bn2dNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, m.reg, vals[src.idx])?
-                GraphOp.GnNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.LnNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.RmsNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.EmbNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.CausalNode { src, layer, theta } => layer.forward_with_options(mut m.ctx, mut m.tape, vals[src.idx], .None, true, true, theta)?
-                GraphOp.DropoutNode { src, layer } => layer.forward(mut m.ctx, mut m.tape, m.reg, vals[src.idx])?
-                GraphOp.ReluNode { src } => marrow_autograd.ag_relu(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.GeluNode { src } => marrow_autograd.ag_gelu(mut m.ctx, mut m.tape, vals[src.idx], true)?
-                GraphOp.SiluNode { src } => marrow_autograd.ag_silu(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.SigmoidNode { src } => marrow_autograd.ag_sigmoid(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.TanhNode { src } => marrow_autograd.ag_tanh(mut m.ctx, mut m.tape, vals[src.idx])?
-                GraphOp.MaxPool2dNode { src, kh, kw, sh, sw, ph, pw } => marrow_autograd.ag_max_pool2d(mut m.ctx, mut m.tape, vals[src.idx], kh, kw, sh, sw, ph, pw)?
-                GraphOp.AvgPool2dNode { src, kh, kw, sh, sw, ph, pw } => marrow_autograd.ag_avg_pool2d(mut m.ctx, mut m.tape, vals[src.idx], kh, kw, sh, sw, ph, pw)?
-                GraphOp.AdaptiveAvgPool2dNode { src, out_h, out_w } => marrow_autograd.ag_adaptive_avg_pool2d(mut m.ctx, mut m.tape, vals[src.idx], out_h, out_w)?
-                GraphOp.UpsampleNearest2dNode { src, out_h, out_w } => marrow_autograd.ag_upsample_nearest2d(mut m.ctx, mut m.tape, vals[src.idx], out_h, out_w)?
-                GraphOp.FlattenNode { src, start_dim, end_dim } => {
-                    let fl = Flatten.new(start_dim, end_dim)
-                    fl.forward(mut m.ctx, mut m.tape, vals[src.idx])?
+    let _input = m.ctx.resolve_meta(x)?
+    let mark = m.ctx.begin_scope()
+    let count = m.tape.nodes.len()
+    try {
+        let vals = Vec.with_capacity<marrow_core.Tensor>(out_node.idx + 1u64)
+        for i in 0u64..(out_node.idx + 1u64) {
+            let res = match g.ops.get_view(i) {
+                .Some(op) => {
+                    let (a, b) = graph_inputs(op, i)?
+                    if i == 0u64 { x } else { apply_graph_op(op, mut m, vals[a], vals[b])? }
                 }
-                GraphOp.ReshapeNode { src, dims } => marrow_autograd.ag_reshape(mut m.ctx, mut m.tape, vals[src.idx], dims.view_of())?
-                GraphOp.MeanDimNode { src, dim, keepdim } => marrow_autograd.ag_mean_dim(mut m.ctx, mut m.tape, vals[src.idx], dim, keepdim)?
-                GraphOp.AddNode { lhs, rhs } => marrow_autograd.ag_add(mut m.ctx, mut m.tape, vals[lhs.idx], vals[rhs.idx])?
-                GraphOp.MulNode { lhs, rhs } => marrow_autograd.ag_mul(mut m.ctx, mut m.tape, vals[lhs.idx], vals[rhs.idx])?
-                GraphOp.CatNode { lhs, rhs, dim } => marrow_autograd.ag_cat(mut m.ctx, mut m.tape, [vals[lhs.idx], vals[rhs.idx]], dim)?
+                .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: g.ops.len() }
             }
-            .None => fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: g.ops.len() }
+            vals.push(res)
         }
-        vals.push(res)
+        vals[out_node.idx]
+    } catch {
+        err => {
+            m.tape.truncate_nodes(count)
+            m.ctx.end_scope_backend(mark)
+            fail marrow_autograd.clone_marrow_error(err)
+        }
     }
-    vals[out_node.idx]
 }
 
 pub fn GraphBuilder.forward(g: GraphBuilder, mut m: ModelCtx, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {

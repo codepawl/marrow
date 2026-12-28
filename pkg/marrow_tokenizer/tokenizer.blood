@@ -45,6 +45,7 @@ pub enum PreTokenizerStep {
 
 pub enum DecoderStep {
     ByteLevel
+    ReplaceStr { pattern: str, content: str }
     Metaspace { replacement: str, prepend_always: bool, prepend_first: bool }
     WordPiece { prefix: str, cleanup: bool }
     ByteFallback
@@ -249,6 +250,18 @@ fn byte_fallback_str(b: u8) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+fn literal_replacement(node: std.json.DocNode) -> Option<(str, str)> {
+    let .Some(pattern) = node.get("pattern") else { return .None }
+    let .Some(literal) = pattern.get("String") else { return .None }
+    let .Some(value) = literal.as_str() else { return .None }
+    if value.is_empty() { return .None }
+    let content = ""
+    if node.get("content") is .Some(n) {
+        if n.as_str() is .Some(v) { content = v }
+    }
+    .Some((value, content))
+}
+
 fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
     let .Some(kind_node) = node.get("type") else { return () }
     let .Some(kind) = kind_node.as_str() else { return () }
@@ -270,22 +283,8 @@ fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
     } else if kind == "NFKD" {
         out.push(NormalizerStep.Nfkd)
     } else if kind == "Replace" {
-        let pat_str = ""
-        if node.get("pattern") is .Some(pat_node) {
-            if pat_node.get("String") is .Some(s_node) {
-                if s_node.as_str() is .Some(s_val) {
-                    pat_str = s_val
-                }
-            }
-        }
-        let content_str = ""
-        if node.get("content") is .Some(c_node) {
-            if c_node.as_str() is .Some(c_val) {
-                content_str = c_val
-            }
-        }
-        if !pat_str.is_empty() {
-            out.push(NormalizerStep.ReplaceStr { pattern: pat_str, content: content_str })
+        if literal_replacement(node) is .Some((pattern, content)) {
+            out.push(NormalizerStep.ReplaceStr { pattern: pattern, content: content })
         }
     } else if kind == "Strip" {
         let sl = true
@@ -421,6 +420,10 @@ fn push_decoder_node(node: std.json.DocNode, mut out: Vec<DecoderStep>) {
         }
     } else if kind == "ByteLevel" {
         out.push(DecoderStep.ByteLevel)
+    } else if kind == "Replace" {
+        if literal_replacement(node) is .Some((pattern, content)) {
+            out.push(DecoderStep.ReplaceStr { pattern: pattern, content: content })
+        }
     } else if kind == "Metaspace" {
         let repl = "▁"
         let prepend_always = true
@@ -943,59 +946,26 @@ fn split_gpt2_regex_approx(text: str) -> Vec<str> {
                 }
             }
         }
-        if b0 == 32u8 && pos + 1u64 < length {
-            let b1 = std.text.byte(text, pos + 1u64)
-            if std.text.is_ascii_alpha(b1) || b1 >= 128u8 {
-                pos += 2u64
-                while pos < length {
-                    let bx = std.text.byte(text, pos)
-                    if std.text.is_ascii_alpha(bx) || bx >= 128u8 { pos += 1u64 } else { break }
-                }
-                pieces.push(str_sub(text, start, pos))
-                continue
-            }
-            if std.text.is_ascii_digit(b1) {
-                pos += 2u64
-                while pos < length && std.text.is_ascii_digit(std.text.byte(text, pos)) { pos += 1u64 }
-                pieces.push(str_sub(text, start, pos))
-                continue
-            }
-            if is_ascii_punct(b1) {
-                pos += 2u64
-                while pos < length && is_ascii_punct(std.text.byte(text, pos)) { pos += 1u64 }
-                pieces.push(str_sub(text, start, pos))
-                continue
+        let (cp, width) = decode_utf8_scalar_at(text, pos)
+        let category = gpt2_scalar_class(cp)
+        pos += width
+        if cp == 32u32 && pos < length {
+            let (next_cp, next_width) = decode_utf8_scalar_at(text, pos)
+            let next_class = gpt2_scalar_class(next_cp)
+            if next_class != 0u8 {
+                category = next_class
+                pos += next_width
             }
         }
-        if std.text.is_ascii_alpha(b0) || b0 >= 128u8 {
-            pos += 1u64
-            while pos < length {
-                let bx = std.text.byte(text, pos)
-                if std.text.is_ascii_alpha(bx) || bx >= 128u8 { pos += 1u64 } else { break }
-            }
-            pieces.push(str_sub(text, start, pos))
-            continue
+        let last = start
+        while pos < length {
+            let (next_cp, next_width) = decode_utf8_scalar_at(text, pos)
+            if gpt2_scalar_class(next_cp) != category { break }
+            last = pos
+            pos += next_width
         }
-        if std.text.is_ascii_digit(b0) {
-            pos += 1u64
-            while pos < length && std.text.is_ascii_digit(std.text.byte(text, pos)) { pos += 1u64 }
-            pieces.push(str_sub(text, start, pos))
-            continue
-        }
-        if std.text.is_ascii_space(b0) {
-            pos += 1u64
-            while pos < length && std.text.is_ascii_space(std.text.byte(text, pos)) { pos += 1u64 }
-            if pos < length && (pos - start) > 1u64 {
-                // Keep trailing single space attached to next token in GPT-2 style.
-                pieces.push(str_sub(text, start, pos - 1u64))
-                pos -= 1u64
-            } else {
-                pieces.push(str_sub(text, start, pos))
-            }
-            continue
-        }
-        pos += 1u64
-        while pos < length && is_ascii_punct(std.text.byte(text, pos)) { pos += 1u64 }
+        // Whitespace before a new token leaves its final scalar for the next match.
+        if category == 0u8 && pos < length && last > start { pos = last }
         pieces.push(str_sub(text, start, pos))
     }
     pieces
@@ -2051,21 +2021,21 @@ priv fn decode_bytes(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool
             tokens.push(tok.to_owned())
         }
     }
-    if tokenizer.decoders.is_empty() {
-        let out = std.bytes.Bytes.new()
-        for idx in 0u64..tokens.len() {
-            if tokens.get_view(idx) is .Some(tok) {
-                out.push_str(tok.clone())
-            }
-        }
-        return out
-    }
-
     let text = ""
     let has_joined = false
     for d_idx in 0u64..tokenizer.decoders.len() {
         if tokenizer.decoders.get_view(d_idx) is .Some(step) {
             match step {
+                DecoderStep.ReplaceStr { pattern, content } => {
+                    if has_joined {
+                        text = std.text.replace(text, pattern, content)
+                    } else {
+                        for k in 0u64..tokens.len() {
+                            let replaced = std.text.replace(tokens[k], pattern, content)
+                            tokens[k] = move replaced
+                        }
+                    }
+                }
                 DecoderStep.ByteLevel => {
                     if !has_joined {
                         let out = std.bytes.Bytes.new()
@@ -2137,6 +2107,8 @@ priv fn decode_bytes(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool
                     has_joined = true
                 }
                 DecoderStep.Fuse => {
+                    // ByteFallback already joined the tokens, including split UTF-8 scalars.
+                    if has_joined { continue }
                     let out = std.bytes.Bytes.new()
                     for k in 0u64..tokens.len() {
                         if tokens.get_view(k) is .Some(t) { out.push_str(t.clone()) }
@@ -2188,5 +2160,8 @@ priv fn decode_bytes(tokenizer: Tokenizer, ids: [u32], skip_special_tokens: bool
             }
         }
     }
-    std.text.into_bytes(move text)
+    if has_joined { return std.text.into_bytes(move text) }
+    let out = std.bytes.Bytes.new()
+    for k in 0u64..tokens.len() { out.push_str(tokens[k]) }
+    out
 }

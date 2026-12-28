@@ -1,22 +1,22 @@
 # marrow Preliminary Empirical Verification
 
 **Date**: `2026-12-25`
-**Host**: `an-2` (Windows 11 `x86_64`, RTX 3060 12 GB)
+**Host**: Windows 11 `x86_64`, RTX 3060 12 GB
 **Machine-Readable Receipt**: [results/preliminary-verification.json](results/preliminary-verification.json)
 
 All four empirical spikes passed on real toolchains before finalizing `specs/01..04`. This eliminates guesswork across Blood `v0.0.22`, LLVM `21.1.8`, CUDA `13.5`, and PyTorch `2.16.0+cpu`.
 
 ## Verified Toolchain
 
-| Tool | Version / Proof | Path |
+| Tool | Version / Proof | Lookup |
 | --- | --- | --- |
-| Blood compiler | `0.0.22 (#bf91a928, store vintage #97d9c993)` | `D:\tools\blood-0.0.22\bin\blood.exe` |
+| Blood compiler | `0.0.22 (#bf91a928, store vintage #97d9c993)` | `blood.exe` on `PATH` |
 | Blood ZIP SHA-256 | `52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff` | Matched `SHA256SUMS.txt` |
-| LLVM / Clang | `21.1.8` (`clang`, `llc`, `lld-link`, `opt`, `llvm-ar`) | `D:\tools\llvm-21.1.8\bin` |
-| CUDA Toolkit | `13.5` (`ptxas V13.5.37`, `cublasLt 131000`, `create status 0`) | `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5` |
+| LLVM / Clang | `21.1.8` (`clang`, `llc`, `lld-link`, `opt`, `llvm-ar`) | LLVM `bin` directory on `PATH` |
+| CUDA Toolkit | `13.5` (`ptxas V13.5.37`, `cublasLt 131000`, `create status 0`) | `CUDA_PATH` |
 | PyTorch oracle | `2.16.0+cpu` via `uv run --no-project --with torch` | Local `uv` cache |
 
-Mac (`ans-macbook-air`) is reachable via `ssh mac` with Apple Clang `21.0.0`. Blood is not currently installed on Mac.
+At the time of the probe, the Mac had Apple Clang `21.0.0` installed and lacked Blood.
 
 ## Spike Summary
 
@@ -50,7 +50,7 @@ uv run --no-project --with torch python spikes/pytorch_export_probe.py
 
 It prints `all_outside_197=[]` and writes `spikes/artifacts/tiny_mlp.pt2`.
 
-2. Run Spike B Blood tests and `.pt2` runner (with `D:\tools\blood-0.0.22\bin` and `D:\tools\llvm-21.1.8\bin` on `PATH`):
+2. Put Blood `0.0.22` and LLVM `21.1.8` on `PATH`, then run the Spike B tests and `.pt2` runner.
 
 ```powershell
 blood.exe test core

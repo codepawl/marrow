@@ -1,0 +1,194 @@
+/// Reusable execution schedules for user-defined GraphBuilder DAGs.
+namespace marrow_nn
+
+@derive(Copy, Eq)
+priv enum GraphPattern {
+    Pure
+    Stateful
+    Sigmoid
+    Product
+}
+
+@derive(Copy)
+priv struct GraphNode {
+    pattern: GraphPattern
+    a: u64
+    b: u64
+    uses: u64
+    slot: u64
+    live: bool
+}
+
+priv struct GraphStep {
+    op: GraphOp
+    a: u64
+    b: u64
+    dst: u64
+    retire_a: bool
+    retire_b: bool
+    discard: bool
+}
+
+/// A frozen graph, independent of batch size and device. The plan owns the
+/// topology so later edits cannot invalidate its slot assignments. As with
+/// GraphBuilder.forward, keep using the ModelCtx that owns the layer tensors.
+pub struct CompiledGraph {
+    priv steps: Vec<GraphStep>
+    priv result: u64
+    priv slots: u64
+    priv fused: u64
+    priv pruned: u64
+}
+
+/// Number of dispatched operations, excluding the input.
+pub fn CompiledGraph.op_count(p: CompiledGraph) -> u64 { p.steps.len() }
+/// Number of sigmoid/multiply pairs combined into one SiLU.
+pub fn CompiledGraph.fusion_count(p: CompiledGraph) -> u64 { p.fused }
+/// Number of dead nodes omitted through the selected output, excluding fusion.
+pub fn CompiledGraph.pruned_count(p: CompiledGraph) -> u64 { p.pruned }
+/// Reusable tensor handle slots including the input, excluding op-internal scratch.
+pub fn CompiledGraph.slot_count(p: CompiledGraph) -> u64 { p.slots }
+
+priv fn analyze_graph(g: GraphBuilder, out: u64) -> (Vec<GraphNode>, u64) fails { marrow_core.MarrowError } {
+    if out >= g.ops.len() {
+        fail marrow_core.MarrowError.OutOfBounds { index: out.to_i64(), size: g.ops.len() }
+    }
+    let nodes = Vec.with_capacity<GraphNode>(out + 1u64)
+    for i in 0u64..(out + 1u64) {
+        let .Some(op) = g.ops.get_view(i) else {
+            fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: g.ops.len() }
+        }
+        let (a, b) = graph_inputs(op, i)?
+        let pattern = match op {
+            // Keep RNG progression and running statistics in eager order even
+            // when a branch is disconnected. train/eval can change between calls.
+            GraphOp.DropoutNode { .. } => GraphPattern.Stateful
+            GraphOp.Bn2dNode { .. } => GraphPattern.Stateful
+            GraphOp.SigmoidNode { .. } => GraphPattern.Sigmoid
+            GraphOp.MulNode { .. } => GraphPattern.Product
+            _ => GraphPattern.Pure
+        }
+        let live = i == out || pattern == GraphPattern.Stateful
+        nodes.push(GraphNode { pattern: pattern, a: a, b: b, uses: 0u64, slot: 0u64, live: live })
+    }
+    let active = 0u64
+    let i = out
+    while i > 0u64 {
+        let node = nodes[i]
+        if node.live {
+            active += 1u64
+            nodes[node.a].live = true
+            nodes[node.a].uses += 1u64
+            if node.b != 0u64 {
+                nodes[node.b].live = true
+                nodes[node.b].uses += 1u64
+            }
+        }
+        i -= 1u64
+    }
+    (move nodes, active)
+}
+
+priv fn fuse_graph(mut g: GraphBuilder, mut nodes: Vec<GraphNode>) -> u64 {
+    let fused = 0u64
+    for i in 1u64..nodes.len() {
+        let n = nodes[i]
+        if !n.live || n.pattern != GraphPattern.Product { continue }
+        // The sigmoid of x must occur later in topological order than x.
+        let gate = if n.a > n.b { n.a } else { n.b }
+        let src = if n.a > n.b { n.b } else { n.a }
+        let s = nodes[gate]
+        if s.pattern != GraphPattern.Sigmoid || s.a != src || s.uses != 1u64 { continue }
+        g.ops[i] = GraphOp.SiluNode { src: NodeId { idx: src } }
+        nodes[i].a = src
+        nodes[i].b = 0u64
+        nodes[gate].live = false
+        nodes[src].uses -= 1u64
+        fused += 1u64
+    }
+    fused
+}
+
+// Slot zero is permanent. Consume both edges separately, including add(t,t).
+priv fn retire_graph_input(mut nodes: Vec<GraphNode>, mut free: Vec<u64>, id: u64) -> bool {
+    if id == 0u64 { return false }
+    nodes[id].uses -= 1u64
+    if nodes[id].uses != 0u64 { return false }
+    free.push(nodes[id].slot)
+    true
+}
+
+/// Compile once with `let plan = CompiledGraph.new(move g, out)?`.
+/// Nodes after out are ignored, just as in GraphBuilder.forward_node.
+pub fn CompiledGraph.new(move g: GraphBuilder, out: NodeId) -> CompiledGraph fails { marrow_core.MarrowError } {
+    let graph = move g
+    let (nodes, active) = analyze_graph(graph, out.idx)?
+    let fused = fuse_graph(mut graph, mut nodes)
+    let steps = Vec.with_capacity<GraphStep>(active - fused)
+    let free = Vec.new<u64>()
+    let slots = 1u64
+    for i in 1u64..nodes.len() {
+        let n = nodes[i]
+        if !n.live { continue }
+        let retire_a = retire_graph_input(mut nodes, mut free, n.a)
+        let retire_b = retire_graph_input(mut nodes, mut free, n.b)
+        let dst = free.pop() catch {
+            NotFound => {
+                slots += 1u64
+                slots - 1u64
+            }
+        }
+        let discard = n.uses == 0u64 && i != out.idx
+        // Move only live operations into the schedule so pruned layers and
+        // shape vectors do not stay resident in a second copy of the graph.
+        let op = std.mem.replace(mut graph.ops[i], GraphOp.Input)
+        steps.push(GraphStep {
+            op: move op, a: nodes[n.a].slot, b: nodes[n.b].slot, dst: dst,
+            retire_a: retire_a, retire_b: retire_b, discard: discard,
+        })
+        nodes[i].slot = dst
+        if discard { free.push(dst) }
+    }
+    let pruned = out.idx - active
+    CompiledGraph {
+        steps: move steps, result: nodes[out.idx].slot,
+        slots: slots, fused: fused, pruned: pruned,
+    }
+}
+
+/// Run with the current Backend and tape. Disable gradients explicitly with
+/// `m.tape.set_grad_enabled(false)` for last-use reclamation. Eval alone must
+/// still allow backward through saved activations.
+pub fn CompiledGraph.forward(p: CompiledGraph, mut m: ModelCtx, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if p.steps.is_empty() {
+        let _input = m.ctx.resolve_meta(x)?
+        return x
+    }
+    let vals = Vec.with_capacity<marrow_core.Tensor>(p.slots)
+    for _ in 0u64..p.slots { vals.push(x) }
+    let mark = m.ctx.begin_scope()
+    let count = m.tape.nodes.len()
+    let reclaim = !m.tape.grad_enabled
+    for i in 0u64..p.steps.len() {
+        let .Some(step) = p.steps.get_view(i) else {
+            fail marrow_core.MarrowError.OutOfBounds { index: i.to_i64(), size: p.steps.len() }
+        }
+        let y = apply_graph_op(step.op, mut m, vals[step.a], vals[step.b]) catch {
+            err => {
+                m.tape.truncate_nodes(count)
+                m.ctx.end_scope_backend(mark)
+                fail err
+            }
+        }
+        if step.retire_a { vals[step.a] = x }
+        if step.retire_b { vals[step.b] = x }
+        vals[step.dst] = if step.discard { x } else { y }
+        if reclaim {
+            // Keeping exact handles preserves identity aliases
+            // and lets Context reference-count shared view storage and pins.
+            m.ctx.end_step_keep(mark, vals.view_of())
+            m.ctx.drain_external_frees_backend()
+        }
+    }
+    vals[p.result]
+}

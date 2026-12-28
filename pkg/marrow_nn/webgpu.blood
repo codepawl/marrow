@@ -1,0 +1,143 @@
+/// Static batch-one WebGPU inference. Generate one entry point per graph op
+/// and reuse the same arena layout as the freestanding C exporter.
+namespace marrow_nn
+
+pub struct WebGPUModel {
+    pub shader: std.bytes.Bytes
+    pub weights: std.bytes.Bytes
+    pub manifest: std.bytes.Bytes
+}
+
+fn wg_append(
+    mut weights: std.bytes.Bytes, ctx: marrow_core.Context, t: marrow_core.Tensor,
+) -> u64 fails { marrow_core.MarrowError } {
+    let base = weights.view_of().len() / 4u64
+    let values = ctx.to_f32_vec(t)?
+    if values.len() > 33554432u64 - base {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "WebGPU weights exceed 128 MiB" }
+    }
+    for x in values {
+        if !(std.f32.abs(x) <= 3.402823466e38f32) {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "expected finite WebGPU weights" }
+        }
+        weights.push_u32_le(std.f32.to_bits(x))
+    }
+    base
+}
+
+fn wg_bias(
+    mut weights: std.bytes.Bytes, ctx: marrow_core.Context, bias: Option<marrow_core.Tensor>, idx: str,
+) -> str fails { marrow_core.MarrowError } {
+    if bias is .Some(t) {
+        let b = wg_append(mut weights, ctx, t)?
+        return " + w[${b}u + ${idx}]"
+    }
+    ""
+}
+
+fn wg_window(
+    mut out: std.bytes.Bytes, x: EdgeTensor, y: EdgeTensor,
+    kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64,
+    pool: bool, base: u64, bias: str,
+) {
+    let cin = x.shape[1]
+    let h = x.shape[2]
+    let w = x.shape[3]
+    let oh = y.shape[2]
+    let ow = y.shape[3]
+    out.push_str("  let o = i / (${oh}u * ${ow}u);\n")
+    out.push_str("  let r = (i / ${ow}u) % ${oh}u;\n")
+    out.push_str("  let s = i % ${ow}u;\n")
+    if pool {
+        out.push_str("  var v = -3.402823466e38;\n")
+        out.push_str("  let c = o;\n")
+    } else {
+        out.push_str("  var v = 0.0;\n")
+        out.push_str("  for (var c = 0u; c < ${cin}u; c++) {\n")
+    }
+    out.push_str("  for (var u = 0u; u < ${kh}u; u++) {\n")
+    out.push_str("    let iy = r * ${sh}u + u - ${ph}u;\n")
+    out.push_str("    if (iy >= ${h}u) { continue; }\n")
+    out.push_str("    for (var j = 0u; j < ${kw}u; j++) {\n")
+    out.push_str("      let ix = s * ${sw}u + j - ${pw}u;\n")
+    out.push_str("      if (ix >= ${w}u) { continue; }\n")
+    out.push_str("      let t = a[${x.offset}u + (c * ${h}u + iy) * ${w}u + ix];\n")
+    if pool {
+        out.push_str("      v = max(v, t);\n")
+    } else {
+        out.push_str("      v += t * w[${base}u + ((o * ${cin}u + c) * ${kh}u + u) * ${kw}u + j];\n")
+    }
+    out.push_str("    }\n  }\n")
+    if !pool { out.push_str("  }\n") }
+    out.push_str("  a[${y.offset}u + i] = v${bias};\n")
+}
+
+fn wg_kernel(
+    mut out: std.bytes.Bytes, mut weights: std.bytes.Bytes, ctx: marrow_core.Context,
+    op: GraphOp, nodes: [EdgeTensor], id: u64,
+) fails { marrow_core.MarrowError } {
+    let y = nodes[id]
+    out.push_str("@compute @workgroup_size(64)\nfn node${id}(@builtin(global_invocation_id) gid: vec3<u32>) {\n")
+    out.push_str("  let i = gid.x;\n  if (i >= ${y.len}u) { return; }\n")
+    let dst = "a[${y.offset}u + i]"
+    match op {
+        GraphOp.LinearNode { src, layer } => {
+            let x = nodes[src.idx]
+            let base = wg_append(mut weights, ctx, layer.weight)?
+            let bias = wg_bias(mut weights, ctx, layer.bias, "i")?
+            out.push_str("  var v = 0.0;\n")
+            out.push_str("  for (var j = 0u; j < ${x.len}u; j++) {\n")
+            out.push_str("    v += a[${x.offset}u + j] * w[${base}u + i * ${x.len}u + j];\n  }\n")
+            out.push_str("  ${dst} = v${bias};\n")
+        }
+        GraphOp.Conv2dNode { src, layer } => {
+            let base = wg_append(mut weights, ctx, layer.weight)?
+            let bias = wg_bias(mut weights, ctx, layer.bias, "o")?
+            let dims = ctx.resolve_meta(layer.weight)?.shape
+            wg_window(mut out, nodes[src.idx], y, dims[2], dims[3], layer.stride_h.to_u64(),
+                layer.stride_w.to_u64(), layer.pad_h.to_u64(), layer.pad_w.to_u64(), false, base, bias)
+        }
+        GraphOp.MaxPool2dNode { src, kh, kw, sh, sw, ph, pw } => {
+            wg_window(mut out, nodes[src.idx], y, kh, kw, sh, sw, ph, pw, true, 0u64, "")
+        }
+        GraphOp.ReluNode { src } => out.push_str("  ${dst} = max(0.0, a[${nodes[src.idx].offset}u + i]);\n")
+        GraphOp.FlattenNode { src, .. } => out.push_str("  ${dst} = a[${nodes[src.idx].offset}u + i];\n")
+        GraphOp.AddNode { lhs, rhs } => out.push_str("  ${dst} = a[${nodes[lhs.idx].offset}u + i] + a[${nodes[rhs.idx].offset}u + i];\n")
+        GraphOp.MulNode { lhs, rhs } => out.push_str("  ${dst} = a[${nodes[lhs.idx].offset}u + i] * a[${nodes[rhs.idx].offset}u + i];\n")
+        _ => fail marrow_core.MarrowError.UnsupportedOp { name: "unsupported WebGPU graph operation" }
+    }
+    out.push_str("}\n")
+}
+
+pub fn export_webgpu(
+    m: ModelCtx, g: GraphBuilder, input: [u64],
+) -> WebGPUModel fails { marrow_core.MarrowError } {
+    let plan = edge_plan(m, g, input)?
+    if plan.scratch > 33554432u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "WebGPU scratch exceeds 128 MiB" }
+    }
+    let shader = std.bytes.Bytes.new()
+    let weights = std.bytes.Bytes.new()
+    let meta = std.bytes.Bytes.new()
+    shader.push_str("@group(0) @binding(0) var<storage, read_write> a: array<f32>;\n")
+    shader.push_str("@group(0) @binding(1) var<storage, read> w: array<f32>;\n")
+    let last = plan.nodes[plan.nodes.len() - 1u64]
+    meta.push_str("{\"version\":1,\"scratch\":${plan.scratch},\"input\":${plan.nodes[0].len},")
+    meta.push_str("\"output\":${last.len},\"offset\":${last.offset},\"groups\":[")
+    for i in 1u64..g.ops.len() {
+        let groups = (plan.nodes[i].len + 63u64) / 64u64
+        if groups > 65535u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "WebGPU dispatch exceeds 65535 workgroups" }
+        }
+        if i != 1u64 { meta.push_str(",") }
+        meta.push_str("${groups}")
+        wg_kernel(mut shader, mut weights, m.ctx, g.ops[i], plan.nodes.view_of(), i)?
+    }
+    if weights.view_of().len() == 0u64 { weights.push_u32_le(0u32) }
+    let size = weights.view_of().len()
+    meta.push_str("],\"weightBytes\":${size}}\n")
+    // Keep buffer offsets and dispatch counts paired with the generated code.
+    shader.push_str("// marrow-webgpu ")
+    shader.push_bytes(meta.view_of())
+    WebGPUModel { shader: move shader, weights: move weights, manifest: move meta }
+}

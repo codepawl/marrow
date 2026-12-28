@@ -563,9 +563,11 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     }
     let model_id = marrow_serve.served_model_id(model_path.clone())
     let model_json = marrow_serve.quoted_model_id(model_id.clone())
-    let has_cuda = ServeGpuSys.gpu_init(1i32) == 0i32
+    let cuda_status = ServeGpuSys.gpu_init(1i32)
+    let has_cuda = cuda_status == 0i32
     if !has_cuda && ServeGpuSys.gpu_init(2i32) != 0i32 {
-        std.sys.Stdio.write_err_bytes("marrow_serve: no CUDA or Metal GPU available\n") catch { _ => {} }
+        let message = marrow_nn.gpu_init_message(cuda_status)
+        std.sys.Stdio.write_err_bytes("marrow_serve: ${message}\n") catch { _ => {} }
         return 4u8
     }
     let is_gguf = ends_with_ci(model_path.clone(), ".gguf")

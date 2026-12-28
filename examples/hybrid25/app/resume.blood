@@ -1,0 +1,133 @@
+namespace hybrid25
+
+const LR: f32 = 0.0001f32
+const SEED: u64 = 2911u64
+
+@derive(Copy)
+struct Stream {
+    batch: u64
+    seq: u64
+    tokens: u64
+    crc: u32
+}
+
+fn parameter_names(reg: marrow_nn.ModuleRegistry, root: u32) -> Vec<str> {
+    let named = reg.named_parameters(root)
+    let names = Vec.with_capacity<str>(named.len())
+    for i in 0u64..named.len() { names.push(named[i].name.clone()) }
+    names
+}
+
+// Version 1 fixes this model layout and the AdamW.with_lr defaults.
+// Keep the exact input position and stream signature beside the optimizer.
+fn cursor(stream: Stream, step: u64, rng_offset: u64) -> Vec<i64> {
+    let saved = Vec.with_capacity<i64>(6u64)
+    saved.push(stream.batch.to_i64())
+    saved.push(stream.seq.to_i64())
+    saved.push(stream.tokens.to_i64())
+    saved.push(stream.crc.to_i64())
+    saved.push((step * stream.batch * stream.seq).to_i64())
+    saved.push(rng_offset.to_i64())
+    saved
+}
+
+fn validate_state(
+    ctx: marrow_core.Context, saved: marrow_io.MckptBundle, stream: Stream, names: [str],
+) fails { marrow_core.MarrowError } {
+    let step = saved.meta.step
+    if step == 0u64 || step > 16_777_216u64 || saved.meta.epoch != 0u64 ||
+        saved.meta.scheduler_name != "constant" || saved.meta.scheduler_last_step != step ||
+        saved.meta.lr.to_f32() != LR || saved.meta.grad_scaler != 1.0f64 ||
+        saved.meta.philox_seed != SEED || saved.meta.philox_offset > 0x7FFF_FFFF_FFFF_FFFFu64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid Hybrid 25M optimizer, scheduler or RNG metadata" }
+    }
+    let .Some(marker) = saved.optim_state.lookup("__hybrid25_v1__") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected a Hybrid 25M training checkpoint" }
+    }
+    let meta = ctx.resolve_meta(marker)?
+    if meta.dtype != .I64 || meta.rank != 1u8 || meta.shape[0u64] != 6u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid hybrid token cursor" }
+    }
+    let values = ctx.to_i64_vec(marker)?
+    let expected = cursor(stream, step, saved.meta.philox_offset)
+    for i in 0u64..expected.len() {
+        if values[i] != expected[i] {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "cursor mismatch. Resume with the same --batch, --seq and token stream" }
+        }
+    }
+    if saved.optim_state.len() != 3u64 * names.len() + 2u64 || !saved.optim_state.contains("__step__") {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "incomplete Hybrid 25M optimizer state" }
+    }
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        for field in ["m", "v", "step"] {
+            if !saved.optim_state.contains("${name}.${field}") {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "missing AdamW ${field} for ${name}" }
+            }
+        }
+    }
+}
+
+fn start_training(
+    mut ctx: marrow_core.Context, mut reg: marrow_nn.ModuleRegistry, model: marrow_nn.CausalLM,
+    device: marrow_core.Device, checkpoint: str, resume: bool, stream: Stream,
+) -> marrow_nn.AdamWTrainer needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !resume {
+        initialize(mut ctx, mut reg, model, checkpoint)?
+        return marrow_nn.AdamWTrainer.new(mut ctx, mut reg, model.mod_id, device, LR)?
+    }
+    let blob = read(checkpoint)?
+    let saved = marrow_io.read_mckpt_bytes(mut ctx, blob.view_of(), false)?
+    let names = parameter_names(reg, model.mod_id)
+    validate_state(ctx, saved, stream, names.view_of())?
+    load_weights(mut ctx, reg, model, saved.weights)?
+    let trainer = marrow_nn.AdamWTrainer.new(mut ctx, mut reg, model.mod_id, device, LR)?
+    trainer.optimizer.load_state_dict_backend(mut ctx, names.view_of(), saved.optim_state)?
+    if trainer.optimizer.step_count != saved.meta.step {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "AdamW step disagrees with metadata" }
+    }
+    // This example requires a gradient on every parameter at every update.
+    for step in trainer.optimizer.param_steps {
+        if step != saved.meta.step {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "inconsistent AdamW parameter step" }
+        }
+    }
+    ctx.set_rng_state(marrow_core.PhiloxState { seed: saved.meta.philox_seed, offset: saved.meta.philox_offset })
+    move trainer
+}
+
+fn finish_training(
+    mut ctx: marrow_core.Context, mut reg: marrow_nn.ModuleRegistry, model: marrow_nn.CausalLM,
+    mut trainer: marrow_nn.AdamWTrainer, stream: Stream, path: str,
+) needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let full = path.ends_with(".mckpt")
+    let step = trainer.optimizer.step_count
+    let rng = ctx.get_rng_state()
+    let state = Map.new<str, marrow_core.Tensor>()
+    if full {
+        let names = parameter_names(reg, model.mod_id)
+        state = trainer.optimizer.export_state_dict_backend(mut ctx, names.view_of())?
+        for i in 0u64..names.len() {
+            let name = names[i].clone()
+            let tick = trainer.optimizer.param_steps[i]
+            state.insert("${name}.step", ctx.from_f32_slice([tick.to_f32()], [1u64], false)?)
+        }
+        let position = cursor(stream, step, rng.offset)
+        state.insert("__hybrid25_v1__", ctx.from_i64_slice(position.view_of(), [position.len()], false)?)
+    }
+    trainer.close(mut ctx)?
+    reg.to_device_backend(mut ctx, model.mod_id, marrow_core.Device.Cpu)?
+    ctx.drain_external_frees_backend()
+    let weights = map_names(reg.state_dict(model.mod_id), model.blocks.len(), true)?
+    let buffer = if full {
+        let meta = marrow_io.CheckpointMeta {
+            step: step, epoch: 0u64, lr: LR.to_f64(), grad_scaler: 1.0f64,
+            philox_seed: rng.seed, philox_offset: rng.offset,
+            scheduler_name: "constant", scheduler_last_step: step,
+        }
+        marrow_io.write_mckpt_bytes(ctx, weights, state, meta)?
+    } else {
+        marrow_io.write_safetensors(ctx, weights)?
+    }
+    write_checkpoint(path, buffer.view_of())?
+}

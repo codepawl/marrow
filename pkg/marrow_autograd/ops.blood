@@ -402,6 +402,7 @@ pub fn ag_l1_loss(mut ctx: marrow_core.Context, mut tape: Tape, pred: marrow_cor
 
 pub fn ag_bce_with_logits(mut ctx: marrow_core.Context, mut tape: Tape, logits: marrow_core.Tensor, target: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let lm0 = ctx.resolve_meta(logits)?
+    validate_bce_inputs(lm0, ctx.resolve_meta(target)?)?
     if marrow_core.dev_is_gpu(lm0.device) {
         // Numerically stable: max(x,0) - x*y + log(1 + exp(-|x|))
         let zero_t = ctx.full_on_device(lm0.shape[0u64..lm0.rank.to_u64()], 0.0f32, lm0.dtype, lm0.device, false)?

@@ -1,0 +1,16 @@
+namespace marrow_nn
+
+test "HF tied embedding accepts a head-only archive and prefers canonical weights" {
+    let embed = "model.embed_tokens.weight"
+    let head = "lm_head.weight"
+    let names = Map.new<str, u64>()
+    names.insert("model.norm.weight", 0u64)
+    assert(hf_embedding_key(true, names.keys_view()) == embed)
+    names.insert(head.clone(), 1u64)
+    assert(hf_embedding_key(false, names.keys_view()) == embed)
+    assert(hf_embedding_key(true, names.keys_view()) == head)
+    names.insert(embed.clone(), 2u64)
+    assert(hf_embedding_key(true, names.keys_view()) == embed)
+    assert(hf_embedding_key(false, names.keys_view()) == embed)
+    assert(hf_embedding_key(true, [embed.clone()]) == embed)
+}

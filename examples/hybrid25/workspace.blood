@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "pkg/marrow_core",
+        "pkg/marrow_autograd",
+        "pkg/marrow_io",
+        "pkg/marrow_optim",
+        "pkg/marrow_nn",
+        "pkg/marrow_cuda",
+        "app",
+    ]
+}

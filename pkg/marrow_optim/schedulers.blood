@@ -54,13 +54,18 @@ pub fn cosine_annealing_warm_restarts_lr(base_lr: f32, min_lr: f32, step: u64, t
     }
     let pi = 3.141592653589793f32
     let t_i = t_0
-    let t_cur = step
-    let mult = if t_mult < 1u64 { 1u64 } else { t_mult }
+    let t_cur = if t_mult <= 1u64 { step % t_0 } else { step }
+    let period = t_i.to_f32()
     while t_cur >= t_i {
         t_cur -= t_i
-        t_i = t_i * mult
+        if t_i > std.u64.MAX / t_mult {
+            period = t_i.to_f32() * t_mult.to_f32()
+            break
+        }
+        t_i *= t_mult
+        period = t_i.to_f32()
     }
-    let progress = t_cur.to_f32() / t_i.to_f32()
+    let progress = t_cur.to_f32() / period
     min_lr + 0.5f32 * (base_lr - min_lr) * (1.0f32 + std.f32.cos(pi * progress))
 }
 
@@ -99,14 +104,14 @@ pub fn wsd_lr(max_lr: f32, min_lr: f32, step: u64, warmup_steps: u64, stable_ste
     if warmup_steps > 0u64 && step < warmup_steps {
         return max_lr * ((step + 1u64).to_f32() / warmup_steps.to_f32())
     }
-    let stable_end = warmup_steps + stable_steps
-    if step < stable_end {
+    let after_warmup = step - warmup_steps
+    if after_warmup < stable_steps {
         return max_lr
     }
     if decay_steps == 0u64 {
         return min_lr
     }
-    cosine_annealing_lr(max_lr, min_lr, step - stable_end, decay_steps)
+    cosine_annealing_lr(max_lr, min_lr, after_warmup - stable_steps, decay_steps)
 }
 
 @derive(Copy)
@@ -300,106 +305,72 @@ pub fn GradScaler.scale_loss_tensor(
     marrow_autograd.ag_mul_scalar(mut ctx, mut tape, loss, scaler.scale)?
 }
 
-/// Checks parameter grads for inf/nan; unscales finite grads in place and returns `true` iff step may run.
-pub fn GradScaler.unscale_and_check(mut scaler: GradScaler, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) -> bool fails { marrow_core.MarrowError } {
-    if !scaler.enabled {
-        return true
+fn GradScaler.inverse(scaler: GradScaler) -> f32 fails { marrow_core.MarrowError } {
+    if !(scaler.scale > 0.0f32 && scaler.scale <= 3.402823466e38f32 && 1.0f32 / scaler.scale <= 3.402823466e38f32) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "GradScaler requires a finite positive scale with a finite reciprocal" }
     }
-    let found_inf = false
-    for i in 0u64..params.len() {
-        if ctx.get_grad(params[i])? is .Some(g) {
-            let gv = ctx.to_f32_vec(g)?
-            for j in 0u64..gv.len() {
-                let v = gv[j]
-                if v != v || (v - v != 0.0f32) {
-                    found_inf = true
-                }
-            }
-        }
-    }
-    if found_inf {
-        scaler.scale = scaler.scale * scaler.backoff_factor
-        scaler.growth_tracker = 0u64
-        return false
-    }
-    let inv_s = 1.0f32 / scaler.scale
-    for i in 0u64..params.len() {
-        if ctx.get_grad(params[i])? is .Some(g) {
-            let gv = ctx.to_f32_vec(g)?
-            for elem in mut gv {
-                elem = elem * inv_s
-            }
-            ctx.replace_f32_data(g, move gv)?
-        }
-    }
-    scaler.growth_tracker += 1u64
-    if scaler.growth_tracker >= scaler.growth_interval {
-        scaler.scale = scaler.scale * scaler.growth_factor
-        scaler.growth_tracker = 0u64
-    }
-    true
+    1.0f32 / scaler.scale
 }
 
-/// GPU-safe inf/nan check + in-place gradient unscaling (reads back only 1 scalar per GPU param).
+fn GradScaler.record(mut scaler: GradScaler, finite: bool) -> bool {
+    if finite {
+        scaler.growth_tracker += 1u64
+        if scaler.growth_tracker < scaler.growth_interval { return true }
+    }
+    let factor = if finite { scaler.growth_factor } else { scaler.backoff_factor }
+    let next = scaler.scale * factor
+    if next > 0.0f32 && next <= 3.402823466e38f32 && 1.0f32 / next <= 3.402823466e38f32 {
+        scaler.scale = next
+    }
+    scaler.growth_tracker = 0u64
+    finite
+}
+
+fn unscale_cpu(mut ctx: marrow_core.Context, grad: marrow_core.Tensor, inv: f32) fails { marrow_core.MarrowError } {
+    let values = ctx.to_f32_vec(grad)?
+    for elem in mut values { elem = elem * inv }
+    ctx.write_f32_inplace(grad, values.view_of())?
+}
+
+/// Skip a disconnected batch. Check the post-unscale range before touching any gradient.
+pub fn GradScaler.unscale_and_check(mut scaler: GradScaler, mut ctx: marrow_core.Context, params: [marrow_core.Tensor]) -> bool fails { marrow_core.MarrowError } {
+    if !scaler.enabled { return true }
+    let inv = scaler.inverse()?
+    if validate_updates(ctx, params, true)? == 0u64 { return false }
+    for p in params {
+        let .Some(g) = ctx.get_grad(p)? else { continue }
+        let values = ctx.to_f32_vec(g)?
+        for v in values {
+            if !(std.f32.abs(v * inv) <= 3.402823466e38f32) { return scaler.record(false) }
+        }
+    }
+    for p in params {
+        if ctx.get_grad(p)? is .Some(g) { unscale_cpu(mut ctx, g, inv)? }
+    }
+    scaler.record(true)
+}
+
+/// CUDA combines all non-finite flags into a single read per device.
 pub fn GradScaler.unscale_and_check_backend(
     mut scaler: GradScaler,
     mut ctx: marrow_core.Context,
     params: [marrow_core.Tensor],
 ) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    if !scaler.enabled {
-        return true
-    }
-    let mark = ctx.begin_scope()
-    defer ctx.end_scope_backend(mark)
-    let found_inf = false
-    for i in 0u64..params.len() {
-        if ctx.get_grad(params[i])? is .Some(g) {
-            let gm = ctx.resolve_meta(g)?
-            if marrow_core.dev_is_gpu(gm.device) {
-                let gf = if gm.dtype == marrow_core.DType.F32 { g } else { ctx.dev_cast_dtype(g, marrow_core.DType.F32)? }
-                let sq = ctx.mul(gf, gf)?
-                let s_dev = ctx.sum_all(sq)?
-                let s_cpu = ctx.to_device_backend(s_dev, marrow_core.Device.Cpu)?
-                let sv = (ctx.to_f32_vec(s_cpu)?)[0u64]
-                if sv != sv || (sv - sv != 0.0f32) {
-                    found_inf = true
-                }
-            } else {
-                let gv = ctx.to_f32_vec(g)?
-                for j in 0u64..gv.len() {
-                    let v = gv[j]
-                    if v != v || (v - v != 0.0f32) {
-                        found_inf = true
-                    }
-                }
-            }
+    if !scaler.enabled { return true }
+    let inv = scaler.inverse()?
+    if validate_updates(ctx, params, true)? == 0u64 { return false }
+    let (_count, finite) = inspect_scaled_gradients(mut ctx, params, inv)?
+    if !finite { return scaler.record(false) }
+    for p in params {
+        let .Some(g) = ctx.get_grad(p)? else { continue }
+        if marrow_core.dev_is_gpu(ctx.resolve_meta(g)?.device) {
+            let mark = ctx.begin_scope()
+            defer ctx.end_scope_backend(mark)
+            let scaled = ctx.mul_scalar(g, inv)?
+            ctx.dev_copy_into_inplace(g, scaled)?
+        } else {
+            unscale_cpu(mut ctx, g, inv)?
         }
     }
-    if found_inf {
-        scaler.scale = scaler.scale * scaler.backoff_factor
-        scaler.growth_tracker = 0u64
-        return false
-    }
-    let inv_s = 1.0f32 / scaler.scale
-    for i in 0u64..params.len() {
-        if ctx.get_grad(params[i])? is .Some(g) {
-            let gm = ctx.resolve_meta(g)?
-            if marrow_core.dev_is_gpu(gm.device) {
-                let scaled = ctx.mul_scalar(g, inv_s)?
-                ctx.dev_copy_into_inplace(g, scaled)?
-            } else {
-                let gv = ctx.to_f32_vec(g)?
-                for elem in mut gv {
-                    elem = elem * inv_s
-                }
-                ctx.replace_f32_data(g, move gv)?
-            }
-        }
-    }
-    scaler.growth_tracker += 1u64
-    if scaler.growth_tracker >= scaler.growth_interval {
-        scaler.scale = scaler.scale * scaler.growth_factor
-        scaler.growth_tracker = 0u64
-    }
-    true
+    scaler.record(true)
 }

@@ -86,12 +86,13 @@ __device__ __forceinline__ float dev_unary_fwd_f(int32_t op, float x, float p0, 
         }
         case 20: {
             float bx = x * p0;
-            return (bx > 20.0f) ? x : (log1pf(expf(bx)) / p0);
+            return (bx > p1) ? x : ((fmaxf(bx, 0.0f) + log1pf(expf(-fabsf(bx)))) / p0);
         }
         case 21: return powf(x, p0);
         case 22: return x + p0;
         case 23: return x * p0;
-        case 24: return fminf(fmaxf(x, p0), p1);
+        case 24:
+        case 31: return fminf(fmaxf(x, p0), p1);
         case 25: return 1.0f / x;
         case 26: return expm1f(x);
         case 27: return log1pf(x);
@@ -149,12 +150,13 @@ __device__ __forceinline__ float dev_unary_bwd_f(int32_t op, float g, float x, f
         }
         case 20: {
             float bx = x * p0;
-            return g * ((bx > 20.0f) ? 1.0f : dev_sigmoid_f(bx));
+            return g * ((bx > p1) ? 1.0f : dev_sigmoid_f(bx));
         }
-        case 21: return g * p0 * powf(x, p0 - 1.0f);
+        case 21: return p0 == 0.0f ? 0.0f : g * p0 * powf(x, p0 - 1.0f);
         case 22: return g;
         case 23: return g * p0;
         case 24: return (x >= p0 && x <= p1) ? g : 0.0f;
+        case 31: return (x > p0 && x < p1) ? g : 0.0f;
         case 25: return -g / (x * x);
         case 26: return g * expf(x);
         case 27: return g / (1.0f + x);
@@ -184,9 +186,28 @@ __global__ void d_fill_any(void* dst, uint64_t n, float val, int32_t dt) {
     if (i < n) dev_store_any(dst, i, val, dt);
 }
 
+__global__ void d_flag_nonfinite(const void* src, unsigned int* flag, uint64_t n, int32_t dt) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !isfinite(dev_load_any(src, i, dt))) {
+        atomicExch(flag, 0x3f800000u);
+    }
+}
+
 __global__ void d_cast_any(const void* src, void* dst, uint64_t n, int32_t src_dt, int32_t dst_dt) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
+        if (src_dt >= 3 && src_dt <= 7 && dst_dt >= 3 && dst_dt <= 7) {
+            int64_t value = src_dt == 3 ? ((const int64_t*)src)[i]
+                          : src_dt == 4 ? (int64_t)((const int32_t*)src)[i]
+                          : src_dt == 5 ? (int64_t)((const uint32_t*)src)[i]
+                                        : (int64_t)((const uint8_t*)src)[i];
+            if (dst_dt == 3) ((int64_t*)dst)[i] = value;
+            else if (dst_dt == 4) ((int32_t*)dst)[i] = (int32_t)value;
+            else if (dst_dt == 5) ((uint32_t*)dst)[i] = (uint32_t)value;
+            else if (dst_dt == 6) ((uint8_t*)dst)[i] = (uint8_t)value;
+            else ((uint8_t*)dst)[i] = value != 0;
+            return;
+        }
         float v = dev_load_any(src, i, src_dt);
         dev_store_any(dst, i, v, dst_dt);
     }
@@ -204,6 +225,14 @@ struct DevStridedParams {
     int64_t st_c[8];
 };
 
+// Shape-only copies must preserve every bit, including 64-bit indices.
+__device__ __forceinline__ void dev_copy_element(const void* src, uint64_t from, void* dst, uint64_t to, int32_t dt) {
+    if (dt == 0 || dt == 4 || dt == 5) ((uint32_t*)dst)[to] = ((const uint32_t*)src)[from];
+    else if (dt == 1 || dt == 2) ((uint16_t*)dst)[to] = ((const uint16_t*)src)[from];
+    else if (dt == 3 || dt == 8) ((uint64_t*)dst)[to] = ((const uint64_t*)src)[from];
+    else ((uint8_t*)dst)[to] = ((const uint8_t*)src)[from];
+}
+
 __global__ void d_copy_contiguous(const void* src, void* dst, DevStridedParams p, int32_t dt) {
     uint64_t lin = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (lin >= p.numel) return;
@@ -215,11 +244,7 @@ __global__ void d_copy_contiguous(const void* src, void* dst, DevStridedParams p
         rem /= s;
         off += idx * p.st_a[d];
     }
-    if (dt == 0) ((float*)dst)[lin] = ((const float*)src)[off];
-    else if (dt == 1 || dt == 2) ((uint16_t*)dst)[lin] = ((const uint16_t*)src)[off];
-    else if (dt == 3 || dt == 8) ((uint64_t*)dst)[lin] = ((const uint64_t*)src)[off];
-    else if (dt == 4 || dt == 5) ((uint32_t*)dst)[lin] = ((const uint32_t*)src)[off];
-    else ((uint8_t*)dst)[lin] = ((const uint8_t*)src)[off];
+    dev_copy_element(src, (uint64_t)off, dst, lin, dt);
 }
 
 __global__ void d_unary_fwd(const void* src, void* dst, uint64_t n, int32_t op, float p0, float p1, int32_t dt) {
@@ -364,6 +389,39 @@ __global__ void d_softmax_bwd_f32(const void* dy, const void* y, void* dx, uint6
         uint64_t idx = base + d * inner;
         float yv = dev_load_f(y, idx, dt);
         dev_store_f(dx, idx, yv * (dev_load_f(dy, idx, dt) - gdot), dt);
+    }
+}
+
+// One block handles one label vector. Return the first invalid ID in input
+// order so malformed input produces the same error as the CPU backend.
+__global__ void d_class_count(const int64_t* ids, int64_t* summary, int64_t size,
+                              int64_t classes, int64_t skip, int64_t enabled) {
+    __shared__ int64_t counts[256];
+    __shared__ int64_t first[256];
+    unsigned int t = threadIdx.x;
+    int64_t n = 0, invalid = size;
+    for (int64_t i = t; i < size; i += blockDim.x) {
+        int64_t id = ids[i];
+        if (enabled && id == skip) continue;
+        if (id < 0 || id >= classes) {
+            invalid = i;
+            break;
+        }
+        ++n;
+    }
+    counts[t] = n;
+    first[t] = invalid;
+    __syncthreads();
+    for (unsigned int d = blockDim.x / 2; d != 0; d >>= 1) {
+        if (t < d) {
+            counts[t] += counts[t + d];
+            if (first[t + d] < first[t]) first[t] = first[t + d];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        summary[0] = first[0] == size ? counts[0] : -1;
+        summary[1] = first[0] == size ? 0 : ids[first[0]];
     }
 }
 
@@ -595,64 +653,7 @@ __global__ void d_rope_offset_f32(
     dev_store_f(y, base + d + half, x0 * sn + x1 * cs, dt);
 }
 
-__global__ void d_sdpa_masked_fwd_f32(
-    const float* q, const float* k, const float* v, const float* mask,
-    float* out, float* lse,
-    uint64_t batch, uint64_t heads, uint64_t kv_heads, uint64_t seq_q, uint64_t seq_k, uint64_t head_dim,
-    int32_t is_causal, int32_t has_mask, float scale
-) {
-    uint64_t row = (uint64_t)blockIdx.x;
-    uint64_t total = batch * heads * seq_q;
-    if (row >= total) return;
-    uint64_t sq = row % seq_q;
-    uint64_t bh = row / seq_q;
-    uint64_t h = bh % heads;
-    uint64_t b = bh / heads;
-    uint64_t group = heads / kv_heads;
-    uint64_t kv_h = h / group;
-    uint64_t q_off = row * head_dim;
-    uint64_t kv_base = (b * kv_heads + kv_h) * seq_k * head_dim;
-    uint64_t max_k = (is_causal != 0 && (sq + 1u) < seq_k) ? (sq + 1u) : seq_k;
-    uint32_t tid = threadIdx.x;
-    __shared__ float sm[256];
-
-    float lmax = -3.4028235e38f;
-    for (uint64_t sk = 0; sk < max_k; ++sk) {
-        float dot = 0.0f;
-        for (uint64_t d = tid; d < head_dim; d += blockDim.x) dot += q[q_off + d] * k[kv_base + sk * head_dim + d];
-        sm[tid] = dot;
-        __syncthreads();
-        for (uint32_t s = blockDim.x >> 1; s > 0u; s >>= 1) {
-            if (tid < s) sm[tid] += sm[tid + s];
-            __syncthreads();
-        }
-        float sc = sm[0] * scale;
-        if (has_mask != 0 && mask) sc += mask[sq * seq_k + sk];
-        if (sc > lmax) lmax = sc;
-        __syncthreads();
-    }
-    float denom = 0.0f;
-    for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[q_off + d] = 0.0f;
-    for (uint64_t sk = 0; sk < max_k; ++sk) {
-        float dot = 0.0f;
-        for (uint64_t d = tid; d < head_dim; d += blockDim.x) dot += q[q_off + d] * k[kv_base + sk * head_dim + d];
-        sm[tid] = dot;
-        __syncthreads();
-        for (uint32_t s = blockDim.x >> 1; s > 0u; s >>= 1) {
-            if (tid < s) sm[tid] += sm[tid + s];
-            __syncthreads();
-        }
-        float sc = sm[0] * scale;
-        if (has_mask != 0 && mask) sc += mask[sq * seq_k + sk];
-        float p = expf(sc - lmax);
-        denom += p;
-        for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[q_off + d] += p * v[kv_base + sk * head_dim + d];
-        __syncthreads();
-    }
-    float inv = denom > 0.0f ? (1.0f / denom) : 0.0f;
-    for (uint64_t d = tid; d < head_dim; d += blockDim.x) out[q_off + d] *= inv;
-    if (tid == 0u && lse) lse[row] = lmax + logf(denom);
-}
+#include "masked_sdpa.inc.cu"
 
 __global__ void d_conv2d_fwd_f32(
     const float* x, const float* w, const float* b, float* y,
@@ -908,7 +909,9 @@ __global__ void d_pool2d_bwd_f32(
     uint64_t base = (n * ch + c) * hi * wi;
     float g = dy[i];
     if (kind == 0) {
-        if (idx_in) atomicAdd(&dx[base + (uint64_t)idx_in[i]], g);
+        if (idx_in && (uint64_t)idx_in[i] < hi * wi) {
+            atomicAdd(&dx[base + (uint64_t)idx_in[i]], g);
+        }
         return;
     }
     if (kind == 2) {
@@ -1109,13 +1112,12 @@ __global__ void d_cat_slice_f32(const void* src, void* dst, uint64_t outer, uint
     uint64_t sd = tmp % src_d;
     uint64_t o = tmp / src_d;
     uint64_t di = (o * dst_d + dst_off + sd) * inner + inn;
-    if (dt == 0 || dt == 4 || dt == 5) ((uint32_t*)dst)[di] = ((const uint32_t*)src)[i];
-    else if (dt == 1 || dt == 2) ((uint16_t*)dst)[di] = ((const uint16_t*)src)[i];
-    else if (dt == 3 || dt == 8) ((uint64_t*)dst)[di] = ((const uint64_t*)src)[i];
-    else ((uint8_t*)dst)[di] = ((const uint8_t*)src)[i];
+    dev_copy_element(src, i, dst, di, dt);
 }
 
-__global__ void d_slice_copy_f32(const float* src, float* dst, int32_t mode, uint64_t outer, uint64_t full_d, uint64_t slice_d, int64_t start, int64_t step, uint64_t inner) {
+__global__ void d_slice_copy_typed(const void* src, void* dst, int32_t mode, uint64_t outer,
+                                   uint64_t full_d, uint64_t slice_d, int64_t start,
+                                   int64_t step, uint64_t inner, int32_t dt) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t total = outer * slice_d * inner;
     if (i >= total) return;
@@ -1126,33 +1128,18 @@ __global__ void d_slice_copy_f32(const float* src, float* dst, int32_t mode, uin
     int64_t fd = start + (int64_t)sd * step;
     if (fd < 0 || fd >= (int64_t)full_d) return;
     uint64_t fi = (o * full_d + (uint64_t)fd) * inner + inn;
-    if (mode == 0) dst[i] = src[fi];
-    else dst[fi] = src[i];
+    dev_copy_element(src, mode == 0 ? fi : i, dst, mode == 0 ? i : fi, dt);
 }
 
-__global__ void d_gather_f32(const float* inp, const int64_t* idx, float* out, uint64_t outer, uint64_t inp_d, uint64_t idx_d, uint64_t inner) {
+__global__ void d_index_copy_typed(const void* inp, const int64_t* idx, void* out, uint64_t outer, uint64_t inp_d, uint64_t idx_d, uint64_t inner, int32_t dt, int32_t select) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t total = outer * idx_d * inner;
-    if (i >= total) return;
-    uint64_t inn = i % inner;
-    uint64_t tmp = i / inner;
-    uint64_t o = tmp / idx_d;
-    int64_t k = idx[i];
-    if (k >= 0 && (uint64_t)k < inp_d) out[i] = inp[(o * inp_d + (uint64_t)k) * inner + inn];
-    else out[i] = 0.0f;
-}
-
-__global__ void d_index_select_f32(const float* inp, const int64_t* idx, float* out, uint64_t outer, uint64_t inp_d, uint64_t idx_len, uint64_t inner) {
-    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t total = outer * idx_len * inner;
-    if (i >= total) return;
-    uint64_t inn = i % inner;
-    uint64_t tmp = i / inner;
-    uint64_t d = tmp % idx_len;
-    uint64_t o = tmp / idx_len;
-    int64_t k = idx[d];
-    if (k >= 0 && (uint64_t)k < inp_d) out[i] = inp[(o * inp_d + (uint64_t)k) * inner + inn];
-    else out[i] = 0.0f;
+    if (i >= outer * idx_d * inner) return;
+    uint64_t row = i / inner;
+    int64_t k = idx[select ? row % idx_d : i];
+    if (k >= 0 && (uint64_t)k < inp_d) {
+        uint64_t src = ((row / idx_d) * inp_d + (uint64_t)k) * inner + i % inner;
+        dev_copy_element(inp, src, out, i, dt);
+    }
 }
 
 __global__ void d_scatter_add_f32(const float* src, const int64_t* idx, float* dst, int32_t mode, uint64_t outer, uint64_t dst_d, uint64_t idx_d, uint64_t inner) {

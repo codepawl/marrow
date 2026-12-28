@@ -1,0 +1,293 @@
+namespace marrow_nn
+
+priv fn graph_assert_close(a: Vec<f32>, b: Vec<f32>) {
+    assert(a.len() == b.len())
+    for i in 0u64..a.len() {
+        assert(std.f32.abs(a[i] - b[i]) < 1e-5f32)
+    }
+}
+
+test "compiled graph reuses a two-slot plan across shapes and frees intermediates" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(100u64, "chain")
+        m.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let n = g.input()
+            for _ in 0u64..12u64 {
+                let s = g.sigmoid(n)
+                n = g.mul(n, s)
+            }
+            let x = m.ctx.randn_f32([8u64, 4u64], false)?
+            let base = m.ctx.live_counts()
+            let mark = m.begin_step()
+            let y = g.forward(mut m, x)?
+            let expected = m.ctx.to_f32_vec(y)?
+            assert(m.ctx.live_counts().0 == base.0 + 24u64)
+            m.end_step(mark)
+            let plan = CompiledGraph.new(move g, n)?
+            assert(plan.op_count() == 12u64 && plan.fusion_count() == 12u64)
+            assert(plan.slot_count() == 2u64)
+            let mark2 = m.begin_step()
+            let actual = plan.forward(mut m, x)?
+            graph_assert_close(expected, m.ctx.to_f32_vec(actual)?)
+            assert(m.ctx.live_counts().0 == base.0 + 1u64)
+            assert(m.ctx.live_counts().1 == base.1 + 1u64)
+            m.end_step(mark2)
+            for rows in 1u64..5u64 {
+                let step = m.begin_step()
+                let batch = m.ctx.ones_f32([rows, 3u64], false)?
+                let result = plan.forward(mut m, batch)?
+                let meta = m.ctx.resolve_meta(result)?
+                assert(meta.shape[0u64] == rows && meta.shape[1u64] == 3u64)
+                m.end_step(step)
+                assert(m.ctx.live_counts().0 == base.0 && m.ctx.live_counts().1 == base.1)
+            }
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph preserves live sigmoid fanout, views, identity aliases and repeated operands" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(101u64, "fanout")
+        m.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let src = g.input()
+            let s = g.sigmoid(src)
+            let gate = g.mul(s, src)
+            let alias = g.dropout(mut m, "drop", gate, 0.5f32)
+            let branch = g.add(gate, s)
+            let view = g.reshape(alias, [4u64])
+            let pair = g.add(view, view)
+            let out = g.add(g.reshape(branch, [4u64]), pair)
+            m.eval()
+            let x = m.ctx.randn_f32([2u64, 2u64], false)?
+            let start = m.begin_step()
+            let y = g.forward(mut m, x)?
+            let expected = m.ctx.to_f32_vec(y)?
+            m.end_step(start)
+            let plan = CompiledGraph.new(move g, out)?
+            assert(plan.fusion_count() == 0u64 && plan.pruned_count() == 0u64)
+            let z = plan.forward(mut m, x)?
+            graph_assert_close(expected, m.ctx.to_f32_vec(z)?)
+            assert(m.ctx.live_counts().0 == 2u64 && m.ctx.live_counts().1 == 2u64)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph prunes disconnected work but preserves dropout RNG and selected output" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(102u64, "branches")
+        m.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let src = g.input()
+            let s = g.sigmoid(src)
+            let _dead = g.relu(s)
+            let _rng = g.dropout(mut m, "rng", src, 0.5f32)
+            let out = g.mul(s, src)
+            let _later = g.dropout(mut m, "later", src, 0.5f32)
+            m.train()
+            let x = m.ctx.randn_f32([8u64], false)?
+            let before = m.ctx.get_rng_state()
+            let y = g.forward_node(mut m, x, out)?
+            let expected = m.ctx.to_f32_vec(y)?
+            let after = m.ctx.get_rng_state()
+            assert(after.offset > before.offset)
+            m.ctx.set_rng_state(before)
+            let plan = CompiledGraph.new(move g, out)?
+            assert(plan.op_count() == 2u64 && plan.pruned_count() == 1u64 && plan.fusion_count() == 1u64)
+            let z = plan.forward(mut m, x)?
+            graph_assert_close(expected, m.ctx.to_f32_vec(z)?)
+            assert(m.ctx.get_rng_state().offset == after.offset)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph fused gate matches eager gradients through both projections in eval" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(103u64, "gate")
+        try {
+            let g = GraphBuilder.new()
+            let src = g.input()
+            let gate = g.linear(mut m, "gate", src, 3u64, 4u64, false)?
+            let up = g.linear(mut m, "up", src, 3u64, 4u64, false)?
+            let s = g.sigmoid(gate)
+            let out = g.mul(g.mul(s, gate), up)
+            let x = m.ctx.randn_f32([2u64, 3u64], false)?
+            m.ctx.set_requires_grad(x, true)?
+            m.eval()
+            let params = m.params()
+            assert(params.len() == 2u64)
+            let y = g.forward(mut m, x)?
+            let loss = marrow_autograd.ag_sum_all(mut m.ctx, mut m.tape, y)?
+            m.tape.backward(mut m.ctx, loss, .None, false)?
+            let .Some(dx) = m.ctx.get_grad(x)? else {
+                assert(false)
+                return
+            }
+            let .Some(dg) = m.ctx.get_grad(params[0u64])? else {
+                assert(false)
+                return
+            }
+            let .Some(du) = m.ctx.get_grad(params[1u64])? else {
+                assert(false)
+                return
+            }
+            let expect_x = m.ctx.to_f32_vec(dx)?
+            let expect_g = m.ctx.to_f32_vec(dg)?
+            let expect_u = m.ctx.to_f32_vec(du)?
+            m.ctx.zero_grad(x)?
+            m.ctx.zero_grad(params[0u64])?
+            m.ctx.zero_grad(params[1u64])?
+            m.tape.clear()
+            let plan = CompiledGraph.new(move g, out)?
+            assert(plan.op_count() == 4u64 && plan.fusion_count() == 1u64)
+            let z = plan.forward(mut m, x)?
+            graph_assert_close(m.ctx.to_f32_vec(y)?, m.ctx.to_f32_vec(z)?)
+            let loss2 = marrow_autograd.ag_sum_all(mut m.ctx, mut m.tape, z)?
+            m.tape.backward(mut m.ctx, loss2, .None, false)?
+            let .Some(ax) = m.ctx.get_grad(x)? else {
+                assert(false)
+                return
+            }
+            let .Some(ag) = m.ctx.get_grad(params[0u64])? else {
+                assert(false)
+                return
+            }
+            let .Some(au) = m.ctx.get_grad(params[1u64])? else {
+                assert(false)
+                return
+            }
+            graph_assert_close(expect_x, m.ctx.to_f32_vec(ax)?)
+            graph_assert_close(expect_g, m.ctx.to_f32_vec(ag)?)
+            graph_assert_close(expect_u, m.ctx.to_f32_vec(au)?)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph rejects invalid topology and cleans no-grad temporaries on error" {
+    let bad = GraphBuilder.new()
+    let cycle = bad.relu(NodeId { idx: 1u64 })
+    let rejected = try {
+        let _plan = CompiledGraph.new(move bad, cycle)?
+        false
+    } catch {
+        marrow_core.MarrowError.ShapeMismatch { .. } => true
+        _ => false
+    }
+    assert(rejected)
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(104u64, "bounds")
+        m.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let src = g.input()
+            let _dead = g.reshape(src, [99u64])
+            let out = g.reshape(g.relu(src), [2u64])
+            let plan = CompiledGraph.new(move g, out)?
+            assert(plan.pruned_count() == 1u64)
+            let x = m.ctx.ones_f32([4u64], false)?
+            let failed = try {
+                let _y = plan.forward(mut m, x)?
+                false
+            } catch { _ => true }
+            assert(failed && m.ctx.live_counts().0 == 1u64 && m.ctx.live_counts().1 == 1u64)
+            let smaller = m.ctx.ones_f32([1u64, 2u64], false)?
+            let y = plan.forward(mut m, smaller)?
+            assert(m.ctx.to_f32_vec(y)?[0u64] == 1.0f32)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph reuses two CPU allocations across a long chain" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let eager = ModelCtx.new(105u64, "eager")
+        let compact = ModelCtx.new(105u64, "compact")
+        eager.tape.set_grad_enabled(false)
+        compact.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let last = g.input()
+            for _ in 0u64..20u64 { last = g.relu(last) }
+            let a = eager.ctx.ones_f32([512u64], false)?
+            let b = compact.ctx.ones_f32([512u64], false)?
+            let mark = eager.begin_step()
+            let _eager = g.forward(mut eager, a)?
+            eager.end_step(mark)
+            let plan = CompiledGraph.new(move g, last)?
+            assert(plan.op_count() == 20u64 && plan.fusion_count() == 0u64)
+            for _ in 0u64..3u64 {
+                let step = compact.begin_step()
+                let _result = plan.forward(mut compact, b)?
+                compact.end_step(step)
+                // Equal-size pure F32 outputs. Every new buffer ends up in
+                // the same pool bucket once the step ends.
+                assert(compact.ctx.pool_cached_bytes > 0u64)
+                assert(compact.ctx.pool_cached_bytes * 10u64 == eager.ctx.pool_cached_bytes)
+            }
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph input-only plans validate stale handles and preserve caller ownership" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(106u64, "identity")
+        m.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let src = g.input()
+            let _after = g.relu(src)
+            let plan = CompiledGraph.new(move g, src)?
+            assert(plan.slot_count() == 1u64 && plan.op_count() == 0u64)
+            let step = m.begin_step()
+            let x = m.ctx.ones_f32([1u64], false)?
+            let y = plan.forward(mut m, x)?
+            assert(y.key_raw == x.key_raw)
+            m.end_step(step)
+            let stale = try {
+                let _old = plan.forward(mut m, x)?
+                false
+            } catch {
+                marrow_core.MarrowError.StaleHandle { .. } => true
+                _ => false
+            }
+            assert(stale)
+        } catch { _ => { assert(false) } }
+    }
+}
+
+test "compiled graph keeps disconnected batch norm state across mode changes" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let m = ModelCtx.new(107u64, "stats")
+        m.tape.set_grad_enabled(false)
+        try {
+            let g = GraphBuilder.new()
+            let src = g.input()
+            let branch = g.relu(src)
+            let _stats = g.bn2d(mut m, "bn", branch, 1u64)?
+            let out = g.tanh(src)
+            let state = m.reg.state_dict(m.root_id)
+            let .Some(mean) = state.lookup("bn.running_mean") else {
+                assert(false)
+                return
+            }
+            let plan = CompiledGraph.new(move g, out)?
+            let x = m.ctx.ones_f32([2u64, 1u64, 2u64, 2u64], false)?
+            let base = m.ctx.live_counts()
+            m.train()
+            let step = m.begin_step()
+            let _training = plan.forward(mut m, x)?
+            m.end_step(step)
+            let train_mean = m.ctx.to_f32_vec(mean)?[0u64]
+            assert(std.f32.abs(train_mean - 0.1f32) < 1e-5f32)
+            m.eval()
+            let eval_step = m.begin_step()
+            let _eval = plan.forward(mut m, x)?
+            m.end_step(eval_step)
+            assert(m.ctx.to_f32_vec(mean)?[0u64] == train_mean)
+            assert(m.ctx.live_counts().0 == base.0 && m.ctx.live_counts().1 == base.1)
+        } catch { _ => { assert(false) } }
+    }
+}

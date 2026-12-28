@@ -44,8 +44,8 @@ pub fn parse_hf_uri(uri: str) -> HfRef fails { marrow_core.MarrowError } {
     } else {
         repo = slice_str(bs, after_org, bs.len())
     }
-    if org.is_empty() || repo.is_empty() || filename.is_empty() {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid hf:// URI components" }
+    if !valid_id(org) || !valid_id(repo) || repo.ends_with(".git") || !valid_file(filename) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected hf://org/repo[:relative/file] with portable path components" }
     }
     HfRef { org: org, repo: repo, filename: filename }
 }
@@ -58,64 +58,191 @@ fn cache_base(marrow: str, hf: str, home: str, temp: str) -> str {
     ".marrow_cache"
 }
 
-/// Use an explicit cache root first. Otherwise choose the user cache scanned by the local CLIs.
-pub fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env } {
+fn hub_base() -> str needs { std.sys.Env } {
     let profile = std.sys.Env.var("USERPROFILE") ?? ""
     let home = if profile.is_empty() { std.sys.Env.var("HOME") ?? "" } else { profile }
-    let base = cache_base(
+    cache_base(
         std.sys.Env.var("MARROW_CACHE_DIR") ?? "", std.sys.Env.var("HF_HOME") ?? "",
         home, std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMPDIR") ?? ""),
     )
-    let safe_file = std.bytes.Bytes.new()
-    let fb = std.bytes.of_str(h.filename.clone())
-    for i in 0u64..fb.len() {
-        let ch = fb[i]
-        if ch == 47u8 || ch == 92u8 { safe_file.push_byte(95u8) }
-        else { safe_file.push_byte(ch) }
+}
+
+fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for ch in std.bytes.of_str(s) {
+        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
     }
-    let sf = std.bytes.Bytes.into_str_lossy(move safe_file)
-    "${base}/hub/${h.org}--${h.repo}/${sf}"
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+fn valid_component(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.is_empty() || bs.len() > 255u64 || bs[bs.len() - 1u64] == 46u8 { return false }
+    for ch in bs {
+        if !((ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) ||
+            (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 46u8 || ch == 95u8) {
+            return false
+        }
+    }
+    let dot = find_byte(bs, 46u8, 0u64)
+    let stem = if dot < 0i64 { ascii_lower(s) } else { ascii_lower(slice_str(bs, 0u64, dot.to_u64())) }
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    let name = std.bytes.of_str(stem)
+    if name.len() == 4u64 && name[3] >= 49u8 && name[3] <= 57u8 {
+        let prefix = slice_str(name, 0u64, 3u64)
+        if prefix == "com" || prefix == "lpt" { return false }
+    }
+    true
+}
+
+fn valid_id(s: str) -> bool {
+    if !valid_component(s) { return false }
+    let b = std.bytes.of_str(s)
+    if b.len() > 96u64 || b[0] == 45u8 || b[0] == 46u8 || b[b.len() - 1u64] == 45u8 { return false }
+    for i in 1u64..b.len() {
+        if (b[i] == 45u8 || b[i] == 46u8) && b[i] == b[i-1u64] { return false }
+    }
+    true
+}
+
+fn valid_file(filename: str) -> bool {
+    let b = std.bytes.of_str(filename)
+    let start = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 {
+            if !valid_component(slice_str(b, start, i)) { return false }
+            start = i + 1u64
+        }
+    }
+    valid_component(slice_str(b, start, b.len()))
+}
+
+fn normalize_revision(value: str) -> str fails { marrow_core.MarrowError } {
+    if value == "main" { return "main" }
+    let rev = ascii_lower(value)
+    let b = std.bytes.of_str(rev)
+    let valid = b.len() == 40u64
+    for ch in b {
+        if !(ch >= 48u8 && ch <= 57u8) && !(ch >= 97u8 && ch <= 102u8) { valid = false }
+    }
+    if !valid {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "use main or a full 40-digit hexadecimal commit for --revision" }
+    }
+    rev
+}
+
+fn snapshot_path(base: str, h: view HfRef, revision: str) -> str {
+    let suffix = if revision == "main" { "" } else { "@${revision}" }
+    "${base}/hub/${h.org}--${h.repo}${suffix}/${h.filename}"
+}
+
+pub fn resolve_cache_path(h: view HfRef) -> str needs { std.sys.Env } {
+    snapshot_path(hub_base(), h, "main")
+}
+
+fn file_url(h: view HfRef, revision: str) -> str {
+    "https://huggingface.co/${h.org}/${h.repo}/resolve/${revision}/${h.filename}"
 }
 
 pub fn hf_download_url(h: view HfRef) -> str {
-    "https://huggingface.co/${h.org}/${h.repo}/resolve/main/${h.filename}"
+    file_url(h, "main")
 }
 
-/// Check local cache first; download via `curl` into `.tmp` and rename atomically on cache miss.
-pub fn pull_hf_file(uri: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
+pub struct HubLocation {
+    pub path: str
+    pub url: str
+    pub revision: str
+}
+
+pub fn resolve_hf_file(uri: str, revision: str) -> HubLocation needs { std.sys.Env } fails { marrow_core.MarrowError } {
     let h = parse_hf_uri(uri)?
-    let dst = resolve_cache_path(h)
-    let hit = std.sys.Fs.exists(dst.clone()) catch { _ => false }
-    if hit {
-        return (dst, true)
+    let rev = normalize_revision(revision)?
+    HubLocation {
+        path: snapshot_path(hub_base(), h, rev),
+        url: file_url(h, rev),
+        revision: move rev,
     }
-    let url = hf_download_url(h)
-    let tmp = "${dst}.tmp"
+}
+
+fn offline_requested() -> bool needs { std.sys.Env } {
+    let value = ascii_lower(std.sys.Env.var("HF_HUB_OFFLINE") ?? "")
+    value == "1" || value == "yes" || value == "true" || value == "on"
+}
+
+/// A case-insensitive filesystem can report a hit for a different Hub URL.
+/// Match the spelling of each existing component below the cache root.
+pub fn check_cache_spelling(path: str) needs { std.sys.Fs, std.sys.Env } fails { marrow_core.MarrowError } {
+    let parent = "${hub_base()}/hub"
+    let b = std.bytes.of_str(path)
+    let start = parent.len() + 1u64
+    for i in start..(b.len() + 1u64) {
+        if i < b.len() && b[i] != 47u8 { continue }
+        let name = slice_str(b, start, i)
+        let child = "${parent}/${name}"
+        let exists = std.sys.Fs.exists(child.clone()) catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "cannot check cache path ${child}" }
+        }
+        if !exists { return }
+        let siblings = std.sys.Fs.list(parent) catch {
+            _ => fail marrow_core.MarrowError.Io { detail: "cannot inspect the model cache at ${parent}" }
+        }
+        let found = false
+        for j in 0u64..siblings.len() {
+            if siblings[j].name == name {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail marrow_core.MarrowError.Io { detail: "cache path case mismatch at ${child}. Use the exact spelling or a separate MARROW_CACHE_DIR." }
+        }
+        parent = child
+        start = i + 1u64
+    }
+}
+
+pub fn cached_size(path: str) -> u64 needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let meta = std.sys.Fs.stat(path.clone()) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot stat cached file ${path}" }
+    }
+    if meta.kind != std.sys.FileKind.File || meta.len == 0u64 {
+        fail marrow_core.MarrowError.Io { detail: "expected a nonempty regular file at ${path}" }
+    }
+    meta.len
+}
+
+fn fetch(url: str, tmp: str) needs { std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
     let curl_bin = if std.os.windows() { "curl.exe" } else { "curl" }
     let args = Vec.new<str>()
-    args.push("-fsSL")
+    // Disable curlrc, URL globbing and non-HTTPS redirects. Keep credentials
+    // off the command line and out of the model cache.
+    args.push("-q")
+    args.push("-gfsSL")
+    args.push("--proto")
+    args.push("=https")
     args.push("--create-dirs")
-    args.push("-C")
-    args.push("-")
     args.push("--retry")
     args.push("3")
-    let tok = std.sys.Env.var("HF_TOKEN") ?? (std.sys.Env.var("HUGGING_FACE_HUB_TOKEN") ?? "")
-    let hdr_tmp = "${dst}.hdr.tmp"
-    let has_hdr_file = false
-    if !tok.is_empty() {
-        let hdr_body = "header = \"Authorization: Bearer ${tok}\"\n"
-        std.sys.Fs.write(hdr_tmp.clone(), std.bytes.of_str(hdr_body)) catch {
-            _ => fail marrow_core.MarrowError.Io { detail: "marrow_hub failed writing temp auth config" }
-        }
-        has_hdr_file = true
-        args.push("-K")
-        args.push(hdr_tmp.clone())
+    args.push("--connect-timeout")
+    args.push("30")
+    args.push("--max-time")
+    args.push("3600")
+    if !(std.sys.Env.var("HF_TOKEN") ?? "").is_empty() {
+        args.push("--variable")
+        args.push("%HF_TOKEN")
+        args.push("--expand-header")
+        args.push("Authorization: Bearer {{HF_TOKEN}}")
+    } else if !(std.sys.Env.var("HUGGING_FACE_HUB_TOKEN") ?? "").is_empty() {
+        args.push("--variable")
+        args.push("%HUGGING_FACE_HUB_TOKEN")
+        args.push("--expand-header")
+        args.push("Authorization: Bearer {{HUGGING_FACE_HUB_TOKEN}}")
     }
     args.push("-o")
     args.push(tmp.clone())
-    args.push(url)
+    args.push(url.clone())
     let cmd = std.sys.Command {
-        program: curl_bin,
+        program: curl_bin.clone(),
         args: move args,
         cwd: ".",
         env: .None,
@@ -128,19 +255,53 @@ pub fn pull_hf_file(uri: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, st
         std.sys.Process.run(cmd)?
     } catch {
         std.sys.Nonzero { .. } => {
-            if has_hdr_file { std.sys.Fs.remove(hdr_tmp) catch { _ => {} } }
-            fail marrow_core.MarrowError.Io { detail: "marrow_hub curl returned non-zero exit status" }
+            fail marrow_core.MarrowError.Io { detail: "curl failed for ${url}. Check the revision, file and access. Tokens require curl 8.3 or newer." }
         }
         std.sys.IoError { .. } => {
-            if has_hdr_file { std.sys.Fs.remove(hdr_tmp) catch { _ => {} } }
-            fail marrow_core.MarrowError.Io { detail: "marrow_hub curl io error" }
+            fail marrow_core.MarrowError.Io { detail: "could not run ${curl_bin}. Check PATH and network availability." }
         }
     }
-    if has_hdr_file {
-        std.sys.Fs.remove(hdr_tmp) catch { _ => {} }
+}
+
+/// Return the local path and whether the file was already cached.
+/// Offline misses never invoke curl or create files.
+pub fn pull_hf_file_at(
+    uri: str, revision: str, offline: bool,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
+    let loc = resolve_hf_file(uri, revision)?
+    let dst = loc.path.clone()
+    check_cache_spelling(dst)?
+    let hit = std.sys.Fs.exists(dst.clone()) catch {
+        _ => fail marrow_core.MarrowError.Io { detail: "cannot check cache path ${dst}" }
     }
-    std.sys.Fs.rename(tmp, dst.clone()) catch {
-        err => fail marrow_core.MarrowError.Io { detail: "marrow_hub atomic rename failed: ${std.text.show(err)}" }
+    if hit {
+        let _size = cached_size(dst)?
+        return (dst, true)
+    }
+    if offline || offline_requested() {
+        fail marrow_core.MarrowError.Io { detail: "offline cache miss at ${dst}. Pull this revision online first." }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(dst.clone())
+    let tmp = "${dst}@tmp-${pid}-${nonce}"
+    defer {
+        std.sys.Fs.remove(tmp.clone()) catch { _ => {} }
+    }
+    fetch(loc.url, tmp)?
+    let _size = cached_size(tmp)?
+    std.sys.Fs.rename(tmp.clone(), dst.clone()) catch {
+        _ => {
+            // Another process can win the publish race on Windows.
+            if std.sys.Fs.exists(dst.clone()) catch { _ => false } {
+                check_cache_spelling(dst)?
+                let _winner = cached_size(dst)?
+                return (dst, true)
+            }
+            fail marrow_core.MarrowError.Io { detail: "cannot publish cache file at ${dst}" }
+        }
     }
     (dst, false)
+}
+
+pub fn pull_hf_file(uri: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { marrow_core.MarrowError } {
+    pull_hf_file_at(uri, "main", false)?
 }

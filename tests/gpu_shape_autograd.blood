@@ -1,0 +1,178 @@
+/// Strict GPU shape checks with a closed-form reference for all outputs and gradients.
+namespace a2_gate
+
+fn check(ok: bool, msg: str) fails { marrow_core.MarrowError } {
+    if !ok { fail marrow_core.MarrowError.Io { detail: msg.clone() } }
+}
+
+fn probe(dev: marrow_core.Device, dt: marrow_core.DType) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(2911u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let n = 32768u64
+    let input = Vec.with_capacity<f32>(n)
+    let upstream = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        input.push((i % 251u64).to_f32())
+        upstream.push((i % 197u64 + 1u64).to_f32())
+    }
+    let host = ctx.from_f32_slice(input.view_of(), [2u64, 128u64, 128u64], false)?
+    let x0 = ctx.to_device_backend(host, dev)?
+    let x = if dt == marrow_core.DType.F32 { x0 } else { ctx.dev_cast_dtype(x0, dt)? }
+    ctx.set_requires_grad(x, true)?
+    let split = marrow_autograd.ag_reshape(mut ctx, mut tape, x, [2u64, 128u64, 8u64, 16u64])?
+    let heads = marrow_autograd.ag_permute(mut ctx, mut tape, split, [0i64, -2i64, 1i64, -1i64])?
+    let k = marrow_autograd.ag_slice_dim(mut ctx, mut tape, heads, -1i64, 1i64, 16i64)?
+    let gate = marrow_autograd.ag_slice_dim(mut ctx, mut tape, heads, -1i64, 0i64, 1i64)?
+    let cat = marrow_autograd.ag_cat(mut ctx, mut tape, [k, gate], -1i64)?
+    let shifted = marrow_autograd.ag_slice_dim(mut ctx, mut tape, cat, 2i64, 0i64, -1i64)?
+    let zeros = if dev == marrow_core.Device.Cpu {
+        ctx.zeros([2u64, 8u64, 1u64, 16u64], dt, false)?
+    } else {
+        ctx.full_on_device([2u64, 8u64, 1u64, 16u64], 0.0f32, dt, dev, false)?
+    }
+    let stacked = marrow_autograd.ag_cat(mut ctx, mut tape, [zeros, shifted], 2i64)?
+    let time = marrow_autograd.ag_transpose(mut ctx, mut tape, stacked, 1i64, 2i64)?
+    let expanded = marrow_autograd.ag_unsqueeze(mut ctx, mut tape, time, -2i64)?
+    let flat = marrow_autograd.ag_reshape(mut ctx, mut tape, expanded, [n])?
+    check(ctx.resolve_meta(flat)?.device == dev, "output device")?
+    let seed0 = ctx.to_device_backend(ctx.from_f32_slice(upstream.view_of(), [n], false)?, dev)?
+    let seed = if dt == marrow_core.DType.F32 { seed0 } else { ctx.dev_cast_dtype(seed0, dt)? }
+    tape.backward(mut ctx, flat, .Some(seed), false)?
+    let .Some(dx) = ctx.get_grad(x)? else { fail marrow_core.MarrowError.Io { detail: "missing leaf gradient" } }
+    check(ctx.resolve_meta(dx)?.device == dev, "gradient device")?
+    let out = ctx.to_f32_vec(ctx.to_device_backend(flat, marrow_core.Device.Cpu)?)?
+    let grad = ctx.to_f32_vec(ctx.to_device_backend(dx, marrow_core.Device.Cpu)?)?
+    check(out.len() == n && grad.len() == n, "wrong sizes")?
+    for i in 0u64..n {
+        let t = (i / 128u64) % 128u64
+        let base = i - (i % 16u64)
+        let expected = if t == 0u64 { 0.0f32 } else { input[base - 128u64 + ((i + 1u64) % 16u64)] }
+        let expected_grad = if t == 127u64 { 0.0f32 } else { upstream[base + 128u64 + ((i + 15u64) % 16u64)] }
+        if out[i] != expected { fail marrow_core.MarrowError.Io { detail: "forward mismatch at ${i}" } }
+        if grad[i] != expected_grad { fail marrow_core.MarrowError.Io { detail: "gradient mismatch at ${i}" } }
+    }
+    ctx.zero_grad_backend(x)?
+    ctx.end_scope_backend(mark)
+}
+
+fn edges(dev: marrow_core.Device) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(17u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let tape = marrow_autograd.Tape.new()
+    let values = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    let x = ctx.to_device_backend(ctx.from_f32_slice(values, [2u64, 4u64], false)?, dev)?
+    ctx.set_requires_grad(x, true)?
+    let row = marrow_autograd.ag_slice_dim(mut ctx, mut tape, x, 0i64, 1i64, 2i64)?
+    let packed = marrow_autograd.ag_contiguous(mut ctx, mut tape, row)?
+    let ok = true
+    if dev != marrow_core.Device.Cpu {
+        if ctx.resolve_meta(packed)?.storage_offset != 0i64 {
+            std.sys.Stdio.eprintln("device contiguous offset")
+            ok = false
+        }
+    }
+    let a = ctx.to_device_backend(ctx.from_i64_slice([16777217i64, 12i64, 22i64], [3u64], false)?, dev)?
+    let val = ctx.to_device_backend(ctx.from_i64_slice([33554435i64], [1u64], false)?, dev)?
+    let joined = ctx.cat([a, val], 0i64)?
+    let ids = ctx.to_i64_vec(ctx.to_device_backend(joined, marrow_core.Device.Cpu)?)?
+    check(ids[0u64] == 16777217i64 && ids[3u64] == 33554435i64, "integer cat lost precision")?
+    let out = ctx.slice_scatter(a, val, 0i64, 1i64, 2i64, 1i64)?
+    let iv = ctx.to_i64_vec(ctx.to_device_backend(out, marrow_core.Device.Cpu)?)?
+    if iv[0u64] != 16777217i64 || iv[1u64] != 33554435i64 || iv[2u64] != 22i64 {
+        std.sys.Stdio.eprintln("integer slice copy lost precision")
+        ok = false
+    }
+    let bad_cat = try {
+        let _bad = ctx.cat([row, x], 1i64)?
+        true
+    } catch { _ => false }
+    if bad_cat {
+        std.sys.Stdio.eprintln("cat failed to reject shape")
+        ok = false
+    }
+    let bad_axis = try {
+        let _bad = ctx.cat([row, x], -3i64)?
+        true
+    } catch { _ => false }
+    check(!bad_axis, "invalid cat dimension")?
+    let bad_select = try {
+        let _bad = ctx.select_scatter(x, packed, 0i64, -3i64)?
+        true
+    } catch { _ => false }
+    check(!bad_select, "invalid select index")?
+    let bad_scatter = try {
+        let _bad = ctx.slice_scatter(row, x, 1i64, 0i64, 4i64, 1i64)?
+        true
+    } catch { _ => false }
+    if bad_scatter {
+        std.sys.Stdio.eprintln("scatter failed to reject shape")
+        ok = false
+    }
+    let bad_step = try {
+        let _bad = ctx.slice_scatter(x, x, 1i64, 0i64, 4i64, 0i64)?
+        true
+    } catch { _ => false }
+    if bad_step {
+        std.sys.Stdio.eprintln("scatter failed to reject zero step")
+        ok = false
+    }
+    let step = ctx.slice(x, [marrow_core.SliceArg.All, marrow_core.SliceArg.Range { start: 90i64, stop: -9i64, step: -2i64 }])?
+    let sv = ctx.to_f32_vec(ctx.to_device_backend(step, marrow_core.Device.Cpu)?)?
+    check(sv.len() == 4u64 && sv[0u64] == 4.0f32 && sv[1u64] == 2.0f32 && sv[2u64] == 8.0f32 && sv[3u64] == 6.0f32, "reverse stepped range")?
+    if dev != marrow_core.Device.Cpu {
+        let gather = ctx.dev_slice_copy(x, x, 0i64, 1i64, 90i64, -9i64, -2i64)?
+        let gv = ctx.to_f32_vec(ctx.to_device_backend(gather, marrow_core.Device.Cpu)?)?
+        check(gv.len() == 4u64, "reverse gather width")?
+        for j in 0u64..4u64 { check(gv[j] == sv[j], "reverse gather value")? }
+        let host = ctx.from_f32_slice(values, [2u64, 4u64], false)?
+        let bad_dev = try {
+            let _bad = ctx.cat([x, host], 0i64)?
+            true
+        } catch { _ => false }
+        check(!bad_dev, "mixed devices")?
+        let half = ctx.dev_cast_dtype(x, marrow_core.DType.F16)?
+        let bad_dt = try {
+            let _bad = ctx.cat([x, half], 0i64)?
+            true
+        } catch { _ => false }
+        check(!bad_dt, "mixed dtypes")?
+    }
+    let rev = marrow_autograd.ag_slice_dim_step(mut ctx, mut tape, packed, -1i64, 91i64, -9i64, -1i64)?
+    let even = marrow_autograd.ag_slice_dim_step(mut ctx, mut tape, packed, -1i64, 0i64, 4i64, 2i64)?
+    let empty = marrow_autograd.ag_slice_dim(mut ctx, mut tape, packed, 1i64, 4i64, 4i64)?
+    let out = marrow_autograd.ag_cat(mut ctx, mut tape, [rev, empty, even], 1i64)?
+    let ov = ctx.to_f32_vec(ctx.to_device_backend(out, marrow_core.Device.Cpu)?)?
+    let expected = [8.0f32, 7.0f32, 6.0f32, 5.0f32, 5.0f32, 7.0f32]
+    for i in 0u64..expected.len() {
+        check(ov[i] == expected[i], "reverse forward")?
+    }
+    let selected = marrow_autograd.ag_select(mut ctx, mut tape, out, 0i64, -1i64)?
+    let seed = ctx.to_device_backend(ctx.from_f32_slice(values[0u64..6u64], [6u64], false)?, dev)?
+    tape.backward(mut ctx, selected, .Some(seed), false)?
+    let .Some(dx) = ctx.get_grad(x)? else { fail marrow_core.MarrowError.Io { detail: "missing gradient" } }
+    let grad = ctx.to_f32_vec(ctx.to_device_backend(dx, marrow_core.Device.Cpu)?)?
+    let target = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 9.0f32, 3.0f32, 8.0f32, 1.0f32]
+    for i in 0u64..target.len() {
+        if grad[i] != target[i] {
+            std.sys.Stdio.eprintln("wrong reverse gradient at ${i}")
+            ok = false
+        }
+    }
+    ctx.zero_grad_backend(x)?
+    ctx.end_scope_backend(mark)
+    check(ok, "shape edge cases")?
+}
+
+fn run_shape_suite(dev: marrow_core.Device) needs { marrow_core.Backend, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    provide { marrow_core.Backend.CpuSimd } {
+        probe(marrow_core.Device.Cpu, marrow_core.DType.F32)?
+        edges(marrow_core.Device.Cpu)?
+    }
+    let dts = [marrow_core.DType.F32, marrow_core.DType.F16, marrow_core.DType.Bf16]
+    for i in 0u64..dts.len() { probe(dev, dts[i])? }
+    edges(dev)?
+    std.sys.Stdio.eprintln("PASS reverse gradient, typed scatter, offsets and invalid shapes")
+}

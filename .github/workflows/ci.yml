@@ -17,6 +17,9 @@ jobs:
       BLOOD_VERSION: "0.0.25"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
       - name: Install Blood (Linux/macOS)
         if: runner.os != 'Windows'
@@ -75,33 +78,48 @@ jobs:
           set -euo pipefail
           blood --version
           blood pkg fetch
-          blood check | tee ci-check.log
-          blood test | tee ci-test.log
+          blood check --frozen | tee ci-check.log
+          blood test --frozen | tee ci-test.log
 
-      - name: Build and smoke-test marrow_run
+      - name: Build and test the runner and Hub
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            OUT="build/marrow_run.exe"
-          else
-            OUT="build/marrow_run"
-          fi
-          blood build marrow_run.main --release -o "$OUT"
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          OUT="build/marrow_run$EXT"
+          HUB="build/marrow_hub$EXT"
+          blood build marrow_run.main --frozen --release -o "$OUT"
+          blood build marrow_hub_bin.main --frozen --release -o "$HUB"
+          VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' pkg/marrow_core/package.blood | tr -d '\r')"
+          test -n "$VERSION"
+          test "$("$OUT" --version | tr -d '\r')" = "marrow_run $VERSION"
+          test "$("$HUB" --version | tr -d '\r')" = "marrow_hub $VERSION"
+          "$OUT" --help >/dev/null
+          "$HUB" --help >/dev/null
           PYTHON=python3
           if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
           "$PYTHON" tests/train_cli_regression.py "$OUT"
+          "$PYTHON" tests/hub_cli.py --hub "$HUB"
           "$PYTHON" tests/new_project.py
-          VER="$("$OUT" --version)"
-          echo "$VER"
-          echo "$VER" | grep -q "marrow_run 0.3.3"
-          "$OUT" --help >/dev/null
+          "$PYTHON" tests/ddp_processes.py
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            "$PYTHON" tests/hybrid25_consumer.py
+          fi
 
-      - name: Run the Linux binary on stock Ubuntu 24.04
+      - name: Run both Linux binaries on stock Ubuntu 24.04
         if: runner.os == 'Linux'
         shell: bash
-        run: bash tests/linux_binary_compat.sh build/marrow_run
+        run: bash tests/linux_binary_compat.sh build/marrow_run build/marrow_hub
+
+      - name: Compare Linux ONNX inference with NumPy
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0
+          python tests/onnx_axis_gate.py --runner build/marrow_run
 
       - name: Compile CUDA with spaces in Windows temporary paths
         if: runner.os == 'Windows'
