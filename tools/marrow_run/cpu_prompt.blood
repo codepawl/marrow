@@ -1,0 +1,139 @@
+/// Independent query rows share the read-only KV cache after append.
+namespace marrow_run
+
+@overflow(wrap)
+fn cpu_attention_rows(
+    query: [f32], keys: [f32], values: [f32], heads: u64, group: u64,
+    first: u64, pos0: u64, hd: u64, q_dim: u64, kv_dim: u64,
+    scale: f32, cap: f32, eff_win: u64, packed: bool, mut out: [f32],
+) {
+    // Packed stores include up to seven masked positions after the causal prefix.
+    let padding = if packed { 7u64 } else { 0u64 }
+    let scores = Vec.filled<f32>(pos0 + first + out.len() / q_dim + padding, 0.0f32)
+    for row in 0u64..(out.len() / q_dim) {
+        let s = row + first
+        let max_k = pos0 + s + 1u64
+        let start_k: u64 = if eff_win > 0u64 && max_k > eff_win { max_k - eff_win } else { 0u64 }
+        for hi in 0u64..heads {
+            let kvh = hi / group
+            let qb = s * q_dim + hi * hd
+            let mx: f32 = -3.4028235e38f32
+            if packed {
+                // SIMD lanes hold independent query/key dot products. Reduce
+                // over the head dimension in exactly the scalar order.
+                let tile = start_k / 8u64
+                let gain = std.simd.f32x8.splat(scale)
+                while tile * 8u64 < max_k {
+                    let kb = (tile * kv_dim + kvh * hd) * 8u64
+                    let dot = std.simd.f32x8.splat(0.0f32)
+                    for d in 0u64..hd {
+                        let a = std.simd.f32x8.splat(query[qb + d])
+                        let b = std.simd.f32x8.load_slice(keys, kb + d * 8u64)
+                        dot = std.simd.f32x8.add(dot, std.simd.f32x8.mul(a, b))
+                    }
+                    std.simd.f32x8.store_slice(std.simd.f32x8.mul(dot, gain), mut scores, tile * 8u64)
+                    tile += 1u64
+                }
+                for t in start_k..max_k {
+                    let sc = scores[t]
+                    if sc > mx { mx = sc }
+                }
+            } else {
+                for t in start_k..max_k {
+                    let kb = t * kv_dim + kvh * hd
+                    let dot: f32 = 0.0f32
+                    for d in 0u64..hd { dot += query[qb + d] * keys[kb + d] }
+                    let sc = dot * scale
+                    if cap > 0.0f32 {
+                        sc = cap * std.f32.tanh(sc / cap)
+                    }
+                    scores[t] = sc
+                    if sc > mx { mx = sc }
+                }
+            }
+            let den: f32 = 0.0f32
+            for t in start_k..max_k {
+                let e = std.f32.exp(scores[t] - mx)
+                scores[t] = e
+                den += e
+            }
+            let inv_d = if den > 0.0f32 { 1.0f32 / den } else { 0.0f32 }
+            let ob = row * q_dim + hi * hd
+            for d in 0u64..hd { out[ob + d] = 0.0f32 }
+            for t in start_k..max_k {
+                let p = scores[t] * inv_d
+                let vb = t * kv_dim + kvh * hd
+                let factor = std.simd.f32x8.splat(p)
+                let d = 0u64
+                while d + 8u64 <= hd {
+                    let v8 = std.simd.f32x8.load_slice(values, vb + d)
+                    let prev = std.simd.f32x8.load_slice(out, ob + d)
+                    let sum = std.simd.f32x8.add(prev, std.simd.f32x8.mul(factor, v8))
+                    std.simd.f32x8.store_slice(sum, mut out, ob + d)
+                    d += 8u64
+                }
+                while d < hd {
+                    out[ob + d] = out[ob + d] + p * values[vb + d]
+                    d += 1u64
+                }
+            }
+        }
+    }
+}
+
+fn cpu_attention(
+    query: [f32], keys: [f32], values: [f32], heads: u64, group: u64,
+    first: u64, pos0: u64, hd: u64, q_dim: u64, kv_dim: u64,
+    scale: f32, cap: f32, window: u64, mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let rows = out.len() / q_dim
+    if rows < 16u64 {
+        cpu_attention_rows(query, keys, values, heads, group, first, pos0, hd, q_dim, kv_dim,
+            scale, cap, window, false, mut out)
+        return ()
+    }
+    // Interleave eight positions per key column only for a fresh prompt.
+    // The original cache remains in token order for subsequent decode.
+    let packed = pos0 == 0u64 && first == 0u64 && cap == 0.0f32
+    let panels = Vec.new<f32>()
+    if packed {
+        let groups = (rows + 7u64) / 8u64
+        panels = Vec.filled<f32>(groups * 8u64 * kv_dim, 0.0f32)
+        for t in 0u64..rows {
+            let dst = (t / 8u64) * 8u64 * kv_dim + (t % 8u64)
+            for d in 0u64..kv_dim { panels[dst + 8u64 * d] = keys[t * kv_dim + d] }
+        }
+    }
+    let input = if packed { panels.view_of() } else { keys }
+    // Split the causal triangle into small strips to balance early and late rows.
+    let block = (rows + 15u64) / 16u64
+    std.tasks.par_for_chunks_mut(mut out, block * q_dim, |i: u64, mut chunk: [f32]| {
+        cpu_attention_rows(query, input, values, heads, group, first + i * block, pos0, hd, q_dim, kv_dim,
+            scale, cap, window, packed, mut chunk)
+    })
+}
+
+@overflow(wrap)
+fn cpu_gate_chunk(gelu: bool, up: [f32], start: u64, mut gate: [f32]) {
+    for i in 0u64..gate.len() {
+        let gv = gate[i]
+        let act = if gelu {
+            let c_k: f32 = 0.7978845608028654f32
+            0.5f32 * gv * (1.0f32 + std.f32.tanh(c_k * (gv + 0.044715f32 * gv * gv * gv)))
+        } else {
+            gv / (1.0f32 + std.f32.exp(-gv))
+        }
+        gate[i] = act * up[start + i]
+    }
+}
+
+fn cpu_gate(gelu: bool, rows: u64, up: [f32], mut gate: [f32]) needs { std.tasks.Tasks } {
+    let block = 4096u64
+    if rows < 2u64 || gate.len() < 3u64 * block {
+        cpu_gate_chunk(gelu, up, 0u64, mut gate)
+        return ()
+    }
+    std.tasks.par_for_chunks_mut(mut gate, block, |i: u64, mut chunk: [f32]| {
+        cpu_gate_chunk(gelu, up, i * block, mut chunk)
+    })
+}

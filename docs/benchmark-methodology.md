@@ -177,3 +177,58 @@ It reports equal medians as ties. It flags rows as `close` when the gap divided 
 
 These labels describe variation within one run. Statistical significance requires repeated, independent trials.
 For partial runs, use a fresh `--out` path or append a track with matching environment and sampling metadata.
+
+## 9. Autoregressive prefill and decode
+
+Use `tools/bench_prefill.py` to compare two local Marrow builds with Hugging Face Transformers on eager PyTorch using SDPA. This is a separate batch-one generation test. It does not rank compiled runtimes.
+Keep each executable beside its own CUDA kernels. Use a local checkpoint that both engines support and a JSON array of single-line raw prompts. Include any BOS token explicitly. Choose prompts that fit the context and generate the requested number of tokens before EOS.
+
+```sh
+uv run --no-project --with torch --with transformers python tools/bench_prefill.py \
+  --baseline previous/marrow_run --runner build/marrow_run \
+  --model models/dense --prompts prompts.json --device cpu --threads 3 \
+  --context 128 --tokens 48 --rounds 3 --passes 2 --output cpu.json
+```
+
+For CUDA, use a CUDA-enabled PyTorch build and set `--device cuda --dtype f16` or `--device cuda --dtype f32`. The runner checks model placement, records weight and KV cache sizes and rejects partial offload. FP16 selects half weights and KV storage. Marrow retains FP32 normalization and accumulation where needed.
+
+Each round rotates the process order. Each process loads the model once, runs every prompt once to warm up and then repeats the prompt set for the requested passes. Marrow resets the chat cache between prompts. PyTorch starts each prompt with an empty cache. A difference in prompt length or greedy output IDs fails the comparison. Inspect the saved samples for variance and check that every engine completed all rounds.
+
+* `first_ms` measures the first prompt in a process after loading. It includes lazy initialization.
+* `prefill_ms` measures the model step through the first greedy token. It excludes tokenization and model loading.
+* `decode_tok_s` counts only subsequent tokens. `generation_ms` adds their compute time to prefill per sample. Both engines omit text rendering. CUDA timings wait for results on the host.
+* `--native-only` compares the Marrow builds alone. Add `--single` for a fresh `generate` process per prompt, including a separate `wall_ms` for startup through exit. After the initial pass, every measured prompt still starts a new process. Use even round counts for two builds.
+
+### Comparing resident CUDA engines
+
+For a batch of one, match the checkpoint, raw input IDs, context limit, KV precision and number of greedy tokens. Verify the weights and KV cache are on the GPU. Disable prefix caching and compare every output ID. Run prompts of equal length with different content to check for accidental reuse. Record first use separately. Marrow can capture up to eight CUDA graphs in a resident session with an empty FP16 KV cache at the start of each request. Replay uses the current input tokens. The first occurrence of a length runs without capture.
+
+When using separate engine harnesses, report the timing boundary for each engine. A compiled PyTorch loop can preallocate inputs and replay CUDA graphs. A vLLM engine step includes scheduling. For llama.cpp, verify complete layer offload, including the embedding table, and inspect the model and KV buffer locations. Use server timings without HTTP latency, check the prompt count and count only the tokens after the first for decode. Report results by prompt length. A single stream does not measure concurrent serving capacity.
+
+#### Long prompts
+
+For Qwen3 0.6B, set the context to at least 4112 and feed exactly 512, 1024, 2048 and 4096 tokens. Generate 16 tokens each time. Reserve room for the output even in the longest case. Count 15 steps for decode. Compute total latency on each request before aggregating the samples. Use a representative mix of prompt lengths and report how often the process restarts.
+
+When comparing two builds, keep both runners resident if memory permits. Send one request at a time, alternate which build goes first at each length and report the median change across pairs. Keep the single-runner results separate. Compare close results again with interleaved requests to check for changes in GPU speed.
+
+For a repeatable short-prompt comparison, test 512 and 1024 separately as well. Warm up each length with three pairs, then measure 20 pairs with each runner going first ten times. Report the median of the per-pair changes and how often each runner wins. A change in the ranking across runs is a reason to report both results.
+
+Packed FP16 prefill with 64 or 128 values per head can store queries in FP16 after normalization and RoPE. The attention kernel already rounds its inputs to this precision. Check both FP16 and FP32 attention outputs against the previous query loader. From 128 tokens, the runner can reuse the unused rows of the normalization buffer for a table of sines and cosines. Test both sides of the space limit and repeat with the previous CUDA module. The table is rebuilt for each prompt, including its position offset.
+
+The Turing FP16 path processes aligned tiles of 128 rows at a time. At 256, 384 and 512 rows, one kernel computes gate/up and SwiGLU before writing the FP16 input of the down projection. The input width must be divisible by 32 and the hidden width by 64. For packed 128-wide heads, the QKV projection can also apply Q/K normalization and RoPE and update the KV cache. This requires a rotation table and two to eight full tiles. Other shapes and older CUDA modules use the previous path.
+
+Run [the prefill tests](../tests/cuda_kv_prefill.py) on a T4. Compare gate/up with an FP32 reference. Use exactly representable products and sums to compare rotated Q, K and cached V bit for bit with the packed kernel. Check the prefix and unused cache slots too. Run the replay test with its default settings and with `--head-dim 128`. The second run exercises both projections at 512 tokens and falls back when there is too little space for the angle table at 1024. Repeat with the previous CUDA module.
+
+For the four-length comparison, rotate the order of lengths on each pass. Warm up each engine for three passes, then measure eight. Repeat Marrow and both compiled PyTorch variants in reverse order. In a separate run, interleave ten pairs per length and alternate the first engine. For the fixed-length comparison of two Marrow versions, swap the binary load order and repeat the 20 pairs. Run two copies of the same binary to measure variation. Compare fresh 512-token prompts separately so the repeated prompt cannot determine the result by itself.
+
+To isolate a switch from 4096 to 512 tokens, keep both runners resident and serve one request at a time. Include all four lengths once per pass and put 512 immediately after 4096. After three warm-up passes, run 24 more. For each length in the transition, independently choose which engine goes first. Use each of the four order combinations six times. Record the GPU clock before each request and compare paired prefill times, decode rates and winning counts. Keep these results separate from the rotating and fixed-length runs.
+
+The GPU clock can differ depending on which runner finished the long prompt. Group the measurements by the last engine to run 4096 and the first engine to run 512. Also run 4096 and 512 back to back on the same engine before switching engines. Alternate the engine order across passes. In compiled PyTorch, time cache clearing separately from the graph replay and repeat with the live prefix overwritten and future positions masked. Report both runs.
+
+For packed FP16 prompts of 256 tokens or more, next-token generation can limit the last layer's output projection and feed-forward work to the last 64 to 127 rows. It still writes every key and value. Calls that return all hidden states or verify multiple tokens use a separate graph at the same length. Alternate both modes in one session with [the replay test](../tests/cuda_kv_replay.py) to check that they stay independent.
+
+Read `weight_bytes` as the logical size of the weights. A projection group that mixes FP16 and quantized matrices can leave unused slots in a shared allocation. Measure peak device memory separately when comparing such models.
+
+Inspect the attention implementation behind each compiled graph. When native grouped-query attention materializes a full score matrix, compare it with SDPA using explicit KV head expansion for prefill. During single-token decode, group queries by KV head and restrict attention to each case's input plus output budget. Report both configurations. Avoid sizing the decode work for every prompt to the longest context.
+
+Compare against a prior build on extra prompts with different content at the same length and on either side of a tile boundary. Include short inputs with the long cache capacity. Some splits can contain no live rows, so the merge must give those splits zero weight.

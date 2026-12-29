@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Marrow dashboard</title>
+  <link rel="icon" href="/logo.png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/charts.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside>
+    <div class="brand"><img src="/logo.png" alt="Marrow"></div>
+    <button id="drawer" aria-expanded="false" aria-controls="history">Runs <i data-icon="menu"></i></button>
+    <div id="history">
+      <div class="row"><h2>Runs <span id="count"></span></h2>
+        <label class="follow"><input id="follow" type="checkbox" checked>Follow latest</label>
+      </div>
+      <div class="search"><i data-icon="search"></i><input type="search" id="search" placeholder="Find a run" aria-label="Find a run"></div>
+      <div id="runs"></div>
+    </div>
+    <button id="theme"><i data-icon="moon"></i> Dark mode</button>
+  </aside>
+  <main>
+    <header class="row">
+      <div class="crumb"><i data-icon="folder"></i><span id="project">Project</span><span>/</span> Training</div>
+      <span id="connection" role="status">Connecting</span>
+    </header>
+    <div id="notice" hidden role="alert"></div>
+    <section id="empty" hidden>
+      <div class="large-icon"><i data-icon="chart"></i></div>
+      <h1>Waiting for the first run</h1>
+      <p>Start training in another terminal inside this project. The charts update after each logged step.</p>
+      <div id="start"></div>
+    </section>
+    <section id="workspace" hidden>
+      <div class="heading row">
+        <div class="identity">
+          <h1 id="label"></h1>
+          <div id="details"></div>
+        </div>
+        <div class="controls">
+          <div class="select" title="Compare with another run">
+            <i data-icon="compare"></i><select id="compare" aria-label="Compare with another run"></select>
+          </div>
+          <a id="export" class="action"><i data-icon="down"></i>Export JSONL</a>
+        </div>
+      </div>
+      <nav aria-label="Run details">
+        <button aria-pressed="true" data-panel="metrics"><i data-icon="chart"></i>Metrics</button>
+        <button aria-pressed="false" data-panel="checkpoints"><i data-icon="box"></i>Checkpoints</button>
+        <button aria-pressed="false" data-panel="tracking"><i data-icon="link"></i>Integrations</button>
+      </nav>
+      <div id="pending" hidden></div>
+      <section id="metrics">
+        <div id="stats"></div>
+        <div id="plots"></div>
+        <div id="sampling"></div>
+      </section>
+      <section id="checkpoints" hidden></section>
+      <section id="tracking" hidden></section>
+    </section>
+  </main>
+</body>
+</html>

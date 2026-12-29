@@ -583,6 +583,27 @@ def test_serve_suite(serve_exe: Path, model_dir: Path, dim: int) -> dict[str, ob
             proc.wait(timeout=5)
 
 
+def check_gemma_prompt(run_exe: Path, gemma_dir: Path, prompt: str, min_tokens: int = 1) -> dict:
+    rows = []
+    for device in ("auto", "cpu"):
+        command = [str(run_exe), "generate", str(gemma_dir), "--prompt", prompt, "--max-tokens", "6",
+                   "--device", device, "--deterministic", "--format", "json"]
+        if min_tokens > 1:
+            command.extend(["--chat-format", "raw"])
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", env=blood_env(), timeout=120)
+        if result.returncode:
+            raise RuntimeError(f"Gemma 2 {device} failed\n{result.stdout}\n{result.stderr}")
+        row = json.loads(result.stdout)
+        assert row["prompt_tokens"] >= min_tokens
+        rows.append(row)
+    gpu, cpu = rows
+    assert gpu["device"] in ("cuda", "metal"), gpu["device"]
+    assert gpu["text"] == cpu["text"] and gpu["token_ids"] == cpu["token_ids"], rows
+    print(f"  Gemma 2 matched for {gpu['prompt_tokens']} prompt tokens")
+    return {"gpu_text": gpu["text"], "cpu_text": cpu["text"], "match": True}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
@@ -617,21 +638,9 @@ def main() -> int:
             gemma_dir, model_type="gemma2", ffn_act="gelu_pytorch_tanh",
             attn_softcap=50.0, final_softcap=30.0, sliding_window=4,
         )
-        gpu_proc = subprocess.run(
-            [str(run_exe), "generate", str(gemma_dir), "--prompt", "hello world", "--max-tokens", "6", "--device", "auto", "--deterministic", "--format", "json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", env=blood_env(), timeout=120,
-        )
-        cpu_proc = subprocess.run(
-            [str(run_exe), "generate", str(gemma_dir), "--prompt", "hello world", "--max-tokens", "6", "--device", "cpu", "--deterministic", "--format", "json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", env=blood_env(), timeout=120,
-        )
-        if gpu_proc.returncode != 0 or cpu_proc.returncode != 0:
-            raise RuntimeError(f"gemma2 generate failed:\ngpu({gpu_proc.returncode}): {gpu_proc.stdout}\n{gpu_proc.stderr}\ncpu({cpu_proc.returncode}): {cpu_proc.stdout}\n{cpu_proc.stderr}")
-        gpu_json = json.loads(gpu_proc.stdout)
-        cpu_json = json.loads(cpu_proc.stdout)
-        assert gpu_json.get("text") == cpu_json.get("text"), f"gemma2 GPU vs CPU mismatch: {gpu_json.get('text')!r} vs {cpu_json.get('text')!r}"
-        print(f"  Gemma2 parity OK: text={gpu_json.get('text')!r}")
-        report["gemma2_parity"] = {"gpu_text": gpu_json.get("text"), "cpu_text": cpu_json.get("text"), "match": True}
+        report["gemma2_parity"] = check_gemma_prompt(run_exe, gemma_dir, "hello world")
+        # Single-token prompts never exercise the paged prefill loop or a full sliding window.
+        report["gemma2_prefill"] = check_gemma_prompt(run_exe, gemma_dir, "abcd" * 8, min_tokens=32)
 
         # 4. Live marrow_serve continuous-batching suite
         print("[4/4] Running live marrow_serve 8-client SSE + OpenAI suite...")

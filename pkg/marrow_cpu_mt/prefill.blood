@@ -1,0 +1,136 @@
+/// Short batches with transposed weights reuse a packed input instead of
+/// repacking the much larger weight matrix on every projection.
+namespace marrow_cpu_mt
+
+@overflow(wrap)
+fn gemm_short_nt(
+    m: u64, n: u64, k: u64, a: [f32], lda: u64,
+    b: [f32], ldb: u64, mut c: [f32], ldc: u64,
+) needs { std.tasks.Tasks } {
+    let panels = (m + GEMM_NR - 1u64) / GEMM_NR
+    let pitch = panels * GEMM_NR
+    // Fixed-size rows let the inner loop load both vectors without
+    // checking every scalar or vector access at each depth step.
+    let packed = Vec.with_capacity<[f32; 16]>(panels * k)
+    for p in 0u64..panels {
+        let offset = p * GEMM_NR
+        let x0 = panel_row(a, offset + 0u64, lda, m, k)
+        let x1 = panel_row(a, offset + 1u64, lda, m, k)
+        let x2 = panel_row(a, offset + 2u64, lda, m, k)
+        let x3 = panel_row(a, offset + 3u64, lda, m, k)
+        let x4 = panel_row(a, offset + 4u64, lda, m, k)
+        let x5 = panel_row(a, offset + 5u64, lda, m, k)
+        let x6 = panel_row(a, offset + 6u64, lda, m, k)
+        let x7 = panel_row(a, offset + 7u64, lda, m, k)
+        let x8 = panel_row(a, offset + 8u64, lda, m, k)
+        let x9 = panel_row(a, offset + 9u64, lda, m, k)
+        let x10 = panel_row(a, offset + 10u64, lda, m, k)
+        let x11 = panel_row(a, offset + 11u64, lda, m, k)
+        let x12 = panel_row(a, offset + 12u64, lda, m, k)
+        let x13 = panel_row(a, offset + 13u64, lda, m, k)
+        let x14 = panel_row(a, offset + 14u64, lda, m, k)
+        let x15 = panel_row(a, offset + 15u64, lda, m, k)
+        for d in 0u64..k {
+            packed.push([
+                x0[d], x1[d], x2[d], x3[d], x4[d], x5[d], x6[d], x7[d],
+                x8[d], x9[d], x10[d], x11[d], x12[d], x13[d], x14[d], x15[d],
+            ])
+        }
+    }
+
+    // Compute (B A^T) in output-channel tiles. Each task reads weights
+    // directly, leaving only the small tile result to transpose.
+    let width = GEMM_MC
+    let tiles = Vec.filled<f32>(n * pitch, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), width * pitch, |i: u64, mut values: [f32]| {
+        let base = i * width
+        let size = values.len() / pitch
+        let row = 0u64
+        while row < size {
+            let count = if size - row < 6u64 { size - row } else { 6u64 }
+            let off = (base + row) * ldb
+            let weights = b[off..(off + (count - 1u64) * ldb + k)]
+            for p in 0u64..panels {
+                let x = p * k
+                let inputs = packed[x..(x + k)]
+                prefill_6x16(weights, ldb, inputs, k, mut values, row, p * GEMM_NR, pitch, count)
+            }
+            row += 6u64
+        }
+    })
+    for r in 0u64..m {
+        let dst = r * ldc
+        for j in 0u64..n { c[dst + j] = c[dst + j] + tiles[j * pitch + r] }
+    }
+}
+
+@overflow(wrap)
+fn prefill_6x16(a_tile: [f32], a_ld: u64, packed_b: [[f32; 16]], p_len: u64,
+    mut out_tile: [f32], out_row: u64, out_col: u64, n: u64, count: u64) {
+    let c00 = std.simd.f32x8.splat(0.0f32)
+    let c01 = std.simd.f32x8.splat(0.0f32)
+    let c10 = std.simd.f32x8.splat(0.0f32)
+    let c11 = std.simd.f32x8.splat(0.0f32)
+    let c20 = std.simd.f32x8.splat(0.0f32)
+    let c21 = std.simd.f32x8.splat(0.0f32)
+    let c30 = std.simd.f32x8.splat(0.0f32)
+    let c31 = std.simd.f32x8.splat(0.0f32)
+    let c40 = std.simd.f32x8.splat(0.0f32)
+    let c41 = std.simd.f32x8.splat(0.0f32)
+    let c50 = std.simd.f32x8.splat(0.0f32)
+    let c51 = std.simd.f32x8.splat(0.0f32)
+    let w0 = panel_row(a_tile, 0u64, a_ld, count, p_len)
+    let w1 = panel_row(a_tile, 1u64, a_ld, count, p_len)
+    let w2 = panel_row(a_tile, 2u64, a_ld, count, p_len)
+    let w3 = panel_row(a_tile, 3u64, a_ld, count, p_len)
+    let w4 = panel_row(a_tile, 4u64, a_ld, count, p_len)
+    let w5 = panel_row(a_tile, 5u64, a_ld, count, p_len)
+    for p in 0u64..packed_b.len() {
+        let bp = packed_b[p]
+        let b0 = std.simd.f32x8.load_slice(bp, 0u64)
+        let b1 = std.simd.f32x8.load_slice(bp, 8u64)
+        let a0 = std.simd.f32x8.splat(w0[p])
+        c00 = std.simd.f32x8.fma(a0, b0, c00)
+        c01 = std.simd.f32x8.fma(a0, b1, c01)
+        let a1 = std.simd.f32x8.splat(w1[p])
+        c10 = std.simd.f32x8.fma(a1, b0, c10)
+        c11 = std.simd.f32x8.fma(a1, b1, c11)
+        let a2 = std.simd.f32x8.splat(w2[p])
+        c20 = std.simd.f32x8.fma(a2, b0, c20)
+        c21 = std.simd.f32x8.fma(a2, b1, c21)
+        let a3 = std.simd.f32x8.splat(w3[p])
+        c30 = std.simd.f32x8.fma(a3, b0, c30)
+        c31 = std.simd.f32x8.fma(a3, b1, c31)
+        let a4 = std.simd.f32x8.splat(w4[p])
+        c40 = std.simd.f32x8.fma(a4, b0, c40)
+        c41 = std.simd.f32x8.fma(a4, b1, c41)
+        let a5 = std.simd.f32x8.splat(w5[p])
+        c50 = std.simd.f32x8.fma(a5, b0, c50)
+        c51 = std.simd.f32x8.fma(a5, b1, c51)
+    }
+    std.simd.f32x8.store_slice(c00, mut out_tile, (out_row + 0u64) * n + out_col)
+    std.simd.f32x8.store_slice(c01, mut out_tile, (out_row + 0u64) * n + out_col + 8u64)
+    if count == 1u64 { return () }
+    std.simd.f32x8.store_slice(c10, mut out_tile, (out_row + 1u64) * n + out_col)
+    std.simd.f32x8.store_slice(c11, mut out_tile, (out_row + 1u64) * n + out_col + 8u64)
+    if count == 2u64 { return () }
+    std.simd.f32x8.store_slice(c20, mut out_tile, (out_row + 2u64) * n + out_col)
+    std.simd.f32x8.store_slice(c21, mut out_tile, (out_row + 2u64) * n + out_col + 8u64)
+    if count == 3u64 { return () }
+    std.simd.f32x8.store_slice(c30, mut out_tile, (out_row + 3u64) * n + out_col)
+    std.simd.f32x8.store_slice(c31, mut out_tile, (out_row + 3u64) * n + out_col + 8u64)
+    if count == 4u64 { return () }
+    std.simd.f32x8.store_slice(c40, mut out_tile, (out_row + 4u64) * n + out_col)
+    std.simd.f32x8.store_slice(c41, mut out_tile, (out_row + 4u64) * n + out_col + 8u64)
+    if count == 5u64 { return () }
+    std.simd.f32x8.store_slice(c50, mut out_tile, (out_row + 5u64) * n + out_col)
+    std.simd.f32x8.store_slice(c51, mut out_tile, (out_row + 5u64) * n + out_col + 8u64)
+}
+
+// Partial tiles duplicate lane zero. The stores ignore the extra channels
+// and the transpose only reads the requested number of prompt rows.
+@overflow(wrap)
+fn panel_row(a: [f32], i: u64, lda: u64, m: u64, k: u64) -> [f32] {
+    let start = if i < m { i * lda } else { 0u64 }
+    a[start..(start + k)]
+}

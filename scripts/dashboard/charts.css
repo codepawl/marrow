@@ -1,0 +1,34 @@
+#plots { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 19px; }
+#plots > :first-child, #plots > :nth-child(even):last-child { grid-column: 1 / -1; }
+.chart .row { gap: 10px; }
+.chart small { margin-left: 4px; }
+.settings, .legend, .key { display: flex; align-items: center; flex-wrap: wrap; }
+.settings, .legend, .axis, #sampling { color: var(--soft); font-size: 13px; }
+.settings, .legend { gap: 6px 20px; }
+.legend { margin: 12px 0 17px; }
+.key { gap: 8px; overflow-wrap: anywhere; flex-wrap: nowrap; }
+.key svg { width: 22px; height: 4px; stroke: var(--trace); stroke-width: 2; }
+.key.line1 svg { stroke: var(--secondary); stroke-dasharray: 4 4; }
+.plot { position: relative; width: 100%; height: 185px; cursor: crosshair; }
+.chart:first-child .plot { height: clamp(218px, 29vh, 360px); }
+.plot > svg { width: 100%; height: 100%; display: block; }
+.plot text { stroke: none; fill: var(--soft); font-size: 12px; }
+.plot .grid { stroke: var(--grid); stroke-width: 1; }
+.fill { fill: var(--trace); fill-opacity: .055; stroke: none; }
+.plot .line0 { color: var(--trace); stroke-width: 2.3; }
+.plot .line1 { color: var(--secondary); }
+.plot .line1 path { stroke-dasharray: 5 4; }
+.plot circle { fill: currentColor; stroke: var(--paper); stroke-width: 1.5; }
+.cursor > path { stroke: var(--soft); stroke-width: 1; stroke-dasharray: 3 3; }
+.plot output { pointer-events: none; position: absolute; top: 4px; border-radius: 9px; padding: 9px 13px; color: var(--paper); background: var(--ink); font-size: 13px; line-height: 1.7; max-width: min(320px, 88%); overflow-wrap: anywhere; }
+.axis { text-align: center; margin-top: 6px; }
+#sampling { margin: 18px 0; }
+@media (max-width: 1050px) {
+  #plots { display: flex; flex-direction: column; gap: 15px; }
+  .plot text { font-size: 11px; }
+}
+@media (max-width: 480px) {
+  .chart h2 { font-size: 16px; }
+  .settings { font-size: 12px; gap: 12px; }
+  .legend { margin: 9px 0 12px; }
+}

@@ -1,7 +1,7 @@
 /// Residual CNN example: Conv2d, BatchNorm2d, skip connection, AdamW, and eval BN fusion.
 Package {
     name: "marrow_cnn_resnet"
-    version: "0.3.4"
+    version: "0.3.5"
     entry: "marrow_cnn_resnet.main"
     caps: [.Stdio]
     deps: [

@@ -1,0 +1,192 @@
+namespace marrow_nn
+
+fn api_mlp(seed: u64) -> Model needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    Model.sequential(seed, 2u64, [.Linear { width: 4u64 }, .Relu, .Linear { width: 1u64 }])?
+}
+
+test "Model fits every row including the tail and reloads into a fresh network" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let net = api_mlp(42u64)?
+            let x = [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0]
+            let y = [0.5f32, 0.25, 0.75]
+            assert(net.num_parameters()? == 17u64)
+            let (storages, tensors) = net.ctx.live_counts()
+            let run = net.fit(x, y, FitOptions.adamw(30u64, 2u64, 0.03f32))?
+            assert(run.updates == 60u64 && run.unused_pairs == 0u64)
+            let pred = net.predict(x)?
+            assert(pred.len() == 3u64)
+            let bytes = net.save_weights()?
+            let other = api_mlp(5u64)?
+            let before = other.predict(x)?
+            other.load_weights(bytes.view_of())?
+            let restored = other.predict(x)?
+            assert(before[0u64] != restored[0u64])
+            for i in 0u64..3u64 { assert(pred[i] == restored[i]) }
+            let (now, live) = net.ctx.live_counts()
+            assert(storages == now && tensors == live)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "Model validates the whole dataset before learning and recovers from bad inputs" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let net = Model.sequential(71u64, 2u64, [.Linear { width: 2u64 }])?
+            let x = [-1.0f32, 1.0, 1.0, -1.0]
+            let options = FitOptions.adamw(10u64, 1u64, 0.05f32)
+            let before = net.predict(x)?
+            let bad_id = try {
+                let _run = net.fit_classes(x, [0i64, 2i64], options)?
+                false
+            } catch { _ => true }
+            let wrong_targets = try {
+                let _run = net.fit(x, [1.0f32, 2.0], options)?
+                false
+            } catch { _ => true }
+            let empty = try {
+                let _run = net.fit_classes([], [], options)?
+                false
+            } catch { _ => true }
+            let bad_batch = try {
+                let _run = net.fit_classes(x, [0i64, 1i64], FitOptions.adamw(1u64, 0u64, 0.1f32))?
+                false
+            } catch { _ => true }
+            let bad_weights = try {
+                let other = api_mlp(4u64)?
+                let weights = other.save_weights()?
+                net.load_weights(weights.view_of())?
+                false
+            } catch { _ => true }
+            assert(bad_id && wrong_targets && empty && bad_batch && bad_weights)
+            let after = net.predict(x)?
+            for i in 0u64..4u64 { assert(before[i] == after[i]) }
+            let run = net.fit_classes(x, [0i64, 1i64], options)?
+            assert(run.updates == 20u64)
+            let pred = net.predict(x)?
+            assert(pred[0u64] > pred[1u64] && pred[2u64] < pred[3u64])
+        } catch { _ => assert(false) }
+    }
+}
+
+test "Model token training shifts labels and switches to cached greedy inference" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let net = Model.sequential(42u64, 16u64, [
+                .Embedding { vocab: 16u64 },
+                .CausalBlock { hidden: 32u64, heads: 4u64, kv_heads: 2u64 },
+                .RMSNorm,
+                .Projection { width: 16u64 },
+            ])?
+            let options = FitOptions.adamw(12u64, 1u64, 0.01f32)
+            let ids = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64]
+            let (t, s) = net.ctx.live_counts()
+            let initial = net.save_weights()?
+            let invalid_tail = try {
+                let _report = net.fit_tokens([1i64, 3i64, 4i64, 2i64, 16i64], 2u64, options)?
+                false
+            } catch { _ => true }
+            assert(invalid_tail)
+            let again = net.save_weights()?
+            assert(again.len() == initial.len())
+            for n in 0u64..again.len() { assert(initial[n] == again[n]) }
+            let run = net.fit_tokens(ids, 6u64, options)?
+            assert(run.updates == 12u64 && run.unused_pairs == 1u64)
+            assert(run.last_loss < run.first_loss)
+            let generated = net.generate([1i64, 2i64], 4u64)?
+            assert(generated.len() == 6u64)
+            for i in 0u64..6u64 { assert(generated[i] == ids[i]) }
+            let (t2, s2) = net.ctx.live_counts()
+            assert(t == t2 && s == s2)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "Model recovers from nonfinite training, frees gradients and keeps dropout disabled during inference" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let net = Model.sequential(8u64, 2u64, [
+                .Linear { width: 8u64 }, .Dropout { p: 0.5f32 }, .Linear { width: 1u64 },
+            ])?
+            let x = [1.0f32, -1.0, -1.0, 1.0]
+            let options = FitOptions.adamw(1u64, 2u64, 0.01f32)
+            let (s, t) = net.ctx.live_counts()
+            let initial = net.predict(x)?
+            let rejected = try {
+                let _run = net.fit(x, [1.0e30f32, 1.0e30f32], options)?
+                false
+            } catch { _ => true }
+            assert(rejected && !net.reg.is_training(net.net.mod_id))
+            let after = net.predict(x)?
+            assert(initial[0u64] == after[0u64] && initial[1u64] == after[1u64])
+            for _i in 0u64..5u64 {
+                let run = net.fit(x, [0.0f32, 1.0], options)?
+                assert(run.updates == 1u64)
+                let bytes = net.save_weights()?
+                net.load_weights(bytes.view_of())?
+                let a = net.predict(x)?
+                let b = net.predict(x)?
+                assert(a[0u64] == b[0u64] && a[1u64] == b[1u64])
+                let params = net.reg.parameters(net.net.mod_id)
+                for i in 0u64..params.len() { assert(net.ctx.get_grad(params[i])? is .None) }
+                let (ns, nt) = net.ctx.live_counts()
+                assert(ns == s && nt == t)
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "Model rejects spatial input and wrong feature counts with guidance" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let spatial = try {
+                let _net = Model.sequential(99u64, 4u64, [.BatchNorm2d])?
+                false
+            } catch {
+                marrow_core.MarrowError.UnsupportedOp { .. } => true
+                _ => false
+            }
+            let four = Model.sequential(8u64, 4u64, [.Linear { width: 1u64 }])?
+            let wrong_rows = try {
+                let x = [1.0f32, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, -1.0]
+                let _run = four.fit(x, [1.0f32, 0.0], FitOptions.adamw(1u64, 2u64, 0.1f32))?
+                false
+            } catch {
+                marrow_core.MarrowError.ShapeMismatch { detail } =>
+                    detail == "expected input [2, 4], got [2, 5] for 2 target rows"
+                _ => false
+            }
+            let net = api_mlp(42u64)?
+            let bad_width = try {
+                let _pred = net.predict([1.0f32, 2.0, 3.0])?
+                false
+            } catch {
+                marrow_core.MarrowError.ShapeMismatch { detail } =>
+                    detail == "expected complete rows of 2 input features, got 3 values"
+                _ => false
+            }
+            assert(spatial && bad_width && wrong_rows)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "Sequential shape error identifies the layer and expected and actual feature widths" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ctx = marrow_core.Context.default(39u64)
+            let reg = ModuleRegistry.new()
+            let tape = marrow_autograd.Tape.new()
+            let seq = Sequential.build(mut ctx, mut reg, "net", 4u64, [.Relu, .Linear { width: 8u64 }])?
+            let x = ctx.ones_f32([2u64, 5u64], false)?
+            let matched = try {
+                let _pred = seq.forward(mut ctx, mut tape, reg, x)?
+                false
+            } catch {
+                marrow_core.MarrowError.ShapeMismatch { detail } =>
+                    detail == "layer 1: linear expected 4 input features, got 5. Match the last axis of input [2, 5] to weight [8, 4]."
+                _ => false
+            }
+            assert(matched)
+        } catch { _ => assert(false) }
+    }
+}

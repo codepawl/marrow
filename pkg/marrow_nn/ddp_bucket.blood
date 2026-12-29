@@ -1,0 +1,97 @@
+/// Coalesce gradients for collectives that already stage data on the host.
+namespace marrow_nn
+
+// 128 MiB in F32. A larger parameter travels alone, without flattening.
+const DDP_BUCKET_ELEMENTS: u64 = 33554432u64
+
+fn pack_grad(
+    mut ctx: marrow_core.Context, p: marrow_core.Tensor, mut data: [f32], offset: u64,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    // The pooled buffer is zero-initialized, including absent local gradients.
+    let .Some(g) = ctx.get_grad(p)? else { return () }
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let wide = if ctx.resolve_meta(g)?.dtype == .F32 { g } else { ctx.to_dtype(g, .F32)? }
+    let host = ctx.to_device_backend(wide, .Cpu)?
+    // Device copies inherit the pin from the leaf gradient.
+    if host != wide && ctx.resolve_meta(host)?.pinned { ctx.unpin(host)? }
+    let values = ctx.to_f32_vec(host)?
+    for i in 0u64..values.len() {
+        data[offset + i] = values[i]
+    }
+}
+
+fn install_grad(
+    mut ctx: marrow_core.Context, p: marrow_core.Tensor, meta: marrow_core.TensorMeta, values: [f32],
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let wide = if meta.device == .Cpu {
+        ctx.from_f32_slice(values, meta.shape[0u64..meta.rank.to_u64()], false)?
+    } else {
+        let dst = ctx.alloc_device_tensor(meta.shape, meta.rank, .F32, meta.device, false)?
+        ctx.write_f32_inplace_backend(dst, values)?
+        dst
+    }
+    let grad = if meta.dtype == .F32 { wide } else { ctx.to_dtype(wide, meta.dtype)? }
+    ctx.set_grad(p, grad)?
+    ctx.pin(grad)?
+}
+
+fn average_bucket(
+    mut ctx: marrow_core.Context, params: [marrow_core.Tensor], count: u64,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    if params.len() == 1u64 {
+        ddp_average_grad(mut ctx, params[0u64])?
+        return ()
+    }
+    let mark = ctx.begin_scope()
+    defer ctx.end_scope_backend(mark)
+    let (data, bucket) = ctx.pop_f32_buf(count)
+    let offset = 0u64
+    for p in params {
+        let meta = ctx.resolve_meta(p)?
+        pack_grad(mut ctx, p, mut data.view_of_mut(), offset)?
+        offset += marrow_core.compute_numel(meta.shape, meta.rank)
+    }
+    let (shape, rank) = marrow_core.shape_from_slice([count])?
+    let local = ctx.register_f32_tensor(move data, bucket, shape, rank, false)
+    let avg = marrow_core.Collective.all_reduce_f32(mut ctx, local, .Mean) catch { err => fail err }
+    let values = ctx.to_f32_vec(avg)?
+    if values.len() != count {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "DDP bucket reduction changed gradient count" }
+    }
+    offset = 0u64
+    for p in params {
+        let meta = ctx.resolve_meta(p)?
+        let end = offset + marrow_core.compute_numel(meta.shape, meta.rank)
+        install_grad(mut ctx, p, meta, values[offset..end])?
+        offset = end
+    }
+}
+
+/// Like ddp_sync_grads, with one metadata exchange and a host F32 mean per
+/// bucket of whole parameters. Every rank must opt in and use the same order.
+pub fn ddp_sync_grads_bucketed(
+    mut ctx: marrow_core.Context, params: [marrow_core.Tensor],
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    if marrow_core.Collective.world_size() <= 1u32 { return () }
+    let active = ddp_grad_plan(mut ctx, params, .Bucketed)?
+    let group = Vec.with_capacity<marrow_core.Tensor>(params.len())
+    let count = 0u64
+    for i in 0u64..params.len() {
+        if !active[i] { continue }
+        let meta = ctx.resolve_meta(params[i])?
+        let size = marrow_core.compute_numel(meta.shape, meta.rank)
+        if !group.is_empty() && (count >= DDP_BUCKET_ELEMENTS || size > DDP_BUCKET_ELEMENTS - count) {
+            average_bucket(mut ctx, group.view_of(), count)?
+            group.clear()
+            count = 0u64
+        }
+        group.push(params[i])
+        count += size
+    }
+    if !group.is_empty() {
+        average_bucket(mut ctx, group.view_of(), count)?
+    }
+}

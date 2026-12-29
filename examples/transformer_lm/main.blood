@@ -2,34 +2,16 @@
 namespace marrow_transformer_lm
 
 fn train_and_decode() -> (f32, f32, u64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let ctx = marrow_core.Context.default(17u64)
-    let reg = marrow_nn.ModuleRegistry.new()
-    let tape = marrow_autograd.Tape.new()
-    let model = marrow_nn.Sequential.build(mut ctx, mut reg, "tiny_lm", 16u64, [
+    let model = marrow_nn.Model.sequential(17u64, 16u64, [
         .Embedding { vocab: 16u64 },
         .CausalBlock { hidden: 32u64, heads: 4u64, kv_heads: 2u64 },
         .RMSNorm,
         .Projection { width: 16u64 },
     ])?
-    let params = reg.trainable_parameters(ctx, model.mod_id)?
-    let opt = marrow_optim.AdamW.with_lr(ctx, params, 0.05f32)?
-    let tokens = ctx.from_i64_slice([1i64, 2i64, 3i64, 4i64, 5i64, 6i64], [1u64, 6u64], true)?
-    let targets = ctx.from_i64_slice([2i64, 3i64, 4i64, 5i64, 6i64, 7i64], [1u64, 6u64], true)?
-
-    let first = 0.0f32
-    let last = 0.0f32
-    for step in 0u64..15u64 {
-        let mark = ctx.begin_scope()
-        let logits = model.forward(mut ctx, mut tape, reg, tokens)?
-        let loss = marrow_nn.token_cross_entropy(mut ctx, mut tape, logits, targets)?
-        last = opt.backward_step(mut ctx, mut tape, loss)?
-        if step == 0u64 { first = last }
-        ctx.end_scope(mark)
-    }
-
-    reg.eval(model.mod_id)
-    let generated = model.generate(mut ctx, reg, [1i64, 2i64], marrow_nn.GenerateConfig.greedy(4u64))?
-    (first, last, generated.len())
+    let ids = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64]
+    let run = model.fit_tokens(ids, 6u64, marrow_nn.FitOptions.adamw(15u64, 1u64, 0.05f32))?
+    let generated = model.generate([1i64, 2i64], 4u64)?
+    (run.first_loss, run.last_loss, generated.len())
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {

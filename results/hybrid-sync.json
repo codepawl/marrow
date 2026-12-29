@@ -1,0 +1,373 @@
+{
+  "devices": [
+    "NVIDIA GeForce RTX 3060",
+    "Tesla T4"
+  ],
+  "schedule": [
+    4,
+    128,
+    1,
+    3
+  ],
+  "train_val_sha256": [
+    "4fd9bad32d13a122de986a09e422fba2ca315a97b5470c77db164fbd7a7668dc",
+    "998374f0e4538e1bc21a26914bc734f3f4834acd533eb09ca36959bd68956208"
+  ],
+  "solo_tokens_s": [
+    6854.349097890012,
+    5634.945286350476
+  ],
+  "legacy_tokens_s": 12.56056174816191,
+  "bucket_tokens_s": 19.04345784686169,
+  "bucket_vs_legacy": 1.5161310639349768,
+  "bucket_vs_best_solo": 0.0027783028811187737,
+  "max_training_loss_error": 4.770000000320351e-06,
+  "validation_range": 2.389999999685699e-06,
+  "runs": {
+    "solo": [
+      {
+        "tokens_s": [
+          7540.652511906229,
+          5634.945286350476
+        ],
+        "ranks": [
+          {
+            "gpu": "NVIDIA GeForce RTX 3060",
+            "val": 7.9217515,
+            "train": [
+              9.10647678,
+              8.71628094,
+              8.25541782,
+              8.12363529
+            ],
+            "total_ns": [
+              68278900,
+              68037900,
+              67379100
+            ],
+            "sync_ns": [
+              0,
+              0,
+              0
+            ],
+            "sync_pct": 0.0,
+            "collectives_per_step": 0,
+            "bytes_per_step": 0.0,
+            "weights_sha256": "b9fa41caed9f531caa8052eef65317b9d6cbebd2e9fa983d34b138063c707f73"
+          },
+          {
+            "gpu": "Tesla T4",
+            "val": 7.92175198,
+            "train": [
+              9.10647392,
+              8.71628284,
+              8.25541782,
+              8.12363625
+            ],
+            "total_ns": [
+              124244156,
+              73301745,
+              75038822
+            ],
+            "sync_ns": [
+              0,
+              0,
+              0
+            ],
+            "sync_pct": 0.0,
+            "collectives_per_step": 0,
+            "bytes_per_step": 0.0,
+            "weights_sha256": "d79e57f3cf517d909ab7ed9e4be28b96599ca90bb990c6393a09b28f3a478060"
+          }
+        ]
+      },
+      {
+        "tokens_s": [
+          2647.5249692113184,
+          5690.079084838501
+        ],
+        "ranks": [
+          {
+            "gpu": "NVIDIA GeForce RTX 3060",
+            "val": 7.92175198,
+            "train": [
+              9.10647678,
+              8.71628189,
+              8.25541687,
+              8.12363625
+            ],
+            "total_ns": [
+              195102300,
+              191108400,
+              193953800
+            ],
+            "sync_ns": [
+              0,
+              0,
+              0
+            ],
+            "sync_pct": 0.0,
+            "collectives_per_step": 0,
+            "bytes_per_step": 0.0,
+            "weights_sha256": "c29541c6874f4233df5c38ce15f577c7bcd09cc74ecfe52485d59acc6437c840"
+          },
+          {
+            "gpu": "Tesla T4",
+            "val": 7.92175341,
+            "train": [
+              9.10647392,
+              8.71628284,
+              8.25541878,
+              8.12364006
+            ],
+            "total_ns": [
+              95353433,
+              94437299,
+              80152792
+            ],
+            "sync_ns": [
+              0,
+              0,
+              0
+            ],
+            "sync_pct": 0.0,
+            "collectives_per_step": 0,
+            "bytes_per_step": 0.0,
+            "weights_sha256": "f82f95869f2967662616f8af64aca793e30b5b5a819b731afb59f146bf7b50b3"
+          }
+        ]
+      },
+      {
+        "tokens_s": [
+          6854.349097890012,
+          5302.967638394863
+        ],
+        "ranks": [
+          {
+            "gpu": "NVIDIA GeForce RTX 3060",
+            "val": 7.92175102,
+            "train": [
+              9.10647488,
+              8.7162838,
+              8.25541687,
+              8.12363625
+            ],
+            "total_ns": [
+              79979300,
+              73414900,
+              70697100
+            ],
+            "sync_ns": [
+              0,
+              0,
+              0
+            ],
+            "sync_pct": 0.0,
+            "collectives_per_step": 0,
+            "bytes_per_step": 0.0,
+            "weights_sha256": "eb9ce1d30406522c9252ee48e4c275e479c54eff486d8b513a9f5adecc05a5d1"
+          },
+          {
+            "gpu": "Tesla T4",
+            "val": 7.9217515,
+            "train": [
+              9.10647583,
+              8.7162838,
+              8.25541782,
+              8.12364006
+            ],
+            "total_ns": [
+              128404921,
+              80939587,
+              80304629
+            ],
+            "sync_ns": [
+              0,
+              0,
+              0
+            ],
+            "sync_pct": 0.0,
+            "collectives_per_step": 0,
+            "bytes_per_step": 0.0,
+            "weights_sha256": "24ffba461fc527cb605c1bb255124d4541e729841e75a39fef3a262fcf87540b"
+          }
+        ]
+      }
+    ],
+    "legacy": [
+      {
+        "tokens_s": [
+          12.56056174816191
+        ],
+        "ranks": [
+          {
+            "gpu": "NVIDIA GeForce RTX 3060",
+            "val": 7.9217515,
+            "train": [
+              9.07604694,
+              8.74811363,
+              8.16209602,
+              8.22407055
+            ],
+            "total_ns": [
+              41260551500,
+              40659651700,
+              40367321100
+            ],
+            "sync_ns": [
+              41150306100,
+              40549204200,
+              40263234900
+            ],
+            "sync_pct": 99.73441354556886,
+            "collectives_per_step": 75,
+            "bytes_per_step": 100711467.75,
+            "weights_sha256": "087fcbbc2b33c7ee99033a62181a2ff4793edf99f33f1cad709391d7bff0e160"
+          },
+          {
+            "gpu": "Tesla T4",
+            "val": 7.92175293,
+            "train": [
+              9.13690186,
+              8.68445396,
+              8.34873962,
+              8.02319813
+            ],
+            "total_ns": [
+              41002761905,
+              40658970301,
+              40420865043
+            ],
+            "sync_ns": [
+              40919510882,
+              40576626297,
+              40338520058
+            ],
+            "sync_pct": 99.79690798067287,
+            "collectives_per_step": 75,
+            "bytes_per_step": 100711467.75,
+            "weights_sha256": "087fcbbc2b33c7ee99033a62181a2ff4793edf99f33f1cad709391d7bff0e160"
+          }
+        ]
+      }
+    ],
+    "bucket": [
+      {
+        "tokens_s": [
+          19.04345784686169
+        ],
+        "ranks": [
+          {
+            "gpu": "NVIDIA GeForce RTX 3060",
+            "val": 7.92175198,
+            "train": [
+              9.0760479,
+              8.74811745,
+              8.16209602,
+              8.22407246
+            ],
+            "total_ns": [
+              26352498300,
+              28032898500,
+              26049142500
+            ],
+            "sync_ns": [
+              26181338000,
+              27883464600,
+              25606263000
+            ],
+            "sync_pct": 99.05081360986921,
+            "collectives_per_step": 2,
+            "bytes_per_step": 100708552.25,
+            "weights_sha256": "fe2d0132a721d79c2b882ef2b1e0d3b069bdd40b6d4aa42f1ddbcb8d9959c495"
+          },
+          {
+            "gpu": "Tesla T4",
+            "val": 7.92175293,
+            "train": [
+              9.13690281,
+              8.68445206,
+              8.34873962,
+              8.02320004
+            ],
+            "total_ns": [
+              28181068608,
+              26270675806,
+              26205876295
+            ],
+            "sync_ns": [
+              28098792060,
+              26186780297,
+              26123195529
+            ],
+            "sync_pct": 99.69147016634942,
+            "collectives_per_step": 2,
+            "bytes_per_step": 100708552.25,
+            "weights_sha256": "fe2d0132a721d79c2b882ef2b1e0d3b069bdd40b6d4aa42f1ddbcb8d9959c495"
+          }
+        ]
+      }
+    ]
+  },
+  "max_abs_weight_difference": {
+    "legacy_vs_bucket": 1.3783574104309082e-07,
+    "solo_vs_legacy": 5.842611426487565e-05,
+    "solo_vs_bucket": 5.842611426487565e-05
+  },
+  "protocol": {
+    "model": "Hybrid 25M, seed 2911, 74 tensors, strict CUDA, AdamW",
+    "workload": "Fixed global batch, sequence length, warmup steps, measured steps. Both devices use the same validation slice.",
+    "comparison": "Same updated Files backend and concurrent binary SSH relay for legacy and bucket. Both exchange FP32 gradients.",
+    "rate": "Global measured tokens divided by maximum cumulative rank time per trial. Median for repeat trials.",
+    "network": "Windows and Linux across the internet. The RTX 3060 was shared. Each pair mode ran once in bucket then legacy order.",
+    "data": "First 32768 u16le IDs of each TinyStories train and validation stream, vocabulary 8192."
+  },
+  "linear_32_control": {
+    "request_response_base64": {
+      "examples_per_second": [
+        536.1363535049937,
+        537.6293653159336,
+        535.2673024197184
+      ],
+      "median": 536.1363535049937,
+      "max_reference_error": 5.1951069779399006e-08,
+      "sync_percent": [
+        [
+          99.91967741382567,
+          99.95552096229589
+        ],
+        [
+          99.8933159229157,
+          99.95543552342592
+        ],
+        [
+          99.88973702658944,
+          99.95757335652664
+        ]
+      ]
+    },
+    "duplex_binary": {
+      "examples_per_second": [
+        993.6277475206125,
+        1041.1525015925702,
+        1042.0521014259784
+      ],
+      "median": 1041.1525015925702,
+      "max_reference_error": 5.1951069779399006e-08,
+      "sync_percent": [
+        [
+          99.83135174354338,
+          99.91647705519287
+        ],
+        [
+          99.8563568799642,
+          99.90762059309178
+        ],
+        [
+          99.7522618566143,
+          99.91124860569477
+        ]
+      ]
+    }
+  }
+}

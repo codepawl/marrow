@@ -114,3 +114,20 @@ test "block GEMM uses each signed scale and unsigned offset for all prompt rows"
         assert(result[n + row] == 2.0f32 * first - second)
     }
 }
+
+test "wide softmax preserves small tail probabilities in parallel rows" {
+    let width = 32000u64
+    let data = Vec.with_capacity<f32>(4u64 * width)
+    let out = Vec.with_capacity<f32>(4u64 * width)
+    for i in 0u64..(4u64 * width) {
+        data.push(if i % width == 0u64 { 0.0f32 } else { -17.0f32 })
+        out.push(0.0f32)
+    }
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.softmax_f32(data.view_of(), 4u64, width, mut out.view_of_mut())
+    }
+    let denominator = 1.0f64 + (width - 1u64).to_f64() * std.f64.exp(-17.0f64)
+    for r in 0u64..4u64 {
+        assert(std.f32.abs(out[r * width] - (1.0f64 / denominator).to_f32()) < 1e-7f32)
+    }
+}

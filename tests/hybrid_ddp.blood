@@ -1,0 +1,204 @@
+/// Hybrid 25M strong scaling. Use identical input files on every worker.
+namespace hybrid25
+
+@derive(Copy)
+struct Schedule {
+    batch: u64
+    seq: u64
+    warm: u64
+    steps: u64
+    tiny: bool
+    bucket: bool
+}
+
+fn rendezvous(
+    mut ctx: marrow_core.Context, device: marrow_core.Device,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    marrow_core.Backend.dev_sync(device) catch { err => fail err }
+    if marrow_core.Collective.world_size() > 1u32 {
+        let mark = ctx.begin_scope()
+        defer ctx.end_scope_backend(mark)
+        let ready = ctx.from_f32_slice([1.0f32], [1u64], false)?
+        let _joined = marrow_core.Collective.all_reduce_f32(mut ctx, ready, .Sum) catch { err => fail err }
+    }
+}
+
+fn sync_gradients(
+    mut ctx: marrow_core.Context, trainer: marrow_nn.AdamWTrainer, bucket: bool,
+) -> u64 needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    marrow_core.Backend.dev_sync(trainer.device) catch { err => fail err }
+    if marrow_core.Collective.world_size() == 1u32 { return 0u64 }
+    let before = std.perf.now_ns()
+    if bucket {
+        marrow_nn.ddp_sync_grads_bucketed(mut ctx, trainer.optimizer.params.view_of())?
+    } else {
+        marrow_nn.ddp_sync_grads(mut ctx, trainer.optimizer.params.view_of())?
+    }
+    marrow_core.Backend.dev_sync(trainer.device) catch { err => fail err }
+    std.perf.now_ns() - before
+}
+
+fn batch_loss(
+    mut ctx: marrow_core.Context, model: marrow_nn.CausalLM, mut trainer: marrow_nn.AdamWTrainer,
+    data: [u8], offset: u64, batch: u64, seq: u64, vocab: u64,
+) -> (marrow_core.Tensor, f32) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (x, y) = next_pair(mut ctx, data, offset, batch, seq, vocab, trainer.device)?
+    let logits = forward(model, mut ctx, mut trainer.tape, x)?
+    let loss = marrow_nn.token_cross_entropy(mut ctx, mut trainer.tape, logits, y)?
+    if ctx.resolve_meta(loss)?.device != trainer.device {
+        fail marrow_core.MarrowError.Io { detail: "unexpected loss device" }
+    }
+    let value = ctx.to_f32_vec(ctx.to_device_backend(loss, .Cpu)?)?[0u64]
+    if !(value >= 0.0f32 && value <= 3.402823466e38f32) {
+        fail marrow_core.MarrowError.Io { detail: "non-finite cross entropy" }
+    }
+    (loss, value)
+}
+
+fn timed_steps(
+    mut ctx: marrow_core.Context, model: marrow_nn.CausalLM, mut trainer: marrow_nn.AdamWTrainer,
+    data: [u8], cfg: Schedule, vocab: u64, count: u64,
+) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let world = marrow_core.Collective.world_size().to_u64()
+    let rank = marrow_core.Collective.rank().to_u64()
+    let local = cfg.batch / world
+    let tokens = cfg.batch * cfg.seq
+    let parameters = trainer.optimizer.params.len()
+    std.sys.Stdio.eprintln("params=${count} tensors=${parameters} rank=${rank} world=${world} batch=${cfg.batch} local=${local} seq=${cfg.seq} strict=true bucket=${cfg.bucket}")
+    rendezvous(mut ctx, trainer.device)?
+    for i in 0u64..(cfg.warm + cfg.steps) {
+        if i == cfg.warm { rendezvous(mut ctx, trainer.device)? }
+        let start = std.perf.now_ns()
+        let mark = ctx.begin_scope()
+        let offset = i * tokens + rank * local * cfg.seq
+        let (loss, value) = batch_loss(mut ctx, model, mut trainer, data, offset, local, cfg.seq, vocab)?
+        trainer.tape.backward(mut ctx, loss, .None, false)?
+        trainer.tape.clear()
+        let grads = check_grads(ctx, trainer)?
+        let sync = sync_gradients(mut ctx, trainer, cfg.bucket)?
+        let (active, finite) = marrow_optim.inspect_gradients(mut ctx, trainer.optimizer.params.view_of())?
+        if grads != count || active != parameters || !finite {
+            fail marrow_core.MarrowError.Io { detail: "incomplete or non-finite gradients" }
+        }
+        trainer.optimizer.step(mut ctx)?
+        trainer.optimizer.zero_grad_backend(mut ctx)?
+        ctx.end_scope_backend(mark)
+        marrow_core.Backend.dev_sync(trainer.device) catch { err => fail err }
+        let elapsed = std.perf.now_ns() - start
+        let step = i + 1u64
+        let warmup = i < cfg.warm
+        let text = number(value)
+        std.sys.Stdio.eprintln("step=${step} warmup=${warmup} tokens=${tokens} loss=${text} total_ns=${elapsed} sync_ns=${sync} gradients=${grads}")
+    }
+}
+
+fn measure_hybrid(
+    device: marrow_core.Device, args: [str], cfg: Schedule,
+) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Fs, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    let data = read(args[1u64])?
+    let validation = read(args[2u64])?
+    let tokens = cfg.batch * cfg.seq
+    if data.len() % 2u64 != 0u64 || data.len() / 2u64 <= tokens * (cfg.warm + cfg.steps) ||
+        validation.len() % 2u64 != 0u64 || validation.len() / 2u64 <= tokens {
+        fail marrow_core.MarrowError.Io { detail: "need complete u16 streams and one extra target token" }
+    }
+    if args.len() == 12u64 { check_output(args[11u64])? }
+    let ctx = marrow_core.Context.default(SEED)
+    ctx.strict_device = true
+    let reg = marrow_nn.ModuleRegistry.new()
+    let architecture = if cfg.tiny {
+        marrow_nn.CausalLMConfig.llama(32u64, 32u64, 64u64, 2u64, 4u64, 2u64)
+    } else {
+        marrow_nn.CausalLMConfig.llama(8192u64, 512u64, 1280u64, 8u64, 8u64, 2u64)
+    }
+    architecture.tied_lm_head = true
+    let stream = Stream { batch: cfg.batch, seq: cfg.seq, tokens: data.len() / 2u64, crc: 0u32 }
+    let init = ctx.begin_scope()
+    let model = marrow_nn.CausalLM.new(mut ctx, mut reg, "model", architecture)?
+    let trainer = start_training(mut ctx, mut reg, model, device, "-", false, stream)?
+    ctx.end_scope_backend(init)
+    let count = reg.num_parameters(ctx, model.mod_id, true)?
+    if !cfg.tiny && count != 25174528u64 { fail marrow_core.MarrowError.Io { detail: "unexpected model size" } }
+    timed_steps(mut ctx, model, mut trainer, data.view_of(), cfg, architecture.vocab, count)?
+    // Each rank evaluates the entire held-out batch after the last optimizer update.
+    let mark = ctx.begin_scope()
+    trainer.tape.set_grad_enabled(false)
+    let (_loss, value) = batch_loss(mut ctx, model, mut trainer, validation.view_of(), 0u64, cfg.batch, cfg.seq, architecture.vocab)?
+    ctx.end_scope_backend(mark)
+    let text = number(value)
+    std.sys.Stdio.eprintln("val_loss=${text} val_tokens=${tokens}")
+    marrow_core.Collective.barrier() catch { err => fail err }
+    if args.len() == 12u64 {
+        finish_training(mut ctx, mut reg, model, mut trainer, stream, args[11u64])?
+    } else {
+        trainer.close(mut ctx)?
+        reg.to_device_backend(mut ctx, model.mod_id, marrow_core.Device.Cpu)?
+        ctx.drain_external_frees_backend()
+    }
+}
+
+fn workers(
+    device: marrow_core.Device, args: [str], rank: u32, cfg: Schedule,
+) needs { marrow_core.Backend, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { marrow_core.MarrowError } {
+    if args[3u64] == "solo" {
+        provide { marrow_core.Collective.Local } {
+            measure_hybrid(device, args, cfg)?
+        }
+    } else {
+        provide { marrow_dist.Collective.Files(args[5u64], rank, 2u32, 240000u32) } {
+            measure_hybrid(device, args, cfg)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 11u64 && args.len() != 12u64 {
+        std.sys.Stdio.eprintln("usage: hybrid_ddp cpu|train.cubin train.bin val.bin solo|legacy|bucket rank dir batch seq warm steps tiny|full [weights.safetensors]")
+        return 1u8
+    }
+    let mode = args[3u64]
+    let rank = std.num.parse_u32(args[4u64]) catch { _ => return 1u8 }
+    let batch = std.text.parse_u64(args[6u64].clone()) catch { _ => return 1u8 }
+    let seq = std.text.parse_u64(args[7u64].clone()) catch { _ => return 1u8 }
+    let warm = std.text.parse_u64(args[8u64].clone()) catch { _ => return 1u8 }
+    let steps = std.text.parse_u64(args[9u64].clone()) catch { _ => return 1u8 }
+    if mode != "solo" && mode != "legacy" && mode != "bucket" { return 1u8 }
+    if rank > 1u32 || (mode == "solo" && rank != 0u32) || (mode != "solo" && batch % 2u64 != 0u64) { return 1u8 }
+    if batch == 0u64 || batch > 128u64 || seq == 0u64 || seq > 128u64 || warm > 16777216u64 || steps == 0u64 || steps > 16777216u64 { return 1u8 }
+    if args[10u64] != "tiny" && args[10u64] != "full" { return 1u8 }
+    if args.len() == 12u64 && !args[11u64].ends_with(".safetensors") { return 1u8 }
+    let cfg = Schedule {
+        batch: batch, seq: seq, warm: warm, steps: steps, tiny: args[10u64] == "tiny", bucket: mode == "bucket",
+    }
+    if args[0u64] == "cpu" {
+        provide { marrow_core.Backend.CpuSimd } {
+            workers(.Cpu, args, rank, cfg) catch {
+                err => {
+                    std.sys.Stdio.eprintln(std.text.show(err))
+                    return 3u8
+                }
+            }
+        }
+        return 0u8
+    }
+    provide { marrow_cuda.CudaSys, marrow_cuda.CudaTrainSys, marrow_cuda.CudaDevSys, marrow_cuda.CudaDevice } {
+        let cubin = args[0u64].clone()
+        let code = marrow_cuda.CudaTrainSys.init(cubin, cubin.len())
+        if code != 0i32 {
+            std.sys.Stdio.eprintln("CUDA init failed ${code}")
+            return 2u8
+        }
+        let before = marrow_cuda.CudaTrainSys.live_allocs()
+        workers(marrow_core.Device.Cuda { index: 0u8 }, args, rank, cfg) catch {
+            err => {
+                std.sys.Stdio.eprintln(std.text.show(err))
+                return 3u8
+            }
+        }
+        let after = marrow_cuda.CudaTrainSys.live_allocs()
+        std.sys.Stdio.eprintln("live_allocations=${before}->${after}")
+        if before != after { return 4u8 }
+    }
+    0u8
+}

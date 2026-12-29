@@ -547,10 +547,12 @@ pub fn Context.dev_linear(mut ctx: Context, input: Tensor, weight: Tensor, bias:
     let (xptr, dev, xm) = ctx.dev_ptr_contig(input)?
     let (wptr, _wd, wm) = ctx.dev_ptr_contig(weight)?
     check_device_pair(xm, wm)?
-    if xm.rank == 0u8 || wm.rank != 2u8 || xm.shape[xm.rank.to_u64() - 1u64] != wm.shape[1] {
-        fail MarrowError.ShapeMismatch { detail: "linear expects [...,in] and [out,in]" }
+    check_linear_dims(xm, wm)?
+    if bias is .Some(b) {
+        let bm = ctx.resolve_meta(b)?
+        check_device_pair(xm, bm)?
+        check_linear_bias_dims(bm, wm.shape[0u64])?
     }
-    check_channel_vector(ctx, bias, xm, wm.shape[0])?
     let in_dim = xm.shape[xm.rank.to_u64() - 1u64]
     let out_dim = wm.shape[0u64]
     let numel_in = compute_numel(xm.shape, xm.rank)

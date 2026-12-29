@@ -1,4 +1,4 @@
-// Compact API signature sheet for AI coding agents (marrow 0.3.4, Blood v0.0.25)
+// Compact API signature sheet for AI coding agents (marrow 0.3.5, Blood v0.0.25)
 
 // Hardware Backend Selection
 //   CPU SIMD:  provide { marrow_core.Backend.CpuSimd } { ... }

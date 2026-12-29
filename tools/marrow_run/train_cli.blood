@@ -131,6 +131,7 @@ fn load_hf_lora_model(
         _ => fail marrow_core.MarrowError.Io { detail: "failed reading config.json" }
     }
     let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of())?
+    marrow_nn.require_dense_hf(hcfg.model_type.clone(), cfg_bytes.view_of())?
     let store = open_hf_store(model_dir)?
     let lcfg = marrow_nn.CausalLMConfig {
         vocab: hcfg.vocab,
@@ -310,6 +311,38 @@ fn load_sft_batches(
     marrow_data.PackedTokenDataset { seq_len: seq_len, chunks_in: move chunks_in, chunks_tgt: move chunks_tgt }
 }
 
+// A fresh file per run keeps live readers separate from atomic final telemetry.
+// Write directly to the descriptor so every completed line is visible before exit.
+fn open_train_log(path: str, json: bool) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path.is_empty() { return .None }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        err => {
+            emit_error_with_fix(json, 8u8, "cannot create --live-telemetry $path: ${std.text.show(err)}", "Choose a new filename in an existing writable directory.")
+            fail err
+        }
+    }
+    .Some(move fd)
+}
+
+fn close_train_log(move log: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match log {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+fn publish_train_step(log: Option<std.os.Fd>, path: str, rec: marrow_nn.TrainStepMetrics, json: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if log is .Some(fd) {
+        std.sys.Fs.write_all(fd, rec.to_jsonl_line()) catch {
+            err => {
+                emit_error(json, 8u8, "cannot write --live-telemetry $path at step ${rec.step}: ${std.text.show(err)}")
+                return false
+            }
+        }
+    }
+    true
+}
+
 fn run_finetune_body(
     mut ctx: marrow_core.Context,
     mut tape: marrow_autograd.Tape,
@@ -318,6 +351,7 @@ fn run_finetune_body(
     data_path: str,
     out_dir: str,
     telemetry_path: str,
+    live_path: str,
     tok: marrow_tokenizer.Tokenizer,
     lora_cfg: marrow_nn.LoraConfig,
     amp: marrow_nn.AmpContext,
@@ -335,7 +369,8 @@ fn run_finetune_body(
     grad_ckpt: bool,
     chunk_ce: u64,
     pack: bool,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys, marrow_core.Backend } {
+    mut progress: TrainDisplay,
+) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys, marrow_core.Backend } {
     let (lm, hcfg) = load_hf_lora_model(mut ctx, mut reg, model_dir.clone(), lora_cfg, target_dev) catch {
         err => { emit_error(json_mode, 6u8, "failed loading HF model: ${std.text.show(err)}"); return 6u8 }
     }
@@ -343,12 +378,8 @@ fn run_finetune_body(
         err => { emit_error(json_mode, 6u8, "failed loading data $data_path: ${std.text.show(err)}"); return 6u8 }
     }
     let params = lm.trainable_params(reg)
-    let trainable_elements = 0u64
-    for i in 0u64..params.len() {
-        let n = ctx.sym_numel(params[i]) catch {
-            err => { emit_error(json_mode, 7u8, "counting trainable parameters: ${std.text.show(err)}"); return 7u8 }
-        }
-        trainable_elements += n.to_u64()
+    let trainable_elements = trainable_count(ctx, params.view_of()) catch {
+        err => { emit_error(json_mode, 7u8, "counting trainable parameters: ${std.text.show(err)}"); return 7u8 }
     }
     let opt = marrow_optim.AdamW.with_lr(ctx, params.view_of(), lr) catch {
         err => { emit_error(json_mode, 7u8, "optimizer init failed: ${std.text.show(err)}"); return 7u8 }
@@ -369,6 +400,10 @@ fn run_finetune_body(
     let device_max = vram_used_now(use_gpu)
     let vram_scope = if dev_name == "cuda" { "cuda_training_pool_live_peak" } else if dev_name == "metal" { "metal_process_allocated_sample_max" } else { "cpu" }
     let total_toks: u64 = 0u64
+    let precision = if amp.scaler.enabled { "fp16" } else if amp.enabled { "bf16" } else { "f32" }
+    let live = open_train_log(live_path, json_mode) catch { _ => return 8u8 }
+    defer close_train_log(move live)
+    begin_train_display(progress, "LoRA", dev_name, precision, seq_len * batch * grad_accum, trainable_elements)
     let t_start = std.perf.now_ns()
     let cur_batch_idx: u64 = 0u64
 
@@ -414,7 +449,9 @@ fn run_finetune_body(
         if m_opt is .Some(rec) {
             if rec.step == 0u64 { first_loss = rec.loss }
             last_loss = rec.loss
-            if !json_mode {
+            if !publish_train_step(live, live_path, rec, json_mode) { return 8u8 }
+            train_meter(mut progress, rec, 0u64, steps, t_start)
+            if !json_mode && !progress.enabled && !progress.quiet {
                 let ls = ""; std.text.push_f64(mut ls, rec.loss.to_f64(), 4u8)
                 let ts = ""; std.text.push_f64(mut ts, rec.tokens_per_sec, 1u8)
                 std.sys.Stdio.write_out("step=${rec.step + 1u64}/${steps} loss=${ls} tok_s=${ts} vram_mb=${cur_vram / 1_048_576u64}\n") catch { _ => {} }
@@ -422,6 +459,7 @@ fn run_finetune_body(
         }
     }
 
+    finish_train_display(progress, trainer.history.view_of())
     ensure_dir(out_dir.clone())
     let peft_map = lm.export_peft_tensors(mut ctx) catch {
         err => { emit_error(json_mode, 8u8, "export peft failed: ${std.text.show(err)}"); return 8u8 }
@@ -458,19 +496,24 @@ fn run_finetune_body(
         json_string(mut out_b, out_dir)
         out_b.push_str("}\n")
         std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out_b)) catch { _ => {} }
+    } else if progress.enabled && progress.tty && TrainConsole.tty(2i32) == 1i32 {
+        let status = terminal_style(progress.paint, "1", "✓")
+        terminal_line("\n  $status  Saved adapter in $out_dir\n", 0i32)
     } else {
         std.sys.Stdio.write_out("FINETUNE_OK device=${dev_name} qlora=${use_qlora} loss=${fl_s}->${ll_s} tok_s=${tp_s} peak_vram_mb=${peak_vram / 1_048_576u64} scope=$vram_scope\n") catch { _ => {} }
     }
     0u8
 }
 
-fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+fn run_finetune_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
     let model_dir = ""
     let data_path = ""
     let out_dir = ""
     let telemetry_path = ""
+    let live_path = ""
     let device_req = "auto"
     let json_mode = wants_json_output(args)
+    let progress = train_display(args, json_mode)
     let use_qlora = false
     let rank: u64 = 8u64
     let alpha: f32 = 16.0f32
@@ -495,9 +538,11 @@ fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         if a == "--json" { idx += 1u64; continue }
         if a == "--data" && idx + 1u64 < args.len() { data_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--out" && idx + 1u64 < args.len() { out_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--live-telemetry" && idx + 1u64 < args.len() { live_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--telemetry" && idx + 1u64 < args.len() { telemetry_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
+        if a == "--progress" || a == "--no-progress" { idx += 1u64; continue }
         if a == "--qlora" { use_qlora = true; idx += 1u64; continue }
         if a == "--lora" { use_qlora = false; idx += 1u64; continue }
         if a == "--grad-checkpoint" { grad_ckpt = true; idx += 1u64; continue }
@@ -522,7 +567,7 @@ fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         emit_error(json_mode, 2u8, "usage: marrow_run finetune <hf_dir> --data <file.jsonl> --out <adapter_dir> [options]")
         return 2u8
     }
-    let conflict = training_path_error(data_path, telemetry_path, out_dir, "", model_dir)
+    let conflict = training_path_error(data_path, telemetry_path, out_dir, "", model_dir, live_path)
     if !conflict.is_empty() {
         emit_error_with_fix(json_mode, 2u8, conflict, "Use distinct paths for inputs, adapter files and telemetry.")
         return 2u8
@@ -555,13 +600,23 @@ fn run_finetune_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 
     if use_gpu {
         provide { RunGpuBackend } {
-            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, tok, lora_cfg, amp, true, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack)
+            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, true, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
         }
     } else {
         provide { marrow_core.Backend.CpuSimd } {
-            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, tok, lora_cfg, amp, false, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack)
+            run_finetune_body(mut ctx, mut tape, mut reg, model_dir, data_path, out_dir, telemetry_path, live_path, tok, lora_cfg, amp, false, target_dev, dev_name, json_mode, use_qlora, lr, min_lr, steps, seq_len, batch, grad_accum, grad_ckpt, chunk_ce, pack, mut progress)
         }
     }
+}
+
+fn scratch_config(arch: str, demo: bool) -> marrow_nn.CausalLMConfig {
+    let lcfg = if arch == "small" {
+        marrow_nn.CausalLMConfig.llama(128u64, 64u64, 128u64, 2u64, 4u64, 2u64)
+    } else {
+        marrow_nn.CausalLMConfig.qwen3(64u64, 32u64, 64u64, 2u64, 4u64, 2u64, 8u64)
+    }
+    if !demo { lcfg.vocab = 261u64 }
+    lcfg
 }
 
 fn scratch_update(
@@ -600,10 +655,11 @@ fn scratch_update(
 }
 
 fn run_train_body(
-    arch: str, save_ckpt: str, resume_dir: str, telemetry_path: str, stream: TrainingStream,
+    arch: str, save_ckpt: str, resume_dir: str, telemetry_path: str, live_path: str, stream: TrainingStream,
     lcfg: marrow_nn.CausalLMConfig, target_dev: marrow_core.Device, dev_name: str, json_mode: bool,
     steps: u64, seq_len: u64, requested_lr: f32, grad_accum: u64, use_bf16: bool, use_fp16: bool,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, marrow_core.Backend } {
+    mut progress: TrainDisplay, data_path: str,
+) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, RunGpuSys, marrow_core.Backend } {
     let m = marrow_nn.ModelCtx.new(42u64, "train_lm")
     let lm = marrow_nn.CausalLM.new(mut m.ctx, mut m.reg, "lm", lcfg) catch {
         err => { emit_error(json_mode, 6u8, "CausalLM init failed: ${std.text.show(err)}"); return 6u8 }
@@ -662,26 +718,40 @@ fn run_train_body(
     let sched = marrow_optim.SchedulerKind.Constant { base_lr: lr, factor: 0.5f32, total_iters: 1u64 }
     let trainer = marrow_nn.UnifiedTrainer.new(tcfg, amp, sched)
     trainer.step = start
+    let count = trainable_count(m.ctx, params.view_of()) catch {
+        err => { emit_error(json_mode, 7u8, "counting trainable parameters: ${std.text.show(err)}"); return 7u8 }
+    }
+    let live = open_train_log(live_path, json_mode) catch { _ => return 8u8 }
+    defer close_train_log(move live)
+    begin_train_display(progress, arch, dev_name, precision, seq_len * grad_accum, count)
     let t0 = std.perf.now_ns()
     for _s in 0u64..steps {
-        let _rec = scratch_update(mut m, lm, mut opt, mut trainer, stream, start, seq_len, lcfg.vocab, target_dev, t0) catch {
+        let rec = scratch_update(mut m, lm, mut opt, mut trainer, stream, start, seq_len, lcfg.vocab, target_dev, t0) catch {
             err => { emit_error(json_mode, 7u8, "training failed: ${std.text.show(err)}"); return 7u8 }
         }
+        if !publish_train_step(live, live_path, rec, json_mode) { return 8u8 }
+        train_meter(mut progress, rec, start, steps, t0)
+        if !progress.interactive || trainer.step == start + steps { continue }
+        let before = std.perf.now_ns()
+        let stop = false
+        while true {
+            let action = train_action(mut progress)
+            if action == 3i32 { stop = true; break }
+            if action == 2i32 {
+                save_train_update(mut m, lm, opt, trainer, names.view_of(), lr, save_ckpt, arch, stream, seq_len, grad_accum, precision) catch {
+                    err => { emit_error(false, 8u8, "cannot save $save_ckpt: ${std.text.show(err)}"); return 8u8 }
+                }
+                terminal_line("Saved $save_ckpt at step ${trainer.step}", 2i32)
+            }
+            if !progress.paused { break }
+        }
+        t0 += std.perf.now_ns() - before
+        if stop { break }
     }
+    finish_train_display(progress, trainer.history.view_of())
+    let completed = trainer.step - start
     if !save_ckpt.is_empty() {
-        let o_sd = opt.export_state_dict_backend(mut m.ctx, names.view_of()) catch {
-            err => { emit_error(json_mode, 8u8, "AdamW export: ${std.text.show(err)}"); return 8u8 }
-        }
-        let rng = m.ctx.get_rng_state()
-        let meta = marrow_io.CheckpointMeta {
-            step: trainer.step, epoch: 0u64, lr: lr.to_f64(), grad_scaler: trainer.amp.scaler.scale.to_f64(),
-            philox_seed: rng.seed, philox_offset: rng.offset,
-            scheduler_name: "warmup2_constant", scheduler_last_step: trainer.step,
-        }
-        let bundle = marrow_io.encode_mckpt_v2_backend(mut m.ctx, m.reg.state_dict(lm.mod_id), o_sd, meta, 536_870_912u64) catch {
-            err => { emit_error(json_mode, 8u8, "mckpt v2 encode: ${std.text.show(err)}"); return 8u8 }
-        }
-        snapshot_save(save_ckpt, move bundle, arch, stream, seq_len, grad_accum, precision, trainer.amp.scaler.growth_tracker) catch {
+        save_train_update(mut m, lm, opt, trainer, names.view_of(), lr, save_ckpt, arch, stream, seq_len, grad_accum, precision) catch {
             err => { emit_error(json_mode, 8u8, "cannot save $save_ckpt: ${std.text.show(err)}"); return 8u8 }
         }
     }
@@ -700,22 +770,26 @@ fn run_train_body(
     let fl_s = ""
     let ll_s = ""
     std.text.push_f64(mut fl_s, trainer.history[0u64].loss.to_f64(), 5u8)
-    std.text.push_f64(mut ll_s, trainer.history[steps - 1u64].loss.to_f64(), 5u8)
+    std.text.push_f64(mut ll_s, trainer.history[completed - 1u64].loss.to_f64(), 5u8)
     let data_mode = if stream.demo { "synthetic" } else { "utf8-jsonl" }
     if json_mode {
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"cmd\":\"train\",\"device\":\"$dev_name\",\"arch\":\"$arch\",\"data_mode\":\"$data_mode\",\"step\":${trainer.step},\"updates\":$steps,\"microbatches\":${steps * grad_accum},\"first_loss\":$fl_s,\"last_loss\":$ll_s}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"cmd\":\"train\",\"device\":\"$dev_name\",\"arch\":\"$arch\",\"data_mode\":\"$data_mode\",\"step\":${trainer.step},\"updates\":$completed,\"microbatches\":${completed * grad_accum},\"first_loss\":$fl_s,\"last_loss\":$ll_s}\n") catch { _ => {} }
+    } else if progress.enabled && progress.tty && TrainConsole.tty(2i32) == 1i32 {
+        show_training_result(progress, trainer.step, save_ckpt, stream.demo, data_path)
     } else {
         std.sys.Stdio.write_out("TRAIN_OK device=$dev_name arch=$arch data=$data_mode step=${trainer.step} loss=$fl_s->$ll_s\n") catch { _ => {} }
+        train_next_steps(save_ckpt, stream.demo, data_path)
     }
     0u8
 }
 
-fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+fn run_train_cli(args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
     let arch = "tiny"
     let data_path = ""
     let save_ckpt = ""
     let resume_dir = ""
     let telemetry_path = ""
+    let live_path = ""
     let device_req = "auto"
     let json_mode = wants_json_output(args)
     let steps: u64 = 12u64
@@ -734,6 +808,7 @@ fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         if a == "--arch" && idx + 1u64 < args.len() { arch = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--save-ckpt" && idx + 1u64 < args.len() { save_ckpt = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--resume" && idx + 1u64 < args.len() { resume_dir = args[idx + 1u64].clone(); idx += 2u64; continue }
+        if a == "--live-telemetry" && idx + 1u64 < args.len() { live_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--telemetry" && idx + 1u64 < args.len() { telemetry_path = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--device" && idx + 1u64 < args.len() { device_req = args[idx + 1u64].clone(); idx += 2u64; continue }
         if a == "--format" && idx + 1u64 < args.len() { json_mode = args[idx + 1u64] == "json"; idx += 2u64; continue }
@@ -745,7 +820,7 @@ fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         if a == "--fp16" { use_fp16 = true; idx += 1u64; continue }
         idx += 1u64
     }
-    let conflict = training_path_error(data_path, telemetry_path, save_ckpt, resume_dir, "")
+    let conflict = training_path_error(data_path, telemetry_path, save_ckpt, resume_dir, "", live_path)
     if !conflict.is_empty() {
         emit_error_with_fix(json_mode, 2u8, conflict, "Use distinct paths for --data, checkpoint files and --telemetry.")
         return 2u8
@@ -759,6 +834,26 @@ fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
             return code
         }
     }
+    let progress = train_display(args, json_mode)
+    if progress.interactive {
+        let input = TrainConsole.tty(1i32) == 1i32
+        if !input || !progress.tty {
+            emit_error(json_mode, 2u8, "--interactive requires a terminal for input and progress")
+            return 2u8
+        }
+    }
+    if !resume_dir.is_empty() {
+        let defaults = resume_options(resume_dir) catch {
+            err => { emit_error(json_mode, 6u8, "cannot resume $resume_dir: ${std.text.show(err)}"); return 6u8 }
+        }
+        if !train_has(args, "--arch") { arch = defaults.arch.clone() }
+        if !train_has(args, "--seq-len") { seq_len = defaults.seq_len }
+        if !train_has(args, "--grad-accum") { grad_accum = defaults.grad_accum }
+        if !use_bf16 && !use_fp16 {
+            use_bf16 = defaults.precision == "bf16"
+            use_fp16 = defaults.precision == "fp16"
+        }
+    }
     let stream = training_stream(data_path, seq_len, if arch == "small" { 128u64 } else { 64u64 }) catch {
         err => { emit_error(json_mode, 5u8, "training data $data_path: ${std.text.show(err)}"); return 5u8 }
     }
@@ -768,19 +863,14 @@ fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         emit_error_with_fix(json_mode, 4u8, "$device_req unavailable", hint)
         return 4u8
     }
-    let lcfg = if arch == "small" {
-        marrow_nn.CausalLMConfig.llama(128u64, 64u64, 128u64, 2u64, 4u64, 2u64)
-    } else {
-        marrow_nn.CausalLMConfig.qwen3(64u64, 32u64, 64u64, 2u64, 4u64, 2u64, 8u64)
-    }
-    if !stream.demo { lcfg.vocab = 261u64 }
+    let lcfg = scratch_config(arch, stream.demo)
     if use_gpu {
         provide { RunGpuBackend } {
-            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16)
+            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
         }
     } else {
         provide { marrow_core.Backend.CpuSimd } {
-            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16)
+            run_train_body(arch, save_ckpt, resume_dir, telemetry_path, live_path, stream, lcfg, target_dev, dev_name, json_mode, steps, seq_len, lr, grad_accum, use_bf16, use_fp16, mut progress, data_path)
         }
     }
 }
@@ -821,6 +911,15 @@ fn run_merge_lora_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, Disk
     let ctx = marrow_core.Context.default(99u64)
     let adapt_map = marrow_io.read_safetensors(mut ctx, adapt_bytes.view_of(), false) catch {
         err => { emit_error(json_mode, 6u8, "bad adapter safetensors: ${std.text.show(err)}"); return 6u8 }
+    }
+    let cfg_bytes = std.sys.Fs.read("$base_dir/config.json") catch {
+        err => { emit_error(json_mode, 5u8, "cannot read base config.json: ${std.text.show(err)}"); return 5u8 }
+    }
+    let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 6u8, "invalid base config: ${std.text.show(err)}"); return 6u8 }
+    }
+    marrow_nn.require_dense_hf(hcfg.model_type.clone(), cfg_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 6u8, "cannot merge this base: ${std.text.show(err)}"); return 6u8 }
     }
     let store = open_hf_store(base_dir.clone()) catch {
         err => { emit_error(json_mode, 6u8, "open base HF store failed: ${std.text.show(err)}"); return 6u8 }
@@ -1093,7 +1192,7 @@ fn run_eval_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.En
     }
 }
 
-pub fn run_train_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
+pub fn run_train_subcommand(subcmd: str, args: [str]) -> u8 needs { TrainConsole, std.sys.Fs, std.sys.Stdio, std.sys.Env, RunGpuSys, DiskFsSys } {
     let problem = train_args_error(subcmd, args)
     if !problem.is_empty() {
         emit_error_with_fix(wants_json_output(args), 2u8, problem, "Run marrow_run $subcmd --help for accepted options.")

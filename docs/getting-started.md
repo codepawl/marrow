@@ -8,6 +8,7 @@ Install these tools before building `marrow`:
 
 - [Blood `v0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on `PATH`.
 - **Clang / LLVM** (`BLOOD_CC` on Windows).
+- Python 3.10+ to run `marrow`. Install uv on Windows.
 - Optional: **CUDA toolkit** for `marrow_cuda` on Windows or Linux.
 - Optional: **Xcode Command Line Tools** for `marrow_metal` on Apple Silicon macOS.
 - Optional: **uv** and Python with `torch` and `numpy` to export `.pt2` models.
@@ -24,14 +25,14 @@ No source rewrite is needed.
 
 The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
-1. Download your platform's executable and its matching `.sha256` file from [v0.3.4](https://github.com/codepawl/marrow/releases/tag/v0.3.4).
+1. Download your platform's executable and its matching `.sha256` file from [v0.3.5](https://github.com/codepawl/marrow/releases/tag/v0.3.5).
 2. Verify the SHA-256 digest before running the executable.
 3. On macOS or Linux, mark the file executable with `chmod +x`.
 4. Rename the executable to `marrow_run` or `marrow_hub`. Keep the `.exe` suffix on Windows.
-5. Run it with `--version`. It prints `marrow_run 0.3.4` or `marrow_hub 0.3.4`.
+5. Run it with `--version`. It prints `marrow_run 0.3.5` or `marrow_hub 0.3.5`.
 
 Use [Hub](model-hub.md) to download a pinned checkpoint or inspect a local safetensors file.
-Build from source for CUDA kernels, the HTTP server, MCP or benchmarking.
+Use `marrow_run` v0.3.5 or later for Hybrid 25M inference on CPU. Version 0.3.4 can silently use attention in place of SSD layers. Build from source for the project command, dashboard, CUDA kernels, HTTP server, MCP or benchmarking.
 
 ### Try a training checkpoint
 
@@ -43,10 +44,10 @@ The demo saves training state. Text generation needs a supported language model 
 
 ## Build from source
 
-1. Clone the release tag.
+1. Clone the current source for the [project command](project-cli.md) and [model API](model-api.md).
 
 ```bash
-git clone --branch v0.3.4 --depth 1 https://github.com/codepawl/marrow.git
+git clone --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 ```
 
@@ -66,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 
 On Windows, each `nvcc` process uses its own working directory for temporary files. Your shell keeps its original `TEMP` and `TMP` values.
 
-The installer builds five CLIs in `build/`, including `marrow_hub`. On Windows, `-Global` copies them to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
+The installer builds the five native tools and the [`marrow` project command](project-cli.md) in `build/`. On Linux and Windows it also builds the Hybrid trainer. Keep this checkout in place. The launcher uses Python 3.10+ (via uv on Windows). On Windows, `-Global` copies the tools to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
 
 On a machine with `nvidia-smi`, install the CUDA toolkit, LLVM with `llc` and `opt`, a host C++ compiler and `uv`. The installer builds five CUDA kernel files for the first GPU. Set `MARROW_GPU_ARCH` to override the target (for example `sm_86`). To skip the CUDA build, use `-CpuOnly` on Windows or set `MARROW_CPU_ONLY=1` on Linux. To build just the kernels later, run `uv run --no-project python tools/build_cuda_train.py --all` and keep the five `.cubin` files beside the executables.
 
@@ -80,7 +81,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.4`. If you import the six core packages individually, pin each one to `--tag=v0.3.4`.
+Use Blood `0.0.25` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model

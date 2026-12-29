@@ -216,6 +216,18 @@ fn accumulate(
     }
 }
 
+// Match the general reduction's rank order and initial positive zero.
+fn pair_mean(rank: u32, local: [f32], packet: [u8], base: u64, count: u64, mut out: Vec<f32>) {
+    let offset = packet.len() - local.len() * 4u64
+    for i in base..(base + count) {
+        let remote = std.f32.from_bits(std.bytes.load_u32_le(packet, offset + i * 4u64))
+        let first = if rank == 0u32 { local[i] } else { remote }
+        let second = if rank == 0u32 { remote } else { local[i] }
+        let sum = 0.0f64 + first.to_f64() + second.to_f64()
+        out.push((sum / 2.0f64).to_f32())
+    }
+}
+
 fn exchange(
     g: Session, op: Op, dims: [u64], n: u64, values: [f32],
 ) -> Vec<f32> needs { std.sys.Fs, std.sys.Clock } fails { marrow_core.MarrowError } {
@@ -240,16 +252,24 @@ fn exchange(
     // finite, and dividing each contribution first loses subnormals.
     let mean = op == .ScatterMean || op == (Op.Reduce { kind: .Mean })
     let out = Vec.with_capacity<f32>(total)
-    let sums = Vec.with_capacity<f64>(if mean { total } else { 0u64 })
-    for _i in 0u64..total {
-        if mean { sums.push(0.0f64) } else { out.push(0.0f32) }
-    }
-    for peer in 0u32..g.world {
-        let bytes = read_peer(g, seq, peer, op, dims, n, start)?
-        accumulate(g, op, peer, bytes.view_of(), block, n, mut out.view_of_mut(), mut sums.view_of_mut())
-    }
-    for sum in sums.view_of() {
-        out.push((sum / g.world.to_f64()).to_f32())
+    if mean && g.world == 2u32 {
+        // The local contribution is already staged. Read only the other
+        // rank and keep a single F64 accumulator instead of a full tensor.
+        let bytes = read_peer(g, seq, 1u32 - g.rank, op, dims, n, start)?
+        let base = if op == .ScatterMean { g.rank.to_u64() * total } else { 0u64 }
+        pair_mean(g.rank, values, bytes.view_of(), base, total, mut out)
+    } else {
+        let sums = Vec.with_capacity<f64>(if mean { total } else { 0u64 })
+        for _i in 0u64..total {
+            if mean { sums.push(0.0f64) } else { out.push(0.0f32) }
+        }
+        for peer in 0u32..g.world {
+            let bytes = read_peer(g, seq, peer, op, dims, n, start)?
+            accumulate(g, op, peer, bytes.view_of(), block, n, mut out.view_of_mut(), mut sums.view_of_mut())
+        }
+        for sum in sums.view_of() {
+            out.push((sum / g.world.to_f64()).to_f32())
+        }
     }
     // Every rank has published this round, hence finished reading the last.
     if seq > 0u64 {
@@ -267,17 +287,31 @@ fn exchange(
     out
 }
 
-fn stage(
-    mut ctx: marrow_core.Context, t: marrow_core.Tensor,
-) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+fn exchange_tensor(
+    g: Session, mut ctx: marrow_core.Context, t: marrow_core.Tensor, op: Op, dims: [u64], n: u64,
+) -> Vec<f32> needs { std.sys.Fs, std.sys.Clock, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if payload_len(op, g.rank, n) == 0u64 {
+        return exchange(g, op, dims, n, [])?
+    }
     let mark = ctx.begin_scope()
     defer ctx.end_scope_backend(mark)
     let host = ctx.to_device_backend(t, .Cpu)?
     // A device-to-host copy inherits the source's pin, including leaf grads.
-    if host != t && ctx.resolve_meta(host)?.pinned {
+    let meta = ctx.resolve_meta(host)?
+    if host != t && meta.pinned {
         ctx.unpin(host)?
     }
-    ctx.to_f32_vec(host)?
+    // Borrow contiguous values only while the host tensor is in scope.
+    if marrow_core.is_contiguous(meta.shape, meta.strides, meta.rank) {
+        let index = ctx.storage_index(meta.storage_key_raw)?
+        let slots = ctx.storages.values_view()
+        if slots[index].buf is marrow_core.StorageBuf.CpuF32 { data } {
+            let start = meta.storage_offset.to_u64()
+            return exchange(g, op, dims, n, data[start..(start + n)])?
+        }
+    }
+    let local = ctx.to_f32_vec(host)?
+    exchange(g, op, dims, n, local.view_of())?
 }
 
 fn collective(
@@ -294,12 +328,7 @@ fn collective(
     if op == .ScatterMean && (meta.rank != 1u8 || n % g.world.to_u64() != 0u64) {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "expected a flat gradient divisible by world size" }
     }
-    let local = if payload_len(op, g.rank, n) > 0u64 {
-        stage(mut ctx, t)?
-    } else {
-        Vec.new<f32>()
-    }
-    let values = exchange(g, op, meta.shape[0u64..meta.rank.to_u64()], n, local.view_of())?
+    let values = exchange_tensor(g, mut ctx, t, op, meta.shape[0u64..meta.rank.to_u64()], n)?
     let shape = meta.shape
     if op == .ScatterMean {
         shape[0u64] /= g.world.to_u64()
@@ -307,7 +336,11 @@ fn collective(
     if op is .Gather { axis } {
         shape[axis] *= g.world.to_u64()
     }
-    let host = ctx.from_f32_slice(values.view_of(), shape[0u64..meta.rank.to_u64()], false)?
+    if values.len() != marrow_core.compute_numel(shape, meta.rank) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "collective result length mismatch" }
+    }
+    // The result owns its storage and has no pool bucket.
+    let host = ctx.register_f32_tensor(move values, marrow_core.NUM_BUCKETS, shape, meta.rank, false)
     if meta.device == .Cpu {
         return host
     }

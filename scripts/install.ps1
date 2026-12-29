@@ -62,6 +62,12 @@ foreach ($Name in $Targets.Keys) {
     $Files += $File
 }
 
+Write-Host "==> Building the marrow project command..."
+& uv run --no-project python "$PSScriptRoot/build_cli.py" $Build --with-hybrid
+if ($LASTEXITCODE -ne 0) { throw "Could not build marrow.exe. Check uv and Clang." }
+$Files += (Join-Path $Build "marrow.exe")
+$Files += (Join-Path $Build "marrow_hybrid25.exe")
+
 if (-not $CpuOnly -and (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue)) {
     foreach ($Tool in "nvcc", "ptxas", "llc", "opt", "uv") {
         if (-not (Get-Command $Tool -ErrorAction SilentlyContinue)) {

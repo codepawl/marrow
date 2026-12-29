@@ -66,7 +66,7 @@ When `--dtype bf16` is used with `--save-input`, `marrow_export.py` writes the i
 
 ## Capability effects and context model
 
-PyTorch stores tensor buffers behind hidden global reference counts. `marrow` requires an explicit `mut ctx: Context`.
+For CPU examples, [`marrow_nn.Model`](model-api.md) owns the context, registry and temporary tensors. The lower-level API takes an explicit `mut ctx: Context`.
 
 Call `let mark = ctx.begin_scope()` at the start of each step. Call `ctx.end_scope(mark)` at the end.
 
@@ -78,14 +78,14 @@ The [language model example](../examples/transformer_lm/main.blood) uses the CPU
 Use the [export workflow](#export-and-migration-workflow) for inference with an existing PyTorch model.
 The dedicated Llama and MiniResNet GPU runners have separate model definitions.
 
-| Task in PyTorch | Equivalent in the example |
+| Task in PyTorch | Marrow equivalent |
 | --- | --- |
-| Stack layers with `nn.Sequential` | Pass the initial width and a list of layer specs to `Sequential.build`. The builder propagates widths. |
+| Stack layers with `nn.Sequential` | Pass the seed, input width and layer specs to `Model.sequential`. Use `Sequential.build` with your own registry. |
 | Use embeddings with grouped query attention | Set `.Embedding` and `.CausalBlock` with `heads` and `kv_heads`. |
-| Flatten batch and time for cross-entropy | Pass logits shaped `[B,T,V]` and next-token labels shaped `[B,T]` to `token_cross_entropy`. |
+| Train on a token stream | `model.fit_tokens(ids, seq_len, opts)?` shifts the labels. For custom loops, `token_cross_entropy` takes `[B,T,V]` logits and `[B,T]` labels. |
 | Clear gradients, backpropagate and update once | Call `opt.backward_step(mut ctx, mut tape, loss)?` for a scalar loss. It returns the loss value. |
 | Accumulate gradients across microbatches | Keep the individual backward and optimizer calls. |
-| Evaluate and extend a prompt | Call `reg.eval(model.mod_id)`, then `model.generate` with `GenerateConfig.greedy`. The result includes the prompt. |
+| Evaluate and extend a prompt | Call `model.generate(prompt, max_new_tokens)?`. The result includes the prompt. |
 
 ## Train a subset of a model
 
@@ -96,7 +96,7 @@ let params = reg.trainable_parameters(ctx, model.mod_id)?
 let opt = marrow_optim.AdamW.with_lr(ctx, params, 0.001f32)?
 ```
 
-The [quickstart](../examples/quickstart/main.blood) shows a complete training loop. The short constructor uses the [AdamW defaults](https://docs.pytorch.org/docs/2.16/generated/torch.optim.AdamW.html) for betas, epsilon and weight decay. Use `AdamW.new` to customize them.
+The [quickstart](../examples/quickstart/main.blood) uses `Model.fit` to train all layers. The short constructor uses the [AdamW defaults](https://docs.pytorch.org/docs/2.16/generated/torch.optim.AdamW.html) for betas, epsilon and weight decay. Use `AdamW.new` to customize them.
 
 When layers share one tensor handle, `parameters` and `named_parameters` return it once in registration order. The [PyTorch module API](https://docs.pytorch.org/docs/2.16/generated/torch.nn.Module.html) also removes duplicates by default. `state_dict` keeps each registered path. Strict loading checks all keys and shapes before copying any weights.
 

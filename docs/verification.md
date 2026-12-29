@@ -1,4 +1,4 @@
-# Verification checklist for v0.3.4
+# Verification checklist
 
 Use this checklist for the source tree. A checked box records a run on the named target. It does not certify the published binaries or every model that uses the same file format. Reopen affected rows when a kernel, model, dependency or test input changes.
 
@@ -19,9 +19,50 @@ uv run --no-project python tests/hybrid25_consumer.py
 uv run --no-project python tests/ddp_processes.py
 ~~~
 
-- [x] Windows ran 378 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
+- [x] Windows ran 391 native tests with zero skipped, refused or failed. All nine checks in the regression guard passed. Update the count in the [quickstart](../README.md#quickstart) when adding tests.
 - [x] A new project built and generated tokens. The standalone [Hybrid 25M example](../examples/hybrid25/README.md) passed its small CPU fixture on Windows and Linux. The fixture checks reload, invalid input, output preservation and unchanged sources.
 - [x] [Distributed training](../examples/ddp/README.md) passed with two and three CPU processes on Windows and Linux. Include the root `workspace.blood` when packaging this test.
+
+## Project command and generation
+
+Use the [current source installer](getting-started.md#build-from-source). The v0.3.5 downloads include `marrow_run` and `marrow_hub`. The project command and dashboard require the source tree. Use the executable names without the `.exe` suffix on Linux and macOS.
+
+~~~sh
+uv run --no-project python tests/ssd_route.py --runner build/marrow_run.exe
+uv run --no-project python tests/train_cli_regression.py build/marrow_run.exe
+uv run --no-project python tests/train_flow.py build/marrow_run.exe
+uv run --no-project python tests/project_cli.py --runner build/marrow_run.exe --hub build/marrow_hub.exe
+uv run --no-project python tests/dashboard_server.py --runner build/marrow_run.exe
+uv run --no-project python tests/dashboard_tracking.py --runner build/marrow_run.exe
+~~~
+
+- [x] Windows ran the reference SSD recurrence, cached decoding, BOS handling and unsupported configuration checks. The small fixture runs without downloading weights.
+- [x] Compare 48 greedy token IDs and decoded text for five prompts per model on Windows CPU. Both Hybrid 25M checkpoints matched with implicit and explicit BOS. Dense 25M matched with explicit BOS.
+- [x] Create a [text project](project-cli.md), reproduce each sample sentence, resume with a custom data path, inspect two runs, compare aliases and export weights. Reject damaged checkpoints and input paths shared with quantization output.
+- [x] Test the terminal at 48 columns with `NO_COLOR=1`, check light and dark colors, and pause, save, stop and resume a run. Check redirected JSON separately.
+- [x] Train the full Hybrid 25M for one update and resume for one more on Windows CPU and RTX 3060. Check the exported weights and generate on CPU.
+- [x] Watch [Hybrid 25M training](dashboard.md) in Chrome on Windows with an RTX 3060. Check 192 updates, resume to 288, compare runs, inspect a step, copy a command and verify both downloads byte for byte.
+- [x] Read back all 288 steps from TensorBoard, offline W&B and MLflow SQLite against the project logs. The tracking test uses uv to load optional SDKs.
+- [x] Verify CPU prefill with strided FP32 matrices, partial tiles and grouped quantization. Compare greedy IDs for Dense, both Hybrid 25M models, a small Qwen3 fixture and converted GGUF Q4_0 and Q8_0 files.
+- [x] Verify SSD recurrence for prompts of 15, 16, 17, 31, 33 and 119 tokens. Include cached generation after the last partial panel.
+- [x] Check CUDA prompt projections against NumPy FP64 on RTX 3060 with `uv run --no-project --with numpy python tests/cuda_prefill_tiles.py build/marrow_cuda_train_ops.cubin`. Check residual addition and guard rows for each shape. The FP16 kernel requires SM80 or newer.
+- [x] [Compare resident generation](benchmark-methodology.md#9-autoregressive-prefill-and-decode) with eager PyTorch on RTX 3060 and Tesla T4. Check Dense 25M with FP32 and FP16 weights and KV. Verify the greedy IDs and ensure all layers stay on the GPU.
+- [x] Run `uv run --no-project --with numpy python tests/cuda_kv_prefill.py build/marrow_cuda_train_ops.cubin` on RTX 3060 and Tesla T4. Check 171 cases per GPU covering attention, packed QKV, fused gate/up, RMSNorm conversion and single-token decode with split KV reads.
+- [x] Run 252 FP16 kernel cases on Tesla T4, including 36 decode projection checks, gate/up against an FP32 reference and bitwise comparisons of packed and fused QKV. Run [graph replay](../tests/cuda_kv_replay.py) with the default head width and `--head-dim 128` using the current and previous CUDA modules. Check both sides of the RoPE table capacity limit.
+- [x] On Tesla T4, compare FP32 results from the old and new CUDA modules bit for bit on 36 GEMV and 20 attention cases. Verify the greedy outputs on 52 additional prompts. The two load orders gave 161 decode wins across 192 pairs and a median throughput increase of 0.49% over the preceding development build. Two copies of the same release candidate differed by 0.11% across 96 pairs.
+- [x] Match the previous build on 52 additional Qwen3 prompts up to 4096 tokens. Match both compiled PyTorch variants and the previous Marrow build on eight more 512-token prompts covering English, Vietnamese, code and structured output.
+- [x] Compare resident FP16 Qwen3 0.6B on T4 with two torch.compile configurations, llama.cpp and vLLM. Verify the output IDs of 960 measured and 252 warm-up requests. Repeat the separate Marrow and PyTorch runs in reverse order.
+- [x] Compare short prompts before and after fusing QKV and gate/up on T4. With the two load orders combined, 512-token prefill took 2.99% less time in 40 fixed-length pairs. Decode throughput fell 0.28%. The same binary in two sessions differed by 0.27% on decode.
+- [ ] Close the 512-token prefill gap to torch.compile when lengths change. In the [v0.3.5 T4 comparison](../results/t4-035.json), Marrow won 20 of 20 fixed pairs per variant and 63 of 64 pairs on eight other prompts. When lengths rotated, it won 3 of 10 against GQA and 9 of 10 against expanded SDPA. GQA led both separate runs.
+- [ ] Speed up uninterrupted 4096 to 512 transitions. When each engine served both requests back to back, Marrow lost all 24 prefill pairs per variant. Paired prefill latency rose 14.42% against GQA and 13.03% against expanded SDPA. Total time for 16 tokens fell 20.27% and 21.11% respectively. The GPU clock sampled before the short prompt was lower for Marrow. Keep this case separate from interleaved engines.
+- [ ] Make 1024-token prefill consistently faster than torch.compile GQA. Marrow won 9 of 10 rotating pairs and 18 of 20 fixed pairs. Each engine led one of the two separate runs.
+- [ ] Repeat the expanded suite, output checks and four-length comparison with torch.compile, llama.cpp and vLLM on an idle RTX 3060. Verify the fallback when the Turing kernels are absent.
+- [x] Compare [resident FP16 engines](benchmark-methodology.md#comparing-resident-cuda-engines) on Dense 25M and Qwen3 0.6B using torch.compile, llama.cpp and vLLM. Check greedy tokens after changing the prompt and resetting the cache. Use a community vLLM build for native Windows.
+- [x] Verify Qwen3 0.6B with 512, 1024, 2048 and 4096 input tokens, plus 16 generated tokens. Check all 20 additional prompts against the previous build on RTX 3060 and Tesla T4. Test the old cubin with the new Windows runner.
+- [x] Test short CUDA prompts on Windows using the new executable with the previous cubin. Compare the output with the previous executable and the new cubin at 4, 17 and 96 tokens.
+- [x] Compare CUDA partial offload on Dense 25M with FP32, FP16 and INT8 KV caches and on Qwen3 0.6B with 26 layers on the GPU. Check the sliding-window route with a Gemma 2 fixture.
+- [ ] Verify these changes on hosted Linux, Windows and macOS CI, then repeat the download checks on the next tagged build.
+- [ ] Implement and validate Hybrid 25M generation on CUDA in the general runner. Keep rejecting unsupported routes until they match the reference.
 
 ## Contracts to preserve
 
@@ -101,7 +142,40 @@ Memory samples include other applications. The RTX 3060 was shared. Validation m
 
 ### Verify a published build
 
-For the published build, match the tag to the merged commit and check [the Actions runs](https://github.com/codepawl/marrow/actions). Download [both executables](https://github.com/codepawl/marrow/releases/tag/v0.3.4) in an empty directory. Follow the [installation and checkpoint steps](getting-started.md#run-a-prebuilt-executable), then generate text from a compatible language model. Record the commit, run URLs, checksums, device and generated token IDs in the release notes.
+For the published build, match the tag to the merged commit and check [the Actions runs](https://github.com/codepawl/marrow/actions). Download [both executables](https://github.com/codepawl/marrow/releases/tag/v0.3.5) in an empty directory. Follow the [installation and checkpoint steps](getting-started.md#run-a-prebuilt-executable), then generate text from a compatible language model. Record the commit, run URLs, checksums, device and generated token IDs in the release notes.
+
+## Hybrid 25M synchronization
+
+- [x] Compare legacy and bucketed updates on two real CUDA workers. The [benchmark guide](../examples/ddp/README.md#measure-hybrid-25m-across-two-hosts) covers model initialization, data, timing and validation.
+- [x] Check identical distributed weights on a tiny CPU fixture. CI and release jobs run this check on Windows and Linux.
+- [x] Verify strided views, offsets, unused parameters, mixed dtypes and ranks that disagree about the reduction mode.
+- [x] Check CPU softmax and log-softmax against a 32,000-class distribution with a long tail.
+- [ ] Repeat on an idle pair of GPUs with a local interconnect and compare different bucket sizes. The numbers below include an internet link.
+
+Each update used four sequences of 128 targets. Each GPU trained alone on the whole batch.
+Together they split the same batch equally and exchanged all 25,174,528 FP32 gradients over SSH.
+Both distributed runs used the updated Files backend and the same binary relay.
+
+| Configuration | Collectives per update | Global tokens/s | Rank synchronization time, % |
+| --- | ---: | ---: | ---: |
+| RTX 3060 | 0 | 6,854 | 0 |
+| T4 | 0 | 5,635 | 0 |
+| RTX 3060 and T4, per tensor | 75 | 12.56 | 99.73 / 99.80 |
+| RTX 3060 and T4, bucketed | 2 | 19.04 | 99.05 / 99.69 |
+
+The [raw results](../results/hybrid-sync.json) include per-step clocks, input and weight hashes, and validation losses.
+Each single-GPU rate is the median of three trials. Each distributed mode ran once, bucketed first, with one warmup and three measured updates.
+The RTX 3060 was shared. Timing includes device synchronization and optimizer work.
+The slowest worker averaged 40.76 seconds per update without grouping and 26.89 seconds with grouping.
+Each worker still sent 100,698,112 gradient bytes per update.
+
+Within each distributed run the ranks saved byte-identical weights. Between the two modes the largest absolute weight difference was 0.000000138.
+Across all runs the validation loss range was below 0.0000024. These short runs measure step time and numerical agreement.
+Use a trained checkpoint to measure language quality.
+
+The 32-weight regression control isolated the change in relay behavior.
+With the same worker binaries, simultaneous binary exchange increased median throughput from 536 to 1,041 examples per second over three trials per relay.
+The largest error relative to the double-precision reference was below 0.000000052.
 
 ## Open hardware checks
 

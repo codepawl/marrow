@@ -1,7 +1,7 @@
 /// Opt-in Hugging Face Hub URI resolver and cached downloader (`caps: [.Fs, .Env, .Process]`, zero `unsafe`).
 Package {
     name: "marrow_hub"
-    version: "0.3.4"
+    version: "0.3.5"
     caps: [.Fs, .Env, .Process]
     deps: [
         Dep { name: "marrow_core" }

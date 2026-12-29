@@ -1,0 +1,253 @@
+/// The runner owns terminal I/O. The optimizer only supplies measured step statistics.
+namespace marrow_run
+
+extern service TrainConsole {
+    fn tty(input: i32) -> i32 = "marrow_run_train_tty"
+    fn light() -> i32 = "marrow_run_train_light"
+    fn columns() -> i32 = "marrow_run_train_columns"
+    fn color() -> i32 = "marrow_run_train_color"
+    fn key(wait: i32) -> i32 = "marrow_run_train_key"
+    fn draw(@ptr text: [u8], len: u64, live: i32) = "marrow_run_train_draw"
+}
+
+@derive(Copy)
+struct TrainDisplay {
+    enabled: bool
+    tty: bool
+    interactive: bool
+    paused: bool
+    last_ns: u64
+    quiet: bool
+    paint: bool
+}
+
+fn train_has(args: [str], key: str) -> bool {
+    for i in 1u64..args.len() {
+        if args[i] == key { return true }
+    }
+    false
+}
+
+fn train_display(args: [str], json: bool) -> TrainDisplay needs { TrainConsole } {
+    let tty = TrainConsole.tty(0i32) == 1i32
+    let force = train_has(args, "--progress")
+    let quiet = train_has(args, "--no-progress")
+    TrainDisplay {
+        enabled: !json && !quiet && (tty || force),
+        tty, quiet, paint: tty && !json && TrainConsole.color() == 1i32,
+        interactive: train_has(args, "--interactive"),
+        paused: false, last_ns: 0u64,
+    }
+}
+
+fn terminal_line(text: str, live: i32) needs { TrainConsole } {
+    let bytes: [u8] = text
+    TrainConsole.draw(bytes, bytes.len(), live)
+}
+
+fn trainable_count(ctx: marrow_core.Context, params: [marrow_core.Tensor]) -> u64 fails { marrow_core.MarrowError } {
+    let n = 0u64
+    for i in 0u64..params.len() { n += ctx.sym_numel(params[i])?.to_u64() }
+    n
+}
+
+fn terminal_style(paint: bool, style: str, text: str) -> str needs { TrainConsole } {
+    if !paint { return text.clone() }
+    let ink = if style == "brand" { "1;38;2;255;250;247;48;2;188;26;40" }
+        else if style == "accent" {
+            if TrainConsole.light() == 1i32 { "38;2;164;25;36" } else { "38;2;255;125;114" }
+        } else if style == "bar" { "38;2;227;34;34" }
+        else { style.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(27u8)
+    out.push_str("[${ink}m${text}")
+    out.push_byte(27u8)
+    out.push_str("[0m")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn train_count(n: u64) -> str {
+    if n < 1000u64 { return "$n" }
+    let rest = n % 1000u64
+    let pad = if rest < 10u64 { "00" } else if rest < 100u64 { "0" } else { "" }
+    let front = train_count(n / 1000u64)
+    "${front},${pad}${rest}"
+}
+
+fn begin_train_display(display: TrainDisplay, arch: str, device: str, precision: str, tokens: u64, params: u64) needs { TrainConsole } {
+    if !display.enabled { return }
+    if display.tty {
+        let title = terminal_style(display.paint, "brand", " Marrow ")
+        let label = terminal_style(display.paint, "1", arch)
+        let hardware = if device == "cpu" { "CPU" } else if device == "cuda" { "CUDA" } else { device }
+        let dtype = if precision == "f32" { "FP32" } else { precision }
+        let size = train_count(params)
+        terminal_line("\n  $title   Training $label", 0i32)
+        let spec = "  $hardware   $dtype   $size trainable parameters"
+        if TrainConsole.columns() >= 72i32 { spec.push("   $tokens tokens per step") }
+        terminal_line(terminal_style(display.paint, "2", spec), 0i32)
+        terminal_line("", 0i32)
+    } else {
+        terminal_line("Training  $arch  $device  $precision  $params trainable parameters  $tokens tokens/update", 0i32)
+    }
+    if display.interactive {
+        terminal_line("  [P] Pause or resume   [S] Save   [Q] Save and stop", 0i32)
+    }
+}
+
+fn progress_row(display: TrainDisplay, done: u64, steps: u64, loss: str, speed: str, eta: str)
+    -> str needs { TrainConsole } {
+    let pct = 100u64 * done / steps
+    if !display.tty { return "$pct% $done/$steps  loss $loss  $speed tok/s  ETA ${eta}s" }
+    let width = TrainConsole.columns()
+    let level = terminal_style(display.paint, "1", "$pct%")
+    let line = "  "
+    if width >= 64i32 {
+        let cells = if width >= 80i32 { 20u64 } else { 10u64 }
+        let bar = ""
+        for i in 0u64..cells {
+            bar.push(if i < cells * done / steps { "━" } else { "┈" })
+        }
+        line.push(terminal_style(display.paint, "bar", bar))
+        line.push("  ")
+    }
+    line.push("$level   $done/$steps steps")
+    if done < steps {
+        if width >= 40i32 { line.push("   loss $loss") }
+        if width >= 88i32 { line.push("   $speed tok/s") }
+        if width >= 55i32 { line.push("   ETA ${eta}s") }
+    } else if width >= 44i32 && steps > 1u64 {
+        line.push("   $speed tok/s")
+    }
+    line
+}
+
+fn train_meter(mut display: TrainDisplay, rec: marrow_nn.TrainStepMetrics, start: u64, steps: u64, start_ns: u64) needs { TrainConsole } {
+    if !display.enabled { return }
+    let now = std.perf.now_ns()
+    let done = rec.step + 1u64 - start
+    if done != 1u64 && done != steps && now - display.last_ns < 250_000_000u64 { return }
+    display.last_ns = now
+    let loss = ""
+    let speed = ""
+    let eta = ""
+    std.text.push_f64(mut loss, rec.loss.to_f64(), 4u8)
+    std.text.push_f64(mut speed, rec.tokens_per_sec, 0u8)
+    let seconds = (now - start_ns).to_f64() / 1.0e9f64
+    std.text.push_f64(mut eta, seconds * (steps - done).to_f64() / done.to_f64(), 1u8)
+    let line = progress_row(display, done, steps, loss.clone(), speed.clone(), eta)
+    let mode = if !display.tty { 0i32 } else if done == steps { 2i32 } else { 1i32 }
+    terminal_line(line, mode)
+    if done == steps && display.tty && (steps == 1u64 || TrainConsole.columns() < 44i32) {
+        terminal_line("  Loss     $loss    $speed tok/s", 0i32)
+    }
+    if rec.vram_used_bytes > 0u64 && (done == steps || !display.tty) {
+        terminal_line("  GPU memory   ${rec.vram_used_bytes / 1_048_576u64} MiB peak", 0i32)
+    }
+}
+
+// Sample evenly, retaining both endpoints and scaling to the observed loss range.
+fn finish_train_display(display: TrainDisplay, history: [marrow_nn.TrainStepMetrics]) needs { TrainConsole } {
+    let n = history.len()
+    if !display.enabled || n < 2u64 { return }
+    let lo = history[0u64].loss
+    let hi = lo
+    for i in 0u64..n {
+        let value = history[i].loss
+        if !std.f32.is_finite(value) { return }
+        if value < lo { lo = value }
+        if value > hi { hi = value }
+    }
+    let line = if display.tty { "  Loss     " } else { "Loss  " }
+    std.text.push_f64(mut line, history[0u64].loss.to_f64(), 4u8)
+    let chart = ""
+    let palette = if display.tty { ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] } else { [".", ":", "-", "=", "+", "*", "#", "@"] }
+    let count = if n > 24u64 { 24u64 } else { n }
+    for i in 0u64..count {
+        let index = i * (n - 1u64) / (count - 1u64)
+        let x = history[index].loss.to_f64() - lo.to_f64()
+        let span = hi.to_f64() - lo.to_f64()
+        let level = if span == 0.0f64 { 0u64 } else { (7.0f64 * (x / span)).to_u64() }
+        chart.push(palette[level])
+    }
+    if !display.tty { line.push("  $chart") }
+    line.push(if display.tty { "  →  " } else { "  ->  " })
+    let value = ""
+    std.text.push_f64(mut value, history[n - 1u64].loss.to_f64(), 4u8)
+    line.push(terminal_style(display.paint, "1", value))
+    if !display.tty { line.push("  (low . to high @)") }
+    else if TrainConsole.columns() >= 60i32 {
+        line.push("    ")
+        line.push(terminal_style(display.paint, "accent", chart))
+    }
+    terminal_line(line, 0i32)
+}
+
+// Only process requests at optimizer boundaries. Pausing never splits an update.
+fn train_action(mut display: TrainDisplay) -> i32 needs { TrainConsole } {
+    while true {
+        let wait = if display.paused { 1i32 } else { 0i32 }
+        let key = TrainConsole.key(wait)
+        if key == 1i32 {
+            display.paused = !display.paused
+            terminal_line(if display.paused { "Paused. Press P to resume." } else { "Resumed." }, 2i32)
+        } else if key == 2i32 {
+            return key
+        } else if key == 3i32 || key < 0i32 {
+            terminal_line("Saving and stopping.", 2i32)
+            return 3i32
+        }
+        if !display.paused { return 0i32 }
+    }
+    0i32
+}
+
+fn save_train_update(
+    mut m: marrow_nn.ModelCtx, lm: marrow_nn.CausalLM, opt: marrow_optim.AdamW,
+    trainer: marrow_nn.UnifiedTrainer, names: [str], lr: f32, save_ckpt: str,
+    arch: str, stream: TrainingStream, seq_len: u64, grad_accum: u64, precision: str,
+) needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = m.ctx.begin_scope()
+    defer m.ctx.end_scope_backend(mark)
+    let state = opt.export_state_dict_backend(mut m.ctx, names)?
+    let rng = m.ctx.get_rng_state()
+    let meta = marrow_io.CheckpointMeta {
+        step: trainer.step, epoch: 0u64, lr: lr.to_f64(), grad_scaler: trainer.amp.scaler.scale.to_f64(),
+        philox_seed: rng.seed, philox_offset: rng.offset,
+        scheduler_name: "warmup2_constant", scheduler_last_step: trainer.step,
+    }
+    let bundle = marrow_io.encode_mckpt_v2_backend(mut m.ctx, m.reg.state_dict(lm.mod_id), state, meta, 536_870_912u64)?
+    snapshot_save(save_ckpt, move bundle, arch, stream, seq_len, grad_accum, precision, trainer.amp.scaler.growth_tracker)?
+}
+
+fn train_next_steps(save_ckpt: str, demo: bool, data_path: str) needs { std.sys.Stdio } {
+    if save_ckpt.is_empty() { return }
+    let next = "Saved training state in $save_ckpt\n"
+    if demo {
+        next.push("Synthetic demo. Train with --data FILE.jsonl for text generation.\n")
+    } else {
+        next.push("Generate  marrow_run generate \"$save_ckpt\" --prompt \"Hello\"\n")
+    }
+    let source = if demo { "--demo" } else { "--data \"$data_path\"" }
+    next.push("Resume    marrow_run train --resume \"$save_ckpt\" $source --steps 1 --save-ckpt \"$save_ckpt\"\n")
+    std.sys.Stdio.write_out(next) catch { _ => {} }
+}
+
+fn show_training_result(display: TrainDisplay, step: u64, directory: str, demo: bool, data: str) needs { TrainConsole } {
+    let status = terminal_style(display.paint, "1", "✓")
+    if directory.is_empty() {
+        terminal_line("\n  $status  Finished at step $step", 0i32)
+        terminal_line("     Add --save-ckpt DIR to keep the model.\n", 0i32)
+        return
+    }
+    terminal_line("\n  $status  Saved step $step in $directory", 0i32)
+    let title = terminal_style(display.paint, "1", "Next")
+    terminal_line("\n  $title", 0i32)
+    if demo {
+        terminal_line("    Train on --data FILE.jsonl to generate text.", 0i32)
+    } else {
+        terminal_line(terminal_style(display.paint, "accent", "    marrow_run generate \"$directory\" --prompt \"Hello\""), 0i32)
+    }
+    let source = if demo { "--demo" } else { "--data \"$data\"" }
+    terminal_line("    marrow_run train --resume \"$directory\" $source --save-ckpt \"$directory\"\n", 0i32)
+}

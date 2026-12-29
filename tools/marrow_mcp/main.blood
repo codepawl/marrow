@@ -193,7 +193,7 @@ fn tool_marrow_info() -> str needs { McpGpuSys } {
     let free_b: u64 = 0u64
     let tot_b: u64 = 0u64
     let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
-    "{\"version\":\"0.3.4\",\"blood\":\"0.0.25\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
+    "{\"version\":\"0.3.5\",\"blood\":\"0.0.25\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
 }
 
 fn tool_marrow_fit(model_path: str, max_seq: u64) -> Result<str, str> needs { std.sys.Fs, McpGpuSys } {
@@ -496,7 +496,7 @@ fn dispatch_mcp_line(line: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, 
         ""
     }
     if method == "initialize" {
-        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow-mcp\",\"version\":\"0.3.4\"}}}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow-mcp\",\"version\":\"0.3.5\"}}}\n") catch { _ => {} }
     } else if method == "notifications/initialized" {
         return ()
     } else if method == "ping" {

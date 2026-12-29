@@ -17,7 +17,9 @@ fn expect(
     }
 }
 
-fn check_unused(mut ctx: marrow_core.Context, rank: u32) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+fn check_unused(
+    mut ctx: marrow_core.Context, rank: u32, bucketed: bool,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
     let p = ctx.zeros([2u64], .F32, false)?
     let q = ctx.zeros([2u64], .F32, false)?
     let unused = ctx.zeros([2u64], .F32, false)?
@@ -28,7 +30,11 @@ fn check_unused(mut ctx: marrow_core.Context, rank: u32) needs { marrow_core.Bac
     } else {
         ctx.set_grad(q, grad)?
     }
-    marrow_nn.ddp_sync_grads(mut ctx, [p, q, unused])?
+    if bucketed {
+        marrow_nn.ddp_sync_grads_bucketed(mut ctx, [p, q, unused])?
+    } else {
+        marrow_nn.ddp_sync_grads(mut ctx, [p, q, unused])?
+    }
     ctx.end_scope_backend(mark)
     for t in [p, q] {
         let .Some(g) = ctx.get_grad(t)? else {
@@ -42,9 +48,52 @@ fn check_unused(mut ctx: marrow_core.Context, rank: u32) needs { marrow_core.Bac
     }
 }
 
+fn check_bucket(
+    mut ctx: marrow_core.Context, rank: u32,
+) needs { marrow_core.Backend, marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let p = ctx.zeros([2u64, 2u64], .F32, false)?
+    let q = ctx.zeros([1u64], .F16, false)?
+    let r = ctx.zeros([], .Bf16, false)?
+    let empty = ctx.zeros([0u64], .F32, false)?
+    let base = ctx.live_counts()
+    let mark = ctx.begin_scope()
+    let x = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32], [2u64, 2u64], false)?
+    ctx.set_grad(p, ctx.transpose(x, 0i64, 1i64)?)?
+    let value = if rank == 0u32 { 2.0f32 } else { 6.0f32 }
+    ctx.set_grad(q, ctx.to_dtype(ctx.full_f32([1u64], value, false)?, .F16)?)?
+    ctx.set_grad(r, ctx.to_dtype(ctx.full_f32([], -value, false)?, .Bf16)?)?
+    ctx.set_grad(empty, ctx.zeros([0u64], .F32, false)?)?
+    let params = [p, empty, q, r]
+    marrow_nn.ddp_sync_grads_bucketed(mut ctx, params)?
+    ctx.end_scope_backend(mark)
+    for t in params {
+        let .Some(g) = ctx.get_grad(t)? else {
+            fail marrow_core.MarrowError.Io { detail: "lost bucket gradient" }
+        }
+        if ctx.resolve_meta(g)?.dtype != ctx.resolve_meta(t)?.dtype {
+            fail marrow_core.MarrowError.Io { detail: "bucket changed gradient dtype" }
+        }
+        if t == p { expect(ctx, g, [2u64, 2u64], [1.0f32, 3.0f32, 2.0f32, 4.0f32])? }
+        if t == empty { expect(ctx, g, [0u64], [])? }
+        if t == q { expect(ctx, g, [1u64], [4.0f32])? }
+        if t == r { expect(ctx, g, [], [-4.0f32])? }
+        ctx.zero_grad_backend(t)?
+    }
+    if ctx.live_counts() != base {
+        fail marrow_core.MarrowError.Io { detail: "bucket leaked temporary storage" }
+    }
+}
+
 fn check_collectives(
     mut ctx: marrow_core.Context, x: marrow_core.Tensor,
 ) needs { marrow_core.Collective } fails { marrow_core.MarrowError } {
+    let base = ctx.from_f32_slice([-9.0f32, -8.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32], [3u64, 2u64], false)?
+    let view = ctx.slice(base, [marrow_core.SliceArg.Range { start: 1i64, stop: 3i64, step: 1i64 }])?
+    let offset = marrow_core.Collective.all_reduce_f32(mut ctx, view, .Mean) catch { err => fail err }
+    expect(ctx, offset, [2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let strided = ctx.transpose(view, 0i64, 1i64)?
+    let both = marrow_core.Collective.all_reduce_f32(mut ctx, strided, .Mean) catch { err => fail err }
+    expect(ctx, both, [2u64, 2u64], [1.0f32, 3.0f32, 2.0f32, 4.0f32])?
     let gathered = marrow_core.Collective.all_gather_f32(mut ctx, x, -1i64) catch { err => fail err }
     expect(ctx, gathered, [2u64, 2u64], [1.0f32, 3.0f32, 4.0f32, 2.0f32])?
     let src = marrow_core.Collective.broadcast_f32(mut ctx, x, 1u32) catch { err => fail err }
@@ -172,7 +221,9 @@ fn exercise(mode: str, mut ctx: marrow_core.Context) needs { marrow_core.Backend
     let x = ctx.from_f32_slice(vals, dims, false)?
     if mode == "check" {
         check_collectives(mut ctx, x)?
-        check_unused(mut ctx, rank)?
+        check_unused(mut ctx, rank, false)?
+        check_unused(mut ctx, rank, true)?
+        check_bucket(mut ctx, rank)?
         check_large_mean(mut ctx)?
         check_accumulation(mut ctx, x, rank)?
     } else if mode == "stale" || mode == "stale-grad" {
@@ -191,7 +242,9 @@ fn exercise(mode: str, mut ctx: marrow_core.Context) needs { marrow_core.Backend
         expect(ctx, y, [2u64, 1u64], [7.0f32, 8.0f32])?
         let z = marrow_core.Collective.all_gather_f32(mut ctx, x, 1i64) catch { err => fail err }
         expect(ctx, z, [2u64, 3u64], [1.0f32, 3.0f32, 3.0f32, 4.0f32, 2.0f32, 2.0f32])?
-    } else if mode == "params" {
+    } else if mode == "bucket-mixed" && rank == 0u32 {
+        marrow_nn.ddp_sync_grads_bucketed(mut ctx, [x])?
+    } else if mode == "params" || mode == "bucket-mixed" {
         marrow_nn.ddp_sync_grads(mut ctx, [x])?
     } else if mode == "count" {
         if rank == 0u32 {

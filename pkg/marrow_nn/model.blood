@@ -1,0 +1,238 @@
+/// A CPU Sequential network with owned parameters, row batching and weight I/O.
+namespace marrow_nn
+
+pub struct Model {
+    ctx: marrow_core.Context
+    reg: ModuleRegistry
+    net: Sequential
+    input_width: u64
+    output_width: u64
+    vocab: u64
+}
+
+@derive(Copy)
+pub struct FitOptions {
+    pub epochs: u64
+    pub batch: u64
+    pub lr: f32
+}
+
+pub fn FitOptions.adamw(epochs: u64, batch: u64, lr: f32) -> FitOptions {
+    FitOptions { epochs: epochs, batch: batch, lr: lr }
+}
+
+@derive(Copy)
+pub struct FitReport {
+    pub updates: u64
+    pub first_loss: f32
+    pub last_loss: f32
+    pub unused_pairs: u64
+}
+
+/// Floating-point rows use the input width directly. An embedding switches the
+/// network to token mode, where the input width is the embedding dimension.
+pub fn Model.sequential(
+    seed: u64, input_width: u64, layers: [LayerSpec],
+) -> Model needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let vocab = 0u64
+    let width = input_width
+    for idx in 0u64..layers.len() {
+        let spec = layers[idx]
+        match spec {
+            LayerSpec.Embedding { vocab: n } => { vocab = n }
+            LayerSpec.CausalBlock { .. } | LayerSpec.CausalStack { .. } |
+            LayerSpec.CausalBlockCfg { .. } | LayerSpec.CausalStackCfg { .. } => {
+                if vocab == 0u64 {
+                    fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${idx}: start a token model with Embedding" }
+                }
+            }
+            LayerSpec.Conv2d { .. } | LayerSpec.BatchNorm2d | LayerSpec.GroupNorm { .. } |
+            LayerSpec.MaxPool2d { .. } | LayerSpec.AvgPool2d { .. } |
+            LayerSpec.AdaptiveAvgPool2d { .. } | LayerSpec.Flatten => {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "layer ${idx}: use Sequential.build for spatial tensors" }
+            }
+            _ => ()
+        }
+        width = layer_output_width(spec, width)
+    }
+    let ctx = marrow_core.Context.default(seed)
+    let reg = ModuleRegistry.new()
+    let seq = Sequential.build(mut ctx, mut reg, "model", input_width, layers)?
+    reg.eval(seq.mod_id)
+    if vocab > 0u64 {
+        let _depth = decoder_depth(seq, ctx, reg, [0i64])?
+    }
+    Model {
+        ctx: move ctx, reg: move reg, net: move seq,
+        input_width: input_width, output_width: width, vocab: vocab,
+    }
+}
+
+pub fn Model.num_parameters(model: Model) -> u64 fails { marrow_core.MarrowError } {
+    model.reg.num_parameters(model.ctx, model.net.mod_id, true)?
+}
+
+fn feature_rows(model: Model, x: [f32], target_rows: u64) -> u64 fails { marrow_core.MarrowError } {
+    if model.vocab > 0u64 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "use fit_tokens or generate with a token model" }
+    }
+    let width = model.input_width
+    if x.is_empty() || x.len() % width != 0u64 {
+        if target_rows > 0u64 && x.len() % target_rows == 0u64 {
+            let actual = x.len() / target_rows
+            fail marrow_core.MarrowError.ShapeMismatch {
+                detail: "expected input [${target_rows}, ${width}], got [${target_rows}, ${actual}] for ${target_rows} target rows"
+            }
+        }
+        fail marrow_core.MarrowError.ShapeMismatch {
+            detail: "expected complete rows of ${width} input features, got ${x.len()} values"
+        }
+    }
+    x.len() / width
+}
+
+@derive(Copy)
+enum FitTask {
+    Regression
+    Classification
+    Tokens { length: u64 }
+}
+
+fn record_batch(
+    mut model: Model, mut tape: marrow_autograd.Tape, task: FitTask,
+    x: [f32], y: [f32], ids: [i64], start: u64, stop: u64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rows = stop - start
+    if task is .Tokens { length } {
+        let lo = start * length
+        let hi = stop * length
+        let input = model.ctx.from_i64_slice(ids[lo..hi], [rows, length], false)?
+        let target = model.ctx.from_i64_slice(ids[(lo + 1u64)..(hi + 1u64)], [rows, length], false)?
+        let logits = model.net.forward(mut model.ctx, mut tape, model.reg, input)?
+        return token_cross_entropy(mut model.ctx, mut tape, logits, target)?
+    }
+    let width = model.input_width
+    let input = model.ctx.from_f32_slice(x[(start * width)..(stop * width)], [rows, width], false)?
+    let pred = model.net.forward(mut model.ctx, mut tape, model.reg, input)?
+    if task is .Classification {
+        let classes = model.ctx.from_i64_slice(ids[start..stop], [rows], false)?
+        return cross_entropy_loss(mut model.ctx, mut tape, pred, classes, -100i64, 0.0f32)?
+    }
+    let out = model.output_width
+    let target = model.ctx.from_f32_slice(y[(start * out)..(stop * out)], [rows, out], false)?
+    mse_loss(mut model.ctx, mut tape, pred, target)?
+}
+
+fn fit_rows(
+    mut model: Model, task: FitTask, rows: u64, x: [f32], y: [f32], ids: [i64], opts: FitOptions,
+) -> FitReport needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if opts.epochs == 0u64 || opts.batch == 0u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fit needs positive epochs and batch size" }
+    }
+    let batches = 1u64 + (rows - 1u64) / opts.batch
+    if opts.epochs > 18446744073709551615u64 / batches {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fit exceeds the update counter" }
+    }
+    let root = model.net.mod_id
+    let trainer = AdamWTrainer.new(mut model.ctx, mut model.reg, root, .Cpu, opts.lr)?
+    model.reg.train(root)
+    defer model.reg.eval(root)
+    defer trainer.abort(mut model.ctx)
+    let first = 0.0f32
+    let last = 0.0f32
+    for epoch in 0u64..opts.epochs {
+        for batch in 0u64..batches {
+            let start = batch * opts.batch
+            let stop = if opts.batch < rows - start { start + opts.batch } else { rows }
+            trainer.begin(model.ctx)?
+            let loss = record_batch(mut model, mut trainer.tape, task, x, y, ids, start, stop)?
+            last = trainer.step(mut model.ctx, loss)?
+            if epoch == 0u64 && batch == 0u64 { first = last }
+        }
+    }
+    trainer.close(mut model.ctx)?
+    let unused = match task {
+        .Tokens { length } => (ids.len() - 1u64) % length
+        _ => 0u64
+    }
+    FitReport { updates: trainer.optimizer.step_count, first_loss: first, last_loss: last, unused_pairs: unused }
+}
+
+/// Fit row-major inputs and targets by mean squared error.
+pub fn Model.fit(
+    mut model: Model, x: [f32], y: [f32], options: FitOptions,
+) -> FitReport needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let width = model.output_width
+    let target_rows = if y.len() % width == 0u64 { y.len() / width } else { 0u64 }
+    let rows = feature_rows(model, x, target_rows)?
+    if y.len() % width != 0u64 || y.len() / width != rows {
+        fail marrow_core.MarrowError.ShapeMismatch {
+            detail: "fit expected targets [${rows}, ${width}], got ${y.len()} values"
+        }
+    }
+    fit_rows(mut model, .Regression, rows, x, y, [], options)?
+}
+
+/// Fit raw class logits by cross entropy. Validate every label before updating.
+pub fn Model.fit_classes(
+    mut model: Model, x: [f32], classes: [i64], options: FitOptions,
+) -> FitReport needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rows = feature_rows(model, x, classes.len())?
+    if classes.len() != rows {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "fit_classes expected ${rows} labels, got ${classes.len()}" }
+    }
+    for i in 0u64..rows {
+        let label = classes[i]
+        if label < 0i64 || label.to_u64() >= model.output_width {
+            fail marrow_core.MarrowError.ShapeMismatch {
+                detail: "label ${label} at row ${i} is outside [0, ${model.output_width})"
+            }
+        }
+    }
+    fit_rows(mut model, .Classification, rows, x, [], classes, options)?
+}
+
+/// Fit complete windows of a continuous stream. The final batch may have fewer rows.
+pub fn Model.fit_tokens(
+    mut model: Model, ids: [i64], seq_len: u64, options: FitOptions,
+) -> FitReport needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if model.vocab == 0u64 || seq_len == 0u64 || ids.len() <= seq_len {
+        fail marrow_core.MarrowError.ShapeMismatch {
+            detail: "fit_tokens needs a token model, positive seq_len and at least seq_len + 1 IDs"
+        }
+    }
+    let rows = (ids.len() - 1u64) / seq_len
+    for i in 0u64..(rows * seq_len + 1u64) {
+        let _id = checked_token(ids, i, model.vocab)?
+    }
+    fit_rows(mut model, .Tokens { length: seq_len }, rows, [], [], ids, options)?
+}
+
+/// Return independent row-major predictions. The model stays in evaluation mode.
+pub fn Model.predict(mut model: Model, x: [f32]) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let rows = feature_rows(model, x, 0u64)?
+    let mark = model.ctx.begin_scope()
+    defer model.ctx.end_scope(mark)
+    let input = model.ctx.from_f32_slice(x, [rows, model.input_width], false)?
+    let tape = marrow_autograd.Tape.new()
+    tape.set_grad_enabled(false)
+    let pred = model.net.forward(mut model.ctx, mut tape, model.reg, input)?
+    model.ctx.to_f32_vec(pred)?
+}
+
+/// Return the prompt followed by greedy predictions using a fresh KV cache.
+pub fn Model.generate(mut model: Model, prompt: [i64], max_new_tokens: u64) -> Vec<i64> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    model.net.generate(mut model.ctx, model.reg, prompt, GenerateConfig.greedy(max_new_tokens))?
+}
+
+pub fn Model.save_weights(model: Model) -> Vec<u8> fails { marrow_core.MarrowError } {
+    marrow_io.write_safetensors(model.ctx, model.reg.state_dict(model.net.mod_id))?
+}
+
+/// Validate all names, dtypes and shapes before replacing the live weights.
+pub fn Model.load_weights(mut model: Model, bytes: [u8]) fails { marrow_core.MarrowError } {
+    let mark = model.ctx.begin_scope()
+    defer model.ctx.end_scope(mark)
+    let state = marrow_io.read_safetensors(mut model.ctx, bytes, false)?
+    model.reg.load_state_dict(mut model.ctx, model.net.mod_id, state, true)?
+}

@@ -1,7 +1,7 @@
 /// Numeric comparison helpers matching PyTorch default dtype tolerances (`caps: []`, zero `unsafe`).
 Package {
     name: "marrow_test"
-    version: "0.3.4"
+    version: "0.3.5"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

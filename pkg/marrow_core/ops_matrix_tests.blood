@@ -1,6 +1,35 @@
 /// Tests covering the full 197-op Core ATen matrix across unary, binary, reduce, shape/indexing, NN, vision, and FFT.
 namespace marrow_core
 
+test "linear rejects malformed ranks and bias before computing the output" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(45u64)
+            let x = ctx.ones_f32([2u64, 4u64], false)?
+            let weight = ctx.ones_f32([3u64, 4u64], false)?
+            let wrong = ctx.ones_f32([4u64], false)?
+            let (s, t) = ctx.live_counts()
+            let rank = try {
+                let _out = ctx.linear(x, wrong, .None)?
+                false
+            } catch {
+                MarrowError.ShapeMismatch { detail } =>
+                    detail == "linear expects input [..., in] and weight [out, in], got [2, 4] and [4]"
+                _ => false
+            }
+            let bias = try {
+                let _out = ctx.linear(x, weight, .Some(wrong))?
+                false
+            } catch {
+                MarrowError.ShapeMismatch { detail } => detail == "linear expected bias [3], got [4]"
+                _ => false
+            }
+            let (ns, nt) = ctx.live_counts()
+            assert(rank && bias && ns == s && nt == t)
+        } catch { _ => assert(false) }
+    }
+}
+
 test "head permutations copy contiguous runs plus partial vectors" {
     provide { Backend.CpuSimd } {
         let ctx = Context.default(1u64)

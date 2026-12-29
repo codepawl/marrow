@@ -18,14 +18,21 @@ fn train_paths_overlap(a: str, b: str) -> bool needs { std.sys.Fs } {
     x == y || (flavor == std.path.PathFlavor.Windows && std.text.eq_ignore_ascii_case(x, y)) || same_train_file(x, y)
 }
 
-fn training_path_error(data: str, log: str, output: str, resume: str, base: str) -> str needs { std.sys.Fs } {
-    if train_paths_overlap(log, data) { return "--telemetry would overwrite --data at $data" }
+fn training_path_error(data: str, log: str, output: str, resume: str, base: str, live: str) -> str needs { std.sys.Fs } {
+    if train_paths_overlap(log, live) { return "--live-telemetry and --telemetry need distinct files" }
+    let err = train_output_error(data, log, output, resume, base, "--telemetry")
+    if !err.is_empty() || live.is_empty() { return err }
+    train_output_error(data, live, output, resume, base, "--live-telemetry")
+}
+
+fn train_output_error(data: str, log: str, output: str, resume: str, base: str, flag: str) -> str needs { std.sys.Fs } {
+    if train_paths_overlap(log, data) { return "$flag would overwrite --data at $data" }
     if train_paths_overlap(log, output) || train_paths_overlap(log, resume) {
-        return "--telemetry conflicts with an output or resume directory at $log"
+        return "$flag conflicts with an output or resume directory at $log"
     }
     if !base.is_empty() {
         for file in ["adapter_model.safetensors", "adapter_config.json"] {
-            if train_paths_overlap(log, "$output/$file") { return "--telemetry conflicts with $output/$file" }
+            if train_paths_overlap(log, "$output/$file") { return "$flag conflicts with $output/$file" }
             if train_paths_overlap(data, "$output/$file") { return "--out would overwrite --data at $data" }
         }
         if !log.is_empty() {
@@ -33,7 +40,7 @@ fn training_path_error(data: str, log: str, output: str, resume: str, base: str)
             for i in 0u64..entries.len() {
                 let name = entries[i].name.clone()
                 if (name.ends_with(".safetensors") || name.ends_with(".json")) && train_paths_overlap(log, "$base/$name") {
-                    return "--telemetry would overwrite model file $base/$name"
+                    return "$flag would overwrite model file $base/$name"
                 }
             }
         }
@@ -42,7 +49,7 @@ fn training_path_error(data: str, log: str, output: str, resume: str, base: str)
     for dir in [output.clone(), resume.clone()] {
         if dir.is_empty() { continue }
         for file in ["meta.json", "weights.index.json", "optim.index.json", "model-1-of-1.safetensors", "optim-1-of-1.safetensors", ".marrow-saving"] {
-            if train_paths_overlap(log, "$dir/$file") { return "--telemetry conflicts with checkpoint file $dir/$file" }
+            if train_paths_overlap(log, "$dir/$file") { return "$flag conflicts with checkpoint file $dir/$file" }
             if dir == output && train_paths_overlap(data, "$dir/$file") { return "--save-ckpt would overwrite --data at $data" }
         }
     }
@@ -52,14 +59,15 @@ fn training_path_error(data: str, log: str, output: str, resume: str, base: str)
 fn train_flag(cmd: str, option: str) -> bool {
     if option == "--json" { return true }
     if (cmd == "train" || cmd == "finetune") && (option == "--fp16" || option == "--bf16") { return true }
-    if cmd == "train" && option == "--demo" { return true }
+    if (cmd == "train" || cmd == "finetune") && (option == "--progress" || option == "--no-progress") { return true }
+    if cmd == "train" && (option == "--demo" || option == "--interactive") { return true }
     cmd == "finetune" && (option == "--pack" || option == "--grad-checkpoint" || option == "--qlora" || option == "--lora")
 }
 
 fn train_value(cmd: str, option: str) -> bool {
     if option == "--format" { return true }
     if cmd != "merge-lora" && (option == "--device" || option == "--data" || option == "--seq-len") { return true }
-    if (cmd == "train" || cmd == "finetune") && (option == "--steps" || option == "--grad-accum" || option == "--lr" || option == "--telemetry") { return true }
+    if (cmd == "train" || cmd == "finetune") && (option == "--steps" || option == "--grad-accum" || option == "--lr" || option == "--telemetry" || option == "--live-telemetry") { return true }
     if cmd == "train" { return option == "--arch" || option == "--resume" || option == "--save-ckpt" }
     if cmd == "eval" { return option == "--adapter" || option == "--chunk-ce" }
     if cmd == "merge-lora" { return option == "--adapter" || option == "--out" || option == "--dtype" }
@@ -69,6 +77,9 @@ fn train_value(cmd: str, option: str) -> bool {
 
 fn train_option_error(key: str, value: str) -> str {
     if value.is_empty() || value.starts_with("--") { return "$key requires a value" }
+    if key == "--arch" && (value == "hybrid25" || value == "hybrid") {
+        return "Hybrid 25M needs a token stream. Start with marrow new demo --arch hybrid25"
+    }
     if key == "--arch" && value != "tiny" && value != "small" { return "--arch expects tiny or small" }
     if key == "--format" && value != "text" && value != "json" { return "--format expects json or text" }
     if key == "--dtype" && value != "f32" && value != "bf16" { return "--dtype expects f32 or bf16" }
@@ -112,6 +123,10 @@ fn train_args_error(cmd: str, args: [str]) -> str {
         let err = train_option_error(key, args[i + 1u64])
         if !err.is_empty() { return err }
         i += 2u64
+    }
+    if seen.contains("--progress") && seen.contains("--no-progress") { return "choose --progress or --no-progress" }
+    if seen.contains("--interactive") && (wants_json_output(args) || seen.contains("--no-progress") || !seen.contains("--save-ckpt")) {
+        return "--interactive requires text progress and --save-ckpt DIR"
     }
     if seen.contains("--fp16") && seen.contains("--bf16") { return "choose only one precision" }
     if seen.contains("--lora") && seen.contains("--qlora") { return "choose only one LoRA mode" }

@@ -269,6 +269,11 @@ pub fn gemm_f32_mt(
     }
     if k == 0u64 || alpha == 0.0f32 { return () }
 
+    if !trans_a && trans_b && alpha == 1.0f32 && m >= 8u64 && m <= 256u64 && n >= 96u64 && k >= 64u64 {
+        gemm_short_nt(m, n, k, a, lda, b, ldb, mut c, ldc)
+        return ()
+    }
+
     if m < 12u64 && (n * k) >= 32768u64 && !trans_a {
         let chunk_n: u64 = 64u64
         let n_chunks = (n + chunk_n - 1u64) / chunk_n
@@ -280,7 +285,48 @@ pub fn gemm_f32_mt(
             let buf = Vec.with_capacity<f32>(m * jn)
             for _z in 0u64..(m * jn) { buf.push(0.0f32) }
             if trans_b {
-                for r in 0u64..m {
+                let first = 0u64
+                // Reuse each vector of weights across four input rows,
+                // retaining the vector reduction order of the single-row path.
+                while first + 4u64 <= m {
+                    for jj in 0u64..jn {
+                        let br = (j0 + jj) * ldb
+                        let a0 = (first + 0u64) * lda
+                        let acc0 = std.simd.f32x8.splat(0.0f32)
+                        let a1 = (first + 1u64) * lda
+                        let acc1 = std.simd.f32x8.splat(0.0f32)
+                        let a2 = (first + 2u64) * lda
+                        let acc2 = std.simd.f32x8.splat(0.0f32)
+                        let a3 = (first + 3u64) * lda
+                        let acc3 = std.simd.f32x8.splat(0.0f32)
+                        let kk = 0u64
+                        while kk + 8u64 <= k {
+                            let v = std.simd.f32x8.load_slice(b, br + kk)
+                            acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a0 + kk), v, acc0)
+                            acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a1 + kk), v, acc1)
+                            acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a2 + kk), v, acc2)
+                            acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, a3 + kk), v, acc3)
+                            kk += 8u64
+                        }
+                        let s0 = std.simd.f32x8.reduce_add(acc0)
+                        let s1 = std.simd.f32x8.reduce_add(acc1)
+                        let s2 = std.simd.f32x8.reduce_add(acc2)
+                        let s3 = std.simd.f32x8.reduce_add(acc3)
+                        while kk < k {
+                            s0 += a[a0 + kk] * b[br + kk]
+                            s1 += a[a1 + kk] * b[br + kk]
+                            s2 += a[a2 + kk] * b[br + kk]
+                            s3 += a[a3 + kk] * b[br + kk]
+                            kk += 1u64
+                        }
+                        buf[(first + 0u64) * jn + jj] = alpha * s0
+                        buf[(first + 1u64) * jn + jj] = alpha * s1
+                        buf[(first + 2u64) * jn + jj] = alpha * s2
+                        buf[(first + 3u64) * jn + jj] = alpha * s3
+                    }
+                    first += 4u64
+                }
+                for r in first..m {
                     let ar = r * lda
                     for jj in 0u64..jn {
                         let br = (j0 + jj) * ldb
@@ -719,8 +765,66 @@ fn signed_gemv_rows(
     }
 }
 
+@overflow(wrap)
+fn expand_quant_row(
+    signed: bool, data: [u8], scales: [f32], zeros: [f32], row: u64,
+    groups: u64, group_size: u64, mut dense: [f32],
+) {
+    for g in 0u64..groups {
+        let group = row * groups + g
+        let start = g * group_size
+        let offset = group * group_size
+        let factor = std.simd.f32x8.splat(scales[group])
+        let bias = std.simd.f32x8.splat(if zeros.is_empty() { 0.0f32 } else { zeros[group] })
+        let col = 0u64
+        if signed {
+            while col + 16u64 <= group_size {
+                let bytes = std.simd.i8x16.to_array(std.simd.i8x16.load(data, offset + col))
+                let q0 = std.simd.f32x8.from_array([
+                    bytes[0].to_f32(), bytes[1].to_f32(), bytes[2].to_f32(), bytes[3].to_f32(),
+                    bytes[4].to_f32(), bytes[5].to_f32(), bytes[6].to_f32(), bytes[7].to_f32(),
+                ])
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(q0, factor, bias), mut dense, start + col)
+                let q1 = std.simd.f32x8.from_array([
+                    bytes[8].to_f32(), bytes[9].to_f32(), bytes[10].to_f32(), bytes[11].to_f32(),
+                    bytes[12].to_f32(), bytes[13].to_f32(), bytes[14].to_f32(), bytes[15].to_f32(),
+                ])
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(q1, factor, bias), mut dense, start + col + 8u64)
+                col += 16u64
+            }
+            if col < group_size {
+                let j = offset + col
+                let q = std.simd.f32x8.from_array([
+                    data[j].to_i8().to_f32(), data[j + 1u64].to_i8().to_f32(),
+                    data[j + 2u64].to_i8().to_f32(), data[j + 3u64].to_i8().to_f32(),
+                    data[j + 4u64].to_i8().to_f32(), data[j + 5u64].to_i8().to_f32(),
+                    data[j + 6u64].to_i8().to_f32(), data[j + 7u64].to_i8().to_f32(),
+                ])
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(q, factor, bias), mut dense, start + col)
+            }
+        } else {
+            while col < group_size {
+                let b = (offset + col) / 2u64
+                let u = data[b]
+                let v = data[b + 1u64]
+                let w = data[b + 2u64]
+                let t = data[b + 3u64]
+                let q = std.simd.f32x8.from_array([
+                    (u & 15u8).to_f32(), (u >> 4u8).to_f32(),
+                    (v & 15u8).to_f32(), (v >> 4u8).to_f32(),
+                    (w & 15u8).to_f32(), (w >> 4u8).to_f32(),
+                    (t & 15u8).to_f32(), (t >> 4u8).to_f32(),
+                ])
+                let values = std.simd.f32x8.add(std.simd.f32x8.mul(factor, q), bias)
+                std.simd.f32x8.store_slice(values, mut dense, start + col)
+                col += 8u64
+            }
+        }
+    }
+}
+
 /// Decode signed bytes or adjacent unsigned nibbles with optional offsets.
-/// Each worker expands a single weight row and reuses it across tokens.
+/// Each worker reuses a pair of expanded weight rows across the prompt.
 @overflow(wrap)
 pub fn quant_gemm_blocks_f32_mt(
     signed: bool, data: [u8], scales: [f32], zeros: [f32], x: [f32],
@@ -742,74 +846,69 @@ pub fn quant_gemm_blocks_f32_mt(
     for ci in 0u64..((n + chunk - 1u64) / chunk) { tasks.push(ci * chunk) }
     let tiles = std.tasks.par_map(tasks.view_of(), |first: u64| {
         let rows = if n - first < chunk { n - first } else { chunk }
-        let result = Vec.with_capacity<f32>(rows * m)
-        let dense = Vec.with_capacity<f32>(k)
-        for _i in 0u64..k { dense.push(0.0f32) }
-        for row in first..(first + rows) {
-            for g in 0u64..groups {
-                let group = row * groups + g
-                let start = g * group_size
-                let offset = group * group_size
-                let scale = scales[group]
-                if signed {
-                    let factor = std.simd.f32x8.splat(scale)
-                    let offset_f = std.simd.f32x8.splat(if zeros.is_empty() { 0.0f32 } else { zeros[group] })
-                    let col = 0u64
-                    while col < group_size {
-                        let j = offset + col
-                        let q = std.simd.f32x8.from_array([
-                            data[j].to_i8().to_f32(), data[j + 1u64].to_i8().to_f32(),
-                            data[j + 2u64].to_i8().to_f32(), data[j + 3u64].to_i8().to_f32(),
-                            data[j + 4u64].to_i8().to_f32(), data[j + 5u64].to_i8().to_f32(),
-                            data[j + 6u64].to_i8().to_f32(), data[j + 7u64].to_i8().to_f32(),
-                        ])
-                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(q, factor, offset_f), mut dense, start + col)
-                        col += 8u64
-                    }
-                } else {
-                    let zero = zeros[group]
-                    for pair in 0u64..(group_size / 2u64) {
-                        let q = data[offset / 2u64 + pair]
-                        let j = start + pair * 2u64
-                        dense[j] = scale * (q & 15u8).to_f32() + zero
-                        dense[j + 1u64] = scale * (q >> 4u8).to_f32() + zero
-                    }
-                }
+        let result = Vec.filled<f32>(rows * m, 0.0f32)
+        let dense = Vec.filled<f32>(2u64 * k, 0.0f32)
+        let local = 0u64
+        while local < rows {
+            let count = if rows - local < 2u64 { 1u64 } else { 2u64 }
+            for lane in 0u64..count {
+                let row = first + local + lane
+                expand_quant_row(signed, data, scales, zeros, row, groups, group_size, mut dense[(lane * k)..((lane + 1u64) * k)])
             }
-            // Four independent dot products share the expanded weights and keep the FMA order.
+            // Each input vector feeds two rows, preserving the original FMA order.
             let token = 0u64
-            while token + 4u64 <= m {
-                let acc0 = std.simd.f32x8.splat(0.0f32)
-                let acc1 = std.simd.f32x8.splat(0.0f32)
-                let acc2 = std.simd.f32x8.splat(0.0f32)
-                let acc3 = std.simd.f32x8.splat(0.0f32)
+            while count == 2u64 && token + 4u64 <= m {
+                let acc00 = std.simd.f32x8.splat(0.0f32)
+                let acc01 = std.simd.f32x8.splat(0.0f32)
+                let acc02 = std.simd.f32x8.splat(0.0f32)
+                let acc03 = std.simd.f32x8.splat(0.0f32)
+                let acc10 = std.simd.f32x8.splat(0.0f32)
+                let acc11 = std.simd.f32x8.splat(0.0f32)
+                let acc12 = std.simd.f32x8.splat(0.0f32)
+                let acc13 = std.simd.f32x8.splat(0.0f32)
                 let col = 0u64
                 while col < k {
-                    let b = std.simd.f32x8.load_slice(dense.view_of(), col)
+                    let b0 = std.simd.f32x8.load_slice(dense.view_of(), col)
+                    let b1 = std.simd.f32x8.load_slice(dense.view_of(), k + col)
                     let pos = token * k + col
-                    acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos), b, acc0)
-                    acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos + k), b, acc1)
-                    acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos + 2u64 * k), b, acc2)
-                    acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, pos + 3u64 * k), b, acc3)
+                    let x0 = std.simd.f32x8.load_slice(x, pos)
+                    acc00 = std.simd.f32x8.fma(x0, b0, acc00)
+                    acc10 = std.simd.f32x8.fma(x0, b1, acc10)
+                    let x1 = std.simd.f32x8.load_slice(x, pos + k)
+                    acc01 = std.simd.f32x8.fma(x1, b0, acc01)
+                    acc11 = std.simd.f32x8.fma(x1, b1, acc11)
+                    let x2 = std.simd.f32x8.load_slice(x, pos + 2u64 * k)
+                    acc02 = std.simd.f32x8.fma(x2, b0, acc02)
+                    acc12 = std.simd.f32x8.fma(x2, b1, acc12)
+                    let x3 = std.simd.f32x8.load_slice(x, pos + 3u64 * k)
+                    acc03 = std.simd.f32x8.fma(x3, b0, acc03)
+                    acc13 = std.simd.f32x8.fma(x3, b1, acc13)
                     col += 8u64
                 }
-                result.push(std.simd.f32x8.reduce_add(acc0))
-                result.push(std.simd.f32x8.reduce_add(acc1))
-                result.push(std.simd.f32x8.reduce_add(acc2))
-                result.push(std.simd.f32x8.reduce_add(acc3))
+                result[local * m + token] = std.simd.f32x8.reduce_add(acc00)
+                result[local * m + token + 1u64] = std.simd.f32x8.reduce_add(acc01)
+                result[local * m + token + 2u64] = std.simd.f32x8.reduce_add(acc02)
+                result[local * m + token + 3u64] = std.simd.f32x8.reduce_add(acc03)
+                result[(local + 1u64) * m + token] = std.simd.f32x8.reduce_add(acc10)
+                result[(local + 1u64) * m + token + 1u64] = std.simd.f32x8.reduce_add(acc11)
+                result[(local + 1u64) * m + token + 2u64] = std.simd.f32x8.reduce_add(acc12)
+                result[(local + 1u64) * m + token + 3u64] = std.simd.f32x8.reduce_add(acc13)
                 token += 4u64
             }
-            for mi in token..m {
-                let acc = std.simd.f32x8.splat(0.0f32)
-                let col = 0u64
-                while col < k {
-                    let a = std.simd.f32x8.load_slice(x, mi * k + col)
-                    let b = std.simd.f32x8.load_slice(dense.view_of(), col)
-                    acc = std.simd.f32x8.fma(a, b, acc)
-                    col += 8u64
+            for lane in 0u64..count {
+                for mi in token..m {
+                    let acc = std.simd.f32x8.splat(0.0f32)
+                    let col = 0u64
+                    while col < k {
+                        let a = std.simd.f32x8.load_slice(x, mi * k + col)
+                        let b = std.simd.f32x8.load_slice(dense.view_of(), lane * k + col)
+                        acc = std.simd.f32x8.fma(a, b, acc)
+                        col += 8u64
+                    }
+                    result[(local + lane) * m + mi] = std.simd.f32x8.reduce_add(acc)
                 }
-                result.push(std.simd.f32x8.reduce_add(acc))
             }
+            local += count
         }
         result
     })
@@ -817,6 +916,66 @@ pub fn quant_gemm_blocks_f32_mt(
         if tiles.get_view(ci) is .Some(tile) {
             for j in 0u64..(tile.len() / m) {
                 for mi in 0u64..m { out[mi * n + ci * chunk + j] = tile[j * m + mi] }
+            }
+        }
+    }
+}
+
+/// Reuse a panel of eight token columns for every output row. The four-term
+/// sums keep exactly the same floating-point order as single-token decode.
+@overflow(wrap)
+fn quant_i8_prefill(
+    data: [u8], scales: [f32], x: [f32], m: u64, n: u64, k: u64, mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let panels = (m + 7u64) / 8u64
+    let packed = Vec.filled<f32>(panels * k * 8u64, 0.0f32)
+    for p in 0u64..panels {
+        let lanes = if m - p * 8u64 < 8u64 { m - p * 8u64 } else { 8u64 }
+        for j in 0u64..k {
+            for lane in 0u64..lanes {
+                packed[(p * k + j) * 8u64 + lane] = x[(p * 8u64 + lane) * k + j]
+            }
+        }
+    }
+    let chunk = 32u64
+    let tasks = Vec.new<u64>()
+    for ci in 0u64..((n + chunk - 1u64) / chunk) { tasks.push(ci * chunk) }
+    let tiles = std.tasks.par_map(tasks.view_of(), |first: u64| {
+        let rows = if n - first < chunk { n - first } else { chunk }
+        let result = Vec.filled<f32>(rows * panels * 8u64, 0.0f32)
+        for row in 0u64..rows {
+            let r = (first + row) * k
+            let scale = std.simd.f32x8.splat(scales[first + row])
+            for p in 0u64..panels {
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let j = 0u64
+                while j < k {
+                    let a = (p * k + j) * 8u64
+                    let b = r + j
+                    let w0 = std.simd.f32x8.splat(data[b].to_i8().to_f32())
+                    let x0 = std.simd.f32x8.load_slice(packed.view_of(), a)
+                    let w1 = std.simd.f32x8.splat(data[b + 1u64].to_i8().to_f32())
+                    let x1 = std.simd.f32x8.load_slice(packed.view_of(), a + 8u64)
+                    let w2 = std.simd.f32x8.splat(data[b + 2u64].to_i8().to_f32())
+                    let x2 = std.simd.f32x8.load_slice(packed.view_of(), a + 16u64)
+                    let w3 = std.simd.f32x8.splat(data[b + 3u64].to_i8().to_f32())
+                    let x3 = std.simd.f32x8.load_slice(packed.view_of(), a + 24u64)
+                    let sum = std.simd.f32x8.mul(w0, x0)
+                    sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(w1, x1))
+                    sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(w2, x2))
+                    sum = std.simd.f32x8.add(sum, std.simd.f32x8.mul(w3, x3))
+                    acc = std.simd.f32x8.add(acc, sum)
+                    j += 4u64
+                }
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(acc, scale), mut result, (row * panels + p) * 8u64)
+            }
+        }
+        result
+    })
+    for ci in 0u64..tiles.len() {
+        if tiles.get_view(ci) is .Some(tile) {
+            for j in 0u64..(tile.len() / (panels * 8u64)) {
+                for mi in 0u64..m { out[mi * n + ci * chunk + j] = tile[j * panels * 8u64 + mi] }
             }
         }
     }
@@ -834,6 +993,10 @@ pub fn quant_gemm_i8_per_channel_f32_mt(
     mut out: [f32],
 ) needs { std.tasks.Tasks } {
     if m == 0u64 || n == 0u64 || k == 0u64 { return () }
+    if m >= 4u64 && k % 4u64 == 0u64 {
+        quant_i8_prefill(w_q, scales, x, m, n, k, mut out)
+        return ()
+    }
     let chunk_n: u64 = 64u64
     let n_chunks = (n + chunk_n - 1u64) / chunk_n
     let cids = Vec.with_capacity<u64>(n_chunks)
@@ -1017,9 +1180,13 @@ pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
             let mx: f32 = -3.4028235e38f32
             for c in 0u64..cols { if input[base + c] > mx { mx = input[base + c] } }
             let buf = Vec.with_capacity<f32>(cols)
-            let sm: f32 = 0.0f32
-            for c in 0u64..cols { let e = std.f32.exp(input[base + c] - mx); buf.push(e); sm += e }
-            let inv = if sm > 0.0f32 { 1.0f32 / sm } else { 0.0f32 }
+            let sm: f64 = 0.0f64
+            for c in 0u64..cols {
+                let e = std.f32.exp(input[base + c] - mx)
+                buf.push(e)
+                sm += e.to_f64()
+            }
+            let inv = if sm > 0.0f64 { (1.0f64 / sm).to_f32() } else { 0.0f32 }
             for c in 0u64..cols { buf[c] = buf[c] * inv }
             buf
         })

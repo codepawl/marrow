@@ -1,0 +1,102 @@
+namespace marrow_cpu_mt
+
+fn prefill_seed(row: u64, col: u64) -> f32 {
+    ((row * 17u64 + col * 23u64) % 89u64).to_f32() * 0.01f32 + 0.125f32
+}
+
+// Use different leading dimensions. NaNs expose reads from either input's
+// padding, or from the previous contents of C when beta is zero.
+fn check_prefill(m: u64, n: u64, k: u64, padded: bool, alpha: f32) needs { std.tasks.Tasks } {
+    let lda = if padded { k + 3u64 } else { k }
+    let ldb = if padded { k + 5u64 } else { k }
+    let ldc = if padded { n + 11u64 } else { n }
+    let poison = std.f32.from_bits(0x7FC0_1234u32)
+    let a = Vec.filled<f32>(m * lda, poison)
+    let b = Vec.filled<f32>(n * ldb, poison)
+    for i in 0u64..m {
+        for p in 0u64..k {
+            let x = (i * 43u64 + p * 11u64 + i * p) % 263u64
+            a[i * lda + p] = (x.to_f32() - 131.0f32) * 0.003f32
+        }
+    }
+    for j in 0u64..n {
+        for p in 0u64..k {
+            let x = (j * 7u64 + p * 97u64 + 3u64 * j * p) % 269u64
+            b[j * ldb + p] = (x.to_f32() - 134.0f32) * 0.002f32
+        }
+    }
+
+    let guard = 17u64
+    let end = guard + m * ldc
+    let sentinel = -1234.5f32
+    let fresh = Vec.filled<f32>(end + guard, sentinel)
+    let mixed = Vec.filled<f32>(end + guard, sentinel)
+    let beta = -0.375f32
+    for i in 0u64..m {
+        for j in 0u64..n {
+            fresh[guard + i * ldc + j] = poison
+            mixed[guard + i * ldc + j] = prefill_seed(i, j)
+        }
+    }
+    gemm_f32_mt(false, true, m, n, k, alpha, a.view_of(), lda, b.view_of(), ldb,
+        0.0f32, mut fresh[guard..end], ldc)
+    gemm_f32_mt(false, true, m, n, k, alpha, a.view_of(), lda, b.view_of(), ldb,
+        beta, mut mixed[guard..end], ldc)
+
+    // Accumulate the scalar reference in double precision, independent of
+    // vector reduction order, panel packing, tile size and task scheduling.
+    for i in 0u64..m {
+        for j in 0u64..n {
+            let dot = 0.0f64
+            for p in 0u64..k {
+                dot += a[i * lda + p].to_f64() * b[j * ldb + p].to_f64()
+            }
+            let product = (alpha.to_f64() * dot).to_f32()
+            let expected = product + beta * prefill_seed(i, j)
+            let slot = guard + i * ldc + j
+            let tol = 2.0e-5f32 + 2.0e-6f32 * std.f32.abs(product)
+            assert(std.f32.abs(fresh[slot] - product) < tol)
+            assert(std.f32.abs(mixed[slot] - expected) < tol)
+        }
+        for j in n..ldc {
+            let slot = guard + i * ldc + j
+            assert(fresh[slot] == sentinel && mixed[slot] == sentinel)
+        }
+    }
+    for i in 0u64..guard {
+        assert(fresh[i] == sentinel && mixed[i] == sentinel)
+        assert(fresh[end + i] == sentinel && mixed[end + i] == sentinel)
+    }
+}
+
+test "FP32 prefill covers dispatch boundaries, partial channel tiles and token panels" {
+    provide { std.tasks.PoolTasks } {
+        check_prefill(8u64, 96u64, 64u64, true, 1.0f32)
+        for n in [97u64, 98u64, 99u64, 100u64, 101u64] {
+            check_prefill(8u64, n, 65u64, true, 1.0f32)
+        }
+        for m in [9u64, 11u64] {
+            check_prefill(m, 257u64, 129u64, true, 1.0f32)
+        }
+        check_prefill(12u64, 96u64, 64u64, true, 1.0f32)
+        check_prefill(13u64, 143u64, 67u64, true, 1.0f32)
+        check_prefill(16u64, 96u64, 96u64, false, 1.0f32)
+        check_prefill(30u64, 101u64, 73u64, true, 1.0f32)
+        check_prefill(64u64, 145u64, 129u64, true, 1.0f32)
+        check_prefill(120u64, 103u64, 65u64, true, 1.0f32)
+        check_prefill(256u64, 96u64, 64u64, false, 1.0f32)
+    }
+}
+
+test "FP32 prefill fallbacks preserve beta and padding outside short transposed batches" {
+    provide { std.tasks.PoolTasks } {
+        for m in [1u64, 4u64, 7u64] {
+            check_prefill(m, 257u64, 129u64, true, 1.0f32)
+        }
+        check_prefill(257u64, 97u64, 65u64, true, 1.0f32)
+        check_prefill(12u64, 95u64, 64u64, true, 1.0f32)
+        check_prefill(12u64, 96u64, 63u64, true, 1.0f32)
+        check_prefill(13u64, 97u64, 65u64, true, -0.25f32)
+        check_prefill(4u64, 97u64, 65u64, false, 1.0f32)
+    }
+}

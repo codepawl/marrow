@@ -909,6 +909,38 @@ pub fn Context.bmm(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Bac
     ctx.register_f32_tensor(move out_data, bucket, out_shape, 3u8, false)
 }
 
+fn linear_shape(meta: TensorMeta) -> str {
+    let out = "["
+    for i in 0u64..meta.rank.to_u64() {
+        if i > 0u64 { out.push(", ") }
+        let size = meta.shape[i]
+        out.push("${size}")
+    }
+    out.push("]")
+    out
+}
+
+fn check_linear_dims(input: TensorMeta, weight: TensorMeta) fails { MarrowError } {
+    if input.rank == 0u8 || weight.rank != 2u8 {
+        fail MarrowError.ShapeMismatch {
+            detail: "linear expects input [..., in] and weight [out, in], got ${linear_shape(input)} and ${linear_shape(weight)}"
+        }
+    }
+    let expected = weight.shape[1u64]
+    let actual = input.shape[input.rank.to_u64() - 1u64]
+    if actual != expected {
+        fail MarrowError.ShapeMismatch {
+            detail: "linear expected ${expected} input features, got ${actual}. Match the last axis of input ${linear_shape(input)} to weight ${linear_shape(weight)}."
+        }
+    }
+}
+
+fn check_linear_bias_dims(bias: TensorMeta, width: u64) fails { MarrowError } {
+    if bias.rank != 1u8 || bias.shape[0u64] != width {
+        fail MarrowError.ShapeMismatch { detail: "linear expected bias [${width}], got ${linear_shape(bias)}" }
+    }
+}
+
 pub fn Context.linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>) -> Tensor needs { Backend } fails { MarrowError } {
     let in_m0 = ctx.resolve_meta(input)?
     let w_m0 = ctx.resolve_meta(weight)?
@@ -921,13 +953,13 @@ pub fn Context.linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     let w_meta = ctx.resolve_meta(w_c)?
     check_cpu_f32(in_meta)?
     check_cpu_f32(w_meta)?
-    if in_meta.rank < 1u8 || w_meta.rank != 2u8 {
-        fail MarrowError.ShapeMismatch { detail: "linear expects input rank >= 1 and 2D weight" }
-    }
+    check_linear_dims(in_meta, w_meta)?
     let in_dim = in_meta.shape[in_meta.rank.to_u64() - 1u64]
     let out_dim = w_meta.shape[0u64]
-    if w_meta.shape[1u64] != in_dim {
-        fail MarrowError.ShapeMismatch { detail: "linear in_features mismatch" }
+    if bias is .Some(bt) {
+        let b = ctx.resolve_meta(bt)?
+        check_cpu_f32(b)?
+        check_linear_bias_dims(b, out_dim)?
     }
     let numel_in = compute_numel(in_meta.shape, in_meta.rank)
     let rows = if in_dim == 0u64 { 0u64 } else { numel_in / in_dim }
@@ -967,10 +999,6 @@ pub fn Context.linear(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     }
     if bias is .Some(b_tensor) {
         let b_meta = ctx.resolve_meta(b_tensor)?
-        check_cpu_f32(b_meta)?
-        if b_meta.rank != 1u8 || b_meta.shape[0u64] != out_dim {
-            fail MarrowError.ShapeMismatch { detail: "linear bias shape mismatch" }
-        }
         let b_idx = ctx.storage_index(b_meta.storage_key_raw)?
         match storages_view[b_idx].buf {
             StorageBuf.CpuF32 { data: b_data } => {
@@ -1171,13 +1199,13 @@ pub fn Context.softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor need
                             let val = x_data[x_off + base + k * inner]
                             if val > max_v { max_v = val }
                         }
-                        let sum: f32 = 0.0f32
+                        let sum: f64 = 0.0f64
                         for k in 0u64..axis_len {
                             let e = std.f32.exp(x_data[x_off + base + k * inner] - max_v)
                             out_data[base + k * inner] = e
-                            sum += e
+                            sum += e.to_f64()
                         }
-                        let inv_s = 1.0f32 / sum
+                        let inv_s = (1.0f64 / sum).to_f32()
                         for k in 0u64..axis_len {
                             out_data[base + k * inner] = out_data[base + k * inner] * inv_s
                         }

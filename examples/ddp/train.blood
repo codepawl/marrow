@@ -1,7 +1,7 @@
 /// Two local minibatches or one equivalent full batch.
 namespace marrow_ddp
 
-fn train(device: marrow_core.Device) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Stdio } fails { marrow_core.MarrowError } {
+fn train(device: marrow_core.Device, bucketed: bool) needs { marrow_core.Backend, marrow_core.Collective, std.sys.Stdio } fails { marrow_core.MarrowError } {
     let ctx = marrow_core.Context.default(42u64)
     ctx.strict_device = true
     let outer = ctx.begin_scope()
@@ -29,7 +29,11 @@ fn train(device: marrow_core.Device) needs { marrow_core.Backend, marrow_core.Co
         let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y)?
         tape.backward(mut ctx, loss, .None, false)?
         tape.clear()
-        marrow_nn.ddp_sync_grads(mut ctx, params)?
+        if bucketed {
+            marrow_nn.ddp_sync_grads_bucketed(mut ctx, params)?
+        } else {
+            marrow_nn.ddp_sync_grads(mut ctx, params)?
+        }
         opt.step(mut ctx)?
         opt.zero_grad_backend(mut ctx)?
         let weight = ctx.to_f32_vec(ctx.to_device_backend(w, .Cpu)?)?
@@ -54,7 +58,7 @@ fn run(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, marrow_cor
     }
     if args.len() == 1u64 && args[0u64] == "reference" {
         provide { marrow_core.Collective.Local } {
-            train(.Cpu)?
+            train(.Cpu, false)?
         }
         return ()
     }
@@ -74,8 +78,8 @@ fn run(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, marrow_cor
     provide { marrow_dist.Collective.Files(args[0u64], rank, size, timeout) } {
         if mode == "shard" {
             sharded_train(.Cpu, false)?
-        } else if mode == "train" {
-            train(.Cpu)?
+        } else if mode == "train" || mode == "bucket" {
+            train(.Cpu, mode == "bucket")?
         } else {
             checks(mode)?
         }

@@ -129,6 +129,14 @@ def check_native(work, app, tokens, output, cmd):
     # Keep one native build for reload and all negative cases.
     build = runpy.run_path(str(app / "run.py"))["build"]
     exe, backend = build(ROOT, work / "native build", False)
+    installed = work / "installed tools"
+    installed.mkdir()
+    shutil.copy2(exe, installed / ("marrow_" + exe.name))
+    from_install = work / "installed.safetensors"
+    result = subprocess.run([*cmd[:-1], from_install, "--bin-dir", installed],
+                            cwd=work, capture_output=True, timeout=60)
+    assert result.returncode == 0 and from_install.read_bytes() == output.read_bytes(), result
+    print("PASS prebuilt Hybrid trainer matches the standalone build")
 
     def invoke(weights, dest, seq=16, ids=tokens, steps=4, resume=False):
         args = [str(exe), backend, str(ids), str(steps), str(weights), str(dest), "2", str(seq), "tiny"]

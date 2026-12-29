@@ -259,11 +259,12 @@ static void kv_paged_rmsnorm(CUfunction fn_std, CUfunction fn_unit, int32_t unit
     p_cuLaunchKernel(fn, (unsigned int)rows, 1, 1, block, 1, 1, 0, st, p, NULL);
 }
 
-MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
+/* A prompt's intermediate tokens need KV updates but no vocabulary projection. */
+static int32_t kv_paged_decode_step(
     uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out
 ) {
     CudaKvPagedPool* p = kv_get_paged(pool_handle);
-    if (!p || !tokens || !slots || !logits_out || batch_n == 0u || batch_n > p->max_batch) return -1;
+    if (!p || !tokens || !slots || batch_n == 0u || batch_n > p->max_batch) return -1;
     CudaKvSession* s = kv_get_session(p->session_handle);
     if (!s || !s->finalized) return -2;
     CUstream st = kv_stream(s);
@@ -426,24 +427,37 @@ MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
         if (rc != 0) return rc;
     }
 
-    kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
-                     p->d_x, s->weights[s->n_weights - 2u].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
-    const CudaKvWeight* w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
-        ? &s->weights[0]
-        : &s->weights[s->n_weights - 1u];
-    int32_t rc = kv_linear_dispatch_s(s, w_lm, p->d_h, p->d_logits, batch_n, s->vocab, s->dim, 0, 0);
-    if (rc != 0) return rc;
-    if (s->final_logit_softcap > 0.0f && g_train.fn_softcap_f32) {
-        uint64_t vn = batch_n * s->vocab;
-        float cap = s->final_logit_softcap;
-        void* scp[3] = { &p->d_logits, &vn, &cap };
-        kv_launch_1d_s(g_train.fn_softcap_f32, vn, scp, st);
+    if (logits_out) {
+        kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+                         p->d_x, s->weights[s->n_weights - 2u].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
+        const CudaKvWeight* w_lm = (s->tied_lm_head && s->weights[s->n_weights - 1u].bytes == 0u)
+            ? &s->weights[0]
+            : &s->weights[s->n_weights - 1u];
+        int32_t rc = kv_linear_dispatch_s(s, w_lm, p->d_h, p->d_logits, batch_n, s->vocab, s->dim, 0, 0);
+        if (rc != 0) return rc;
+        if (s->final_logit_softcap > 0.0f && g_train.fn_softcap_f32) {
+            uint64_t vn = batch_n * s->vocab;
+            float cap = s->final_logit_softcap;
+            void* scp[3] = { &p->d_logits, &vn, &cap };
+            kv_launch_1d_s(g_train.fn_softcap_f32, vn, scp, st);
+        }
     }
-    p_cuStreamSynchronize(st);
-    CUresult dr = p_cuMemcpyDtoH_v2(logits_out, (CUdeviceptr)p->d_logits, (size_t)(batch_n * s->vocab * sizeof(float)));
-    if (dr != 0) return (int32_t)dr;
+    /* The next step reuses host page and position staging buffers. */
+    CUresult sr = p_cuStreamSynchronize(st);
+    if (sr != 0) return (int32_t)sr;
+    if (logits_out) {
+        CUresult dr = p_cuMemcpyDtoH_v2(logits_out, (CUdeviceptr)p->d_logits, (size_t)(batch_n * s->vocab * sizeof(float)));
+        if (dr != 0) return (int32_t)dr;
+    }
     for (uint64_t b = 0u; b < batch_n; ++b) p->h_slot_pos[slots[b]] += 1u;
     return 0;
+}
+
+MARROW_API int32_t marrow_cuda_kv_batch_decode_step(
+    uint64_t pool_handle, const uint32_t* tokens, const uint64_t* slots, uint64_t batch_n, float* logits_out
+) {
+    if (!logits_out) return -1;
+    return kv_paged_decode_step(pool_handle, tokens, slots, batch_n, logits_out);
 }
 
 MARROW_API void marrow_cuda_kv_batch_stats(uint64_t pool_handle, uint64_t* out_used, uint64_t* out_total) {
@@ -599,7 +613,8 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_logits(
     if (!p) return -4;
     uint64_t slot0 = 0u;
     for (uint64_t i = 0u; i < seq_q; ++i) {
-        int32_t rc = marrow_cuda_kv_batch_decode_step(ph, &tokens[i], &slot0, 1u, logits_out);
+        float* output = (i + 1u == seq_q) ? logits_out : NULL;
+        int32_t rc = kv_paged_decode_step(ph, &tokens[i], &slot0, 1u, output);
         if (rc != 0) return rc;
     }
     s->pos = (uint64_t)p->h_slot_pos[0];
@@ -680,6 +695,19 @@ MARROW_API void marrow_cuda_kv_e4_close(uint64_t handle) {
     marrow_cuda_kv_close(handle);
 }
 
+/* Match kv_run_prefill_hidden's cache dispatch. Never use its FP32 fallback
+ * with a narrow cache if the corresponding kernels were unavailable. */
+static int32_t kv_can_prefill_raw_hidden(const CudaKvSession* s) {
+    if (kv_session_needs_arch_path(s)) return 0;
+    if (s->kv_dtype == 1) {
+        return s->d_inv_freq && g_train.fn_kv_rope_append_freq_f16 && g_train.fn_kv_gqa_sdpa_f16;
+    }
+    if (s->kv_dtype == 2) {
+        return s->d_inv_freq && g_train.fn_kv_rope_append_freq_i8 && g_train.fn_kv_gqa_sdpa_i8;
+    }
+    return s->kv_dtype == 0;
+}
+
 /* Runs embedding + layers 0..s->depth-1 (NO final RMSNorm, NO LM head, NO L2-norm)
  * for tokens[0..seq_q-1], writing [seq_q, dim] raw hidden states into hidden_out.
  * Used for CPU-GPU hybrid layer offload (GPU prefix -> CPU tail). */
@@ -688,6 +716,20 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
 ) {
     CudaKvSession* s = kv_get_session(handle);
     if (!s || !s->finalized || !tokens || !hidden_out || seq_q == 0u) return -1;
+    if (s->pos > s->max_seq || seq_q > s->max_seq - s->pos) return -5;
+    if (kv_can_prefill_raw_hidden(s)) {
+        /* Keep both prompt and single-token calls on the session's own cache.
+         * The CPU tail consumes all hidden rows in one contiguous transfer. */
+        uint64_t initial_pos = s->pos;
+        int32_t rc = kv_run_prefill_hidden(s, tokens, seq_q);
+        if (rc != 0) return rc;
+        CUresult result = p_cuStreamSynchronize(kv_stream(s));
+        if (result == 0) {
+            result = p_cuMemcpyDtoH_v2(hidden_out, (CUdeviceptr)s->d_x, (size_t)(seq_q * s->dim * sizeof(float)));
+        }
+        if (result != 0) s->pos = initial_pos;
+        return (int32_t)result;
+    }
     uint64_t ph = kv_get_or_create_arch_pool(handle, s);
     if (ph == 0u) return -4;
     CudaKvPagedPool* p = kv_get_paged(ph);

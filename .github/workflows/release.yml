@@ -105,11 +105,16 @@ jobs:
           PYTHON=python3
           if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
           "$PYTHON" tests/train_cli_regression.py "$OUT"
+          "$PYTHON" tests/train_flow.py "$OUT"
+          "$PYTHON" tests/ssd_route.py --runner "$OUT"
+          "$PYTHON" tests/project_cli.py --runner "$OUT" --hub "$HUB"
+          "$PYTHON" tests/dashboard_server.py --runner "$OUT"
           "$PYTHON" tests/hub_cli.py --hub "$HUB"
           "$PYTHON" tests/new_project.py
           "$PYTHON" tests/ddp_processes.py
           if [ "$RUNNER_OS" != "macOS" ]; then
             "$PYTHON" tests/hybrid25_consumer.py
+            "$PYTHON" tests/hybrid_ddp.py --build-dir build/hybrid-ddp --check-cpu
           fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             test "$GITHUB_REF_NAME" = "v$VERSION"

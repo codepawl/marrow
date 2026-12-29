@@ -32,6 +32,8 @@ struct CpuKvLayer {
 
 struct CpuKvEngine {
     model_type: str
+    ssd_bos: i64
+    ssd_state: Vec<f32>
     vocab: u64
     dim: u64
     hidden: u64
@@ -92,6 +94,11 @@ fn cpu_w_bytes(w: view CpuKvWeight) -> u64 {
 }
 
 fn cpu_linear_forward(w: view CpuKvWeight, x: [f32], seq: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    cpu_linear_rows(w, x, seq, seq, mut out)
+}
+
+// Keep the same grouped Q4 arithmetic when only the last prompt row is needed.
+fn cpu_linear_rows(w: view CpuKvWeight, x: [f32], seq: u64, prompt_len: u64, mut out: [f32]) needs { std.tasks.Tasks } {
     if w.kind == 0u8 {
         marrow_cpu_mt.gemm_f32_mt(false, true, seq, w.rows, w.cols, 1.0f32, x, w.cols, w.f32_data.view_of(), w.cols, 0.0f32, mut out, w.rows)
         return ()
@@ -100,7 +107,7 @@ fn cpu_linear_forward(w: view CpuKvWeight, x: [f32], seq: u64, mut out: [f32]) n
         marrow_cpu_mt.quant_gemm_i8_per_channel_f32_mt(w.q_data.view_of(), w.scales.view_of(), x, seq, w.rows, w.cols, mut out)
         return ()
     }
-    if w.kind == 3u8 || (seq >= 4u64 && w.group_size > 0u64 && w.group_size % 8u64 == 0u64 && w.cols % w.group_size == 0u64) {
+    if w.kind == 3u8 || (prompt_len >= 4u64 && w.group_size > 0u64 && w.group_size % 8u64 == 0u64 && w.cols % w.group_size == 0u64) {
         marrow_cpu_mt.quant_gemm_blocks_f32_mt(w.kind == 3u8, w.q_data.view_of(), w.scales.view_of(), w.zeros.view_of(), x, seq, w.rows, w.cols, w.group_size, mut out)
         return ()
     }
@@ -408,6 +415,9 @@ fn cpu_load_gguf_f32_opt(bytes: [u8], info: gguf.Info, meta: view marrow_io.Gguf
 
 fn load_gguf_cpu_kv(bytes: [u8], max_seq: u64) -> CpuKvEngine fails { marrow_core.MarrowError } {
     let meta = marrow_io.read_gguf_metadata(bytes)?
+    if !marrow_nn.dense_decoder_type(meta.arch.clone()) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "unsupported CPU GGUF decoder architecture" }
+    }
     let info = gguf.inspect(bytes, bytes.len())
     let head_dim = if meta.head_dim > 0u64 { meta.head_dim } else { meta.dim / meta.heads }
     let q_dim = meta.heads * head_dim
@@ -461,6 +471,7 @@ fn load_gguf_cpu_kv(bytes: [u8], max_seq: u64) -> CpuKvEngine fails { marrow_cor
     if meta.eos_token_id >= 0i64 { eos_ids.push(meta.eos_token_id) }
     CpuKvEngine {
         model_type: meta.arch,
+        ssd_bos: -1i64, ssd_state: Vec.new<f32>(),
         vocab: meta.vocab, dim: meta.dim, hidden: meta.hidden, depth: meta.depth,
         heads: meta.heads, kv_heads: meta.kv_heads, head_dim: head_dim,
         q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: 0u64, eps: meta.rms_eps, theta: meta.rope_theta,
@@ -483,6 +494,15 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
     }
     let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of())?
     kv_check_hf_config(hcfg)?
+    let ssd = hcfg.model_type == "marrow_ssd"
+    if ssd {
+        check_ssd_profile(hcfg, cfg_bytes.view_of())?
+        if start_layer != 0u64 || max_seq > hcfg.max_pos_emb {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "MarrowSSD requires full CPU decode within 128 positions" }
+        }
+    } else {
+        marrow_nn.require_dense_hf(hcfg.model_type.clone(), cfg_bytes.view_of())?
+    }
     let store = open_hf_store(model_dir)?
     let q_mode: u8 = match dmode {
         marrow_nn.DecodeMode.Int4 => 2u8
@@ -501,6 +521,10 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
     let norm_w = kv_dense_f32(store, "model.norm.weight", [hcfg.dim])?
     let w_bytes = tok_emb.len() * 4u64 + norm_w.len() * 4u64
     let tail_depth = if start_layer < hcfg.depth { hcfg.depth - start_layer } else { 0u64 }
+    let state_size = if ssd { hcfg.depth / 2u64 * q_dim * (kv_dim / hcfg.heads) } else { 0u64 }
+    let state = Vec.with_capacity<f32>(state_size)
+    for _ in 0u64..state_size { state.push(0.0f32) }
+    let cache_bytes = state_size * 4u64
     let layers = Vec.with_capacity<CpuKvLayer>(tail_depth)
     let k_cache = Vec.with_capacity<Vec<f32>>(tail_depth)
     let v_cache = Vec.with_capacity<Vec<f32>>(tail_depth)
@@ -528,7 +552,8 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
             q_bias: move qb, k_bias: move kb, v_bias: move vb,
             wq: move wq, wk: move wk, wv: move wv, wo: move wo, wg: move wg, wu: move wu, wd: move wd,
         })
-        let kv_sz = max_seq * kv_dim
+        let kv_sz = if ssd && li % 2u64 == 1u64 { 0u64 } else { max_seq * kv_dim }
+        cache_bytes += kv_sz * 8u64
         let kc = Vec.with_capacity<f32>(kv_sz)
         let vc = Vec.with_capacity<f32>(kv_sz)
         for _z in 0u64..kv_sz { kc.push(0.0f32); vc.push(0.0f32) }
@@ -545,6 +570,8 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
     }
     CpuKvEngine {
         model_type: hcfg.model_type,
+        ssd_bos: if ssd { hcfg.bos_token_id } else { -1i64 },
+        ssd_state: move state,
         vocab: hcfg.vocab, dim: hcfg.dim, hidden: hcfg.hidden, depth: tail_depth,
         heads: hcfg.heads, kv_heads: hcfg.kv_heads, head_dim: hcfg.head_dim,
         q_dim: q_dim, kv_dim: kv_dim, max_seq: max_seq, layer_offset: start_layer,
@@ -553,7 +580,7 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
         attn_logit_softcap: hcfg.attn_logit_softcap, final_logit_softcap: hcfg.final_logit_softcap,
         sliding_window: hcfg.sliding_window, swa_pattern: hcfg.swa_pattern,
         tied_lm_head: hcfg.tie_word_embeddings, eos_token_ids: hcfg.eos_token_ids,
-        weight_bytes: w_bytes, kv_bytes: tail_depth * max_seq * kv_dim * 8u64,
+        weight_bytes: w_bytes, kv_bytes: cache_bytes,
         tok_emb: cpu_w_f32(move tok_emb, hcfg.vocab, hcfg.dim), norm_w: move norm_w, lm_head: move lm_head,
         layers: move layers, k_cache: move k_cache, v_cache: move v_cache, pos: 0u64,
     }
@@ -612,97 +639,52 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
         if !lyr.k_norm_w.is_empty() {
             cpu_rmsnorm_inplace(mut k.view_of_mut(), lyr.k_norm_w.view_of(), seq * eng.kv_heads, hd, eng.eps, eng.unit_offset_norm)
         }
-        cpu_apply_rope(mut q.view_of_mut(), seq, eng.heads, hd, rope.view_of())
-        cpu_apply_rope(mut k.view_of_mut(), seq, eng.kv_heads, hd, rope.view_of())
-
-        for s in 0u64..seq {
-            let dst = (pos0 + s) * kv_dim
-            let src = s * kv_dim
-            for c in 0u64..kv_dim {
-                eng.k_cache[li][dst + c] = k[src + c]
-                eng.v_cache[li][dst + c] = v[src + c]
-            }
-        }
-        let .Some(keys) = eng.k_cache.get_view(li) else {
-            fail marrow_core.MarrowError.ShapeMismatch { detail: "missing CPU key cache" }
-        }
-        let .Some(values) = eng.v_cache.get_view(li) else {
-            fail marrow_core.MarrowError.ShapeMismatch { detail: "missing CPU value cache" }
-        }
-        let kv_len = pos0 + seq
-        let scores = Vec.with_capacity<f32>(kv_len)
-        for _z in 0u64..kv_len { scores.push(0.0f32) }
-        let global_li = eng.layer_offset + li
-        let eff_win: u64 = if eng.sliding_window > 0u64 {
-            let is_local = eng.swa_pattern == 0u64 || (global_li % eng.swa_pattern) != (eng.swa_pattern - 1u64)
-            if is_local { eng.sliding_window } else { 0u64 }
+        // All tokens update the cache or recurrent state. Only the last row
+        // feeds the final logits, so earlier rows can stop at the final block.
+        let first = if li + 1u64 == eng.depth { seq - 1u64 } else { 0u64 }
+        if !eng.ssd_state.is_empty() && li % 2u64 == 1u64 {
+            ssd_mix(q.view_of(), k.view_of(), v.view_of(), mut eng.ssd_state.view_of_mut(),
+                mut attn_out.view_of_mut(), li / 2u64, seq, eng.heads, hd, kv_dim / eng.heads)
         } else {
-            0u64
-        }
-        for s in 0u64..seq {
-            let max_k = pos0 + s + 1u64
-            let start_k: u64 = if eff_win > 0u64 && max_k > eff_win { max_k - eff_win } else { 0u64 }
-            for hi in 0u64..eng.heads {
-                let kvh = hi / group
-                let qb = s * q_dim + hi * hd
-                let mx: f32 = -3.4028235e38f32
-                for t in start_k..max_k {
-                    let kb = t * kv_dim + kvh * hd
-                    let dot: f32 = 0.0f32
-                    for d in 0u64..hd { dot += q[qb + d] * keys[kb + d] }
-                    let sc = dot * scale
-                    if eng.attn_logit_softcap > 0.0f32 {
-                        sc = eng.attn_logit_softcap * std.f32.tanh(sc / eng.attn_logit_softcap)
-                    }
-                    scores[t] = sc
-                    if sc > mx { mx = sc }
-                }
-                let den: f32 = 0.0f32
-                for t in start_k..max_k {
-                    let e = std.f32.exp(scores[t] - mx)
-                    scores[t] = e
-                    den += e
-                }
-                let inv_d = if den > 0.0f32 { 1.0f32 / den } else { 0.0f32 }
-                let ob = s * q_dim + hi * hd
-                for d in 0u64..hd { attn_out[ob + d] = 0.0f32 }
-                for t in start_k..max_k {
-                    let p = scores[t] * inv_d
-                    let vb = t * kv_dim + kvh * hd
-                    let factor = std.simd.f32x8.splat(p)
-                    let d = 0u64
-                    while d + 8u64 <= hd {
-                        let v8 = std.simd.f32x8.load_slice(values.view_of(), vb + d)
-                        let prev = std.simd.f32x8.load_slice(attn_out.view_of(), ob + d)
-                        let sum = std.simd.f32x8.add(prev, std.simd.f32x8.mul(factor, v8))
-                        std.simd.f32x8.store_slice(sum, mut attn_out, ob + d)
-                        d += 8u64
-                    }
-                    while d < hd {
-                        attn_out[ob + d] = attn_out[ob + d] + p * values[vb + d]
-                        d += 1u64
-                    }
-                }
-            }
-        }
-        cpu_linear_forward(lyr.wo, attn_out.view_of(), seq, mut proj.view_of_mut())
-        for i in 0u64..(seq * dim) { x[i] = x[i] + proj[i] }
+            cpu_apply_rope(mut q.view_of_mut(), seq, eng.heads, hd, rope.view_of())
+            cpu_apply_rope(mut k.view_of_mut(), seq, eng.kv_heads, hd, rope.view_of())
 
-        cpu_rmsnorm(x.view_of(), lyr.norm2_w.view_of(), seq, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
-        cpu_linear_forward(lyr.wg, h.view_of(), seq, mut gate.view_of_mut())
-        cpu_linear_forward(lyr.wu, h.view_of(), seq, mut up.view_of_mut())
-        for i in 0u64..(seq * hidden) {
-            let gv = gate[i]
-            let act = if eng.use_gelu {
-                let c_k: f32 = 0.7978845608028654f32
-                0.5f32 * gv * (1.0f32 + std.f32.tanh(c_k * (gv + 0.044715f32 * gv * gv * gv)))
-            } else {
-                gv / (1.0f32 + std.f32.exp(-gv))
+            for s in 0u64..seq {
+                let dst = (pos0 + s) * kv_dim
+                let src = s * kv_dim
+                for c in 0u64..kv_dim {
+                    eng.k_cache[li][dst + c] = k[src + c]
+                    eng.v_cache[li][dst + c] = v[src + c]
+                }
             }
-            gate[i] = act * up[i]
+            let .Some(keys) = eng.k_cache.get_view(li) else {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "missing CPU key cache" }
+            }
+            let .Some(values) = eng.v_cache.get_view(li) else {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "missing CPU value cache" }
+            }
+            let global_li = eng.layer_offset + li
+            let eff_win: u64 = if eng.sliding_window > 0u64 {
+                let is_local = eng.swa_pattern == 0u64 || (global_li % eng.swa_pattern) != (eng.swa_pattern - 1u64)
+                if is_local { eng.sliding_window } else { 0u64 }
+            } else {
+                0u64
+            }
+            cpu_attention(q.view_of(), keys.view_of(), values.view_of(), eng.heads, group, first,
+                pos0, hd, q_dim, kv_dim, scale, eng.attn_logit_softcap, eff_win,
+                mut attn_out[(first * q_dim)..(seq * q_dim)])
         }
-        cpu_linear_forward(lyr.wd, gate.view_of(), seq, mut proj.view_of_mut())
-        for i in 0u64..(seq * dim) { x[i] = x[i] + proj[i] }
+        let rows = seq - first
+        let offset = first * dim
+        cpu_linear_rows(lyr.wo, attn_out[(first * q_dim)..(seq * q_dim)], rows, seq, mut proj.view_of_mut())
+        for i in 0u64..(rows * dim) { x[offset + i] = x[offset + i] + proj[i] }
+
+        cpu_rmsnorm(x[offset..(seq * dim)], lyr.norm2_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
+        cpu_linear_rows(lyr.wg, h.view_of(), rows, seq, mut gate.view_of_mut())
+        cpu_linear_rows(lyr.wu, h.view_of(), rows, seq, mut up.view_of_mut())
+        cpu_gate(eng.use_gelu, rows, up.view_of(), mut gate[0u64..(rows * hidden)])
+        cpu_linear_rows(lyr.wd, gate.view_of(), rows, seq, mut proj.view_of_mut())
+        for i in 0u64..(rows * dim) { x[offset + i] = x[offset + i] + proj[i] }
     }
     eng.pos += seq
 
@@ -948,6 +930,9 @@ fn run_generate_hybrid_offload(
     let hcfg = marrow_io.parse_hf_config_json(cfg_bytes.view_of()) catch {
         err => { emit_error(json_mode, 6u8, "failed parsing config.json: ${std.text.show(err)}"); return 6u8 }
     }
+    marrow_nn.require_dense_hf(hcfg.model_type.clone(), cfg_bytes.view_of()) catch {
+        err => { emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
+    }
     kv_check_hf_config(hcfg) catch {
         err => { emit_error(json_mode, 6u8, std.text.show(err)); return 6u8 }
     }
@@ -1139,7 +1124,9 @@ fn run_generate_cpu(
             render_prompt(cfmt, chat_system, prompt_text, no_think)
         }
         let p_u = tok.encode(full_prompt, false)
-        let max_tokens = turn_budget(p_u.len(), max_seq, requested_tokens, explicit_limit, chat_mode, machine)
+        let add_bos = eng.ssd_bos >= 0i64 && !p_u.is_empty() && p_u[0u64].to_i64() != eng.ssd_bos
+        let prompt_len = if add_bos { p_u.len() + 1u64 } else { p_u.len() }
+        let max_tokens = turn_budget(prompt_len, max_seq, requested_tokens, explicit_limit, chat_mode, machine)
         if max_tokens == 0u64 {
             if !chat_mode { return 2u8 }
             if !messages.is_empty() { messages.truncate(messages.len() - 1u64) }
@@ -1148,7 +1135,8 @@ fn run_generate_cpu(
         }
         if !machine { status = 0u8 }
         gcfg.max_new_tokens = max_tokens
-        let p_ids = Vec.with_capacity<i64>(p_u.len())
+        let p_ids = Vec.with_capacity<i64>(prompt_len)
+        if add_bos { p_ids.push(eng.ssd_bos) }
         for i in 0u64..p_u.len() { p_ids.push(p_u[i].to_i64()) }
 
         let history = Vec.with_capacity<i64>(p_ids.len() + max_tokens)

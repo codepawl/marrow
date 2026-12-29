@@ -215,7 +215,14 @@ pub fn Sequential.forward(seq: Sequential, mut ctx: marrow_core.Context, mut tap
     let cur = x
     for i in 0u64..seq.layers.len() {
         if seq.layers.get_view(i) is .Some(layer) {
-            cur = layer.forward(mut ctx, mut tape, reg, cur)?
+            cur = layer.forward(mut ctx, mut tape, reg, cur) catch {
+                err => {
+                    if err is marrow_core.MarrowError.ShapeMismatch { detail: reason } {
+                        fail marrow_core.MarrowError.ShapeMismatch { detail: "layer ${i}: ${reason}" }
+                    }
+                    fail marrow_autograd.clone_marrow_error(err)
+                }
+            }
         }
     }
     reg.apply_hooks(mut ctx, mut tape, seq.mod_id, x, cur)?

@@ -1,0 +1,64 @@
+namespace marrow_cpu_mt
+
+test "INT8 token panels match individual decode rows bit for bit" {
+    let n = 35u64
+    for k in [16u64, 28u64, 31u64] {
+        let scales = Vec.new<f32>()
+        let bytes = Vec.new<u8>()
+        let x = Vec.new<f32>()
+        for i in 0u64..n { scales.push((i + 3u64).to_f32() / 137.0f32) }
+        for i in 0u64..(n * k) { bytes.push(((i * 71u64 + 21u64) % 256u64).to_u8()) }
+        for i in 0u64..(19u64 * k) { x.push(((i % 17u64).to_f32() - 9.0f32) / 13.0f32) }
+        provide { std.tasks.PoolTasks } {
+            for m in [3u64, 4u64, 8u64, 11u64, 19u64] {
+                let actual = Vec.filled<f32>(m * n + 1u64, 31.0f32)
+                let single = Vec.filled<f32>(n, 0.0f32)
+                quant_gemm_i8_per_channel_f32_mt(bytes.view_of(), scales.view_of(), x.view_of(), m, n, k, mut actual.view_of_mut())
+                for t in 0u64..m {
+                    let token = x.view_of()[t * k..((t + 1u64) * k)]
+                    quant_gemm_i8_per_channel_f32_mt(bytes.view_of(), scales.view_of(), token, 1u64, n, k, mut single.view_of_mut())
+                    for r in 0u64..n { assert(actual[t * n + r] == single[r]) }
+                }
+                assert(actual[m * n] == 31.0f32)
+            }
+        }
+    }
+}
+
+test "grouped signed and nibble weights handle partial rows and tokens" {
+    let m = 11u64
+    let n = 67u64
+    let k = 96u64
+    let x = Vec.new<f32>()
+    let packed = Vec.new<u8>()
+    for i in 0u64..(m * k) { x.push((i % 23u64).to_f32() - 11.0f32) }
+    for i in 0u64..(n * k) { packed.push(((i * 59u64 + 11u64) % 256u64).to_u8()) }
+    for width in [8u64, 16u64, 24u64, 32u64] {
+        let scales = Vec.new<f32>()
+        let offsets = Vec.new<f32>()
+        for i in 0u64..(n * k / width) {
+            scales.push((i % 9u64).to_f32() * 0.125f32)
+            offsets.push((i % 7u64).to_f32() - 3.0f32)
+        }
+        for signed in [true, false] {
+            let actual = Vec.filled<f32>(m * n + 1u64, 41.0f32)
+            provide { std.tasks.PoolTasks } {
+                quant_gemm_blocks_f32_mt(signed, packed.view_of(), scales.view_of(), offsets.view_of(), x.view_of(), m, n, k, width, mut actual.view_of_mut())
+            }
+            for t in 0u64..m {
+                for r in 0u64..n {
+                    let expected = 0.0f32
+                    for j in 0u64..k {
+                        let index = r * k + j
+                        let q = if signed { packed[index].to_i8().to_f32() }
+                            else if j % 2u64 == 0u64 { (packed[index / 2u64] & 15u8).to_f32() }
+                            else { (packed[index / 2u64] >> 4u8).to_f32() }
+                        expected += x[t * k + j] * (q * scales[index / width] + offsets[index / width])
+                    }
+                    assert(actual[t * n + r] == expected)
+                }
+            }
+            assert(actual[m * n] == 41.0f32)
+        }
+    }
+}

@@ -137,6 +137,7 @@ pub fn RowParallelLinear.forward(
 @derive(Copy, Eq)
 enum GradPlan {
     Ddp
+    Bucketed
     ShardSource
     ShardWeight
     WrongShard
@@ -165,6 +166,7 @@ fn ddp_grad_plan(
     let row = Vec.with_capacity<f32>(1u64 + params.len() * width)
     row.push(match plan {
         .Ddp => 1.0f32
+        .Bucketed => 4.0f32
         .ShardSource => 2.0f32
         .ShardWeight => 3.0f32
         .WrongShard => -1.0f32

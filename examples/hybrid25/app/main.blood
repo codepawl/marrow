@@ -82,7 +82,8 @@ fn run(
         fail marrow_core.MarrowError.InvalidArchive { detail: "AdamW checkpoints support at most 16777216 steps" }
     }
     let parameters = trainer.optimizer.params.len()
-    std.sys.Stdio.eprintln("params=${count} tensors=${parameters} batch=${batch} seq=${seq} strict=true")
+    let learning_rate = number(LR)
+    std.sys.Stdio.eprintln("params=${count} tensors=${parameters} batch=${batch} seq=${seq} strict=true lr=${learning_rate}")
     let start = std.perf.now_ns()
     for i in completed..(completed + steps) {
         trainer.begin(ctx)?

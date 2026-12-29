@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "train_terminal.h"
 #include <sys/stat.h>
 
 #include "../../pkg/marrow_metal/metal_shim.m"
@@ -155,6 +156,10 @@ int32_t marrow_run_kv_create(
     int32_t mode, uint64_t group_size, uint64_t* out_handle
 ) {
     return marrow_metal_kv_create(depth, dim, hidden, heads, kv_heads, vocab, eps, theta, max_seq, mode, group_size, out_handle);
+}
+
+void marrow_run_kv_single_prompt(uint64_t handle) {
+    (void)handle;
 }
 
 int32_t marrow_run_kv_set_head_dim(uint64_t handle, uint64_t head_dim) {

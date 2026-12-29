@@ -1,6 +1,6 @@
 Package {
     name: "marrow_cuda_nn"
-    version: "0.3.4"
+    version: "0.3.5"
     caps: []
     ffi: Ffi { symbols: [] }
     deps: [

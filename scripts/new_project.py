@@ -15,7 +15,7 @@ PACKAGES = (
     "marrow_io",
     "marrow_tokenizer",
 )
-EXAMPLES = {"tiny": "transformer_lm", "digits": "digits"}
+EXAMPLES = {"tiny": "transformer_lm", "digits": "digits", "quickstart": "quickstart"}
 
 
 def scaffold(target: Path, example: str) -> None:

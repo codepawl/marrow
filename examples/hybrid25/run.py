@@ -36,6 +36,7 @@ def build(root, work, cuda):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--marrow", type=Path, default=EXAMPLE.parent.parent)
+    parser.add_argument("--bin-dir", type=Path, help="Use the Hybrid trainer from this trusted Marrow installation")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--tiny", action="store_true", help="32-token vocabulary for a smoke test")
     parser.add_argument("--tokens", type=Path, required=True, help="little-endian u16 token IDs")
@@ -71,7 +72,20 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hybrid25-") as tmp:
         work = Path(tmp)
-        exe, backend = build(root, work, args.device == "cuda")
+        if args.bin_dir:
+            exe = args.bin_dir.resolve() / ("marrow_hybrid25.exe" if os.name == "nt" else "marrow_hybrid25")
+            if not exe.is_file():
+                parser.error("Rebuild the Hybrid trainer with the source installer.")
+            backend = "cpu"
+            if args.device == "cuda":
+                cubin = exe.with_name("marrow_cuda_train_ops.cubin")
+                if not cubin.is_file():
+                    cubin = work / "train_ops.cubin"
+                    subprocess.run([sys.executable, "-B", str(root / "tools/build_cuda_train.py"),
+                                    "--output", str(cubin)], cwd=work, check=True)
+                backend = str(cubin)
+        else:
+            exe, backend = build(root, work, args.device == "cuda")
         with tempfile.TemporaryDirectory(prefix=".hybrid25-", dir=args.output.parent) as stage:
             full_state = args.output.suffix.lower() == ".mckpt"
             pending = Path(stage).resolve() / ("state.mckpt" if full_state else "weights.safetensors")

@@ -2,7 +2,23 @@
 
 This file records notable changes to `marrow` for human readers. Dates follow ISO format (`YYYY-MM-DD`).
 
-## Unreleased
+## [0.3.5] - 2026-12-29
+
+### Training and inference
+
+- Train a [local project](docs/project-cli.md), resume it, generate text, compare checkpoints and export weights with `marrow`. The Linux and Windows source installers also build the Hybrid trainer.
+- Watch loss, speed and progress in the terminal or compare runs in [the dashboard](docs/dashboard.md). Stream JSONL metrics with `--live-telemetry` and export to TensorBoard, offline W&B and MLflow SQLite with `--track`.
+- [Fit CPU models in Blood](docs/model-api.md) with `Model.sequential`, save weights in memory and diagnose mismatched input shapes.
+- Use the CPU SSD decoder for Hybrid 25M generation. Unsupported paths now reject the model before decoding. Version 0.3.4 could silently treat SSD layers as attention.
+- Reject quantization output paths that point to the source weights, including hard links.
+
+### Performance and numerics
+
+- [Benchmark prefill separately from decode](docs/benchmark-methodology.md#comparing-resident-cuda-engines). FP16 CUDA prefill groups projections, reuses scratch space and caches up to eight graphs. Every replay processes all prompt tokens.
+- Fuse gate/up with SwiGLU and QKV with normalization and RoPE for eligible short prompts on NVIDIA Turing. Older CUDA modules retain the previous path. Long-context decode can split 128-wide attention heads across blocks.
+- Parallelize CPU attention over prompt rows and reuse packed inputs. Batch supported prompts during partial CUDA offload and skip intermediate vocabulary projections on the paged path.
+- [Group gradients](examples/ddp/README.md#measure-hybrid-25m-across-two-hosts) for distributed training. Two ranks can exchange the 74 gradients of Hybrid 25M in one FP32 payload each and compute means in double precision.
+- Preserve small probabilities when summing over large vocabularies in CPU softmax and log-softmax.
 
 ## [0.3.4] - 2026-12-29
 

@@ -1,39 +1,25 @@
-/// Build, train, save and reload a two-layer MLP in memory.
+/// Fit a two-layer MLP, round-trip the weights and predict a row.
 namespace marrow_quickstart
 
 fn train() -> (f32, f32, u64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let ctx = marrow_core.Context.default(42u64)
-    let reg = marrow_nn.ModuleRegistry.new()
-    let tape = marrow_autograd.Tape.new()
-    let model = marrow_nn.Sequential.build(mut ctx, mut reg, "model", 4u64, [
+    let model = marrow_nn.Model.sequential(42u64, 4u64, [
         .Linear { width: 8u64 },
         .Relu,
         .Linear { width: 2u64 },
     ])?
-    let params = reg.trainable_parameters(ctx, model.mod_id)?
-    let opt = marrow_optim.AdamW.with_lr(ctx, params, 0.05f32)?
-
-    let x = ctx.from_f32_slice([
+    let x = [
         1.0f32, 0.5f32, -0.5f32, 0.25f32,
         -0.5f32, 1.0f32, 0.25f32, -1.0f32,
-    ], [2u64, 4u64], true)?
-    let y = ctx.from_f32_slice([0.5f32, -0.5f32, -0.25f32, 0.75f32], [2u64, 2u64], true)?
-
-    let first = 0.0f32
-    let last = 0.0f32
-    for step in 0u64..20u64 {
-        let mark = ctx.begin_scope()
-        let pred = model.forward(mut ctx, mut tape, reg, x)?
-        let loss = marrow_autograd.ag_mse_loss(mut ctx, mut tape, pred, y)?
-        last = opt.backward_step(mut ctx, mut tape, loss)?
-        if step == 0u64 { first = last }
-        ctx.end_scope(mark)
+    ]
+    let y = [0.5f32, -0.5f32, -0.25f32, 0.75f32]
+    let run = model.fit(x, y, marrow_nn.FitOptions.adamw(20u64, 2u64, 0.05f32))?
+    let bytes = model.save_weights()?
+    model.load_weights(bytes.view_of())?
+    let pred = model.predict(x[0u64..4u64])?
+    if pred.len() != 2u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "expected two predictions per row" }
     }
-
-    let bytes = marrow_io.write_safetensors(ctx, reg.state_dict(model.mod_id))?
-    let state = marrow_io.read_safetensors(mut ctx, bytes.view_of(), false)?
-    reg.load_state_dict(mut ctx, model.mod_id, state, true)?
-    (first, last, bytes.len())
+    (run.first_loss, run.last_loss, bytes.len())
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {

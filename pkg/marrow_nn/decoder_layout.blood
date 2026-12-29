@@ -1,0 +1,64 @@
+/// Matching tensor names are not evidence that every layer uses attention.
+namespace marrow_nn
+
+pub fn dense_decoder_type(arch: str) -> bool {
+    arch == "llama" || arch == "qwen2" || arch == "qwen3" || arch == "mistral"
+        || arch == "gemma" || arch == "gemma2" || arch == "gemma3"
+}
+
+fn check_decoder_count(root: std.json.DocNode, key: str, expected: u64) fails { marrow_core.MarrowError } {
+    if root.get(key.clone()) is .Some(value) {
+        let .Some(count) = value.as_u64() else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected an unsigned integer for ${key}" }
+        }
+        if count != expected {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "decoder requires ${key}=${expected}" }
+        }
+    }
+}
+
+/// Check each alias independently. A zero in one field must never hide a
+/// nonzero or malformed declaration in another when choosing a decoder.
+pub fn require_decoder_counts(root: std.json.DocNode, state_size: u64) fails { marrow_core.MarrowError } {
+    check_decoder_count(root, "state_size", state_size)?
+    check_decoder_count(root, "ssm_state_size", state_size)?
+    check_decoder_count(root, "num_local_experts", 0u64)?
+    check_decoder_count(root, "num_experts", 0u64)?
+}
+
+pub fn require_dense_hf(arch: str, config: [u8]) -> () fails { marrow_core.MarrowError } {
+    if !dense_decoder_type(arch.clone()) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "unsupported dense decoder architecture '${arch}'" }
+    }
+    let doc = std.json.Doc.parse_bytes(config) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid decoder config.json" }
+    }
+    let root = doc.root()
+    let declared = false
+    if root.get("model_type") is .Some(model_type) {
+        if (model_type.as_str() ?? "") != arch {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid model_type in config.json" }
+        }
+        declared = true
+    }
+    if root.get("ssd_layers") is .Some(_layers) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ssd_layers requires model_type marrow_ssd and an SSD decoder" }
+    }
+    require_decoder_counts(root, 0u64)?
+    if root.get("architectures") is .Some(models) {
+        let names = models.elems()
+        while names.next(models) is .Some(node) {
+            if node.as_str() is .Some(name) {
+                if name == "MarrowSSDForCausalLM" {
+                    fail marrow_core.MarrowError.UnsupportedOp { name: "MarrowSSD requires the CPU SSD decoder" }
+                }
+                if name == "LlamaForCausalLM" && arch == "llama" {
+                    declared = true
+                }
+            }
+        }
+    }
+    if !declared {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "config.json must identify a supported model_type" }
+    }
+}

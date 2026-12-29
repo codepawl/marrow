@@ -2,7 +2,7 @@
 
 All planned milestones from Phase 0 through Phase 15 are implemented and verified across Windows RTX 3060 and macOS Apple M5.
 
-The [v0.3.4 verification checklist](docs/verification.md) tracks training continuity, distributed execution and release checks by device.
+The [v0.3.5 verification checklist](docs/verification.md) tracks training continuity, distributed execution and release checks by device.
 
 ## Phase Overview
 

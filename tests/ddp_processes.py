@@ -94,20 +94,33 @@ def trajectory(output, rank, adam=False):
 def check_training(binary, tmp):
     control = subprocess.run([binary, "reference"], capture_output=True, text=True, timeout=15, check=True)
     reference = trajectory(control.stdout, 0)
-    directory = tmp / "training"
+    legacy = check_updates(binary, tmp, "train", reference, rounds=3)
+    packed = check_updates(binary, tmp, "bucket", reference, rounds=2)
+    if legacy != packed:
+        raise AssertionError("bucketing changed an SGD update")
+    if not os.environ.get("MARROW_DDP_CUBIN"):
+        workers(binary, tmp / "train", "train", expected="cannot claim rank")
+
+
+def check_updates(binary, tmp, mode, reference, rounds):
+    directory = tmp / mode
     directory.mkdir()
-    outputs = workers(binary, directory, "train")
+    outputs = workers(binary, directory, mode)
+    updates = []
     for rank, output in enumerate(outputs):
         rows = trajectory(output, rank)
+        updates.append(rows)
         diff = max(abs(a - b) for row, ref in zip(rows, reference) for a, b in zip(row, ref))
         if diff > 1e-6:
             raise AssertionError(f"rank {rank} diverged from full batch by {diff}")
-        print(f"rank={rank} steps={len(rows)} max_abs_diff={diff:.8g} last={rows[-1]}")
+        print(f"mode={mode} rank={rank} steps={len(rows)} max_abs_diff={diff:.8g} last={rows[-1]}")
     leftovers = [p for p in directory.rglob("*") if p.is_file()]
-    if len(leftovers) > 2 or any(p.stat().st_size > 128 for p in leftovers):
+    # Join is round zero. Each update sends the plan then one or two means.
+    barrier = str(1 + len(reference) * rounds)
+    expected = {directory / f"rank-{rank}" / barrier for rank in range(2)}
+    if set(leftovers) != expected or any(p.stat().st_size > 128 for p in leftovers):
         raise AssertionError(f"expected only the final barrier packets, found {leftovers}")
-    if not os.environ.get("MARROW_DDP_CUBIN"):
-        workers(binary, directory, "train", expected="cannot claim rank")
+    return updates
 
 
 def check_sharding(binary, tmp):
@@ -153,6 +166,7 @@ def check_protocol(binary, tmp):
         "dtype": "DTypeMismatch",
         "stale": "stale",
         "stale-grad": "stale",
+        "bucket-mixed": "different gradient operation",
         "shard-shape": "shape or dtype",
         "shard-dtype": "F32",
         "shard-owner": "materialized parameter",

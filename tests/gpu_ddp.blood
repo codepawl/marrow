@@ -15,7 +15,7 @@ fn gpu_workers(
         if args[2u64] == "shard" {
             sharded_train(dev, false)?
         } else {
-            train(dev)?
+            train(dev, args[2u64] == "bucket")?
         }
     }
 }

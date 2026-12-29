@@ -32,20 +32,20 @@ All 7 pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow
 
 ## Install
 
-Download [v0.3.4](https://github.com/codepawl/marrow/releases/tag/v0.3.4) for Windows x64, Linux x64 or macOS arm64. Choose `marrow_run` for training and inference or [`marrow_hub`](docs/model-hub.md) to download and inspect weights. Each executable has a matching `.sha256` file. [Verify and install a download](docs/getting-started.md#run-a-prebuilt-executable).
+Download [v0.3.5](https://github.com/codepawl/marrow/releases/tag/v0.3.5) for Windows x64, Linux x64 or macOS arm64. Choose `marrow_run` for training and inference or [`marrow_hub`](docs/model-hub.md) to download and inspect weights. Each executable has a matching `.sha256` file. [Verify and install a download](docs/getting-started.md#run-a-prebuilt-executable).
 
 The standard Linux x86-64 download now runs on Ubuntu 24.04. You no longer need a separate compatibility build.
 
-For CUDA or all five tools, build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
+For CUDA and the full CLI, build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang. On Windows, set `BLOOD_CC` to the path to `clang.exe`.
 
 ### Clone and build
 
-The installer now supports Windows temporary folders with spaces in their names.
+Use `marrow_run` v0.3.5 or later for [Hybrid 25M inference on CPU](docs/project-cli.md#train-hybrid-25m). Version 0.3.4 can silently run Hybrid weights as a dense decoder. Build from source for `marrow new` and the dashboard.
 
 macOS / Linux:
 
 ```bash
-git clone --branch v0.3.4 --depth 1 https://github.com/codepawl/marrow.git
+git clone --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 ./scripts/install.sh
 ```
@@ -53,12 +53,12 @@ cd marrow
 Windows (PowerShell 5.1+):
 
 ```powershell
-git clone --branch v0.3.4 --depth 1 https://github.com/codepawl/marrow.git
+git clone --depth 1 https://github.com/codepawl/marrow.git
 cd marrow
 powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Global
 ```
 
-The installer builds five CLIs in `build/`, including `marrow_hub`. On Windows, `-Global` copies them to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
+The current source installer builds the five native tools and the [`marrow` project command](docs/project-cli.md) in `build/`. On Linux and Windows it also builds the Hybrid trainer. Keep this checkout in place. The launcher uses Python 3.10+ (via uv on Windows). On Windows, `-Global` copies the tools to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
 
 On a machine with `nvidia-smi`, install the CUDA toolkit, LLVM with `llc` and `opt`, a host C++ compiler and `uv`. The installer builds five CUDA kernel files for the first GPU. Set `MARROW_GPU_ARCH` to override the target (for example `sm_86`). To skip the CUDA build, use `-CpuOnly` on Windows or set `MARROW_CPU_ONLY=1` on Linux. To build just the kernels later, run `uv run --no-project python tools/build_cuda_train.py --all` and keep the five `.cubin` files beside the executables.
 
@@ -71,9 +71,26 @@ marrow_run generate qwen3.5-9b --prompt "Explain gravity in one sentence." --no-
 marrow_run chat qwen3.5-35b-a3b --no-think
 ```
 
+### Train your first text model
+
+With the source build on `PATH`, run these commands from a writable directory.
+
+```sh
+marrow new birds
+cd birds
+marrow train
+marrow generate "A red bird"
+marrow resume --steps 5
+marrow inspect
+```
+
+Run [`marrow dashboard`](docs/dashboard.md) in a second terminal in the project directory to watch loss and throughput, compare runs and download weights. Add `--track tensorboard,wandb,mlflow` to `marrow train` for local exports.
+
+The sample model memorizes three sentences. Check that the prompt completes with ` built a little nest.` Read the [project guide](docs/project-cli.md) to use your own data or [define a model in Blood](docs/model-api.md).
+
 ### Create a standalone project
 
-Use Blood `0.0.25` with marrow `v0.3.4`. If you import the six core packages individually, pin each one to `--tag=v0.3.4`.
+Use Blood `0.0.25` with marrow `v0.3.5`. If you import the six core packages individually, pin each one to `--tag=v0.3.5`.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model
@@ -96,7 +113,7 @@ These examples ship with the source archive. The [verification checklist](docs/v
 
 ## Quickstart
 
-1. Run the test suite in the repository root. It prints `378` passing tests.
+1. Run the test suite in the repository root. It prints `391` passing tests.
 
 ```bash
 blood test
@@ -294,6 +311,6 @@ Company sponsorships start at $100/month across all active CodePawl repos and 30
 - [GPU and Backends](docs/gpu-and-backends.md): `DeviceTransfer`, graph sessions, native GPU training, and AMP FP16.
 - [Benchmarks](docs/benchmarks.md): full verified tables, reproduction commands, and known caveats.
 - [Benchmark Methodology](docs/benchmark-methodology.md): fairness rules, accuracy gates, and dual timers.
-- [Changelog](CHANGELOG.md): release notes for `v0.3.4` and earlier versions.
+- [Changelog](CHANGELOG.md): release notes for `v0.3.5` and earlier versions.
 - [Roadmap](ROADMAP.md): milestone history and long-term upgrade triggers.
 - [License](LICENSE): MIT.

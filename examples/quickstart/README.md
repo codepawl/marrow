@@ -1,6 +1,6 @@
 # Quickstart Example
 
-This example trains a two-layer MLP with `AdamW` over 20 steps and saves and reloads its weights through `safetensors` in memory.
+This example fits a two-layer MLP, saves and reloads its weights in memory, then predicts two values for one row.
 
 ## Run from the repository root
 
@@ -16,16 +16,19 @@ marrow quickstart ok | loss 0.33192 -> 0.00223 | safetensors=495 bytes
 
 ## Change the network
 
-The input has four features. Change `8u64` to widen the hidden layer. `Sequential.build` infers the input width of the next layer.
+Each row has four features. The first argument seeds initialization. Change `8u64` to widen the hidden layer.
 
 ```blood
-let model = marrow_nn.Sequential.build(mut ctx, mut reg, "model", 4u64, [
+let model = marrow_nn.Model.sequential(42u64, 4u64, [
     .Linear { width: 8u64 },
     .Relu,
     .Linear { width: 2u64 },
 ])?
+let run = model.fit(x, y, marrow_nn.FitOptions.adamw(20u64, 2u64, 0.05f32))?
+let pred = model.predict(x[0u64..4u64])?
 ```
 
-The [training loop](main.blood) uses `opt.backward_step(mut ctx, mut tape, loss)?` with AdamW. SGD supports the same call. It clears previous gradients, runs backpropagation, clears the tape and updates the weights. The return value is the loss before the update. For gradient accumulation or clipping, call `zero_grad`, `backward` and `step` separately.
+The [example](main.blood) supplies two rows in flat arrays. Each epoch makes one AdamW update using both rows and a learning rate of 0.05.
+The [model API](../../docs/model-api.md) also covers class labels, next-token training and loading weights into a fresh network.
 
 The checkpoint stores `0.weight`, `0.bias`, `2.weight` and `2.bias`. ReLU occupies position 1 and owns no parameters.

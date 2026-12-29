@@ -53,6 +53,7 @@ extern service RunGpuSys {
         eps: f32, theta: f32, max_seq: u64,
         mode: i32, group_size: u64, mut out_handle: u64,
     ) -> i32 = "marrow_run_kv_create"
+    fn kv_single_prompt(handle: u64) = "marrow_run_kv_single_prompt"
     fn kv_set_head_dim(handle: u64, head_dim: u64) -> i32 = "marrow_run_kv_set_head_dim"
     fn kv_set_tied_lm_head(handle: u64, tied: i32) -> i32 = "marrow_run_kv_set_tied_lm_head"
     fn kv_set_kv_dtype(handle: u64, kv_dtype: i32) -> i32 = "marrow_run_kv_set_kv_dtype"
@@ -369,7 +370,7 @@ fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool) -> str {
     if has_accel { devs.push_str(",\"accelerate\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
-    "{\"tool\":\"marrow_run\",\"version\":\"0.3.4\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
+    "{\"tool\":\"marrow_run\",\"version\":\"0.3.5\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
 }
 
 fn emit_error(json_mode: bool, code: u8, msg: str) needs { std.sys.Stdio } {
@@ -404,10 +405,6 @@ fn emit_error_with_fix(json_mode: bool, code: u8, msg: str, suggested_fix: str) 
 
 fn usage_line() -> str {
     "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
-}
-
-fn help_text() -> str {
-    "marrow_run 0.3.4 - Native zero-CPython model runner and trainer\n\nusage:\n  marrow_run doctor [--json]                  Check GPU, VRAM, cached models, and sandbox\n  marrow_run models [--json]                  List locally cached GGUF/HF models (alias: ls)\n  marrow_run chat <name|path> [options]       Interactive multi-turn chat (auto-routes qwen35/moe)\n  marrow_run generate <name|path> [options]   Single-turn streaming generation (auto-routes qwen35/moe)\n  marrow_run hybrid <name|path> [options]     Direct Qwen3.5 / Qwen3.5-MoE DeltaNet engine\n  marrow_run fit|perplexity|quantize <name|path> [options]\n  marrow_run <model.pt2|model.onnx> [options]\n  marrow_run finetune <hf_dir> --data <file.jsonl> --out <adapter_dir> [--qlora|--lora] [--rank N] [--alpha F] [--lr F] [--min-lr F] [--group-size N] [--steps N] [--seq-len N] [--batch N] [--grad-accum N] [--grad-checkpoint] [--bf16|--fp16] [--chunk-ce N] [--target all|qkv] [--pack] [--telemetry <log.jsonl>] [--device auto|cuda|metal|cpu] [--format text|json]\n  marrow_run train --arch <tiny|small> [--data <file.jsonl> | --demo] [--seq-len N] [--save-ckpt <dir>] [--resume <dir>] [--steps N] [--lr F] [--bf16|--fp16] [--grad-accum N] [--telemetry <log.jsonl>] [--device auto|cuda|metal|cpu] [--format text|json]\n  marrow_run merge-lora <base_hf_dir> --adapter <adapter_dir> --out <merged_dir> [--dtype f32|bf16] [--format text|json]\n  marrow_run eval <hf_dir> --data <file.jsonl> [--adapter <adapter_dir>] [--seq-len N] [--chunk-ce N] [--device auto|cuda|metal|cpu] [--format text|json]\n\noptions:\n  --device <mode>      Backend: auto, cpu, cuda, metal, or accelerate (default: auto)\n  --threads <N>        CPU worker threads (0 = auto, 1 = single-threaded)\n  --in <file.npy>      Input .npy (.pt2 accepts f2, f4, i8. ONNX accepts f4 on CPU. C or Fortran order, little or big endian), repeatable in signature order\n  --out <file.npy>     Output tensor path (.npy), repeatable in signature order\n  --trace <trace.json> Write Perfetto JSON trace to path\n  --warmup <N>         Number of warmup iterations (default: 0)\n  --iters <M>          Number of timed iterations >= 1 (default: 1)\n  --inspect            Print model signature and graph counts as JSON (metadata-only, fast), then exit\n  --info               Print runtime capabilities and supported formats as JSON, then exit\n  --format <text|json> Output and error format (default: text, --json for JSON)\n  --bench              Print benchmark summary JSON to stdout\n  --version, -V, -v    Print version and exit\n  --help, -h           Print this help and exit\n"
 }
 
 fn run_onnx_cli(
@@ -573,29 +570,30 @@ fn timing_json(mut times_ms: Vec<f64>, load_ns: u64, warmup: u64) -> str {
     "\"load_ms\":${load_s},\"warmup\":${warmup},\"iters\":${iters},\"median_ms\":${med_s},\"mean_ms\":${mean_s},\"min_ms\":${min_s}"
 }
 
-fn command_usage(cmd: str) -> str {
-    if cmd == "fit" { return "usage: marrow_run fit <name|path> [--vram-mb N] [--max-seq N] [--json]\n--vram-mb estimates the current CUDA layout offline. Omit it to check installed kernels and free VRAM.\n" }
-    if cmd == "perplexity" { return "usage: marrow_run perplexity <name|path> --file <text.txt> [--tokenizer PATH] [--stride N] [--max-tokens N] [--kv-dtype f32|fp16|int8] [--json]\n" }
-    if cmd == "quantize" { return "usage: marrow_run quantize <name|hf_dir|model.gguf|model.safetensors> --out <file.safetensors> [--mode i8|i4] [--group-size N] [--json]\n" }
-    if cmd == "finetune" { return "usage: marrow_run finetune <hf_dir> --data <file.jsonl> --out <adapter_dir> [--qlora|--lora] [--rank N] [--alpha F] [--lr F] [--min-lr F] [--group-size N] [--steps N] [--seq-len N] [--batch N] [--grad-accum N] [--grad-checkpoint] [--bf16|--fp16] [--chunk-ce N] [--target all|qkv] [--pack] [--telemetry <log.jsonl>] [--device auto|cuda|metal|cpu] [--format text|json]\n" }
-    if cmd == "train" { return "usage: marrow_run train --arch <tiny|small> [--data <file.jsonl> | --demo] [--seq-len N] [--save-ckpt <dir>] [--resume <dir>] [--steps N] [--lr F] [--bf16|--fp16] [--grad-accum N] [--telemetry <log.jsonl>] [--device auto|cuda|metal|cpu] [--format text|json]\nWith --data, train a byte language model on JSONL. Without it, run the synthetic demo. --steps counts optimizer updates.\n" }
-    if cmd == "merge-lora" { return "usage: marrow_run merge-lora <base_hf_dir> --adapter <adapter_dir> --out <merged_dir> [--dtype f32|bf16] [--format text|json]\n" }
-    if cmd == "eval" { return "usage: marrow_run eval <hf_dir> --data <file.jsonl> [--adapter <adapter_dir>] [--seq-len N] [--chunk-ce N] [--device auto|cuda|metal|cpu] [--format text|json]\n" }
-    ""
-}
-
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.write_out(help_text()) catch { _ => {} }
+        return 0u8
+    }
+    provide { TrainConsole } {
+        if unknown_command(args.view_of()) { return 2u8 }
+    }
     if args.len() >= 2u64 {
         let usage = command_usage(args[0u64].clone())
         if !usage.is_empty() {
-            for i in 1u64..args.len() {
-                if args[i] == "--help" || args[i] == "-h" {
-                    std.sys.Stdio.write_out(usage) catch { _ => {} }
-                    return 0u8
-                }
+            if command_flag(args.view_of(), "--help") || command_flag(args.view_of(), "-h") {
+                std.sys.Stdio.write_out(usage) catch { _ => {} }
+                return 0u8
             }
         }
+    }
+    if args.len() >= 2u64 {
+        if run_checkpoint_command(args[0u64].clone(), args.view_of()) is .Some(status) { return status }
+    }
+    if args[0u64] == "inspect" || args[0u64] == "export" {
+        emit_error_with_fix(wants_json_output(args.view_of()), 2u8, "Expected a checkpoint directory with meta.json", command_usage(args[0u64].clone()))
+        return 2u8
     }
     if args.len() > 0u64 && (args[0u64] == "models" || args[0u64] == "ls") {
         return provide { DiskFsSys } { run_models_subcommand(args.view_of()) }
@@ -609,7 +607,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if args.len() > 0u64 && (args[0u64] == "finetune" || args[0u64] == "train" || args[0u64] == "merge-lora" || args[0u64] == "eval") {
         let sub = args[0u64].clone()
-        return provide { RunGpuSys, DiskFsSys } { run_train_subcommand(sub, args.view_of()) }
+        return provide { RunGpuSys, DiskFsSys, TrainConsole } { run_train_subcommand(sub, args.view_of()) }
     }
     if args.len() > 0u64 && args[0u64] == "hybrid" {
         return provide { RunGpuSys, DiskFsSys } { run_hybrid_subcommand(args.view_of()) }
@@ -749,7 +747,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             std.sys.Stdio.write_out(help_text()) catch { _ => {} }
             return 0u8
         } else if arg == "--version" || arg == "-V" || arg == "-v" {
-            std.sys.Stdio.write_out("marrow_run 0.3.4\n") catch { _ => {} }
+            std.sys.Stdio.write_out("marrow_run 0.3.5\n") catch { _ => {} }
             return 0u8
         } else if std.text.starts_with(arg, "-") {
             emit_error_with_fix(json_mode, 2u8, "unknown option: ${arg}", usage_line())

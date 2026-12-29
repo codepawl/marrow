@@ -1,0 +1,215 @@
+namespace marrow_run
+
+fn help_text() -> str {
+    let out = ""
+    out.push("marrow_run 0.3.5   Train and run models\n")
+    out.push("usage: marrow_run COMMAND [options]\n")
+    out.push("\n")
+    out.push("Get started\n")
+    out.push("  doctor       Check devices and memory\n")
+    out.push("  models       List cached models (alias: ls)\n")
+    out.push("  train        Train from JSONL or try --demo\n")
+    out.push("  inspect      Read checkpoint metadata\n")
+    out.push("  generate     Continue a prompt from a model or byte checkpoint\n")
+    out.push("  chat         Start an interactive conversation\n")
+    out.push("\n")
+    out.push("Model tools\n")
+    out.push("  fit          Estimate memory requirements\n")
+    out.push("  export       Save checkpoint weights as safetensors\n")
+    out.push("  hybrid       Run Qwen3.5 GGUF models\n")
+    out.push("  finetune     Train LoRA or QLoRA adapters\n")
+    out.push("  eval         Evaluate a model on JSONL\n")
+    out.push("  merge-lora   Merge an adapter\n")
+    out.push("  perplexity   Score text\n")
+    out.push("  quantize     Compress weights\n")
+    out.push("\n")
+    out.push("Graphs\n")
+    out.push("  marrow_run MODEL.pt2|MODEL.onnx --inspect\n")
+    out.push("  --in FILE.npy   --out FILE.npy   --device MODE   --threads N\n")
+    out.push("  --trace FILE    --warmup N       --iters N       --bench\n")
+    out.push("\n")
+    out.push("Try it\n")
+    out.push("  marrow_run train --data train.jsonl --steps 20 --save-ckpt run\n")
+    out.push("  marrow_run generate run --prompt \"One day\"\n")
+    out.push("  marrow_run COMMAND --help\n")
+    out.push("\n")
+    out.push("Global:  --info   --version   --json   --format text|json   --help\n")
+    out
+}
+
+fn command_usage(cmd: str) -> str {
+    let out = ""
+    if cmd == "train" {
+        out.push("usage: marrow_run train [--arch tiny|small] [--data FILE | --demo]\n")
+        out.push("\n")
+        out.push("Start with JSONL, one {\"text\":\"...\"} record per line.\n")
+        out.push("  marrow_run train --data train.jsonl --steps 20 --save-ckpt run\n")
+        out.push("  marrow_run train --data train.jsonl --resume run --save-ckpt run --steps 5\n")
+        out.push("  marrow_run generate run --prompt \"Once upon a time\"\n")
+        out.push("\n")
+        out.push("Training\n")
+        out.push("  --steps N             Additional optimizer updates\n")
+        out.push("  --lr F                Peak learning rate\n")
+        out.push("  --seq-len N           Tokens in each sequence\n")
+        out.push("  --grad-accum N        Microbatches per update\n")
+        out.push("  --bf16 | --fp16       Mixed precision\n")
+        out.push("  --device MODE         auto, cpu, cuda or metal\n")
+        out.push("\n")
+        out.push("Checkpoints and progress\n")
+        out.push("  --save-ckpt DIR       Save weights and optimizer state\n")
+        out.push("  --resume DIR          Read state. Add --save-ckpt to persist updates.\n")
+        out.push("  --progress            Show progress on stderr\n")
+        out.push("  --no-progress         Hide live updates\n")
+        out.push("  --interactive         Terminal controls, requires --save-ckpt\n")
+        out.push("  --telemetry FILE      Write JSONL when training finishes\n")
+        out.push("  --live-telemetry FILE Flush each step to a new JSONL file\n")
+        out.push("  --json                Machine output (alias for --format json)\n")
+        out.push("\n")
+        out.push("Without --data the demo uses synthetic inputs. Use real JSONL to generate\n")
+        out.push("text after training. For SSD models see marrow new --arch hybrid25.\n")
+        return out
+    }
+    if cmd == "generate" {
+        out.push("usage: marrow_run generate MODEL --prompt TEXT [options]\n")
+        out.push("  marrow_run generate ./run --prompt \"Once upon a time\" --max-tokens 32\n")
+        out.push("\n")
+        out.push("MODEL can be a local model name, GGUF, HF folder or byte LM checkpoint.\n")
+        out.push("  --device auto|cpu|cuda|metal    --max-tokens N    --deterministic\n")
+        out.push("  --chat-format raw|plain         --temp 0          --json\n")
+        out.push("Byte checkpoints use greedy CPU inference. MarrowSSD uses CPU or auto.\n")
+        out.push("\n")
+        out.push("Decoder options (model dependent)\n")
+        out.push("  --tokenizer PATH    --max-seq N     --quant auto|f32|f16|i8|i4\n")
+        out.push("  --kv-dtype f32|fp16|int8             --gpu-layers N|auto\n")
+        out.push("  --speculative ngram                 --bench   --stream\n")
+        out.push("  --chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain\n")
+        out.push("  --no-think          --system TEXT   --stop STR (repeatable)\n")
+        out.push("\n")
+        out.push("Sampling\n")
+        out.push("  --temp F        --top-k K       --top-p P       --min-p M    --seed N\n")
+        out.push("  --repeat-penalty R              --repeat-last-n N\n")
+        out.push("  --presence-penalty F            --frequency-penalty F\n")
+        return out
+    }
+    if cmd == "inspect" {
+        out.push("usage: marrow_run inspect DIR [--json]\n")
+        out.push("Read metadata from a training checkpoint. For a graph use:\n")
+        out.push("  marrow_run model.onnx --inspect\n")
+        return out
+    }
+    if cmd == "export" {
+        out.push("usage: marrow_run export DIR --out FILE.safetensors [--json]\n")
+        out.push("  --format safetensors    Export the weights for interchange.\n")
+        out.push("Keep DIR to resume training or generate text.\n")
+        return out
+    }
+    if cmd == "fit" {
+        out.push("usage: marrow_run fit MODEL [--vram-mb N] [--max-seq N] [--json]\n")
+        out.push("Estimate GPU memory. Supply --vram-mb for an offline estimate.\n")
+        out.push("Check generation support separately from memory capacity.\n")
+        return out
+    }
+    if cmd == "perplexity" {
+        out.push("usage: marrow_run perplexity MODEL --file TEXT [options]\n")
+        out.push("  --tokenizer PATH   --stride N   --max-tokens N\n")
+        out.push("  --kv-dtype f32|fp16|int8   --json\n")
+        return out
+    }
+    if cmd == "quantize" {
+        out.push("usage: marrow_run quantize MODEL --out FILE.safetensors [options]\n")
+        out.push("  --mode i8|i4   --group-size N   --json\n")
+        return out
+    }
+    if cmd == "finetune" {
+        out.push("usage: marrow_run finetune HF_DIR --data FILE.jsonl --out DIR [options]\n")
+        out.push("\n")
+        out.push("Adapter\n")
+        out.push("  --qlora | --lora   --rank N   --alpha F   --target all|qkv   --group-size N\n")
+        out.push("Training\n")
+        out.push("  --lr F   --min-lr F   --steps N   --seq-len N   --batch N    --pack\n")
+        out.push("  --grad-accum N     --grad-checkpoint    --bf16 | --fp16    --chunk-ce N\n")
+        out.push("  --progress | --no-progress\n")
+        out.push("  --live-telemetry FILE   Flush each step to a new JSONL file\n")
+        out.push("  --telemetry FILE   --device auto|cuda|metal|cpu   --format text|json\n")
+        return out
+    }
+    if cmd == "merge-lora" {
+        out.push("usage: marrow_run merge-lora HF_DIR --adapter DIR --out DIR [options]\n")
+        out.push("  --dtype f32|bf16    --format text|json\n")
+        return out
+    }
+    if cmd == "eval" {
+        out.push("usage: marrow_run eval HF_DIR --data FILE.jsonl [options]\n")
+        out.push("  --adapter DIR    --seq-len N    --chunk-ce N\n")
+        out.push("  --device auto|cuda|metal|cpu   --format text|json\n")
+        return out
+    }
+    if cmd == "doctor" {
+        out.push("usage: marrow_run doctor [--json]\n")
+        out.push("Check devices, available memory and local models.\n")
+        return out
+    }
+    if cmd == "models" || cmd == "ls" {
+        out.push("usage: marrow_run models [--json]\n")
+        out.push("List locally cached GGUF and HF models. Alias: ls.\n")
+        return out
+    }
+    if cmd == "chat" {
+        out.push("usage: marrow_run chat MODEL [options]\n")
+        out.push("Enter a turn per line, /reset or /quit. --json emits one result per line.\n")
+        out.push("See marrow_run generate --help for decoder options.\n")
+        return out
+    }
+    ""
+}
+
+// One replacement, insertion, deletion or adjacent transposition.
+fn near_command(word: str, candidate: str) -> bool {
+    let a = std.bytes.of_str(word)
+    let b = std.bytes.of_str(candidate)
+    if a.len() < 2u64 || a.len() > b.len() + 1u64 || b.len() > a.len() + 1u64 { return false }
+    let i = 0u64
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1u64 }
+    let j = i
+    if a.len() == b.len() {
+        if i == a.len() { return false }
+        if i + 1u64 < a.len() && a[i] == b[i+1u64] && a[i+1u64] == b[i] {
+            i += 1u64
+        }
+        i += 1u64
+        j = i
+    } else if a.len() > b.len() { i += 1u64 } else { j += 1u64 }
+    while i < a.len() && j < b.len() {
+        if a[i] != b[j] { return false }
+        i += 1u64
+        j += 1u64
+    }
+    i == a.len() && j == b.len()
+}
+
+fn unknown_command(args: [str]) -> bool needs { std.sys.Stdio, std.sys.Fs, TrainConsole } {
+    let word = args[0u64].clone()
+    if std.text.starts_with(word, "-") || (std.sys.Fs.exists(word.clone()) catch { _ => false }) { return false }
+    let bytes = std.bytes.of_str(word)
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c == 46u8 || c == 47u8 || c == 92u8 || c == 58u8 { return false }
+    }
+    let names = ["train", "generate", "inspect", "export", "fit", "perplexity", "quantize", "finetune", "merge-lora", "eval", "doctor", "models", "chat", "ls", "hybrid"]
+    let hint = "Run marrow_run --help to list commands."
+    for i in 0u64..names.len() {
+        if word == names[i] { return false }
+        if near_command(word.clone(), names[i].clone()) {
+            let name = names[i].clone()
+            hint = "Did you mean '${name}'? Run marrow_run ${name} --help."
+        }
+    }
+    if !wants_json_output(args) && TrainConsole.tty(0i32) == 1i32 {
+        let title = terminal_style(TrainConsole.color() == 1i32, "accent", "Unknown command")
+        terminal_line("\n  $title   $word", 0i32)
+        terminal_line("  $hint\n", 0i32)
+        return true
+    }
+    emit_error_with_fix(wants_json_output(args), 2u8, "unknown command '${word}'", hint)
+    true
+}

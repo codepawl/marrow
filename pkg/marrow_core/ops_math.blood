@@ -362,13 +362,15 @@ pub fn Context.log_softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor 
                         let val = x_data[x_off + base + k * inner]
                         if val > max_v { max_v = val }
                     }
-                    let sum_exp: f32 = 0.0f32
+                    // A long vocabulary tail can vanish when added to one in F32.
+                    let sum_exp: f64 = 0.0f64
                     for k in 0u64..axis_len {
-                        sum_exp += std.f32.exp(x_data[x_off + base + k * inner] - max_v)
+                        sum_exp += std.f32.exp(x_data[x_off + base + k * inner] - max_v).to_f64()
                     }
-                    let log_denom = max_v + std.f32.ln(sum_exp)
+                    // Keep the logarithm separate from a potentially large shift.
+                    let log_denom = std.f64.ln(sum_exp).to_f32()
                     for k in 0u64..axis_len {
-                        out_data[base + k * inner] = x_data[x_off + base + k * inner] - log_denom
+                        out_data[base + k * inner] = (x_data[x_off + base + k * inner] - max_v) - log_denom
                     }
                 }
             }

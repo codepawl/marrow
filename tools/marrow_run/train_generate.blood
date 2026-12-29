@@ -1,0 +1,217 @@
+/// A directory saved by train owns a byte vocabulary, not an HF tokenizer.
+namespace marrow_run
+
+struct ScratchRequest {
+    prompt: str
+    limit: u64
+    out: str
+    json: bool
+}
+
+fn checkpoint_request(cmd: str, args: [str]) -> ScratchRequest fails { marrow_core.MarrowError } {
+    let request = ScratchRequest { prompt: "", limit: 32u64, out: "", json: wants_json_output(args) }
+    let seen = Set.new<str>()
+    let i = 2u64
+    while i < args.len() {
+        let key = if args[i] == "-p" { "--prompt" } else { args[i].clone() }
+        if seen.contains(key) { fail snapshot_error("duplicate $key") }
+        seen.insert(key.clone())
+        i += 1u64
+        if key == "--json" || (cmd == "generate" && key == "--deterministic") { continue }
+        if i >= args.len() || (key != "--prompt" && args[i].starts_with("--")) { fail snapshot_error("$key requires a value") }
+        let value = args[i].clone()
+        i += 1u64
+        if key == "--format" {
+            if cmd == "export" && value == "safetensors" { continue }
+            if value == "json" || value == "text" { continue }
+            fail snapshot_error("invalid --format")
+        }
+        if cmd == "export" && key == "--out" {
+            request.out = value
+            continue
+        }
+        if cmd != "generate" { fail snapshot_error("unsupported $cmd option: $key") }
+        if key == "--prompt" {
+            request.prompt = value
+        } else if key == "--max-tokens" {
+            let n = parse_u64_strict(value) ?? 0u64
+            if n < 1u64 || n > 2147483647u64 { fail snapshot_error("--max-tokens requires a positive integer") }
+            request.limit = n
+        } else if key == "--device" {
+            if value != "auto" && value != "cpu" { fail snapshot_error("byte checkpoints use --device cpu") }
+        } else if key == "--chat-format" {
+            if value != "raw" && value != "plain" && value != "auto" {
+                fail snapshot_error("byte checkpoints use --chat-format raw")
+            }
+        } else if key == "--temp" {
+            if parse_f32_simple(value) != .Some(0.0f32) { fail snapshot_error("byte checkpoints use greedy decoding (--temp 0)") }
+        } else {
+            fail snapshot_error("unsupported byte checkpoint option: $key")
+        }
+    }
+    if cmd == "generate" && request.prompt.is_empty() { fail snapshot_error("supply nonempty --prompt TEXT") }
+    if cmd == "export" && !request.out.ends_with(".safetensors") {
+        fail snapshot_error("supply --out FILE.safetensors")
+    }
+    request
+}
+
+// Byte-level decoding must not cut off a multi-byte character, accept overlong
+// encodings, emit surrogate pairs, or let arbitrary console controls through.
+struct BytePrefix {
+    left: u64
+    first: u64
+    last: u64
+}
+
+fn can_emit_byte(prefix: BytePrefix, id: u64, budget: u64) -> bool {
+    if prefix.left > 0u64 { return id >= prefix.first && id <= prefix.last }
+    if id >= 256u64 { return true }
+    if id == 9u64 || id == 10u64 || (id >= 32u64 && id < 127u64) { return true }
+    if id < 194u64 || id > 244u64 { return false }
+    if id < 224u64 { return budget >= 2u64 }
+    if id < 240u64 { return budget >= 3u64 }
+    budget >= 4u64
+}
+
+fn commit_byte(mut prefix: BytePrefix, id: u64) {
+    prefix.first = 128u64
+    prefix.last = 191u64
+    if prefix.left > 0u64 {
+        prefix.left -= 1u64
+    } else if id >= 194u64 {
+        prefix.left = if id < 224u64 { 1u64 } else if id < 240u64 { 2u64 } else { 3u64 }
+        if id == 194u64 || id == 224u64 { prefix.first = 160u64 }
+        if id == 237u64 { prefix.last = 159u64 }
+        if id == 240u64 { prefix.first = 144u64 }
+        if id == 244u64 { prefix.last = 143u64 }
+    }
+}
+
+fn predict_byte(mut m: marrow_nn.ModelCtx, model: marrow_nn.CausalLM, ids: [i64], prefix: BytePrefix, budget: u64)
+    -> u64 needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mark = m.ctx.begin_scope()
+    defer m.ctx.end_scope(mark)
+    let input = m.ctx.from_i64_slice(ids, [1u64, ids.len()], false)?
+    let logits = model.forward(mut m.ctx, mut m.tape, input)?
+    let values = m.ctx.to_f32_vec(logits)?
+    if values.len() != ids.len() * 261u64 { fail snapshot_error("invalid byte prediction shape") }
+    let start = values.len() - 261u64
+    let best = 261u64
+    for i in 0u64..261u64 {
+        let score = values[start+i]
+        if !std.f32.is_finite(score) { fail snapshot_error("non-finite byte prediction") }
+        if !can_emit_byte(prefix, i, budget) { continue }
+        if best == 261u64 || score > values[start+best] { best = i }
+    }
+    if best == 261u64 { fail snapshot_error("no valid UTF-8 continuation") }
+    best
+}
+
+fn decode_bytes(mut m: marrow_nn.ModelCtx, model: marrow_nn.CausalLM, arch: str, step: u64,
+    seq_len: u64, options: ScratchRequest) -> str needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let history = Vec.new<i64>()
+    let prompt: [u8] = options.prompt
+    for i in 0u64..prompt.len() { history.push(prompt[i].to_i64()) }
+    let prefix = BytePrefix { left: 0u64, first: 128u64, last: 191u64 }
+    let output = std.bytes.Bytes.new()
+    m.tape.grad_enabled = false
+    let first_ns = std.perf.now_ns()
+    let started = first_ns
+    let generated = 0u64
+    for i in 0u64..options.limit {
+        let n = history.len()
+        let start = if n > seq_len { n - seq_len } else { 0u64 }
+        let id = predict_byte(mut m, model, history.view_of()[start..n], prefix, options.limit - i)?
+        if i == 0u64 { first_ns = std.perf.now_ns() }
+        generated += 1u64
+        history.push(id.to_i64())
+        if id >= 256u64 { break }
+        commit_byte(mut prefix, id)
+        output.push_byte(id.to_u8())
+    }
+    let end = std.perf.now_ns()
+    let text = std.bytes.Bytes.into_str_lossy(move output)
+    if !options.json { return text }
+    let rate = if end > first_ns { (generated - 1u64).to_f64() * 1.0e9f64 / (end - first_ns).to_f64() } else { 0.0f64 }
+    let speed = ""
+    let prefill = ""
+    std.text.push_f64(mut speed, rate, 2u8)
+    std.text.push_f64(mut prefill, (first_ns - started).to_f64() / 1.0e6f64, 3u8)
+    let ids = format_ids_csv(history.view_of()[prompt.len()..history.len()])
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":\"ok\",\"arch\":\"$arch\",\"device\":\"cpu\",\"step\":$step,\"tokenizer\":\"utf8-byte\"")
+    out.push_str(",\"prompt_tokens\":${prompt.len()},\"generated_tokens\":$generated,\"prefill_ms\":$prefill")
+    out.push_str(",\"decode_tok_s\":$speed,\"token_ids\":[$ids],\"text\":")
+    json_string(mut out, text)
+    out.push_byte(125u8)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn use_snapshot(cmd: str, dir: str, options: ScratchRequest) -> str
+    needs { std.sys.Fs, marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if snapshot_exists("$dir/.marrow-saving")? { fail snapshot_error("unfinished checkpoint transaction at $dir") }
+    let raw = snapshot_read("$dir/meta.json")?
+    let meta = marrow_io.parse_checkpoint_meta_json(raw.view_of())?
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch { _ => fail snapshot_error("invalid checkpoint metadata") }
+    let root = doc.root()
+    let .Some(a) = root.get("arch") else { fail snapshot_error("checkpoint missing arch") }
+    let .Some(d) = root.get("demo") else { fail snapshot_error("checkpoint missing data mode") }
+    let .Some(demo) = d.as_bool() else { fail snapshot_error("invalid checkpoint data mode") }
+    let arch = a.as_str() ?? ""
+    if arch != "tiny" && arch != "small" { fail snapshot_error("unsupported checkpoint architecture '$arch'") }
+    let seq_len = snapshot_field(root, "seq_len")?
+    if seq_len == 0u64 || seq_len > 2147483647u64 { fail snapshot_error("invalid checkpoint sequence length") }
+    let m = marrow_nn.ModelCtx.new(42u64, "train_lm")
+    let state = validated_snapshot(mut m.ctx, dir, root, move meta)?
+    let model = marrow_nn.CausalLM.new(mut m.ctx, mut m.reg, "lm", scratch_config(arch, demo))?
+    m.reg.register_child(m.root_id, "lm", model.mod_id)
+    m.reg.load_state_dict(mut m.ctx, model.mod_id, state.weights, true)?
+    let step = state.meta.step
+    if cmd == "inspect" {
+        let mode = if demo { "synthetic" } else { "utf8-jsonl" }
+        let ready = !demo
+        if options.json {
+            return "{\"status\":\"ok\",\"format\":\"mckpt\",\"version\":2,\"arch\":\"$arch\",\"step\":$step,\"data_mode\":\"$mode\",\"seq_len\":$seq_len,\"can_generate\":$ready}"
+        }
+        return "Training checkpoint  mckpt v2  $arch\nStep  $step   Context  $seq_len   Data  $mode   Text generation  $ready"
+    }
+    if cmd == "export" {
+        if snapshot_exists(options.out)? { fail snapshot_error("output already exists at ${options.out}") }
+        let bytes = marrow_io.write_safetensors(m.ctx, m.reg.state_dict(model.mod_id))?
+        snapshot_write(options.out, bytes.view_of())?
+        if options.json {
+            return "{\"status\":\"ok\",\"format\":\"safetensors\",\"step\":$step,\"bytes\":${bytes.len()},\"weights_only\":true}"
+        }
+        return "Exported weights only to ${options.out}. Keep $dir for generation and resume."
+    }
+    if demo { fail snapshot_error("synthetic --demo checkpoints cannot generate text. Train with --data FILE.jsonl and --save-ckpt DIR") }
+    decode_bytes(mut m, model, arch, step, seq_len, options)?
+}
+
+fn run_checkpoint_command(subcmd: str, args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 || (subcmd != "generate" && subcmd != "inspect" && subcmd != "export") { return .None }
+    let dir = args[1u64].clone()
+    if dir.starts_with("-") || dir.is_empty() { return .None }
+    let found = std.sys.Fs.exists("$dir/meta.json") catch { _ => false }
+    let shard = std.sys.Fs.exists("$dir/model-1-of-1.safetensors") catch { _ => false }
+    if !found && !shard { return .None }
+    if !shard && (std.sys.Fs.exists("$dir/config.json") catch { _ => false }) { return .None }
+    let json = wants_json_output(args)
+    let options = checkpoint_request(subcmd, args) catch {
+        err => {
+            emit_error_with_fix(json, 2u8, std.text.show(err), "Run marrow_run $subcmd --help for supported options.")
+            return .Some(2u8)
+        }
+    }
+    let line = provide { marrow_core.Backend.CpuSimd } {
+        use_snapshot(subcmd, dir, options) catch {
+            err => {
+                emit_error_with_fix(json, 6u8, std.text.show(err), "Use a complete checkpoint directory saved by marrow_run train.")
+                return .Some(6u8)
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$line\n") catch { _ => return .Some(5u8) }
+    .Some(0u8)
+}

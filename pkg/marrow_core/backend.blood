@@ -181,13 +181,13 @@ pub layer Backend.CpuSimd: Backend {
                     row_max = val
                 }
             }
-            let sum: f32 = 0.0f32
+            let sum: f64 = 0.0f64
             for c in 0u64..cols {
                 let e = std.f32.exp(input[base + c] - row_max)
                 out[base + c] = e
-                sum += e
+                sum += e.to_f64()
             }
-            let inv_sum = 1.0f32 / sum
+            let inv_sum = (1.0f64 / sum).to_f32()
             let inv_vec = std.simd.f32x8.splat(inv_sum)
             let c_idx: u64 = 0u64
             while c_idx + 8u64 <= cols {

@@ -168,9 +168,6 @@ fn snapshot_load(
     let root = doc.root()
     check_snapshot_label(root, "arch", arch)?
     check_snapshot_label(root, "precision", precision)?
-    if snapshot_field(root, "version")? != 2u64 || snapshot_field(root, "weight_shards")? != 1u64 || snapshot_field(root, "optim_shards")? != 1u64 {
-        fail snapshot_error("expected single-shard v2 checkpoint")
-    }
     let .Some(demo) = root.get("demo") else { fail snapshot_error("missing checkpoint data mode") }
     let data_crc32 = snapshot_field(root, "data_crc32")?
     if data_crc32 > 4294967295u64 { fail snapshot_error("invalid checkpoint data_crc32") }
@@ -184,6 +181,16 @@ fn snapshot_load(
     }
     if snapshot_field(root, "seq_len")? != seq_len || snapshot_field(root, "grad_accum")? != grad_accum {
         fail snapshot_error("resume requires matching --seq-len and --grad-accum")
+    }
+    validated_snapshot(mut ctx, dir, root, move meta)?
+}
+
+// Readers that do not resume training still check the transaction and all four file checksums.
+fn validated_snapshot(mut ctx: marrow_core.Context, dir: str, root: std.json.DocNode, move meta: marrow_io.CheckpointMeta)
+    -> TrainSnapshot needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    check_snapshot_label(root, "format", "mckpt")?
+    if snapshot_field(root, "version")? != 2u64 || snapshot_field(root, "weight_shards")? != 1u64 || snapshot_field(root, "optim_shards")? != 1u64 {
+        fail snapshot_error("expected single-shard v2 checkpoint")
     }
     if meta.step == 0u64 || meta.scheduler_name != "warmup2_constant" || meta.scheduler_last_step != meta.step {
         fail snapshot_error("invalid checkpoint step or scheduler")
@@ -221,4 +228,30 @@ fn validate_moments(ctx: marrow_core.Context, params: [marrow_core.Tensor], name
             }
         }
     }
+}
+
+// Reconstruct only omitted flags. snapshot_load still rejects any explicit conflict.
+struct ResumeOptions {
+    arch: str
+    seq_len: u64
+    grad_accum: u64
+    precision: str
+}
+
+fn resume_options(dir: str) -> ResumeOptions needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let raw = snapshot_read("$dir/meta.json")?
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch { _ => fail snapshot_error("invalid checkpoint metadata") }
+    let root = doc.root()
+    let .Some(a) = root.get("arch") else { fail snapshot_error("missing checkpoint arch") }
+    let .Some(p) = root.get("precision") else { fail snapshot_error("missing checkpoint precision") }
+    let arch = a.as_str() ?? ""
+    let precision = p.as_str() ?? ""
+    if arch != "tiny" && arch != "small" { fail snapshot_error("invalid checkpoint arch") }
+    if precision != "f32" && precision != "bf16" && precision != "fp16" { fail snapshot_error("invalid checkpoint precision") }
+    let seq_len = snapshot_field(root, "seq_len")?
+    let grad_accum = snapshot_field(root, "grad_accum")?
+    if seq_len < 1u64 || seq_len > 2147483647u64 || grad_accum < 1u64 || grad_accum > 2147483647u64 {
+        fail snapshot_error("invalid checkpoint --seq-len or --grad-accum")
+    }
+    ResumeOptions { arch, seq_len, grad_accum, precision }
 }

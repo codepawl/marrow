@@ -88,3 +88,34 @@ test "empty dimensions, invalid normalization and padding return safely" {
         check_empty_and_padding() catch { _ => assert(false) }
     }
 }
+
+fn check_wide_softmax() needs { Backend } fails { MarrowError } {
+    let ctx = Context.default(3u64)
+    // Each tail term is below half an F32 ulp at one. Together they matter.
+    let width = 32000u64
+    let data = Vec.with_capacity<f32>(width)
+    data.push(0.0f32)
+    for _k in 1u64..width { data.push(-17.0f32) }
+    let denominator = 1.0f64 + (width - 1u64).to_f64() * std.f64.exp(-17.0f64)
+    let peak = (1.0f64 / denominator).to_f32()
+    let log_peak = -std.f64.ln(denominator).to_f32()
+    let row = ctx.from_f32_slice(data.view_of(), [1u64, width], false)?
+    let column = ctx.from_f32_slice(data.view_of(), [width, 1u64], false)?
+    for i in 0u64..2u64 {
+        let x = if i == 0u64 { row } else { column }
+        let axis = if i == 0u64 { -1i64 } else { 0i64 }
+        let logs = ctx.to_f32_vec(ctx.log_softmax(x, axis)?)?
+        assert(std.f32.abs(logs[0u64] - log_peak) < 1e-7f32)
+        let probs = ctx.to_f32_vec(ctx.softmax(x, axis)?)?
+        assert(std.f32.abs(probs[0u64] - peak) < 1e-7f32)
+    }
+    let tied = ctx.from_f32_slice([1e8f32, 1e8f32], [2u64], false)?
+    let logs = ctx.to_f32_vec(ctx.log_softmax(tied, -1i64)?)?
+    assert(std.f32.abs(logs[0u64] + std.f32.ln(2.0f32)) < 1e-7f32)
+}
+
+test "wide softmax preserves small tail probabilities and common shifts" {
+    provide { Backend.CpuSimd } {
+        check_wide_softmax() catch { _ => assert(false) }
+    }
+}

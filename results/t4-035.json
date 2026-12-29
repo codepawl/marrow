@@ -1,0 +1,818 @@
+{
+  "release": "0.3.5",
+  "gpu": "Tesla T4, 7.5, 15360 MiB",
+  "toolchain": "Blood 0.0.25",
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "weights_sha256": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+  "gguf_sha256": "0d1eb7c582a7f845ab556edfb2004024e78c3793cd817ee7e527958f6472f72a",
+  "inputs_sha256": "651203ca55c9146a6238568d40da823e3cbeabebdfe317f4e227e522b5752823",
+  "cuda_module_sha256": "7af02352fad015711c924b08ed1610f902f5daf243fb6f929e595b27613ced67",
+  "cuda_source_sha256": "354f6530eb281c78ec36bb61f37f6691e0261500433708c4faf64013a2328caf",
+  "weights_and_kv": "FP16 on GPU",
+  "batch": 1,
+  "context": 4112,
+  "generated_tokens": 16,
+  "decode_steps": 15,
+  "warmup_passes": 3,
+  "measured_solo_passes": 8,
+  "metrics": [
+    "prefill_ms",
+    "decode_tokens_per_second",
+    "total_ms"
+  ],
+  "aggregation": "Median per metric. Total uses time to first token plus the next 15 steps. Paired percentages are median Marrow / reference minus one, multiplied by 100.",
+  "comparison": "Previous denotes the development build before the Turing GEMV change. The two load orders use the same CUDA module checksums.",
+  "solo": {
+    "512": {
+      "Marrow": [
+        21.455,
+        170.01,
+        109.57
+      ],
+      "torch.compile 2.14.1 GQA": [
+        19.692,
+        129.37,
+        135.619
+      ],
+      "torch.compile 2.14.1 SDPA": [
+        20.033,
+        127.45,
+        137.943
+      ],
+      "llama.cpp b13665": [
+        39.91,
+        110.272,
+        175.861
+      ],
+      "vLLM 0.36.0": [
+        70.85,
+        123.922,
+        192.509
+      ],
+      "Marrow after llama.cpp": [
+        22.05,
+        170.91,
+        109.702
+      ],
+      "Marrow after vLLM": [
+        22.28,
+        169.55,
+        110.625
+      ],
+      "Marrow repeat": [
+        22.0,
+        170.05,
+        110.17
+      ],
+      "GQA repeat": [
+        19.927,
+        126.362,
+        138.618
+      ],
+      "SDPA repeat": [
+        20.109,
+        125.467,
+        139.85
+      ]
+    },
+    "1024": {
+      "Marrow": [
+        45.31,
+        160.73,
+        138.707
+      ],
+      "torch.compile 2.14.1 GQA": [
+        44.764,
+        110.563,
+        179.564
+      ],
+      "torch.compile 2.14.1 SDPA": [
+        46.689,
+        110.141,
+        182.707
+      ],
+      "llama.cpp b13665": [
+        78.857,
+        104.108,
+        222.704
+      ],
+      "vLLM 0.36.0": [
+        216.019,
+        104.931,
+        358.976
+      ],
+      "Marrow after llama.cpp": [
+        45.68,
+        161.3,
+        138.586
+      ],
+      "Marrow after vLLM": [
+        46.23,
+        159.43,
+        140.065
+      ],
+      "Marrow repeat": [
+        46.295,
+        159.89,
+        139.984
+      ],
+      "GQA repeat": [
+        47.296,
+        109.085,
+        184.332
+      ],
+      "SDPA repeat": [
+        48.978,
+        109.087,
+        186.446
+      ]
+    },
+    "2048": {
+      "Marrow": [
+        114.355,
+        147.9,
+        215.785
+      ],
+      "torch.compile 2.14.1 GQA": [
+        117.929,
+        92.587,
+        280.075
+      ],
+      "torch.compile 2.14.1 SDPA": [
+        121.113,
+        92.27,
+        283.653
+      ],
+      "llama.cpp b13665": [
+        183.959,
+        99.722,
+        334.159
+      ],
+      "vLLM 0.36.0": [
+        737.224,
+        83.537,
+        916.541
+      ],
+      "Marrow after llama.cpp": [
+        113.41,
+        148.16,
+        214.926
+      ],
+      "Marrow after vLLM": [
+        115.97,
+        146.735,
+        218.233
+      ],
+      "Marrow repeat": [
+        115.2,
+        147.33,
+        217.019
+      ],
+      "GQA repeat": [
+        122.6,
+        90.972,
+        287.516
+      ],
+      "SDPA repeat": [
+        125.313,
+        90.866,
+        289.881
+      ]
+    },
+    "4096": {
+      "Marrow": [
+        274.06,
+        129.27,
+        390.143
+      ],
+      "torch.compile 2.14.1 GQA": [
+        305.19,
+        69.707,
+        520.584
+      ],
+      "torch.compile 2.14.1 SDPA": [
+        315.599,
+        70.04,
+        529.702
+      ],
+      "llama.cpp b13665": [
+        452.275,
+        91.704,
+        615.721
+      ],
+      "vLLM 0.36.0": [
+        2779.259,
+        58.173,
+        3037.254
+      ],
+      "Marrow after llama.cpp": [
+        273.705,
+        129.265,
+        389.894
+      ],
+      "Marrow after vLLM": [
+        282.25,
+        128.12,
+        399.291
+      ],
+      "Marrow repeat": [
+        279.515,
+        128.88,
+        395.866
+      ],
+      "GQA repeat": [
+        317.773,
+        68.467,
+        537.707
+      ],
+      "SDPA repeat": [
+        323.743,
+        69.036,
+        541.724
+      ]
+    }
+  },
+  "interleaved": {
+    "512": {
+      "torch-GQA": {
+        "n": 10,
+        "median_pct": [
+          1.7672,
+          34.4618,
+          -21.5967
+        ],
+        "marrow_wins": [
+          3,
+          10,
+          10
+        ]
+      },
+      "torch-SDPA": {
+        "n": 10,
+        "median_pct": [
+          -1.5802,
+          35.0124,
+          -22.4453
+        ],
+        "marrow_wins": [
+          9,
+          10,
+          10
+        ]
+      },
+      "torch-GQA-fixed": {
+        "n": 20,
+        "median_pct": [
+          -5.2996,
+          34.7893,
+          -22.6931
+        ],
+        "marrow_wins": [
+          20,
+          20,
+          20
+        ]
+      },
+      "torch-SDPA-fixed": {
+        "n": 20,
+        "median_pct": [
+          -9.9493,
+          35.8108,
+          -23.7085
+        ],
+        "marrow_wins": [
+          20,
+          20,
+          20
+        ]
+      },
+      "previous_both_load_orders": {
+        "n": 48,
+        "median_pct": [
+          1.6465,
+          1.0094,
+          -0.2754
+        ],
+        "marrow_wins": [
+          21,
+          34,
+          24
+        ]
+      }
+    },
+    "1024": {
+      "torch-GQA": {
+        "n": 10,
+        "median_pct": [
+          -2.269,
+          45.9126,
+          -24.5587
+        ],
+        "marrow_wins": [
+          9,
+          10,
+          10
+        ]
+      },
+      "torch-SDPA": {
+        "n": 10,
+        "median_pct": [
+          -6.2226,
+          47.0525,
+          -25.3355
+        ],
+        "marrow_wins": [
+          10,
+          10,
+          10
+        ]
+      },
+      "torch-GQA-fixed": {
+        "n": 20,
+        "median_pct": [
+          -3.2792,
+          46.7688,
+          -24.5057
+        ],
+        "marrow_wins": [
+          18,
+          20,
+          20
+        ]
+      },
+      "torch-SDPA-fixed": {
+        "n": 20,
+        "median_pct": [
+          -7.0847,
+          46.8255,
+          -25.4061
+        ],
+        "marrow_wins": [
+          20,
+          20,
+          20
+        ]
+      },
+      "previous_both_load_orders": {
+        "n": 48,
+        "median_pct": [
+          0.4713,
+          0.5662,
+          -0.0913
+        ],
+        "marrow_wins": [
+          19,
+          42,
+          27
+        ]
+      }
+    },
+    "2048": {
+      "torch-GQA": {
+        "n": 10,
+        "median_pct": [
+          -5.8576,
+          61.2319,
+          -24.2907
+        ],
+        "marrow_wins": [
+          10,
+          10,
+          10
+        ]
+      },
+      "torch-SDPA": {
+        "n": 10,
+        "median_pct": [
+          -7.7475,
+          61.0877,
+          -25.0036
+        ],
+        "marrow_wins": [
+          10,
+          10,
+          10
+        ]
+      },
+      "previous_both_load_orders": {
+        "n": 48,
+        "median_pct": [
+          -0.0761,
+          0.3809,
+          -0.1587
+        ],
+        "marrow_wins": [
+          24,
+          41,
+          30
+        ]
+      }
+    },
+    "4096": {
+      "torch-GQA": {
+        "n": 10,
+        "median_pct": [
+          -12.1692,
+          87.2844,
+          -26.254
+        ],
+        "marrow_wins": [
+          10,
+          10,
+          10
+        ]
+      },
+      "torch-SDPA": {
+        "n": 10,
+        "median_pct": [
+          -12.8993,
+          85.6102,
+          -26.1622
+        ],
+        "marrow_wins": [
+          10,
+          10,
+          10
+        ]
+      },
+      "previous_both_load_orders": {
+        "n": 48,
+        "median_pct": [
+          0.1114,
+          0.4054,
+          -0.1365
+        ],
+        "marrow_wins": [
+          21,
+          44,
+          26
+        ]
+      }
+    }
+  },
+  "transition_4096_to_512": {
+    "interleaved_gqa": {
+      "pairs": 24,
+      "marrow": [
+        20.87,
+        169.94,
+        109.1791
+      ],
+      "torch": [
+        22.3901,
+        125.7877,
+        141.4475
+      ],
+      "median_pct": [
+        -8.576,
+        35.408,
+        -22.3508
+      ],
+      "marrow_wins": [
+        15,
+        24,
+        24
+      ]
+    },
+    "interleaved_no_cache_clear_gqa": {
+      "pairs": 24,
+      "marrow": [
+        21.36,
+        169.08,
+        109.693
+      ],
+      "torch": [
+        23.1272,
+        125.2487,
+        142.7583
+      ],
+      "median_pct": [
+        -5.2307,
+        35.3426,
+        -22.6255
+      ],
+      "marrow_wins": [
+        12,
+        24,
+        24
+      ]
+    },
+    "uninterrupted_gqa": {
+      "pairs": 24,
+      "marrow": [
+        23.29,
+        168.17,
+        112.4522
+      ],
+      "torch": [
+        20.4268,
+        124.5802,
+        140.8023
+      ],
+      "median_pct": [
+        14.42,
+        35.0808,
+        -20.2686
+      ],
+      "marrow_wins": [
+        0,
+        24,
+        24
+      ]
+    },
+    "order_gqa": [
+      {
+        "last_4096": "torch",
+        "first_512": "marrow",
+        "pairs": 6,
+        "prefill_wins": 6,
+        "prefill_pct": -14.74,
+        "marrow_clock_mhz": 1417.5,
+        "torch_clock_mhz": 1170.0
+      },
+      {
+        "last_4096": "torch",
+        "first_512": "torch",
+        "pairs": 6,
+        "prefill_wins": 0,
+        "prefill_pct": 5.33,
+        "marrow_clock_mhz": 1237.5,
+        "torch_clock_mhz": 1425.0
+      },
+      {
+        "last_4096": "marrow",
+        "first_512": "marrow",
+        "pairs": 6,
+        "prefill_wins": 3,
+        "prefill_pct": -0.14,
+        "marrow_clock_mhz": 1072.5,
+        "torch_clock_mhz": 1192.5
+      },
+      {
+        "last_4096": "marrow",
+        "first_512": "torch",
+        "pairs": 6,
+        "prefill_wins": 6,
+        "prefill_pct": -15.64,
+        "marrow_clock_mhz": 1237.5,
+        "torch_clock_mhz": 1080.0
+      }
+    ],
+    "interleaved_sdpa": {
+      "pairs": 24,
+      "marrow": [
+        20.845,
+        169.545,
+        109.2175
+      ],
+      "torch": [
+        23.7373,
+        123.825,
+        144.629
+      ],
+      "median_pct": [
+        -12.1338,
+        36.0907,
+        -24.3465
+      ],
+      "marrow_wins": [
+        17,
+        24,
+        24
+      ]
+    },
+    "interleaved_no_cache_clear_sdpa": {
+      "pairs": 24,
+      "marrow": [
+        20.91,
+        168.8,
+        109.404
+      ],
+      "torch": [
+        24.0917,
+        123.8817,
+        144.7739
+      ],
+      "median_pct": [
+        -12.3786,
+        36.5018,
+        -23.9512
+      ],
+      "marrow_wins": [
+        18,
+        24,
+        24
+      ]
+    },
+    "uninterrupted_sdpa": {
+      "pairs": 24,
+      "marrow": [
+        23.655,
+        168.055,
+        112.8799
+      ],
+      "torch": [
+        20.8755,
+        122.8275,
+        142.8257
+      ],
+      "median_pct": [
+        13.031,
+        36.3993,
+        -21.1137
+      ],
+      "marrow_wins": [
+        0,
+        24,
+        24
+      ]
+    },
+    "order_sdpa": [
+      {
+        "last_4096": "torch",
+        "first_512": "marrow",
+        "pairs": 6,
+        "prefill_wins": 6,
+        "prefill_pct": -22.85,
+        "marrow_clock_mhz": 1470.0,
+        "torch_clock_mhz": 1162.5
+      },
+      {
+        "last_4096": "torch",
+        "first_512": "torch",
+        "pairs": 6,
+        "prefill_wins": 1,
+        "prefill_pct": 2.63,
+        "marrow_clock_mhz": 1245.0,
+        "torch_clock_mhz": 1470.0
+      },
+      {
+        "last_4096": "marrow",
+        "first_512": "marrow",
+        "pairs": 6,
+        "prefill_wins": 4,
+        "prefill_pct": -3.76,
+        "marrow_clock_mhz": 1050.0,
+        "torch_clock_mhz": 1170.0
+      },
+      {
+        "last_4096": "marrow",
+        "first_512": "torch",
+        "pairs": 6,
+        "prefill_wins": 6,
+        "prefill_pct": -18.49,
+        "marrow_clock_mhz": 1260.0,
+        "torch_clock_mhz": 1050.0
+      }
+    ],
+    "separate_session_both_orders": {
+      "512": {
+        "pairs": 48,
+        "median_pct": [
+          0.934,
+          0.6295,
+          -0.4141
+        ],
+        "marrow_wins": [
+          17,
+          39,
+          33
+        ]
+      },
+      "1024": {
+        "pairs": 48,
+        "median_pct": [
+          0.6371,
+          0.412,
+          -0.0576
+        ],
+        "marrow_wins": [
+          21,
+          39,
+          25
+        ]
+      },
+      "2048": {
+        "pairs": 48,
+        "median_pct": [
+          0.4999,
+          0.4783,
+          0.0308
+        ],
+        "marrow_wins": [
+          20,
+          41,
+          20
+        ]
+      },
+      "4096": {
+        "pairs": 48,
+        "median_pct": [
+          -0.1684,
+          0.3078,
+          -0.101
+        ],
+        "marrow_wins": [
+          28,
+          34,
+          29
+        ]
+      },
+      "all": {
+        "pairs": 192,
+        "median_pct": [
+          0.2527,
+          0.412,
+          -0.0856
+        ],
+        "marrow_wins": [
+          86,
+          153,
+          107
+        ]
+      }
+    },
+    "separate_session_same_build": {
+      "512": {
+        "pairs": 24,
+        "median_pct": [
+          -0.5406,
+          -0.213,
+          0.0126
+        ],
+        "marrow_wins": [
+          14,
+          9,
+          11
+        ]
+      },
+      "1024": {
+        "pairs": 24,
+        "median_pct": [
+          -0.5127,
+          -0.1361,
+          -0.0158
+        ],
+        "marrow_wins": [
+          13,
+          11,
+          12
+        ]
+      },
+      "2048": {
+        "pairs": 24,
+        "median_pct": [
+          -0.7626,
+          -0.2122,
+          -0.2954
+        ],
+        "marrow_wins": [
+          18,
+          7,
+          16
+        ]
+      },
+      "4096": {
+        "pairs": 24,
+        "median_pct": [
+          -0.1807,
+          -0.2777,
+          -0.0567
+        ],
+        "marrow_wins": [
+          14,
+          10,
+          14
+        ]
+      },
+      "all": {
+        "pairs": 96,
+        "median_pct": [
+          -0.413,
+          -0.1903,
+          -0.1048
+        ],
+        "marrow_wins": [
+          59,
+          37,
+          53
+        ]
+      }
+    }
+  },
+  "diverse_512": {
+    "gqa": {
+      "pairs": 32,
+      "prefill_wins": 31,
+      "all_tokens_match": 32,
+      "median_prefill_pct": -6.14
+    },
+    "sdpa": {
+      "pairs": 32,
+      "prefill_wins": 32,
+      "all_tokens_match": 32,
+      "median_prefill_pct": -9.542
+    }
+  }
+}

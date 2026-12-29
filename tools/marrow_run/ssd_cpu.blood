@@ -1,0 +1,146 @@
+/// CPU selective state space mixer. The first row per head delays Q by one
+/// token. Remaining rows carry the selective state across prefill and decode.
+namespace marrow_run
+
+fn check_ssd_activation(root: std.json.DocNode, key: str) fails { marrow_core.MarrowError } {
+    if root.get(key.clone()) is .Some(act) {
+        if (act.as_str() ?? "") != "silu" {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "MarrowSSD requires ${key}=silu" }
+        }
+    }
+}
+
+fn check_ssd_profile(cfg: view marrow_io.HfConfig, data: [u8]) fails { marrow_core.MarrowError } {
+    let full = cfg.vocab == 8192u64 && cfg.dim == 512u64 && cfg.hidden == 1280u64 &&
+        cfg.depth == 8u64 && cfg.heads == 8u64 && cfg.head_dim == 64u64
+    let tiny = cfg.vocab == 32u64 && cfg.dim == 32u64 && cfg.hidden == 64u64 &&
+        cfg.depth == 2u64 && cfg.heads == 4u64 && cfg.head_dim == 8u64
+    if (!full && !tiny) || cfg.kv_heads != 2u64 || !cfg.tie_word_embeddings ||
+       cfg.max_pos_emb != 128u64 || cfg.hybrid_state_dim != cfg.kv_heads * cfg.head_dim / cfg.heads - 1u64 ||
+       cfg.rope_scale_type != 0u8 || cfg.sliding_window != 0u64 || cfg.attention_bias ||
+       cfg.ffn_act != 0u8 || cfg.num_experts != 0u64 || cfg.attn_logit_softcap != 0.0f32 ||
+       cfg.final_logit_softcap != 0.0f32 || cfg.eps <= 0.0f32 || cfg.rope_theta <= 0.0f32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected the MarrowSSD hybrid25 or tiny profile with tied embeddings, 128 positions and valid state_size" }
+    }
+    if cfg.bos_token_id < 0i64 || cfg.bos_token_id.to_u64() >= cfg.vocab {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "MarrowSSD needs a valid bos_token_id" }
+    }
+    let doc = std.json.Doc.parse_bytes(data) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid SSD config.json" }
+    }
+    let root = doc.root()
+    marrow_nn.require_decoder_counts(root, cfg.hybrid_state_dim)?
+    check_ssd_activation(root, "hidden_act")?
+    check_ssd_activation(root, "hidden_activation")?
+    if root.get("architectures") is .Some(archs) {
+        let it = archs.elems()
+        let .Some(node) = it.next(archs) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "missing MarrowSSDForCausalLM architecture" }
+        }
+        if (node.as_str() ?? "") != "MarrowSSDForCausalLM" {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "expected MarrowSSDForCausalLM architecture" }
+        }
+    }
+    if root.get("mlp_bias") is .Some(flag) {
+        if flag.as_bool() ?? true {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "MarrowSSD does not use MLP biases" }
+        }
+    }
+    let .Some(layers) = root.get("ssd_layers") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "MarrowSSD needs ssd_layers" }
+    }
+    let values = layers.elems()
+    let idx = 1u64
+    while values.next(layers) is .Some(layer) {
+        if idx >= cfg.depth || (layer.as_u64() ?? 0u64) != idx {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ssd_layers must list every odd layer in order" }
+        }
+        idx += 2u64
+    }
+    if idx != cfg.depth + 1u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "incomplete ssd_layers" }
+    }
+}
+
+fn ssd_sigmoid(z: f32) -> f32 {
+    if z >= 0.0f32 { return 1.0f32 / (1.0f32 + std.f32.exp(-z)) }
+    let e = std.f32.exp(z)
+    e / (1.0f32 + e)
+}
+
+fn ssd_mix(
+    q: [f32], k: [f32], v: [f32], mut state: [f32], mut out: [f32],
+    layer: u64, seq: u64, heads: u64, width: u64, packed: u64,
+) {
+    for t in 0u64..seq {
+        for head in 0u64..heads {
+            let q0 = (t * heads + head) * width
+            let kv = (t * heads + head) * packed
+            let base = (layer * heads + head) * width * packed
+            let decay = ssd_sigmoid(2.0f32 - k[kv])
+            let gate = ssd_sigmoid(v[kv])
+            // Update independent state columns together. The row reduction and
+            // the dependency between adjacent time steps stay in scalar order.
+            let d = 0u64
+            let forget = std.simd.f32x8.splat(decay)
+            let blend = std.simd.f32x8.splat(1.0f32 - decay)
+            while d + 8u64 <= width {
+                let input = std.simd.f32x8.load_slice(q, q0 + d)
+                let prev = std.simd.f32x8.load_slice(state, base + d)
+                let x = std.simd.f32x8.add(input, std.simd.f32x8.mul(std.simd.f32x8.splat(0.25f32), prev))
+                std.simd.f32x8.store_slice(input, mut state, base + d)
+                let drive = std.simd.f32x8.mul(blend, x)
+                let readout = std.simd.f32x8.splat(0.0f32)
+                for row in 1u64..packed {
+                    let i = base + row * width + d
+                    let carry = std.simd.f32x8.mul(forget, std.simd.f32x8.load_slice(state, i))
+                    let next = std.simd.f32x8.add(carry, std.simd.f32x8.mul(drive, std.simd.f32x8.splat(k[kv + row])))
+                    std.simd.f32x8.store_slice(next, mut state, i)
+                    readout = std.simd.f32x8.add(readout, std.simd.f32x8.mul(next, std.simd.f32x8.splat(v[kv + row])))
+                }
+                let mixed = std.simd.f32x8.mul(std.simd.f32x8.splat(gate), std.simd.f32x8.add(x, readout))
+                std.simd.f32x8.store_slice(mixed, mut out, q0 + d)
+                d += 8u64
+            }
+            while d < width {
+                let x = q[q0 + d] + 0.25f32 * state[base + d]
+                state[base + d] = q[q0 + d]
+                let drive = (1.0f32 - decay) * x
+                let readout = 0.0f32
+                for row in 1u64..packed {
+                    let i = base + row * width + d
+                    let next = decay * state[i] + drive * k[kv + row]
+                    state[i] = next
+                    readout += next * v[kv + row]
+                }
+                out[q0 + d] = gate * (x + readout)
+                d += 1u64
+            }
+        }
+    }
+}
+
+/// This profile currently runs on CPU only. Never advertise a GPU fit.
+/// Shape and depth were checked by check_ssd_profile before estimating.
+fn ssd_fit(shape: marrow_io.FitShape, requested: u64, machine: bool) -> u8 needs { std.sys.Stdio } {
+    let seq = if requested < 128u64 { requested } else { 128u64 }
+    let resident = marrow_io.estimate_decoder_memory(shape, seq, 0u8, 0u8, 64u64)
+    let packed = shape.kv_heads * shape.head_dim / shape.heads
+    let state_bytes = shape.depth / 2u64 * shape.dim * packed * 4u64
+    let cache = resident.kv_bytes / 2u64 + state_bytes
+    let total = resident.weight_bytes + cache + resident.scratch_bytes
+    if machine {
+        let out = "{\"status\":\"ok\",\"architecture\":\"marrow_ssd\",\"generation\":\"ssd_cpu\""
+        out.push(",\"device\":\"cpu\",\"gpu_supported\":false,\"fits\":false")
+        out.push(",\"weight_layout\":\"ssd_estimate\",\"weight_mode\":\"f32\",\"kv_dtype\":\"f32\"")
+        out.push(",\"max_seq\":$seq,\"weight_bytes\":${resident.weight_bytes},\"kv_bytes\":$cache")
+        out.push(",\"scratch_bytes\":${resident.scratch_bytes},\"total_bytes\":$total")
+        out.push(",\"free_vram_bytes\":0,\"total_vram_bytes\":0}\n")
+        std.sys.Stdio.write_out(out) catch { _ => {} }
+    } else {
+        let weight_mb = ux_format_gb(resident.weight_bytes)
+        let kib = cache / 1024u64
+        std.sys.Stdio.write_out("MarrowSSD  CPU only, FP32, up to $seq positions\nEstimated weights $weight_mb, attention + SSD cache $kib KiB\nUse generate --device cpu. GPU offload is unsupported.\n") catch { _ => {} }
+    }
+    0u8
+}

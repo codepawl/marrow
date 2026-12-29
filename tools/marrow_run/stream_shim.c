@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "train_terminal.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -271,6 +272,11 @@ MARROW_API int32_t marrow_run_kv_create(
     int32_t mode, uint64_t group_size, uint64_t* out_handle
 ) {
     return marrow_cuda_kv_create(depth, dim, hidden, heads, kv_heads, vocab, eps, theta, max_seq, mode, group_size, out_handle);
+}
+
+MARROW_API void marrow_run_kv_single_prompt(uint64_t handle) {
+    CudaKvSession* s = kv_get_session(handle);
+    if (s) s->single_prompt = 1;
 }
 
 MARROW_API int32_t marrow_run_kv_set_head_dim(uint64_t handle, uint64_t head_dim) {
