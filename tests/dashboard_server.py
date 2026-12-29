@@ -49,6 +49,8 @@ def call(port, path, status=200, method="GET", **headers):
 def serve(project, port=0):
     with dashboard.bind(project, port) as server:
         assert server.server_address[0] == "127.0.0.1"
+        assert server.server_name == "127.0.0.1"
+        assert server.server_port == server.socket.getsockname()[1] > 0
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
         try:
