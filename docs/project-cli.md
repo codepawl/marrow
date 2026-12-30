@@ -61,7 +61,7 @@ marrow inspect
 marrow generate "Once upon a time" --device cpu --max-tokens 24
 ```
 
-For NVIDIA training use `--device cuda` with the CUDA build. The installer builds the trainer once. Rerun the installer after changing the native code. The [standalone example](../examples/hybrid25/README.md) can also build from a separate checkout.
+For Hybrid training on macOS use `--device cpu`. For NVIDIA training use `--device cuda` with the Windows or Linux bundle. Each archive includes a compiled trainer. Rerun the installer after changing the native code. The [standalone example](../examples/hybrid25/README.md) can also build from a separate checkout.
 
 Each run stores training state in `state.mckpt` and prepares a model directory containing `config.json`, `tokenizer.json` and `model.safetensors`. Keep all three for inference. The CPU FP32 decoder uses SSD in layers 1, 3, 5 and 7. Keep the architecture set to `marrow_ssd`. With raw prompts the decoder adds BOS if absent. Keep the prompt and output within 128 positions. The project supports CPU generation for Hybrid. Explicit CUDA generation and chat return an error for this model.
 

@@ -31,12 +31,7 @@ blood build marrow_bench.main --release -o build/marrow_bench
 blood build marrow_serve_bin.main --release -o build/marrow_serve
 blood build marrow_mcp.main --release -o build/marrow_mcp
 blood build marrow_hub_bin.main --release -o build/marrow_hub
-# The Hybrid trainer links the CUDA shim even for CPU training.
-if [[ "$(uname -s)" == Linux ]]; then
-    python3 scripts/build_cli.py build --with-hybrid
-else
-    python3 scripts/build_cli.py build
-fi
+python3 scripts/build_cli.py build --with-hybrid
 
 if command -v nvidia-smi >/dev/null 2>&1 && [[ "${MARROW_CPU_ONLY:-0}" != 1 ]]; then
     for tool in nvcc ptxas llc opt uv; do

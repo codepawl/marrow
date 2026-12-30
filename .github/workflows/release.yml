@@ -121,8 +121,8 @@ jobs:
           "$PYTHON" tests/hub_cli.py --hub "$HUB"
           "$PYTHON" tests/new_project.py
           "$PYTHON" tests/ddp_processes.py
+          "$PYTHON" tests/hybrid25_consumer.py
           if [ "$RUNNER_OS" != "macOS" ]; then
-            "$PYTHON" tests/hybrid25_consumer.py
             "$PYTHON" tests/hybrid_ddp.py --build-dir build/hybrid-ddp --check-cpu
           fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then

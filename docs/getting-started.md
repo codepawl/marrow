@@ -113,7 +113,7 @@ $env:Path = "$PWD\build;$env:Path"
 
 On Windows, each `nvcc` process uses its own working directory for temporary files. Your shell keeps its original `TEMP` and `TMP` values.
 
-The installer builds the five native tools and the [`marrow` project command](project-cli.md) in `build/`. On Linux and Windows it also builds the Hybrid trainer. Keep this checkout in place. The launcher uses Python 3.10+ (via uv on Windows). On Windows, `-Global` copies the tools to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
+The installer builds the five native tools and the [`marrow` project command](project-cli.md) in `build/`. It also builds the Hybrid 25M trainer for CPU on all three platforms and CUDA on Windows and Linux. Keep this checkout in place. The launcher uses Python 3.10+ (via uv on Windows). On Windows, `-Global` copies the tools to `~/.local/bin`. Pass `-InstallDir` with `-Global` to choose another destination.
 
 On a machine with `nvidia-smi`, install the CUDA toolkit, LLVM with `llc` and `opt`, a host C++ compiler and `uv`. The installer builds five CUDA kernel files for the first GPU. Set `MARROW_GPU_ARCH` to override the target (for example `sm_86`). To skip the CUDA build, use `-CpuOnly` on Windows or set `MARROW_CPU_ONLY=1` on Linux. To build just the kernels later, run `uv run --no-project python tools/build_cuda_train.py --all` and keep the five `.cubin` files beside the executables.
 

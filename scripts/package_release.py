@@ -63,6 +63,12 @@ def verify(folder, version):
     env.pop("MARROW_BIN_DIR", None)
     with tempfile.TemporaryDirectory(prefix="marrow project ") as temp:
         work = Path(temp)
+        tokens = work / "tokens.bin"
+        tokens.write_bytes(bytes(18))
+        subprocess.run([
+            build / ("marrow_hybrid25" + EXT), "cpu", tokens, "1", "-", "tiny.mckpt", "1", "8", "tiny",
+        ], check=True, cwd=work, env=env)
+
         def run(*args):
             return subprocess.check_output([cli, *args], env=env, cwd=work, text=True, encoding="utf-8").strip()
 

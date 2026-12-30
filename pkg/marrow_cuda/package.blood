@@ -12,6 +12,10 @@ Package {
         windows: Link {
             c_sources: ["cuda_shim.c"]
         }
+        // The Hybrid trainer also links the dynamic loader for its CPU path on macOS.
+        macos: Link {
+            c_sources: ["cuda_shim.c"]
+        }
         linux: Link {
             c_sources: ["cuda_shim.c"]
             libs: ["dl"]
