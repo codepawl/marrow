@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/codepawl/marrow.svg)](https://bloodpkg.org/pkg/codepawl/marrow/)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/marrow-logo-dark.png">
