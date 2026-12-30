@@ -61,7 +61,7 @@ def width():
 
 
 def title(label):
-    print(f"\n  {style(' Marrow ', BRAND)}   {style(label, '1')}")
+    print(f"\n  {style(' marrow ', BRAND)}   {style(label, '1')}")
 
 
 def section(label, items):

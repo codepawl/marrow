@@ -21,7 +21,7 @@ TOOLS = {"hub": "hub", "serve": "serve", "mcp": "mcp", "bench": "bench"}
 NATIVE = {"doctor", "chat", "generate", "train", "inspect", "export", "eval", "fit", "perplexity",
           "quantize", "hybrid", "finetune", "merge-lora", "ls", "models"}
 COMMANDS = NATIVE | set(TOOLS) | {"dashboard", "new", "templates", "register", "registry", "resume", "benchmark", "pull"}
-HELP = """Marrow   |   Build, train and run models
+HELP = """marrow   |   Build, train and run models
 usage: marrow COMMAND [options]
 
   Start a project

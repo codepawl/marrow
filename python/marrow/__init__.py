@@ -7,7 +7,7 @@ import os
 import subprocess
 from pathlib import Path
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"
 
 
 def default_binary(name: str = "marrow_run") -> Path:

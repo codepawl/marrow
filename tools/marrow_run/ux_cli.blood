@@ -175,10 +175,10 @@ fn run_doctor_subcommand(args: [str]) -> u8 needs { std.sys.Stdio, RunGpuSys, Di
     let models = scan_local_models()
     let rec = if hc { "cuda" } else if hm { "metal" } else if ha { "accelerate" } else { "cpu" }
     if json_mode {
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"version\":\"0.3.5\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b},\"cached_models\":${models.len()},\"pure_core_packages\":7,\"core_caps\":\"[]\",\"core_unsafe\":0}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"version\":\"0.3.6\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b},\"cached_models\":${models.len()},\"pure_core_packages\":7,\"core_caps\":\"[]\",\"core_unsafe\":0}\n") catch { _ => {} }
         return 0u8
     }
-    std.sys.Stdio.write_out("marrow_run 0.3.5 doctor\n") catch { _ => {} }
+    std.sys.Stdio.write_out("marrow_run 0.3.6 doctor\n") catch { _ => {} }
     std.sys.Stdio.write_out("  backend:       ${rec} (cuda=${hc}, metal=${hm}, accelerate=${ha})\n") catch { _ => {} }
     if total_b > 0u64 {
         std.sys.Stdio.write_out("  gpu vram:      ${ux_format_gb(free_b)} free / ${ux_format_gb(total_b)} total\n") catch { _ => {} }

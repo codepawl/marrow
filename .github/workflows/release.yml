@@ -84,7 +84,7 @@ jobs:
             python tests/regression_guard.py
           fi
 
-      - name: Build and test both release binaries
+      - name: Build and test five native tools
         shell: bash
         run: |
           set -euo pipefail
@@ -151,10 +151,12 @@ jobs:
           python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0
           python tests/onnx_axis_gate.py --runner dist/marrow_run-${{ matrix.target }}
 
-      - name: Compile CUDA with spaces in Windows temporary paths
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: python tests/windows_cuda_build.py --download-nvcc
+      - name: Test CUDA under paths with spaces and compile multi-architecture modules
+        if: runner.os != 'macOS'
+        run: python tests/windows_cuda_build.py --download-nvcc --fatbins
+
+      - name: Pack the tools and test a fresh extraction outside the checkout
+        run: python scripts/package_release.py ${{ matrix.target }}
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
@@ -188,7 +190,12 @@ jobs:
               sha256sum -b "$file" | cmp - "$file.sha256"
             done
           done
-          test "$(find . -type f | wc -l)" -eq 30
+          for target in linux-x86_64.tar.gz macos-arm64.tar.gz windows-x86_64.zip; do
+            file="marrow-${GITHUB_REF_NAME#v}-$target"
+            test -s "$file"
+            sha256sum -b "$file" | cmp - "$file.sha256"
+          done
+          test "$(find . -type f | wc -l)" -eq 36
 
       - uses: softprops/action-gh-release@v2
         with:

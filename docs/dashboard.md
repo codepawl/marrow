@@ -1,6 +1,6 @@
 # Watch training in marrow
 
-Use the [source installer](getting-started.md#build-from-source) and open two terminals in the same project directory. The dashboard needs the project launcher and Python 3.10 or later. The charts work offline and use the standard library server.
+Use the [full bundle](getting-started.md#run-a-prebuilt-executable) and open two terminals in the same project directory. The dashboard needs the project launcher and Python 3.10 or later. The charts work offline and use the standard library server.
 
 In the first terminal, start the viewer. It opens a local browser tab.
 

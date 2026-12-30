@@ -133,7 +133,7 @@ def build_runner(ws: Path) -> Path:
     (app / "package.blood").write_text(
         f"""Package {{
     name: "gpu_kv_decode"
-    version: "0.3.5"
+    version: "0.3.6"
     entry: "gpu_kv_decode.main"
     caps: [.Stdio, .Env, .Fs]
     deps: [

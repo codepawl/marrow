@@ -1,6 +1,12 @@
 # Project Guidance: marrow
 
-- Start with [skill/SKILL.md](skill/SKILL.md) for setup, CLI commands, training, inference, serving and evaluation. Use [skill/marrow.sig](skill/marrow.sig) for Blood APIs.
+## Using a release or checkout
+
+- Read [skill/SKILL.md](skill/SKILL.md) for task recipes, [the agent guide](docs/agent-quickstart.md) for JSON and MCP, and [skill/marrow.sig](skill/marrow.sig) for Blood APIs.
+- In a release bundle, use the adjacent `build` directory first on PATH. Verify `marrow_run --version`, `marrow_run --info` and `marrow_run doctor --json` before choosing a device. Use `marrow_run` for native commands or `marrow` for projects with `marrow.json`.
+- Run the [CPU smoke test](skill/SKILL.md#verify-the-setup-without-weights) in a fresh writable directory. Keep project data and checkpoints outside the installation.
+
+## Editing the repository
 
 - Keep `marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, and `marrow_tokenizer` at `caps: []` with `0 unsafe`.
 - Isolate all FFI and host capabilities in opt-in packages (`marrow_cblas`, `marrow_cuda`, `marrow_metal`, `marrow_data`, `marrow_py`).

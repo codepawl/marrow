@@ -1,6 +1,6 @@
 # Agent and Developer Quickstart
 
-Use the [skill](../skill/SKILL.md) as the task index. The paths below assume the checkout root. On Windows, append `.exe` to native executable paths.
+Use the [skill](../skill/SKILL.md) as the task index. Paths here start at the extracted bundle or repository root. On Windows, append `.exe` to native executable paths.
 
 ## Check the native tools
 
@@ -8,7 +8,9 @@ Use the [skill](../skill/SKILL.md) as the task index. The paths below assume the
 2. Run `marrow_run doctor --json` to read `recommended_backend`, `free_vram_bytes` and `cached_models`.
 3. Use `marrow_run models --json` and `marrow_run fit MODEL --json` before loading local weights. A memory estimate does not guarantee model support.
 
-The [release](getting-started.md#run-a-prebuilt-executable) supplies `marrow_run` and `marrow_hub`. Use the [source installer](getting-started.md#build-from-source) for the project CLI, CUDA, MCP, HTTP and CPU microbenchmarks. Use the executable from that checkout if another version is on PATH.
+The [full bundle](getting-started.md#run-a-prebuilt-executable) includes `marrow_run`, `marrow_hub`, `marrow_serve`, `marrow_mcp`, `marrow_bench`, the project CLI and Hybrid trainer. Keep the adjacent CUDA modules on Windows and Linux. Use `marrow_run --version` and `marrow --version` to confirm the same runner version. Use the [CPU smoke test](../skill/SKILL.md#verify-the-setup-without-weights) before touching real checkpoints.
+
+Agents working in a different directory can start with the absolute path to `skill/SKILL.md` from the installation. Keep its sibling docs and recipes in place so links resolve. Add the bundle's `build` directory to the agent process PATH, or call tools by absolute path.
 
 ## Connect an MCP client
 
@@ -26,7 +28,7 @@ The [release](getting-started.md#run-a-prebuilt-executable) supplies `marrow_run
 
 Check JSON-RPC `error` first and then `result.isError`. Parse JSON from `result.content[0].text`. The server works with local files. Use [Hub](model-hub.md) separately to download weights. Training, evaluation and serving use the [CLI recipes](../skill/SKILL.md#native-command-reference).
 
-From source, run `uv run --no-project python tests/mcp_client_regression.py build/marrow_mcp` to exercise error recovery and a Unicode path in one session.
+From the bundle or checkout, run `uv run --no-project python tests/mcp_client_regression.py build/marrow_mcp` to exercise error recovery and a Unicode path in one session.
 
 ## Inspect the source toolchain
 

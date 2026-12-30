@@ -1,10 +1,10 @@
 # Getting Started
 
-This guide covers installation, minimal Blood setup, running the five examples, and using the `marrow_run` command-line tool.
+For training, inference and serving, [install the bundle](#run-a-prebuilt-executable). To edit Blood packages or compile your own project, [build from source](#build-from-source).
 
 ## Prerequisites
 
-Install these tools before building `marrow`:
+Only source builds need the following tools.
 
 - [Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on `PATH`.
 - **Clang / LLVM** (`BLOOD_CC` on Windows).
@@ -23,29 +23,27 @@ Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct d
 
 ## Run a prebuilt executable
 
-The [v0.3.5 binaries](https://github.com/codepawl/marrow/releases/tag/v0.3.5) run without Blood, Python or Clang. Use a new directory and run the block for your system. Both blocks verify SHA-256 before adding the tools to this shell.
+The [v0.3.6 bundles](https://github.com/codepawl/marrow/releases/tag/v0.3.6) include the five native tools, a project launcher, the Hybrid 25M trainer, examples, docs and the agent skill. Start in a writable directory. The commands check SHA-256 before extraction and set PATH for this shell.
 
 ### Windows x64 (PowerShell)
 
 ```powershell
-$base = "https://github.com/codepawl/marrow/releases/download/v0.3.5"
-$dir = New-Item -ItemType Directory -Path ./marrow-0.3.5 -ErrorAction Stop
-foreach ($tool in "marrow_run", "marrow_hub") {
-    $file = "$tool-windows-x86_64.exe"
-    $path = Join-Path $dir.FullName $file
-    foreach ($suffix in "", ".sha256") {
-        curl.exe --max-time 120 -fsSL "$base/$file$suffix" -o "$path$suffix"
-        if ($LASTEXITCODE) { throw "Download failed for $file$suffix" }
-    }
-    $expected = ((Get-Content -Raw "$path.sha256").Trim() -split '\s+')[0]
-    if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $expected) {
-        throw "Checksum mismatch for $file"
-    }
-    Rename-Item -LiteralPath $path -NewName "$tool.exe" -ErrorAction Stop
+$ErrorActionPreference = "Stop"
+$base = "https://github.com/codepawl/marrow/releases/download/v0.3.6"
+$file = "marrow-0.3.6-windows-x86_64.zip"
+if (Test-Path ./marrow-0.3.6) { throw "Choose an empty directory" }
+foreach ($suffix in "", ".sha256") {
+    curl.exe --max-time 180 -fsSL "$base/$file$suffix" -o "$file$suffix"
+    if ($LASTEXITCODE) { throw "Download failed for $file$suffix" }
 }
-$env:Path = "$($dir.FullName);$env:Path"
+$expected = ((Get-Content -Raw "$file.sha256").Trim() -split '\s+')[0]
+if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) {
+    throw "Checksum mismatch for $file"
+}
+Expand-Archive -LiteralPath $file -DestinationPath .
+$env:Path = "$PWD\marrow-0.3.6\build;$env:Path"
 marrow_run --version
-marrow_hub --version
+marrow_run doctor --json
 ```
 
 ### macOS arm64 and Linux x64 (Bash)
@@ -58,27 +56,27 @@ marrow_hub --version
     Linux-x86_64) target=linux-x86_64 ;;
     *) echo "Use the source installer for this platform." >&2; exit 1 ;;
   esac
-  mkdir marrow-0.3.5
-  cd marrow-0.3.5
-  base=https://github.com/codepawl/marrow/releases/download/v0.3.5
-  for tool in marrow_run marrow_hub; do
-    file="$tool-$target"
-    curl -fsSLO "$base/$file"
-    curl -fsSLO "$base/$file.sha256"
-    if command -v sha256sum >/dev/null; then
-      sha256sum -c "$file.sha256"
-    else
-      shasum -a 256 -c "$file.sha256"
-    fi
-    chmod +x "$file"
-    mv "$file" "$tool"
-  done
-) && export PATH="$PWD/marrow-0.3.5:$PATH" && marrow_run --version && marrow_hub --version
+  test ! -e marrow-0.3.6 || { echo "Choose an empty directory." >&2; exit 1; }
+  base=https://github.com/codepawl/marrow/releases/download/v0.3.6
+  file=marrow-0.3.6-$target.tar.gz
+  curl -fsSLO "$base/$file"
+  curl -fsSLO "$base/$file.sha256"
+  if command -v sha256sum >/dev/null; then
+    sha256sum -c "$file.sha256"
+  else
+    shasum -a 256 -c "$file.sha256"
+  fi
+  tar -xzf "$file"
+) && export PATH="$PWD/marrow-0.3.6/build:$PATH" && marrow_run --version && marrow_run doctor --json
 ```
 
-Both commands should print version `0.3.5`. Keep the folder and add it to your shell profile for future sessions. The Linux binary targets Ubuntu 24.04 on x86-64.
+Expect `marrow_run 0.3.6`. Keep the entire folder and add its absolute `build` path to your shell profile for future sessions. The Linux executables target Ubuntu 24.04 x86-64. Use `Get-Command marrow_run` or `command -v marrow_run` to find an older copy on PATH.
 
-Use [Hub](model-hub.md) for downloads and weight inspection. Use v0.3.5 or later for Hybrid 25M on CPU. Version 0.3.4 can silently use attention in place of SSD layers. [Build from source](#build-from-source) for the project CLI, dashboard, CUDA kernels, HTTP server, MCP or benchmarking.
+The [runner](#marrow_run-cli-reference), [Hub](model-hub.md), HTTP server, [MCP server](agent-quickstart.md#connect-an-mcp-client) and CPU benchmark run without Python. The [project CLI](project-cli.md) and [dashboard](dashboard.md) require Python 3.10+ or uv on Windows, and Python 3.10+ on macOS and Linux. Run `marrow --version` to check the launcher. Blood and Clang are only needed to compile source or custom Blood projects.
+
+Windows and Linux include multi-architecture CUDA modules beside the executables. Use an NVIDIA driver and cuBLASLt 12 or 13 on the library search path. Leave the `.cubin` files in place. macOS uses Metal on Apple Silicon. Run `marrow_run doctor --json` before selecting a backend. [Backend details](gpu-and-backends.md) cover device-specific limits.
+
+For CPU-only use, you can also download a standalone native tool with its matching checksum from the release page. Rename it to the command name, retain `.exe` on Windows and run `chmod +x` on Unix. The standalone downloads omit project files and CUDA kernels.
 
 ### Try a training checkpoint
 

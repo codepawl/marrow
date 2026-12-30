@@ -17,15 +17,17 @@
 
 ## Install
 
-The [v0.3.5 release](https://github.com/codepawl/marrow/releases/tag/v0.3.5) runs without Python or a compiler. Download the runner for training and inference. The optional Hub tool downloads and inspects weights.
+Download the **[v0.3.6 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.6)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required.
 
-| Platform | Runner | Hub |
+| Platform | Full download | Setup and checksum |
 | --- | --- | --- |
-| Windows x64 | [marrow_run](https://github.com/codepawl/marrow/releases/download/v0.3.5/marrow_run-windows-x86_64.exe) | [marrow_hub](https://github.com/codepawl/marrow/releases/download/v0.3.5/marrow_hub-windows-x86_64.exe) |
-| Linux x64 | [marrow_run](https://github.com/codepawl/marrow/releases/download/v0.3.5/marrow_run-linux-x86_64) | [marrow_hub](https://github.com/codepawl/marrow/releases/download/v0.3.5/marrow_hub-linux-x86_64) |
-| macOS Apple Silicon | [marrow_run](https://github.com/codepawl/marrow/releases/download/v0.3.5/marrow_run-macos-arm64) | [marrow_hub](https://github.com/codepawl/marrow/releases/download/v0.3.5/marrow_hub-macos-arm64) |
+| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.6/marrow-0.3.6-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
+| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.6/marrow-0.3.6-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.6/marrow-0.3.6-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
 
-[Copy the install commands for your OS](docs/getting-started.md#run-a-prebuilt-executable) to verify the downloads and add them to your shell. For the latest kernels, CUDA, MCP, the HTTP server or the project CLI, [build from source](#build-from-source).
+The runner, Hub, HTTP server, MCP server and CPU benchmark run without Python. Windows and Linux bundles include CUDA kernels. For NVIDIA acceleration, install a compatible driver and cuBLASLt. The macOS build includes Metal support.
+
+The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.6) are also available without the CUDA modules or project files.
 
 ## Quickstart
 
@@ -52,12 +54,12 @@ To generate text, use the [text project below](#train-a-text-model) or [load you
 
 ## For AI coding agents
 
-Start with [the marrow skill](skill/SKILL.md) in the source checkout. It maps tasks to commands, [Blood signatures](skill/marrow.sig) and runnable examples. The [agent guide](docs/agent-quickstart.md) covers JSON output, MCP and error handling.
+Open [the marrow skill](skill/SKILL.md) in the extracted folder or repository. It maps tasks to commands, [Blood signatures](skill/marrow.sig) and runnable examples. The [agent guide](docs/agent-quickstart.md) covers JSON output, MCP and error handling.
 
 ```text
-Read skill/SKILL.md in the codepawl/marrow checkout. Check the installed tools
-with marrow_run --info and marrow_run doctor --json. Pick the recipe for my
-task, run a small example and verify its output before scaling up.
+Read AGENTS.md and skill/SKILL.md inside the marrow folder. Use the tools
+in its build directory. Check marrow_run --info and marrow_run doctor --json.
+Pick the recipe for my task and verify a small example before scaling up.
 ```
 
 ## Benchmarks

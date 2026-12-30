@@ -29,7 +29,7 @@ uv run --no-project python tests/ddp_processes.py
 
 ## Project command and generation
 
-Use the [current source installer](getting-started.md#build-from-source). The v0.3.5 downloads include `marrow_run` and `marrow_hub`. The project command and dashboard require the source tree. Use the executable names without the `.exe` suffix on Linux and macOS.
+Use the [release bundle](getting-started.md#run-a-prebuilt-executable) for native tools, the project command and dashboard. To test source changes, run the [source installer](getting-started.md#build-from-source). Omit `.exe` on Linux and macOS.
 
 ~~~sh
 uv run --no-project python tests/ssd_route.py --runner build/marrow_run.exe
@@ -146,7 +146,7 @@ uv run --no-project python tests/webgpu_parity.py build/browser-check --extra
 - [x] Compare continuous and resumed [Hybrid training](../tests/hybrid25_consumer.py). A full-size CPU run reproduced every byte after one update, save, reload and one more update. The test suite also checks split training, incompatible inputs and damaged state on a smaller model.
 - [x] Validate both members of a training checkpoint before allocating weights. The [ZIP tests](../pkg/marrow_io/mckpt_regression_tests.blood) cover invalid optimizer data with pinned and unpinned memory. Directory metadata uses a separate format.
 - [x] Exercise the [fixed-batch measurement](../tests/ddp_scaling.py) against an independent double-precision reference. The [distributed example](../examples/ddp/README.md) describes the model, clock boundaries and device setup.
-- [x] Add runner and Hub checks to [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/workflows/release.yml). Both jobs check the reported versions, train, inspect a checkpoint and exercise standalone projects. The release job verifies six executables and their checksums before publishing.
+- [x] Add runner and Hub checks to [CI](../.github/workflows/ci.yml) and the [release workflow](../.github/workflows/release.yml). Both jobs check the reported versions, train, inspect a checkpoint and exercise standalone projects. The release job verifies 15 individual executables, three complete archives and their checksums before publishing.
 
 ### Measured training checks
 
@@ -164,7 +164,7 @@ Memory samples include other applications. The RTX 3060 was shared. Validation m
 
 ### Verify a published build
 
-For the published build, match the tag to the merged commit and check [the Actions runs](https://github.com/codepawl/marrow/actions). Download [both executables](https://github.com/codepawl/marrow/releases/tag/v0.3.5) in an empty directory. Follow the [installation and checkpoint steps](getting-started.md#run-a-prebuilt-executable), then generate text from a compatible language model. Record the commit, run URLs, checksums, device and generated token IDs in the release notes.
+For the published build, match the tag to the merged commit and check [the Actions runs](https://github.com/codepawl/marrow/actions). Download [the bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.6) in an empty directory. Follow the [installation and checkpoint steps](getting-started.md#run-a-prebuilt-executable), then generate text from a compatible language model. Record the commit, run URLs, checksums, device and generated token IDs in the release notes.
 
 ## Hybrid 25M synchronization
 

@@ -561,7 +561,7 @@ def build_runner(blood_bin: str) -> Path:
     (app / "package.blood").write_text(
         """Package {
     name: "b4_cuda_gate"
-    version: "0.3.5"
+    version: "0.3.6"
     caps: [.Stdio, .Fs, .Env]
     ffi: Ffi {
         symbols: ["b4_fs_*"]

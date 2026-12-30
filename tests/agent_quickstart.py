@@ -23,10 +23,18 @@ def check(build: Path, work: Path) -> None:
 
     skill = ROOT / "skill/SKILL.md"
     guide = skill.read_text(encoding="utf-8")
+    instructions = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    for path in ("skill/SKILL.md", "docs/agent-quickstart.md", "skill/marrow.sig"):
+        assert f"]({path})" in instructions and (ROOT / path).is_file(), path
     assert len(guide.splitlines()) <= 100 and len(guide.encode()) <= 8000
     for dest in re.findall(r"\]\(([^)#]+)", guide):
         assert (skill.parent / dest).is_file(), dest
-    for command in run("--info")["commands"]:
+    info = run("--info")
+    for tool in ("marrow_run", "marrow_hub", "marrow_serve", "marrow_bench", "marrow_mcp"):
+        assert tool in guide, tool
+    for tool in ("marrow_run", "marrow_hub"):
+        assert invoke(tool, "--version").strip() == f"{tool} {info['version']}"
+    for command in info["commands"]:
         assert f"marrow_run {command} " in guide, command
     for command in ("generate", "perplexity"):
         usage = invoke("marrow_run", command, "--help")

@@ -8,12 +8,12 @@ license: MIT
 
 ## Choose the installation
 
-1. Run `marrow_run --info` and `marrow_run doctor --json`. Check formats, commands, backend and available memory.
-2. If the runner is missing, follow [installation](../docs/getting-started.md). Use the two release binaries for native training, inference and Hub access.
-3. Build [current source](../docs/getting-started.md#build-from-source) for CUDA kernels, the project CLI, HTTP, MCP or the CPU benchmark. Keep the checkout and put its `build` directory first on PATH.
-4. Check `marrow_run COMMAND --help` for the installed flags. Source and release can report the same version. Confirm the executable path before relying on new options.
+1. Locate the bundle or checkout containing this file. Put its `build` directory first on PATH. Check `marrow_run --version` and confirm the location with `Get-Command marrow_run` or `command -v marrow_run`.
+2. If a tool is missing, [install the full bundle](../docs/getting-started.md#run-a-prebuilt-executable). It includes the project launcher, Hybrid trainer, native tools and GPU support. The separate executables omit CUDA modules and project files.
+3. Run `marrow_run --info` and `marrow_run doctor --json`. Check formats, commands, backend and free memory. Use `marrow_run COMMAND --help` for installed flags.
+4. For a Blood package or custom kernel change, [build from source](../docs/getting-started.md#build-from-source). For an existing release, use its binaries directly.
 
-Use native commands outside a project. Inside a directory containing `marrow.json`, use `marrow` to apply the recipe and track runs. The project launcher uses Python. The five native tools run independently.
+Use native commands outside a project. Inside a directory containing `marrow.json`, use `marrow` to apply the recipe and track runs. The project launcher uses Python 3.10+. The five native tools run independently. Check exit status and JSON error fields before using output. Run [MCP discovery](../docs/agent-quickstart.md#connect-an-mcp-client) for live schemas.
 
 ## Verify the setup without weights
 
@@ -29,7 +29,7 @@ For text generation, [train the birds example](../docs/project-cli.md#try-a-byte
 
 ## Choose a task
 
-Read the linked section for the requested task. Run commands from the checkout root unless the guide names a project directory.
+Read the linked section for the requested task. Resolve documentation and source paths relative to the extracted folder or checkout. Run project commands from the project directory.
 
 | Task | Start here |
 | --- | --- |

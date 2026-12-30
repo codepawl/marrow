@@ -4,7 +4,12 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-30
+
 ### Installation and benchmarks
+
+- Added portable archives with the five native tools, project launcher, Hybrid 25M trainer, agent skill and examples. Windows and Linux archives include multi-architecture CUDA modules. The macOS package uses Metal.
+- Added a release check that extracts each archive into a new directory, runs the native quickstart, checks MCP and resumes a project through the packaged launcher.
 
 - Added verified download commands for Windows, Linux and macOS. The [quickstart](README.md#quickstart) trains and resumes a checkpoint on CPU.
 - Linked the [agent skill](skill/SKILL.md) to the project CLI, model recipes and MCP tool schemas. Updated CLI help for GGUF and KV cache options.
