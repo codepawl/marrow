@@ -4,6 +4,40 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+### Pure core, runtime, and CLI
+
+- Highlighted the 8 pure core packages at `caps: []` and `0 unsafe` (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) alongside `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood`, expanding workspace coverage to `475/475` passing tests under `blood test --frozen`.
+- Added `--trace <FILE>` Perfetto JSON span and `gpu_mem_info` VRAM counter recording (`allocated_bytes`, `reserved_bytes`, `peak_bytes`) across `.pt2`, `.onnx`, `generate`, `hybrid`, `train`, and `finetune`.
+- Added `--view <FILE>` self-contained 3-level semantic HTML visualizer (`pkg/marrow_prof/visualizer.blood`, `caps: []`, `0 unsafe`) across `.pt2`, `.onnx`, `generate`, `hybrid`, `fit`, and `--inspect --view` (`marrow_run model.pt2 --inspect --view report.html` and `marrow_run model.onnx --inspect --view report.html`).
+- Added cross-context tensor `ctx_id` aliasing checks in `pkg/marrow_core/context.blood`, `graph_builder.blood`, and `parallel.blood`, ONNX `Constant` folding and `.npy` input loading fixes, `Softmax4D` accuracy fixes, and `CpuMt` SIMD speedups.
+- Added `--mode iq4_xs` native `IQ4_XS` GPU GEMV quantization and GGUF tokenizer KV preservation, plus `marrow_run finetune` help wrapping under 80 columns.
+
+### CUDA and Metal optimizations
+
+- Added paged Tensor Core `m16n8k16` flash prefill (`e4_kv_paged_flash_tc_f16`, `e4_kv_paged_flash_tc_i8`) and 8-warp split-KV paged decode (`e4_kv_paged_gqa_sdpa_f32`/`f16`/`i8`), cutting Qwen3-4B 4K paged prefill on idle RTX 3060 to `2.657 s` (`1,531.4 tok/s`, `5.77x` faster than Wave 2 and `28.7x` faster than Wave 1) and raising `C=16` uncached decode to `150.30` to `153.14 tok/s` (`+34.6%`) and warm prefix-cached decode up to `202.53 tok/s`.
+- Added `paged_only` scratch capping (`act_seq = min(max_seq, 512)`) in `pkg/marrow_cuda/cuda_kv_decode.h`, saving `903 MiB` VRAM on Qwen3-4B at `max-seq 4608` (`10,843 -> 9,940 MiB`).
+- Added dynamic NVTX range instrumentation (`nvToolsExt64_1.dll` / `libnvToolsExt.so` with no-op fallback), `cuBLASLt` `GELU_BIAS` (`36`) and `RELU_BIAS` (`6`) epilogue fusion with automatic bias-only fallback, W8A16 small-batch Tensor Core GEMM (`t_gemm_q8_w8a16_f32`), native `IQ4_XS` GPU GEMV (`t_gemv_iq4_xs_f32` / `t_deq_iq4_xs_to_f16`), and symmetric `--kv-dtype q4_0` CUDA kernels (`t_kv_*_q4_sym`).
+- Enabled `.pt2` CUDA Graph capture across embedding-based models via `skip_checked_classes` and `graph_capturing` guards (`bge_small` `4.402 ms`, `llama_85m` `7.428 ms`, `resnet18` `1.691 ms` median at `cos=1.0000000`), added `hybrid` `devpos` CUDA Graph capture with pinned host buffers and async `H2D`/`DtoD` copies (`Qwen3.5-9B` `49.49` to `49.66 tok/s` `tg128`), and fixed the ONNX GPU execution bottleneck (`bge_small` CUDA `7,371.734 -> 198.034 ms` idle / `100.38 ms` boosted, `37.2x` to `73.4x` speedup at `cos=1.0000000`).
+- Resolved CUDA shared-memory slot-0 WAR hazards in `device_ops.inc.cu` and `e4_ops.cu` (`e4_block_sum_256`), resolved Metal/CUDA P0 hazards, and extended `check_cuda_smem_barriers()` in `tests/regression_guard.py` across all `pkg/marrow_cuda/kernels/*.cu` files (plus fatbin magic `0xba55ed50` checks in `tests/windows_cuda_build.py`).
+- Hardened GPU runtime and linear-attention kernels (`1ee49d8..496bdce`): added `empty_device_cache` (`DEV_OP_EMPTY_CACHE = 65`) with anti-slab-pinning pool guards, portable multi-arch CUDA fatbins (`compute_75` PTX + `sm_75..90`), `ag_sdpa_window` (0-byte-mask Sliding Window Attention), `ag_causal_conv1d`, `ag_gated_delta_rule_ext`, `ag_momentum_delta_rule_ext`, `ag_sparse_bank_gdn`, Metal ops `70` to `73` parity, `CudaTrainGraph`, WY sparse/momentum barrier optimizations, `O(D^3)` to `O(D^2)` backward fixes, and `dev_scratch_reserve` OOM recovery.
+
+### Serving, Hub, MCP, and Python DLPack
+
+- Expanded `marrow_serve` `GET /metrics` with `LatencyHistogram` Prometheus histograms (`marrow_ttft_seconds`, `marrow_tpot_seconds`, `marrow_e2e_seconds`), `marrow_queue_depth`, `marrow_http_errors_total`, and live VRAM gauges (`marrow_vram_allocated_bytes`, `marrow_vram_total_bytes`).
+- Added strict HTTP/1.1 framing validation (`400 Bad Request` / `413 Payload Too Large` with `Connection: close`), OpenAI SDK explicit `null` field tolerance across chat and text completions, and `StreamDetokenizer.flush()` / `ReasoningStreamParser.flush()` SSE flushing fixes.
+- Upgraded `python/marrow/__init__.py` and `pkg/marrow_py/dlpack_bridge.c` with DLPack v1 CUDA zero-copy (`K_DL_CUDA` import/export, `cuMemcpyDtoH_v2` host copy, `_require_open()`, `__dlpack_device__()`, DLPack v1 `__dlpack__`), pure-C capsule destructor (`marrow_py_dlpack_capsule_destructor`), dynamic slot table with 32-bit generation tags, and cache-blocked `64x64` `ikj` CPU matmul.
+- Added `@commit` (`@<40-hex-sha>`) revision parsing, cache key preservation, and `HF_ENDPOINT` HTTPS validation in `marrow_hub`, and expanded `marrow_mcp` to 7 tools (`marrow_info`, `marrow_doctor`, `marrow_models`, `marrow_fit`, `marrow_inspect`, `marrow_generate`, `marrow_quantize`) with JSON-RPC `arguments: null` handling for zero-arg tools and `q4_0` KV fit estimation.
+
+### Training, autograd, and reductions
+
+- Auto-synced direct `opt.lr` edits on `.step()` across all optimizers alongside `AdamW8bit` per-group LR scaling.
+- Preserved small CPU BCE-with-logits losses and gradients for confident predictions using `std.f64.log1p(std.f64.exp(-std.f64.abs(x)))` and tail-last subtraction (#10).
+- Honored `keepdim=true` on global `Context.argmax` and `Context.argmin` reductions across both CPU and GPU (#11).
+
+### Community and repository hygiene
+
+- Added `CONTRIBUTING.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/dependabot.yml`, read-only `permissions: contents: read` in CI workflows, and updated GitHub Actions versions (paired with the `Protect main` GitHub repository ruleset, which is a GitHub-side setting with no local file in `.github/`).
+
 ## [0.3.6] - 2026-12-30
 
 ### Installation and benchmarks

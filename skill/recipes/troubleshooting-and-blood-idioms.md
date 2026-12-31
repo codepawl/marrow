@@ -56,10 +56,12 @@ uv run --no-project python tests/regression_guard.py
 uv run --no-project --with numpy python tests/test_benchmark_fairness.py
 ```
 
-Common `regression_guard.py` failures:
-- `core_sandbox`: one of the 7 pure core packages gained a capability or `unsafe`. Move FFI into an opt-in package.
+Common `regression_guard.py` failures (`blood test --frozen` runs 475/475 passing tests):
+- `core_sandbox`: one of the pure core packages (`marrow_core`, `marrow_autograd`, `marrow_distributions`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`, `marrow_test`, `marrow_cblas` in `workspace.blood`) gained a capability or `unsafe`. Move FFI into an opt-in package.
 - `paths_and_dashes`: remove personal home paths, em dashes, or en dashes from tracked `.md` and code files.
-- `cuda_smem_barriers`: missing `__syncthreads()` between shared-memory writes and reads.
+- `cuda_smem_barriers`: missing `__syncthreads()` between shared-memory slot-0 reads (`sm[0]`/`smem[0]`/`shared[0]`) and writes, or divergent `__syncthreads()` inside thread-dependent branches across `pkg/marrow_cuda/kernels/*.cu`.
+
+For GPU profiling, `marrow_cuda` loads NVTX dynamically (`nvToolsExt64_1.dll` on Windows or `libnvToolsExt.so` / `libnvToolsExt.so.1` on Linux, falling back to no-op when absent) for Nsight Systems ranges around `prefill`, `decode_step`, `paged_prefill`, `paged_decode`, `hybrid_step`, and `qlora_dequant`. Pair `--trace FILE` with `--view FILE` (on `.pt2`, `.onnx`, `generate`, `hybrid`, `fit`, or `--inspect --view`) for offline Chrome Trace and semantic HTML analysis.
 
 ## 5. macOS on Apple Silicon
 

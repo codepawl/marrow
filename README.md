@@ -68,7 +68,9 @@ Pick the recipe for my task and verify a small example before scaling up.
 ```
 
 <details>
-<summary>Seven MCP tools and a Qwen3 quantization example</summary>
+<summary>Seven MCP tools (marrow_info, marrow_doctor, marrow_models, marrow_fit, marrow_inspect, marrow_generate, marrow_quantize) and a Qwen3 quantization example</summary>
+
+`marrow_mcp` exposes seven tools: `marrow_info`, `marrow_doctor`, `marrow_models`, `marrow_fit` (with `q4_0` KV estimates), `marrow_inspect`, `marrow_generate`, and `marrow_quantize`. The chart below captures the v0.3.6 five-tool baseline quantization run.
 
 ![A single marrow_quantize call converted 197 Qwen3-0.6B tensors to INT4. The file shrank from 1.50 GB to 995 MB.](assets/mcp-tools.svg)
 
@@ -165,6 +167,16 @@ The [RTX 3060 runs](results/audit-pc.json) showed over 10% variation in at least
 
 [Full comparisons](docs/benchmarks.md) include repeat runs, accuracy checks and cases where other runtimes led. Read the [measurement protocol](docs/benchmark-methodology.md) before comparing devices or precision modes.
 
+### RTX 3060 CUDA Graph, ONNX, and serving
+
+On an idle RTX 3060 (`sm_86`, 4 to 11% background utilization), post-Swarm `marrow_serve` on `Qwen3-4B-Q4_K_M` (`--kv-dtype int8`, `paged_only`) cut 4K paged prefill to **2.657 s** (**1,531.4 tok/s**), **5.77x** faster than Wave 2 (`15.330 s`) and **28.7x** faster than Wave 1 (`76.35 s`). Concurrent `C=16` uncached decode reached **150.30 to 153.14 tok/s** (+34.6% over Wave 2 `113.77 tok/s`, and `155.15 tok/s` at `max-seq 2048`), warm prefix-cached `C=16` decode reached **202.53 tok/s** (`181.73 tok/s` on repeat, `nsys` step median `75.99 ms` or `210.5 tok/s`), and `paged_only` lowered `max-seq 4608` VRAM from `10,843 MiB` to **9,940 MiB** (**-903 MiB**, -8.3%).
+
+ONNX CUDA inference on `bge_small` dropped from `7,371.734 ms` to **198.034 ms** idle (**37.2x** faster, `100.38 ms` under P0 boost, `max_abs=1.825e-7`, `cos=1.0000000`). `.pt2` CUDA Graph replay (`cuda_graph=true`, `cos=1.0000000`) ran at **4.402 ms** median (`3.889 ms` min) on `bge_small`, **7.428 ms** median (`6.998 ms` min) on `llama_85m`, and **1.691 ms** median (`1.668 ms` min) on `resnet18`, while `marrow_run hybrid` on `Qwen3.5-9B-Q4_K_M` sustained **49.49 to 49.66 tok/s** (`tg128`) and **1,150.75 tok/s** (`pp512`).
+
+![marrow serving on RTX 3060 with Qwen3-4B Q4_K_M and INT8 KV cache. 4K paged prefill dropped from 76.35 s in Wave 1 and 15.330 s in Wave 2 to 2.657 s (1,531.4 tok/s, 28.7x faster), C=16 uncached decode reached 153.14 tok/s, warm prefix-cached C=16 reached 202.53 tok/s, and paged_only saved 903 MiB VRAM at max-seq 4608.](assets/rtx3060-serve-4k.svg)
+
+![marrow CUDA Graph and ONNX on RTX 3060. ONNX bge_small latency dropped 37.2x from 7,371.7 ms to 198.0 ms idle (100.4 ms boosted) with cos=1.0000000. .pt2 CUDA Graph replay ran at 4.402 ms median for bge_small, 7.428 ms for llama_85m, and 1.691 ms for resnet18, while Hybrid Qwen3.5-9B Q4_K_M reached 49.49 to 49.66 tok/s tg128 and 1,150.75 tok/s pp512.](assets/rtx3060-graph-speedups.svg)
+
 ## Build from source
 
 Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang and Python 3.10 or later. Windows also needs [uv](https://docs.astral.sh/uv/). See [GPU prerequisites](docs/getting-started.md#build-from-source) before building on NVIDIA.
@@ -211,7 +223,7 @@ marrow inspect --json
 - [Train a transformer](examples/transformer_lm/README.md), [train on GPU](examples/decoder_gpu/README.md), [use distributed training](examples/ddp/README.md) or [resume Hybrid 25M](examples/hybrid25/README.md).
 - [Choose an architecture](docs/architectures.md), [write a custom loop](docs/custom-training.md), [debug gradients](docs/debug-training.md) or [track runs](docs/dashboard.md).
 - [Migrate from PyTorch](docs/pytorch-migration.md), [import Keras](docs/keras.md), [use the Hub](docs/model-hub.md) or [load paired media](docs/paired-media.md).
-- [Choose a backend](docs/gpu-and-backends.md), [serve models](skill/recipes/inference-hybrid-and-serving.md) or export to [WebGPU](examples/webgpu/README.md) and [C or Android](examples/edge/README.md).
+- [Choose a backend](docs/gpu-and-backends.md), [inspect CUDA optimizations](docs/cuda-native-optimizations.md), [serve models](skill/recipes/inference-hybrid-and-serving.md) or export to [WebGPU](examples/webgpu/README.md) and [C or Android](examples/edge/README.md).
 - [Verification](docs/verification.md) | [Changelog](CHANGELOG.md) | [Roadmap](ROADMAP.md) | [MIT license](LICENSE)
 
 <!-- CODEPAWL-SPONSORS:START -->
