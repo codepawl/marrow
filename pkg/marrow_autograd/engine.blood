@@ -966,8 +966,13 @@ priv fn Tape.backward_body(mut tape: Tape, mut ctx: marrow_core.Context, loss: m
                 let dl_v = Vec.with_capacity<f32>(lv.len())
                 let dt_v = Vec.with_capacity<f32>(lv.len())
                 for i in 0u64..lv.len() {
-                    let sig = 1.0f32 / (1.0f32 + std.f32.exp(-lv[i]))
-                    dl_v.push((sig - tv[i]) * scale)
+                    // Subtract the small tail last so sigmoid(x) never rounds to 1 first.
+                    let x = lv[i].to_f64()
+                    let y = tv[i].to_f64()
+                    let e = std.f64.exp(-std.f64.abs(x))
+                    let tail = e / (1.0f64 + e)
+                    let delta = if x >= 0.0f64 { (1.0f64 - y) - tail } else { tail - y }
+                    dl_v.push((delta * scale.to_f64()).to_f32())
                     dt_v.push(-lv[i] * scale)
                 }
                 if logits.meta.requires_grad {

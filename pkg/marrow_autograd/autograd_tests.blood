@@ -208,3 +208,23 @@ test "zero_grad over 50 scoped training steps does not leak pinned grad tensors"
         assert(end_s == base_s && end_m == base_m)
     }
 }
+
+test "BCE with logits preserves small CPU losses and gradients for confident predictions" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(42u64)
+        let tape = Tape.new()
+        let logits = ctx.from_f32_slice([40.0f32, -40.0f32], [2u64], false)?
+        ctx.set_requires_grad(logits, true)?
+        let targets = ctx.from_f32_slice([1.0f32, 0.0f32], [2u64], false)?
+        let loss = ag_bce_with_logits(mut ctx, mut tape, logits, targets)?
+        let values = ctx.to_f32_vec(loss)?
+        // log(1 + exp(-40)) and sigmoid(-40) both round to this f32.
+        let tail = 4.2483543e-18f32
+        assert std.f32.abs(values[0] / tail - 1.0f32) < 1e-6f32
+        tape.backward(mut ctx, loss, .None, false)?
+        let .Some(grad) = ctx.get_grad(logits)? else { assert false; return }
+        let dl = ctx.to_f32_vec(grad)?
+        assert std.f32.abs(dl[0] / tail + 0.5f32) < 1e-6f32
+        assert std.f32.abs(dl[1] / tail - 0.5f32) < 1e-6f32
+    }
+}

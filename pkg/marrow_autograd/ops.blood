@@ -434,7 +434,7 @@ pub fn ag_bce_with_logits(mut ctx: marrow_core.Context, mut tape: Tape, logits: 
         let x = lv[i].to_f64()
         let y = tv[i].to_f64()
         let max_val = if x > 0.0f64 { x } else { 0.0f64 }
-        total += max_val - x * y + std.f64.ln(1.0f64 + std.f64.exp(-std.f64.abs(x)))
+        total += max_val - x * y + std.f64.log1p(std.f64.exp(-std.f64.abs(x)))
     }
     let mean_v = if lv.len() > 0u64 { (total / lv.len().to_f64()).to_f32() } else { 0.0f32 }
     let out = ctx.from_f32_slice([mean_v], [], false)?
