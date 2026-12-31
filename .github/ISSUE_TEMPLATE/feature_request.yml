@@ -1,0 +1,39 @@
+name: Feature or design proposal
+description: Propose a new operator, backend path, CLI option, or architecture change before opening a PR
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem and motivation
+      description: What real workload or gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the API, expected behavior, and parity target (for example PyTorch semantics).
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Pure core (marrow_core / autograd / nn / optim)
+        - IO, tokenizer, grammar, or profiler
+        - CUDA backend
+        - Metal backend
+        - CLI, serving, Hub, or MCP
+        - Python / DLPack bridge
+        - Docs or benchmarks
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any trade-offs or simpler approaches you considered.
+    validations:
+      required: false
