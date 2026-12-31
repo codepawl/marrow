@@ -159,7 +159,7 @@ jobs:
         run: python scripts/package_release.py ${{ matrix.target }}
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: marrow_run-${{ matrix.target }}
           path: dist/*
