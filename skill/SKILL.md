@@ -61,13 +61,13 @@ Replace uppercase placeholders with local paths or values. Check exit status bef
 | Quantize weights | `marrow_run quantize MODEL --mode iq4_xs --out weights.gguf --json` (or `--mode i4`, `q4_0`, `q4_k`, `q8_0`) |
 | Inspect or profile a graph | `marrow_run model.pt2 --inspect --view report.html` or `marrow_run model.onnx --trace trace.json --view report.html` |
 | Read weight metadata | `marrow_hub inspect weights.safetensors` |
-| Serve locally | `marrow_serve MODEL --host 127.0.0.1 --port 8080 --kv-dtype fp16` (exposes Prometheus `/metrics`) |
+| Serve locally | `marrow_serve MODEL --host 127.0.0.1 --port 8080 --kv-dtype q4_0` (or `int8`, `--lora name=dir`, GBNF `grammar`, native Qwen3.5 hybrid GGUF, `/metrics`) |
 | Connect an MCP client | Launch `marrow_mcp` over stdio, initialize and call `tools/list` (7 tools) |
 | Measure CPU operations | `marrow_bench timings.json --host-tag local` in a fresh directory |
 
 ## Editing the workspace
 
-Keep the 8 highlighted pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) along with `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood` at `caps: []` with zero unsafe code (`blood test --frozen` runs 475/475 passing tests). Keep FFI in opt-in backend packages (`marrow_cblas_sys`, `marrow_cuda`, `marrow_metal`, `marrow_cuda_nn`, `marrow_metal_nn`). Use `marrow_hub` for downloads, `marrow_serve` for networking and `marrow_mcp` for local stdio. Check each package manifest before adding a capability.
+Keep the 8 highlighted pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) along with `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood` at `caps: []` with zero unsafe code (`blood test --frozen` runs 477/477 passing tests). Keep FFI in opt-in backend packages (`marrow_cblas_sys`, `marrow_cuda`, `marrow_metal`, `marrow_cuda_nn`, `marrow_metal_nn`). Use `marrow_hub` for downloads, `marrow_serve` for networking and `marrow_mcp` for local stdio. Check each package manifest before adding a capability.
 
 ```sh
 blood check --frozen --all-errors

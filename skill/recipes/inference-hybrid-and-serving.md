@@ -40,10 +40,12 @@ Current source supports GGUF output with `--mode q8_0`, `q4_0`, `q4_k` or `iq4_x
 ## 3. OpenAI HTTP/SSE Server (`marrow_serve`)
 
 ```sh
-marrow_serve qwen3-0.6b --host 127.0.0.1 --port 8080 --kv-dtype int8
+marrow_serve qwen3-0.6b --host 127.0.0.1 --port 8080 --kv-dtype q4_0
 ```
 
-Check `GET /health`, then `GET /v1/models` before sending a prompt. `marrow_serve` activates `paged_only` KV allocation (`act_seq = min(max_seq, 512)` scratch cap, saving `903 MiB` VRAM on Qwen3-4B at `max-seq 4608`), paged Tensor Core `m16n8k16` flash prefill, and 8-warp split-KV decode on CUDA. For example, run these commands in a second Bash shell.
+Check `GET /health`, then `GET /v1/models` before sending a prompt. `marrow_serve` activates `paged_only` KV allocation (`act_seq = min(max_seq, 512)` scratch cap, saving `903 MiB` VRAM on Qwen3-4B at `max-seq 4608`), symmetric paged `q4_0` KV (`--kv-dtype q4_0`, saving `2,111 MiB` vs `int8` at `4608x16` with `e4_kv_paged_flash_tc_q4`), batched `M=2..32` `dp4a` tiling (`221.0 tok/s` at `C=32`, `512x32 q4_0`), and automatic VRAM page budgeting via `cuMemGetInfo_v2` (clamping `total_pages` with `max(10% free, 256 MiB)` headroom so oversized `--max-seq`/`--max-batch` configs avoid WDDM paging).
+
+It also wires live streaming GBNF prefix/EOS logit masking (`"grammar"` in request JSON), multi-LoRA PEFT hot-swap (`--lora name=dir` up to 8 adapters, `"lora_adapter": "name"`, isolated from the radix prefix cache with zero CUDA Graph overhead on base steps), and native `qwen35`/`qwen35moe` hybrid DeltaNet/MoE GGUF serving (`tools/marrow_serve/hybrid_serve.blood`, supporting `"enable_thinking": false`, ChatML special token IDs, and sync + SSE on `/v1/chat/completions`, `/v1/completions`, and `/v1/messages`). For example, run these commands in a second Bash shell.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -79,6 +81,6 @@ marrow_run model.onnx --device auto --in input.npy --out output.npy --trace onnx
 uv run --no-project python tools/marrow_aot.py model.pt2 out.blood --target cuda
 ```
 
-`.pt2` CUDA Graph capture uses `skip_checked_classes` and `graph_capturing` guards across embedding-based models (`bge_small` `4.402 ms`, `llama_85m` `7.428 ms`, `resnet18` `1.691 ms` on idle RTX 3060, `cos=1.0000000`), and ONNX CUDA execution runs `bge_small` in `198.034 ms` idle (`100.38 ms` boosted, `37.2x` to `73.4x` faster than Wave 1).
+`.pt2` CUDA Graph capture uses `skip_checked_classes` and `graph_capturing` guards across embedding-based models (`bge_small` `4.402 ms`, `llama_85m` `7.428 ms`, `resnet18` `1.691 ms` on idle RTX 3060, `cos=1.0000000`). `OnnxDeviceSession` (`pkg/marrow_io/onnx_session.blood`) adds persistent GPU sessions and CUDA Graph replay for static ONNX graphs (`resnet18_224_f32.onnx` `1.876 ms`, `97.5x` vs eager `182.859 ms`, `bge_small_en_v1_5_f32.onnx` `4.338 ms`, `51.0x` vs eager `221.429 ms`, both `cos=1.00000000`).
 
 For Hugging Face downloads, use `marrow_hub` (`tools/marrow_hub`), which isolates `.Process` and `.Env` outside the pure core, preserves `@commit` (`@<40-hex-sha>`) revisions in cache keys, and validates `HF_ENDPOINT` HTTPS mirrors.

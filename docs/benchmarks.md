@@ -682,6 +682,39 @@ Source: [phase6-metal4-nax-bench.json](../results/phase6-metal4-nax-bench.json) 
 | `2048^3` | `8.34` | `8.52` | `1.02x` | `0.00002` |
 | `4096^3` | `9.86` | `1.50` | `0.15x` | `0.00001` |
 
+## RTX 3060 ONNX CUDA Graph, paged `q4_0` KV, and hybrid serving
+
+Measured on RTX 3060 (`sm_86`) across `v0.3.8` (`820df4a`, `f4488ce`, `5ed62ab`) and unreleased `main` (`d4267d8`, `2f966c4`, Blood `0.0.30`).
+
+![marrow serving on RTX 3060 with Qwen3-4B Q4_K_M, paged q4_0 and INT8 KV cache.](../assets/rtx3060-serve-4k.svg)
+
+![marrow CUDA Graph and ONNX on RTX 3060.](../assets/rtx3060-graph-speedups.svg)
+
+### ONNX persistent GPU session and CUDA Graph replay
+
+| Model | Precision | Eager (ms) | CUDA Graph (ms) | Min (ms) | Speedup | Max abs vs CPU | Cosine |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `resnet18_224_f32.onnx` | F32 | `182.859` | `1.876` | `1.744` | `97.5x` | `3.725e-09` | `1.00000000` |
+| `bge_small_en_v1_5_f32.onnx` | F32 | `221.429` | `4.338` | `3.909` | `51.0x` | `2.086e-07` | `1.00000000` |
+
+### `marrow_serve` paged `q4_0` KV, `M=2..32` `dp4a`, and VRAM auto-budget
+
+| Model | Config | KV dtype | VRAM (MiB) | 4K / 3.6K prefill (tok/s) | Decode throughput |
+| --- | --- | --- | ---: | ---: | --- |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` | `4608x16` | `int8` | `8,998` | `1,540.1` | `118.9 tok/s` (`C=16`) |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` | `4608x16` | `q4_0` | `6,887` (`-2,111`) | `1,663.2` (`+8.0%`) | `113.1 tok/s` (`C=16`, `cos=1.000000`) |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` | `512x32` | `q4_0` | fits 12 GB | n/a | `221.0 tok/s` (`C=32`) |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` | `4608x32` auto-budget | `int8` | `11,689 / 12,288` | `1,749.6` (3,641 tok) | `9,216 -> 6,002` pages, zero WDDM paging |
+
+### Native `Qwen3.5-9B` hybrid serving (`marrow_serve`, `--max-seq 2048`)
+
+| Endpoint | Mode | Status | Wall (s) | Output |
+| --- | --- | ---: | ---: | --- |
+| `POST /v1/chat/completions` | Sync (`temperature=0`) | `200` | `0.431` | `'Paris'` (TTFT `409.53 ms`) |
+| `POST /v1/chat/completions` | SSE (`stream: true`) | `200` | `0.383` | `14` events + `[DONE]`, primary colors |
+| `POST /v1/messages` | Anthropic sync | `200` | `0.142` | `'4'` |
+| `POST /v1/completions` | OpenAI sync | `200` | `0.188` | `' Tokyo.\nA. True\nB'` |
+
 ## Negative results and known caveats
 
 - **Windows CPU A/A noise**: [phase1-bench-aa.json](../results/phase1-bench-aa.json) ran under ~49% desktop load (`9.6%` to `30.5%` CV). Qualified CPU A/A numbers use idle Apple Silicon.
