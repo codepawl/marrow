@@ -62,6 +62,14 @@ extern service ServeGpuSys {
     fn kv_batch_close(pool_handle: u64) = "marrow_run_kv_batch_close"
     fn kv_batch_lora_register(pool_handle: u64, adapter_id: i32, layer_idx: u64, proj_kind: i32, rank: u64, in_dim: u64, out_dim: u64, scale: f32, @ptr h_a: [f32], @ptr h_b: [f32]) -> i32 = "marrow_run_kv_batch_lora_register"
     fn kv_batch_set_slot_lora(pool_handle: u64, slot: u64, adapter_id: i32) -> i32 = "marrow_run_kv_batch_set_slot_lora"
+    fn hybrid_last_error(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_run_hybrid_last_error"
+    fn hybrid_create(mut out_handle: u64, @ptr shape: [i32], shape_len: u64, @ptr layer_is_linear: [i32], linear_len: u64, rms_eps: f32, rope_theta: f32) -> i32 = "marrow_run_hybrid_create"
+    fn hybrid_load_tensor(handle: u64, @ptr name_ptr: [u8], name_len: u64, ggml_type: i32, @ptr data: [u8], byte_len: u64, rows: i32, cols: i32) -> i32 = "marrow_run_hybrid_load_tensor"
+    fn hybrid_prefill(handle: u64, @ptr ids: [i32], count: i32, @ptr mut out_logits: [f32]) -> i32 = "marrow_run_hybrid_prefill"
+    fn hybrid_decode_greedy(handle: u64, token_id: i32, mut out_next: i32) -> i32 = "marrow_run_hybrid_decode_greedy"
+    fn hybrid_kv_len(handle: u64) -> i32 = "marrow_run_hybrid_kv_len"
+    fn hybrid_reset(handle: u64) -> i32 = "marrow_run_hybrid_reset"
+    fn hybrid_close(handle: u64) = "marrow_run_hybrid_close"
 }
 
 layer DiskByteSource: marrow_io.ByteSource needs { DiskFsSys } {
@@ -1287,17 +1295,17 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     } catch {
         _ => .None
     }
-    let gguf_hdr_opt: Option<Vec<u8>> = if is_gguf && tok_bytes_opt.is_none() {
-        let hdr_res: Result<Vec<u8>, marrow_core.MarrowError> = provide { DiskByteSource } {
+    let gguf_hdr_opt: Option<(Vec<u8>, u64)> = if is_gguf {
+        let hdr_res: Result<(Vec<u8>, u64), marrow_core.MarrowError> = provide { DiskByteSource } {
             try {
-                let (hdr, _fsize) = marrow_io.read_gguf_header_streaming(model_path.clone())?
-                .Ok(move hdr)
+                let (hdr, fsize) = marrow_io.read_gguf_header_streaming(model_path.clone())?
+                .Ok((move hdr, fsize))
             } catch {
                 err => .Err(err)
             }
         }
         match hdr_res {
-            .Ok(hdr) => .Some(move hdr)
+            .Ok(pair) => .Some(move pair)
             .Err(err) => { std.sys.Stdio.write_err_bytes("marrow_serve: gguf header read failed: ${std.text.show(err)}\n") catch { _ => {} }; return 5u8 }
         }
     } else {
@@ -1311,7 +1319,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         } catch {
             err => .Err("tokenizer parse failed: ${std.text.show(err)}")
         }
-    } else if gguf_hdr_opt is .Some(gb) {
+    } else if gguf_hdr_opt is .Some((gb, _fsize)) {
         try {
             let gt = marrow_io.read_gguf_tokenizer_full(gb.view_of())?
             if !gt.tokens.is_empty() {
@@ -1340,6 +1348,25 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         marrow_tokenizer.parse_tokenizer_config_json(cb.view_of())
     } catch {
         _ => marrow_tokenizer.TokenizerConfig { bos_token: "", eos_token: "", chat_template: embedded_template }
+    }
+
+    // Dispatch native Qwen3.5 / Qwen3.5-MoE hybrid DeltaNet GGUF models to the hybrid server.
+    if gguf_hdr_opt is .Some((hdr, fsize)) {
+        let gmeta_opt: Option<marrow_io.GgufModelMeta> = try {
+            let gm = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize)?
+            .Some(move gm)
+        } catch {
+            _ => .None
+        }
+        if gmeta_opt is .Some(gm) {
+            if gm.arch == "qwen35" || gm.arch == "qwen35moe" {
+                return run_hybrid_server(
+                    model_path, model_id, model_json, host, port, api_key,
+                    max_seq, max_requests, reasoning_budget,
+                    move hdr, fsize, gm, move tok, tok_cfg,
+                )
+            }
+        }
     }
 
     // Auto-detect sharded HF safetensors index when present.

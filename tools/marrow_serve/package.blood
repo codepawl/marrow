@@ -11,7 +11,7 @@ Package {
         }
         linux: Link {
             c_sources: ["serve_shim.c"]
-            libs: ["dl", "m"]
+            libs: ["dl", "m", "pthread"]
         }
         macos: Link {
             c_sources: ["serve_metal_shim.m"]
@@ -26,5 +26,6 @@ Package {
         Dep { name: "marrow_tokenizer" }
         Dep { name: "marrow_grammar" }
         Dep { name: "marrow_serve", caps: [.Net, .Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "gguf", source: .Blood }
     ]
 }
