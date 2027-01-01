@@ -17,7 +17,7 @@ typedef struct {
 
 typedef struct {
     int32_t active;
-    int32_t kv_dtype; /* 0=F32, 1=FP16, 2=INT8 */
+    int32_t kv_dtype; /* 0=F32, 1=FP16, 2=INT8, 3=Q4_0 */
     uint64_t session_handle;
     uint64_t max_batch;
     uint64_t max_seq;
@@ -80,10 +80,19 @@ static CudaKvPagedPool* kv_get_paged(uint64_t handle) {
     return p->active ? p : NULL;
 }
 
-static uint64_t kv_paged_elem_bytes(int32_t kv_dtype) {
-    if (kv_dtype == 1) return 2u;
-    if (kv_dtype == 2) return 1u;
-    return 4u;
+static uint64_t kv_paged_page_bytes(const CudaKvPagedPool* p) {
+    uint64_t toks = p->kv_heads * CUDA_KV_PAGE_TOKENS;
+    if (p->kv_dtype == 1) return toks * p->head_dim * 2u;
+    if (p->kv_dtype == 2) return toks * p->head_dim;
+    if (p->kv_dtype == 3) return toks * (p->head_dim >> 1);
+    return toks * p->head_dim * 4u;
+}
+
+static uint64_t kv_paged_scale_page_bytes(const CudaKvPagedPool* p) {
+    uint64_t toks = p->kv_heads * CUDA_KV_PAGE_TOKENS;
+    if (p->kv_dtype == 2) return toks * sizeof(float);
+    if (p->kv_dtype == 3) return toks * (p->head_dim >> 5) * sizeof(float);
+    return 0u;
 }
 
 static int32_t kv_paged_alloc_page(CudaKvPagedPool* p) {
@@ -196,13 +205,16 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     /* Select KV dtype matching session when E4 kernels are available. */
     int32_t eff_dt = 0;
     if (s->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
+    else if (s->kv_dtype == 3 && s->head_dim <= 256u && (s->head_dim & 31u) == 0u &&
+             g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_q4 && g_train.fn_e4_kv_paged_sdpa_q4) eff_dt = 3;
     else if ((s->kv_dtype == 2 || s->kv_dtype == 3) && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) eff_dt = 2;
     else if (s->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
     p->kv_dtype = eff_dt;
 
+    int32_t has_scales = (eff_dt == 2 || eff_dt == 3);
     p->k_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
     p->v_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
-    if (eff_dt == 2) {
+    if (has_scales) {
         p->k_scale_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
         p->v_scale_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
     }
@@ -212,22 +224,21 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     p->h_tbl_tmp = (int32_t*)malloc((size_t)(max_batch * max_blocks) * sizeof(int32_t));
     p->h_pos_tmp = (uint32_t*)calloc((size_t)max_batch, sizeof(uint32_t));
     if (!p->k_pool || !p->v_pool || !p->h_block_table || !p->h_slot_pos || !p->h_page_refcount || !p->h_tbl_tmp || !p->h_pos_tmp ||
-        (eff_dt == 2 && (!p->k_scale_pool || !p->v_scale_pool))) {
+        (has_scales && (!p->k_scale_pool || !p->v_scale_pool))) {
         marrow_cuda_kv_batch_close((uint64_t)(idx + 1));
         return -4;
     }
     for (uint64_t i = 0u; i < max_batch * max_blocks; ++i) p->h_block_table[i] = -1;
 
-    uint64_t layer_elems = total_pages * s->kv_heads * CUDA_KV_PAGE_TOKENS * s->head_dim;
-    uint64_t eb = kv_paged_elem_bytes(eff_dt);
-    uint64_t scale_elems = total_pages * s->kv_heads * CUDA_KV_PAGE_TOKENS;
+    uint64_t layer_bytes = total_pages * kv_paged_page_bytes(p);
+    uint64_t layer_scale_bytes = total_pages * kv_paged_scale_page_bytes(p);
     int32_t rc = 0;
     for (uint64_t l = 0u; l < s->depth; ++l) {
-        rc |= marrow_cuda_train_alloc(layer_elems * eb, &p->k_pool[l]);
-        rc |= marrow_cuda_train_alloc(layer_elems * eb, &p->v_pool[l]);
-        if (eff_dt == 2) {
-            rc |= marrow_cuda_train_alloc(scale_elems * sizeof(float), &p->k_scale_pool[l]);
-            rc |= marrow_cuda_train_alloc(scale_elems * sizeof(float), &p->v_scale_pool[l]);
+        rc |= marrow_cuda_train_alloc(layer_bytes, &p->k_pool[l]);
+        rc |= marrow_cuda_train_alloc(layer_bytes, &p->v_pool[l]);
+        if (has_scales) {
+            rc |= marrow_cuda_train_alloc(layer_scale_bytes, &p->k_scale_pool[l]);
+            rc |= marrow_cuda_train_alloc(layer_scale_bytes, &p->v_scale_pool[l]);
         }
     }
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
@@ -247,6 +258,21 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     rc |= marrow_cuda_train_alloc(max_batch * s->hidden * sizeof(float), &p->d_up);
     rc |= marrow_cuda_train_alloc(max_batch * s->vocab * sizeof(float), &p->d_logits);
     rc |= marrow_cuda_train_alloc(max_batch * sizeof(uint32_t), &p->d_out_tokens);
+    /* Pre-allocate dp4a scratch buffers for max_batch so paged CUDA Graph capture never reallocates. */
+    uint64_t dp4a_m = (max_batch <= 32u) ? max_batch : 32u;
+    uint64_t max_k = s->dim;
+    if (s->hidden > max_k) max_k = s->hidden;
+    if (qd > max_k) max_k = qd;
+    uint64_t max_n = s->dim;
+    if (s->hidden > max_n) max_n = s->hidden;
+    if (qd > max_n) max_n = qd;
+    if (s->vocab > max_n) max_n = s->vocab;
+    if (max_k >= 32u) {
+        rc |= kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, (size_t)(dp4a_m * (max_k >> 5) * 48u));
+    }
+    if (max_n > 0u) {
+        rc |= kv_ensure_tmp_s(&s->d_row_tmp, &s->row_tmp_bytes, (size_t)(dp4a_m * max_n * sizeof(float)));
+    }
     if (p_cuMemHostAlloc) {
         void* pt = NULL;
         if (p_cuMemHostAlloc(&pt, (size_t)(max_batch * sizeof(uint32_t)), 0u) == 0) p->h_tokens_pin = (uint32_t*)pt;
@@ -333,7 +359,7 @@ static int32_t kv_paged_residual_proj(
  * that weight kind k1 consumes for (seq_q, k_dim). Supports kinds 1..7 and 9. */
 static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, uint64_t k_dim) {
     if (k0 >= 4 && k0 <= 7 && k1 >= 4 && k1 <= 7) {
-        if (seq_q <= 8u) return 1;
+        if (seq_q <= 32u) return 1;
         return (k_dim >= 16u);
     }
     int32_t p0 = 0;
@@ -341,7 +367,7 @@ static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, ui
     else if (k0 == 2) p0 = ((seq_q >= 2u && seq_q <= 32u && (k_dim & 31u) == 0u && g_train.fn_gemm_q8_w8a16 != NULL) ||
                             (seq_q >= 4u && k_dim >= 16u && (k_dim & 3u) == 0u && g_train.fn_deq_q8_f16_v4 != NULL));
     else if (k0 == 3) p0 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 7u) == 0u && g_train.fn_deq_q4_f16_v8 != NULL);
-    else if (k0 >= 4 && k0 <= 7) p0 = (seq_q >= 9u && k_dim >= 16u);
+    else if (k0 >= 4 && k0 <= 7) p0 = (seq_q >= 33u && k_dim >= 16u);
     else if (k0 == 9) p0 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 255u) == 0u);
     if (!p0) return 0;
     int32_t p1 = 0;
@@ -349,7 +375,7 @@ static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, ui
     else if (k1 == 2) p1 = ((seq_q >= 2u && seq_q <= 32u && (k_dim & 31u) == 0u && g_train.fn_gemm_q8_w8a16 != NULL) ||
                             (seq_q >= 4u && k_dim >= 16u && (k_dim & 3u) == 0u && g_train.fn_deq_q8_f16_v4 != NULL));
     else if (k1 == 3) p1 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 7u) == 0u && g_train.fn_deq_q4_f16_v8 != NULL);
-    else if (k1 >= 4 && k1 <= 7) p1 = (seq_q >= 9u && k_dim >= 16u);
+    else if (k1 >= 4 && k1 <= 7) p1 = (seq_q >= 33u && k_dim >= 16u);
     else if (k1 == 9) p1 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 255u) == 0u);
     return p1;
 }
@@ -457,6 +483,24 @@ static int32_t kv_paged_launch_forward(
                 &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
             };
             p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f16, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
+        } else if (p->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_q4 && g_train.fn_e4_kv_paged_sdpa_q4) {
+            void* rq[8] = {
+                &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq,
+                &batch_n, &s->heads, &s->head_dim, &s->rope_mscale
+            };
+            kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
+            void* ri[14] = {
+                &p->d_k_in, &p->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l],
+                &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq,
+                &batch_n, &p->max_blocks_per_seq, &s->kv_heads, &s->head_dim, &s->rope_mscale
+            };
+            p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_q4, (unsigned int)(batch_n * s->kv_heads), 1, 1, 128, 1, 1, 0, st, ri, NULL);
+            void* ap[16] = {
+                &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l],
+                &p->d_block_table, &p->d_slot_pos, &p->d_attn_out,
+                &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
+            };
+            p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_q4, (unsigned int)(batch_n * s->heads), 1, 1, 256, 1, 1, 0, st, ap, NULL);
         } else if (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) {
             void* rq[8] = {
                 &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq,
@@ -553,7 +597,8 @@ static int32_t kv_paged_decode_step_impl(
     int32_t* tbl_tmp = p->h_tbl_pin ? p->h_tbl_pin : p->h_tbl_tmp;
     uint32_t* pos_tmp = p->h_pos_pin ? p->h_pos_pin : p->h_pos_tmp;
     uint32_t* tok_src = p->h_tokens_pin ? p->h_tokens_pin : NULL;
-    uint64_t eb = kv_paged_elem_bytes(p->kv_dtype);
+    uint64_t page_bytes = kv_paged_page_bytes(p);
+    uint64_t s_bytes = kv_paged_scale_page_bytes(p);
     int32_t want_logits = (logits_out != NULL) ? 1 : 0;
     int32_t want_argmax = (out_tokens != NULL && logits_out == NULL) ? 1 : 0;
 
@@ -573,14 +618,12 @@ static int32_t kv_paged_decode_step_impl(
             int32_t old_p = row[lblk];
             int32_t new_p = kv_paged_alloc_page(p);
             if (new_p < 0) return -6;
-            uint64_t page_bytes = p->kv_heads * CUDA_KV_PAGE_TOKENS * p->head_dim * eb;
             uint64_t src_off = (uint64_t)old_p * page_bytes;
             uint64_t dst_off = (uint64_t)new_p * page_bytes;
             for (uint64_t l = 0u; l < p->depth; ++l) {
                 p_cuMemcpyDtoDAsync_v2((CUdeviceptr)(p->k_pool[l] + dst_off), (CUdeviceptr)(p->k_pool[l] + src_off), (size_t)page_bytes, st);
                 p_cuMemcpyDtoDAsync_v2((CUdeviceptr)(p->v_pool[l] + dst_off), (CUdeviceptr)(p->v_pool[l] + src_off), (size_t)page_bytes, st);
-                if (p->kv_dtype == 2) {
-                    uint64_t s_bytes = p->kv_heads * CUDA_KV_PAGE_TOKENS * sizeof(float);
+                if (s_bytes > 0u) {
                     uint64_t s_src = (uint64_t)old_p * s_bytes;
                     uint64_t s_dst = (uint64_t)new_p * s_bytes;
                     p_cuMemcpyDtoDAsync_v2((CUdeviceptr)(p->k_scale_pool[l] + s_dst), (CUdeviceptr)(p->k_scale_pool[l] + s_src), (size_t)s_bytes, st);
@@ -722,7 +765,8 @@ MARROW_API int32_t marrow_cuda_kv_batch_step_no_logits(
 static int32_t kv_paged_ensure_slot_pages(CudaKvPagedPool* p, CudaKvSession* s, uint64_t slot, uint64_t start_pos, uint64_t count) {
     if (slot >= p->max_batch || count == 0u) return -1;
     if (start_pos + count > p->max_seq) return -5;
-    uint64_t eb = kv_paged_elem_bytes(p->kv_dtype);
+    uint64_t page_bytes = kv_paged_page_bytes(p);
+    uint64_t s_bytes = kv_paged_scale_page_bytes(p);
     CUstream st = kv_stream(s);
     int32_t* row = &p->h_block_table[slot * p->max_blocks_per_seq];
     uint64_t first_blk = start_pos / CUDA_KV_PAGE_TOKENS;
@@ -743,14 +787,12 @@ static int32_t kv_paged_ensure_slot_pages(CudaKvPagedPool* p, CudaKvSession* s, 
             int32_t old_p = row[lblk];
             int32_t new_p = kv_paged_alloc_page(p);
             if (new_p < 0) return -6;
-            uint64_t page_bytes = p->kv_heads * CUDA_KV_PAGE_TOKENS * p->head_dim * eb;
             uint64_t src_off = (uint64_t)old_p * page_bytes;
             uint64_t dst_off = (uint64_t)new_p * page_bytes;
             for (uint64_t l = 0u; l < p->depth; ++l) {
                 p_cuMemcpyDtoDAsync_v2((CUdeviceptr)(p->k_pool[l] + dst_off), (CUdeviceptr)(p->k_pool[l] + src_off), (size_t)page_bytes, st);
                 p_cuMemcpyDtoDAsync_v2((CUdeviceptr)(p->v_pool[l] + dst_off), (CUdeviceptr)(p->v_pool[l] + src_off), (size_t)page_bytes, st);
-                if (p->kv_dtype == 2) {
-                    uint64_t s_bytes = p->kv_heads * CUDA_KV_PAGE_TOKENS * sizeof(float);
+                if (s_bytes > 0u) {
                     uint64_t s_src = (uint64_t)old_p * s_bytes;
                     uint64_t s_dst = (uint64_t)new_p * s_bytes;
                     p_cuMemcpyDtoDAsync_v2((CUdeviceptr)(p->k_scale_pool[l] + s_dst), (CUdeviceptr)(p->k_scale_pool[l] + s_src), (size_t)s_bytes, st);
@@ -774,8 +816,9 @@ static int32_t kv_paged_prefill_chunk_internal(
     int32_t* row = &p->h_block_table[slot * p->max_blocks_per_seq];
     int32_t can_f16 = (p->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_chunk_f16 && g_train.fn_e4_kv_paged_causal_sdpa_f16);
     int32_t can_i8 = (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q_chunk && g_train.fn_e4_kv_paged_rope_chunk_i8 && g_train.fn_e4_kv_paged_causal_sdpa_i8);
+    int32_t can_q4 = (p->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_q_chunk && g_train.fn_e4_kv_paged_rope_chunk_q4 && g_train.fn_e4_kv_paged_causal_sdpa_q4);
     int32_t can_f32 = (p->kv_dtype == 0 && g_train.fn_e4_kv_paged_rope_chunk_f32 && g_train.fn_e4_kv_paged_causal_sdpa_f32);
-    if (!can_f16 && !can_i8 && !can_f32) return -99;
+    if (!can_f16 && !can_i8 && !can_q4 && !can_f32) return -99;
 
     uint64_t max_chunk = (s->act_seq > 0u) ? s->act_seq : s->max_seq;
     if (max_chunk > 512u) max_chunk = 512u;
@@ -831,6 +874,25 @@ static int32_t kv_paged_prefill_chunk_internal(
                     p_cuLaunchKernel(g_train.fn_e4_kv_paged_flash_prefill_f16, (unsigned int)((chunk + 15u) / 16u), (unsigned int)s->heads, 1, 512, 1, 1, 0, st, ap, NULL);
                 } else {
                     p_cuLaunchKernel(g_train.fn_e4_kv_paged_causal_sdpa_f16, (unsigned int)chunk, (unsigned int)s->heads, 1, 256, 1, 1, 0, st, ap, NULL);
+                }
+            } else if (can_q4) {
+                void* rq[8] = { &s->d_q_in, &s->d_q_rot, &start_pos, &chunk, &s->d_inv_freq, &s->heads, &s->head_dim, &s->rope_mscale };
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q_chunk, rope_n, rq, st);
+                void* ri[13] = {
+                    &s->d_k_in, &s->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l],
+                    &p->d_block_table, &start_pos, &chunk, &s->d_inv_freq,
+                    &s->kv_heads, &s->head_dim, &s->rope_mscale
+                };
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_chunk_q4, (unsigned int)(chunk * s->kv_heads), 1, 1, 128, 1, 1, 0, st, ri, NULL);
+                void* ap[15] = {
+                    &s->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l],
+                    &p->d_block_table, &start_pos, &s->d_attn_out,
+                    &chunk, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
+                };
+                if (g_train.fn_e4_kv_paged_flash_tc_q4 && (s->head_dim == 64u || s->head_dim == 128u)) {
+                    p_cuLaunchKernel(g_train.fn_e4_kv_paged_flash_tc_q4, (unsigned int)((chunk + 63u) / 64u), (unsigned int)s->heads, 1, 128, 1, 1, 0, st, ap, NULL);
+                } else {
+                    p_cuLaunchKernel(g_train.fn_e4_kv_paged_causal_sdpa_q4, (unsigned int)chunk, (unsigned int)s->heads, 1, 256, 1, 1, 0, st, ap, NULL);
                 }
             } else if (can_i8) {
                 void* rq[8] = { &s->d_q_in, &s->d_q_rot, &start_pos, &chunk, &s->d_inv_freq, &s->heads, &s->head_dim, &s->rope_mscale };
@@ -1022,6 +1084,13 @@ MARROW_API int32_t marrow_cuda_kv_forward_hidden(
                 kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
                 void* ap[14] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
                 p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f16, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+            } else if (p->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_q4 && g_train.fn_e4_kv_paged_sdpa_q4) {
+                void* rq[8] = { &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq, &one, &s->heads, &s->head_dim, &s->rope_mscale };
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
+                void* ri[14] = { &p->d_k_in, &p->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->kv_heads, &s->head_dim, &s->rope_mscale };
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_q4, (unsigned int)s->kv_heads, 1, 1, 128, 1, 1, 0, st, ri, NULL);
+                void* ap[16] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_q4, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
             } else if (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) {
                 void* rq[8] = { &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq, &one, &s->heads, &s->head_dim, &s->rope_mscale };
                 kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
@@ -1286,6 +1355,13 @@ MARROW_API int32_t marrow_cuda_kv_e4_forward_raw_hidden(
                 kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
                 void* ap[14] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
                 p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_f16, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
+            } else if (p->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_q4 && g_train.fn_e4_kv_paged_sdpa_q4) {
+                void* rq[8] = { &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq, &one, &s->heads, &s->head_dim, &s->rope_mscale };
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);
+                void* ri[14] = { &p->d_k_in, &p->d_v_in, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq, &one, &p->max_blocks_per_seq, &s->kv_heads, &s->head_dim, &s->rope_mscale };
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_rope_q4, (unsigned int)s->kv_heads, 1, 1, 128, 1, 1, 0, st, ri, NULL);
+                void* ap[16] = { &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->k_scale_pool[l], &p->v_scale_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out, &one, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win };
+                p_cuLaunchKernel(g_train.fn_e4_kv_paged_sdpa_q4, (unsigned int)s->heads, 1, 1, 256, 1, 1, 0, st, ap, NULL);
             } else if (p->kv_dtype == 2 && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) {
                 void* rq[8] = { &p->d_q_in, &p->d_q_rot, &p->d_slot_pos, &s->d_inv_freq, &one, &s->heads, &s->head_dim, &s->rope_mscale };
                 kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_q, rope_n, rq, st);

@@ -537,7 +537,7 @@ static int32_t kv_linear_dispatch_s(
                     return 0;
                 }
             }
-            if (seq_q >= 2u && seq_q <= 8u && s && g_decode.fn_quantize_q8_1) {
+            if (seq_q >= 2u && seq_q <= 32u && s && g_decode.fn_quantize_q8_1) {
                 CUfunction gemm_fn = (w->kind == 4) ? g_decode.fn_gemm_q4_k_dp4a
                                    : (w->kind == 5) ? g_decode.fn_gemm_q5_k_dp4a
                                    : (w->kind == 6) ? g_decode.fn_gemm_q6_k_dp4a
@@ -562,8 +562,9 @@ static int32_t kv_linear_dispatch_s(
                     uint64_t w_ptr = w->d_q;
                     uint64_t out_ptr = add_to_out ? (uint64_t)s->d_row_tmp : d_y;
                     int32_t m32 = (int32_t)seq_q, n32 = (int32_t)n, k32 = (int32_t)k;
+                    unsigned int grid_y = (unsigned int)((seq_q + 7u) / 8u);
                     void* gp[6] = { &w_ptr, &q8_ptr, &out_ptr, &m32, &n32, &k32 };
-                    if (p_cuLaunchKernel(gemm_fn, (unsigned int)n32, 1, 1, 128, 1, 1, 0, st, gp, NULL) != 0) return -28;
+                    if (p_cuLaunchKernel(gemm_fn, (unsigned int)n32, grid_y, 1, 128, 1, 1, 0, st, gp, NULL) != 0) return -28;
                     if (add_to_out) {
                         uint64_t total_out = seq_q * n;
                         void* ap[4] = { &d_y, &out_ptr, &d_y, &total_out };

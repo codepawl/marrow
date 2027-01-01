@@ -6474,7 +6474,10 @@ t_gemm_q4_k_dp4a_f32(
 ) {
     __shared__ float smem[4][8];
     const int row = (int)blockIdx.x;
-    if (row >= rows || m <= 0 || m > 8) return;
+    const int m_base = (int)blockIdx.y * 8;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 8) ? 8 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int blk_off = lane >> 3;
@@ -6512,9 +6515,9 @@ t_gemm_q4_k_dp4a_f32(
             const int q1x = (int)((qv.x >> 4) & 0x0F0F0F0Fu), q1y = (int)((qv.y >> 4) & 0x0F0F0F0Fu);
             const int q1z = (int)((qv.z >> 4) & 0x0F0F0F0Fu), q1w = (int)((qv.w >> 4) & 0x0F0F0F0Fu);
             const size_t x_blk = (size_t)blk_idx * 8u;
-            for (int t = 0; t < m; ++t) {
-                const MarrowBlockQ8_1* bx0 = xq + (size_t)t * xq_stride + x_blk + sb0;
-                const MarrowBlockQ8_1* bx1 = xq + (size_t)t * xq_stride + x_blk + sb1;
+            for (int t = 0; t < m_tile; ++t) {
+                const MarrowBlockQ8_1* bx0 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb0;
+                const MarrowBlockQ8_1* bx1 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb1;
                 const int4 x_lo = __ldg(reinterpret_cast<const int4*>(bx0->qs + half * 4));
                 const int4 x_hi = __ldg(reinterpret_cast<const int4*>(bx1->qs + half * 4));
                 int s0 = 0, s1 = 0;
@@ -6529,13 +6532,13 @@ t_gemm_q4_k_dp4a_f32(
             }
         }
     }
-    for (int t = 0; t < m; ++t) {
+    for (int t = 0; t < m_tile; ++t) {
         const float sum = marrow_warp_sum_f32(acc[t]);
         if (lane == 0) smem[warp][t] = sum;
     }
     __syncthreads();
-    if (warp == 0 && lane < m) {
-        y[(size_t)lane * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+    if (warp == 0 && lane < m_tile) {
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
     }
 }
 
@@ -6548,7 +6551,10 @@ t_gemm_q5_k_dp4a_f32(
 ) {
     __shared__ float smem[4][8];
     const int row = (int)blockIdx.x;
-    if (row >= rows || m <= 0 || m > 8) return;
+    const int m_base = (int)blockIdx.y * 8;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 8) ? 8 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int blk_off = lane >> 3;
@@ -6591,9 +6597,9 @@ t_gemm_q5_k_dp4a_f32(
             const int q1z = (int)(((qv.z >> 4) & 0x0F0F0F0Fu) | (((hv.z >> qh_sh_hi) & 0x01010101u) << 4));
             const int q1w = (int)(((qv.w >> 4) & 0x0F0F0F0Fu) | (((hv.w >> qh_sh_hi) & 0x01010101u) << 4));
             const size_t x_blk = (size_t)blk_idx * 8u;
-            for (int t = 0; t < m; ++t) {
-                const MarrowBlockQ8_1* bx0 = xq + (size_t)t * xq_stride + x_blk + sb0;
-                const MarrowBlockQ8_1* bx1 = xq + (size_t)t * xq_stride + x_blk + sb1;
+            for (int t = 0; t < m_tile; ++t) {
+                const MarrowBlockQ8_1* bx0 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb0;
+                const MarrowBlockQ8_1* bx1 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb1;
                 const int4 x_lo = __ldg(reinterpret_cast<const int4*>(bx0->qs + half * 4));
                 const int4 x_hi = __ldg(reinterpret_cast<const int4*>(bx1->qs + half * 4));
                 int s0 = 0, s1 = 0;
@@ -6608,13 +6614,13 @@ t_gemm_q5_k_dp4a_f32(
             }
         }
     }
-    for (int t = 0; t < m; ++t) {
+    for (int t = 0; t < m_tile; ++t) {
         const float sum = marrow_warp_sum_f32(acc[t]);
         if (lane == 0) smem[warp][t] = sum;
     }
     __syncthreads();
-    if (warp == 0 && lane < m) {
-        y[(size_t)lane * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+    if (warp == 0 && lane < m_tile) {
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
     }
 }
 
@@ -6627,7 +6633,10 @@ t_gemm_q6_k_dp4a_f32(
 ) {
     __shared__ float smem[4][8];
     const int row = (int)blockIdx.x;
-    if (row >= rows || m <= 0 || m > 8) return;
+    const int m_base = (int)blockIdx.y * 8;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 8) ? 8 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int blk_off = lane >> 3;
@@ -6673,11 +6682,11 @@ t_gemm_q6_k_dp4a_f32(
             const float wsc2 = d * (float)__ldg(sc_base + is + 4);
             const float wsc3 = d * (float)__ldg(sc_base + is + 6);
             const size_t x_blk = (size_t)blk_idx * 8u + (size_t)half * 4u;
-            for (int t = 0; t < m; ++t) {
-                const MarrowBlockQ8_1* bx0 = xq + (size_t)t * xq_stride + x_blk + 0;
-                const MarrowBlockQ8_1* bx1 = xq + (size_t)t * xq_stride + x_blk + 1;
-                const MarrowBlockQ8_1* bx2 = xq + (size_t)t * xq_stride + x_blk + 2;
-                const MarrowBlockQ8_1* bx3 = xq + (size_t)t * xq_stride + x_blk + 3;
+            for (int t = 0; t < m_tile; ++t) {
+                const MarrowBlockQ8_1* bx0 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 0;
+                const MarrowBlockQ8_1* bx1 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 1;
+                const MarrowBlockQ8_1* bx2 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 2;
+                const MarrowBlockQ8_1* bx3 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 3;
                 const int2 x0 = __ldg(reinterpret_cast<const int2*>(bx0->qs + sub * 2));
                 const int2 x1 = __ldg(reinterpret_cast<const int2*>(bx1->qs + sub * 2));
                 const int2 x2 = __ldg(reinterpret_cast<const int2*>(bx2->qs + sub * 2));
@@ -6693,13 +6702,13 @@ t_gemm_q6_k_dp4a_f32(
             }
         }
     }
-    for (int t = 0; t < m; ++t) {
+    for (int t = 0; t < m_tile; ++t) {
         const float sum = marrow_warp_sum_f32(acc[t]);
         if (lane == 0) smem[warp][t] = sum;
     }
     __syncthreads();
-    if (warp == 0 && lane < m) {
-        y[(size_t)lane * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+    if (warp == 0 && lane < m_tile) {
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
     }
 }
 
@@ -6712,7 +6721,10 @@ t_gemm_q8_0_dp4a_f32(
 ) {
     __shared__ float smem[4][8];
     const int row = (int)blockIdx.x;
-    if (row >= rows || m <= 0 || m > 8) return;
+    const int m_base = (int)blockIdx.y * 8;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 8) ? 8 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int blk_in_warp = lane >> 2;
@@ -6729,21 +6741,21 @@ t_gemm_q8_0_dp4a_f32(
         const uint16_t* w16 = reinterpret_cast<const uint16_t*>(blk + 2 + sub * 8);
         const int wq0 = (int)((uint32_t)__ldcs(w16 + 0) | ((uint32_t)__ldcs(w16 + 1) << 16));
         const int wq1 = (int)((uint32_t)__ldcs(w16 + 2) | ((uint32_t)__ldcs(w16 + 3) << 16));
-        for (int t = 0; t < m; ++t) {
-            const MarrowBlockQ8_1* bx = xq + (size_t)t * xq_stride + b;
+        for (int t = 0; t < m_tile; ++t) {
+            const MarrowBlockQ8_1* bx = xq + (size_t)(m_base + t) * xq_stride + b;
             const int2 xv = __ldg(reinterpret_cast<const int2*>(bx->qs + sub * 2));
             int dot = __dp4a(wq0, xv.x, 0);
             dot = __dp4a(wq1, xv.y, dot);
             acc[t] = fmaf(dw * __ldg(&bx->d), (float)dot, acc[t]);
         }
     }
-    for (int t = 0; t < m; ++t) {
+    for (int t = 0; t < m_tile; ++t) {
         const float sum = marrow_warp_sum_f32(acc[t]);
         if (lane == 0) smem[warp][t] = sum;
     }
     __syncthreads();
-    if (warp == 0 && lane < m) {
-        y[(size_t)lane * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+    if (warp == 0 && lane < m_tile) {
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
     }
 }
 
