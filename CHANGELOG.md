@@ -4,6 +4,12 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+## [0.3.10] - 2027-01-02
+
+- The portable `marrow` launcher checks GitHub for new stable releases in the background during interactive use. Set `MARROW_NO_UPDATE_CHECK=1` to disable reminders.
+- Run `marrow update --check` to check now or `marrow update` to install the full bundle. The updater verifies SHA-256 and the runner and Hub versions before switching. It keeps the previous installation next to the new one.
+- Users on v0.3.9 or earlier need to [install a new bundle once](docs/getting-started.md#upgrade-an-existing-installation) to get these commands.
+
 ## [0.3.9] - 2027-01-02
 
 ### Model loading and inference

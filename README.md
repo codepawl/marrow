@@ -22,17 +22,19 @@
 
 ## Install
 
-Download the **[v0.3.9 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.9)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required. [Upgrade an existing installation](docs/getting-started.md#upgrade-an-existing-installation).
+Download the **[v0.3.10 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.10)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required. [Upgrade an existing installation](docs/getting-started.md#upgrade-an-existing-installation).
 
 | Platform | Full download | Setup and checksum |
 | --- | --- | --- |
-| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.9/marrow-0.3.9-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
-| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.9/marrow-0.3.9-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
-| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.9/marrow-0.3.9-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.10/marrow-0.3.10-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
+| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.10/marrow-0.3.10-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.10/marrow-0.3.10-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+
+Use `marrow update` to install a new release or `marrow update --check` to check first. If you have v0.3.9 or earlier, download the full bundle once to get the updater.
 
 The runner, Hub, HTTP server, MCP server and CPU benchmark run without Python. Windows and Linux bundles include CUDA kernels. For NVIDIA acceleration, install a compatible driver and cuBLASLt. The macOS build includes Metal support.
 
-The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.9) are also available without the CUDA modules or project files.
+The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.10) are also available without the CUDA modules or project files.
 
 The eleven core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`, `marrow_distributions`, `marrow_test`, `marrow_cblas`) are pure Blood with `caps: []` and zero `unsafe` blocks. CUDA, Metal, CBLAS FFI, and host OS shims live in separate opt-in packages outside the core workspace.
 

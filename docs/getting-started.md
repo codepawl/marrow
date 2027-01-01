@@ -23,16 +23,39 @@ Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct d
 
 ## Run a prebuilt executable
 
-The [v0.3.9 bundles](https://github.com/codepawl/marrow/releases/tag/v0.3.9) include the five native tools, a project launcher, the Hybrid 25M trainer, examples, docs and the agent skill. Start in a writable directory. The commands check SHA-256 before extraction and set PATH for this shell.
+The [v0.3.10 bundles](https://github.com/codepawl/marrow/releases/tag/v0.3.10) include the five native tools, a project launcher, the Hybrid 25M trainer, examples, docs and the agent skill. Start in a writable directory. The commands check SHA-256 before extraction and set PATH for this shell.
 
 ### Upgrade an existing installation
 
-Marrow does not check for updates or install them automatically. Download
-the full bundle from [Releases](https://github.com/codepawl/marrow/releases),
-verify its checksum and extract it into a new directory. Put the new
-`build` directory first on PATH and run `marrow_run --version` and
-`marrow_run doctor --json`. Keep the CUDA modules from the same bundle
-alongside the executables. Your weights and checkpoints can stay where they are.
+**On v0.3.9 or earlier**, [download a full bundle](https://github.com/codepawl/marrow/releases/latest)
+once using the platform instructions below. Put its `build` directory first on PATH.
+Check `marrow --version` and `marrow_run doctor --json`.
+
+**From v0.3.10 onward**, close any running servers or training jobs and run this
+from outside the installation directory.
+
+```sh
+marrow update
+```
+
+The command gets the latest stable bundle for your platform, checks the SHA-256
+file and tests the runner and Hub versions before switching folders. Your PATH
+stays the same. The original folder stays next to it with a `.previous-VERSION`
+suffix. To roll back, move the new folder aside and rename the backup to the
+original path. Keep models and projects outside these folders. Any extra files
+inside the old installation stay in the backup.
+
+Run `marrow update --check` to see what's available without installing it. Both
+commands accept `--json`. A source build can check for updates, but only the
+full release bundle can replace itself. Individual native tools such as
+`marrow_run` do not check for updates.
+
+The interactive launcher checks GitHub in the background once a day and shows
+a reminder on a later invocation. It only downloads a bundle when you run
+`marrow update`. Checks use `MARROW_HOME` (default `~/.marrow`) for a small cache.
+Set `MARROW_NO_UPDATE_CHECK=1` to skip background checks and reminders, or
+`MARROW_OFFLINE=1` to disable manual release checks as well. Redirected output,
+JSON, CI, benchmarks, servers and MCP skip background checks.
 
 To use the new Qwen3.5 MoE layout, [pack the original GGUF](agent-quickstart.md#pack-and-inspect-qwen35-models)
 to a new file. Version 1 packs still work.
@@ -41,9 +64,9 @@ to a new file. Version 1 packs still work.
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$base = "https://github.com/codepawl/marrow/releases/download/v0.3.9"
-$file = "marrow-0.3.9-windows-x86_64.zip"
-if (Test-Path ./marrow-0.3.9) { throw "Choose an empty directory" }
+$base = "https://github.com/codepawl/marrow/releases/download/v0.3.10"
+$file = "marrow-0.3.10-windows-x86_64.zip"
+if (Test-Path ./marrow-0.3.10) { throw "Choose an empty directory" }
 foreach ($suffix in "", ".sha256") {
     curl.exe --max-time 180 -fsSL "$base/$file$suffix" -o "$file$suffix"
     if ($LASTEXITCODE) { throw "Download failed for $file$suffix" }
@@ -53,7 +76,7 @@ if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) {
     throw "Checksum mismatch for $file"
 }
 Expand-Archive -LiteralPath $file -DestinationPath .
-$env:Path = "$PWD\marrow-0.3.9\build;$env:Path"
+$env:Path = "$PWD\marrow-0.3.10\build;$env:Path"
 marrow_run --version
 marrow_run doctor --json
 ```
@@ -68,9 +91,9 @@ marrow_run doctor --json
     Linux-x86_64) target=linux-x86_64 ;;
     *) echo "Use the source installer for this platform." >&2; exit 1 ;;
   esac
-  test ! -e marrow-0.3.9 || { echo "Choose an empty directory." >&2; exit 1; }
-  base=https://github.com/codepawl/marrow/releases/download/v0.3.9
-  file=marrow-0.3.9-$target.tar.gz
+  test ! -e marrow-0.3.10 || { echo "Choose an empty directory." >&2; exit 1; }
+  base=https://github.com/codepawl/marrow/releases/download/v0.3.10
+  file=marrow-0.3.10-$target.tar.gz
   curl -fsSLO "$base/$file"
   curl -fsSLO "$base/$file.sha256"
   if command -v sha256sum >/dev/null; then
@@ -79,10 +102,10 @@ marrow_run doctor --json
     shasum -a 256 -c "$file.sha256"
   fi
   tar -xzf "$file"
-) && export PATH="$PWD/marrow-0.3.9/build:$PATH" && marrow_run --version && marrow_run doctor --json
+) && export PATH="$PWD/marrow-0.3.10/build:$PATH" && marrow_run --version && marrow_run doctor --json
 ```
 
-Expect `marrow_run 0.3.9`. Keep the entire folder and add its absolute `build` path to your shell profile for future sessions. The Linux executables target Ubuntu 24.04 x86-64. Use `Get-Command marrow_run` or `command -v marrow_run` to find an older copy on PATH.
+Expect `marrow_run 0.3.10`. Keep the entire folder and add its absolute `build` path to your shell profile for future sessions. The Linux executables target Ubuntu 24.04 x86-64. Use `Get-Command marrow_run` or `command -v marrow_run` to find an older copy on PATH.
 
 The [runner](#marrow_run-cli-reference), [Hub](model-hub.md), HTTP server, [MCP server](agent-quickstart.md#connect-an-mcp-client) and CPU benchmark run without Python. The [project CLI](project-cli.md) and [dashboard](dashboard.md) require Python 3.10+ (or uv on Windows). Run `marrow --version` to check the launcher. Blood and Clang are only needed to compile source or custom Blood projects.
 
