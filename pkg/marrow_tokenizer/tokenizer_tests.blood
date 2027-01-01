@@ -164,6 +164,24 @@ test "tokenizer_gguf_tiktoken_spm_batch_pair_and_bert_norm" {
     assert(std.text.contains(norm, " 你 "))
     assert(std.text.contains(norm, " 好 "))
 
+    // Null and omitted strip_accents inherit lowercase, explicit booleans override it.
+    for row in [
+        ("\"lowercase\":true,\"strip_accents\":null", 1u32),
+        ("\"lowercase\":true", 1u32),
+        ("\"lowercase\":true,\"strip_accents\":true", 1u32),
+        ("\"lowercase\":true,\"strip_accents\":false", 2u32),
+        ("\"lowercase\":false,\"strip_accents\":null", 4u32),
+        ("\"lowercase\":false", 4u32),
+        ("\"lowercase\":false,\"strip_accents\":true", 3u32),
+        ("\"lowercase\":false,\"strip_accents\":false", 4u32),
+        ("\"strip_accents\":null", 1u32),
+    ] {
+        let json = "{\"normalizer\":{\"type\":\"BertNormalizer\",${row.0}},\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"cafe\":1,\"café\":2,\"Cafe\":3,\"Café\":4}}}"
+        let tok = Tokenizer.from_json_bytes(std.bytes.of_str(json).view_of()) catch { _ => { assert(false); return } }
+        let ids = tok.encode("Café", false)
+        assert(ids.len() == 1u64 && ids[0u64] == row.1)
+    }
+
     // 6. tokenizer_config.json + Tool role template
     let tcfg_json = "{\"bos_token\":\"<|begin_of_text|>\",\"eos_token\":\"<|im_end|>\",\"chat_template\":\"<|im_start|>\"}"
     let tcfg = parse_tokenizer_config_json(std.bytes.of_str(tcfg_json).view_of())
