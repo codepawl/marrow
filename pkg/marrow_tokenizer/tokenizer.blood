@@ -350,13 +350,12 @@ fn push_normalizer_node(node: std.json.DocNode, mut out: Vec<NormalizerStep>) {
     } else if kind == "BertNormalizer" {
         let clean = true
         let handle_cjk = true
-        let strip_acc = false
         let lc = true
         if node.get("clean_text") is .Some(n) { if n.as_bool() is .Some(v) { clean = v } }
         if node.get("handle_chinese_chars") is .Some(n) { if n.as_bool() is .Some(v) { handle_cjk = v } }
         if node.get("lowercase") is .Some(n) { if n.as_bool() is .Some(v) { lc = v } }
+        let strip_acc = lc
         if node.get("strip_accents") is .Some(n) { if n.as_bool() is .Some(v) { strip_acc = v } }
-        else { strip_acc = lc }
         out.push(NormalizerStep.BertNormalizer { clean_text: clean, handle_chinese_chars: handle_cjk, strip_accents: strip_acc, lowercase: lc })
     } else if kind == "StripAccents" {
         out.push(NormalizerStep.StripAccents)
