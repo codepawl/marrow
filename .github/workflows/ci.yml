@@ -126,14 +126,18 @@ jobs:
         shell: bash
         run: bash tests/linux_binary_compat.sh build/marrow_run build/marrow_hub
 
-      - name: Compare Linux ONNX inference with NumPy
+      - name: Compare ONNX outputs with NumPy and ONNX Runtime on Linux
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0
+          python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0 onnxruntime==1.22.1
           python tests/test_benchmark_fairness.py
           python tests/onnx_axis_gate.py --runner build/marrow_run
+          python tests/onnx_vision_gate.py build/marrow_run cpu
+          python tests/rocm_gemm.py build/marrow_run
+          cc -std=c11 -Wall -Wextra -Werror tests/rocm_gemm_native.c -ldl -o build/rocm_gemm_native
+          build/rocm_gemm_native || test "$?" -eq 77
 
       - name: Compile CUDA with spaces in Windows temporary paths
         if: runner.os == 'Windows'

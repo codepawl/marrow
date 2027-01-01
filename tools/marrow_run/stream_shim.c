@@ -119,6 +119,8 @@ int32_t marrow_fs_pread_f32(const uint8_t* path_ptr, uint64_t path_len, uint64_t
 
 /* --- Unified marrow_run GPU/Accelerate dispatch (CUDA on Windows/Linux) --- */
 
+#include "rocm_gemm.h"
+
 static int run_try_cubin(const char* path) {
     if (!path || !path[0]) return -1;
     FILE* f = fopen(path, "rb");
@@ -282,9 +284,10 @@ MARROW_API int32_t marrow_run_accel_gemm_f32(
     const float* b, int64_t ldb,
     float beta, float* c, int64_t ldc
 ) {
-    (void)trans_a; (void)trans_b; (void)m; (void)n; (void)k;
-    (void)alpha; (void)a; (void)lda; (void)b; (void)ldb; (void)beta; (void)c; (void)ldc;
-    return -1;
+    if (mr_rocm.error) return mr_rocm.error;
+    int rc = mr_rocm_gemm(&mr_rocm, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    if (rc) mr_rocm.error = rc;
+    return rc;
 }
 
 MARROW_API int32_t marrow_run_gpu_mem_info(uint64_t* out_free, uint64_t* out_total) {

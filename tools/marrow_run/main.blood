@@ -1,4 +1,4 @@
-/// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json]`.
+/// Native zero-CPython `.pt2` runner: `marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate|rocm] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json]`.
 namespace marrow_run
 
 fn parse_cuda_device_index(device_req: str) -> Option<i32> {
@@ -40,6 +40,9 @@ extern service RunGpuSys {
     fn has_cuda() -> i32 = "marrow_run_has_cuda"
     fn has_metal() -> i32 = "marrow_run_has_metal"
     fn has_accel() -> i32 = "marrow_run_has_accel"
+    fn has_rocm() -> i32 = "marrow_run_has_rocm"
+    fn rocm_calls() -> i32 = "marrow_run_rocm_calls"
+    fn rocm_detail(@ptr mut dst: [u8], cap: u64) -> u64 = "marrow_run_rocm_detail"
     fn set_device(dev_idx: i32) -> i32 = "marrow_run_set_device"
     fn dev_alloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_run_dev_alloc"
     fn dev_free(ptr: u64) = "marrow_run_dev_free"
@@ -391,12 +394,13 @@ fn summary_json(summary: marrow_io.Pt2Summary) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool) -> str {
+fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool, has_rocm: bool) -> str {
     let devs = std.bytes.Bytes.new()
     devs.push_str("[\"cpu\"")
     if has_cuda { devs.push_str(",\"cuda\"") }
     if has_metal { devs.push_str(",\"metal\"") }
     if has_accel { devs.push_str(",\"accelerate\"") }
+    if has_rocm { devs.push_str(",\"rocm\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
     "{\"tool\":\"marrow_run\",\"version\":\"0.3.8\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".marrow\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"pack\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
@@ -433,7 +437,7 @@ fn emit_error_with_fix(json_mode: bool, code: u8, msg: str, suggested_fix: str) 
 }
 
 fn usage_line() -> str {
-    "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--view report.html] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
+    "usage: marrow_run <model.pt2|model.onnx> [--device auto|cpu|cuda|metal|accelerate|rocm] [--threads N] [--in file.npy]... [--out file.npy]... [--trace trace.json] [--view report.html] [--warmup N] [--iters M] [--bench] [--inspect] [--info] [--format text|json] [--version] [--help]"
 }
 
 fn record_vram_sample(mut recorder: marrow_prof.TraceRecorder, ts_us: u64, peak_hint: u64) needs { RunGpuSys } {
@@ -444,6 +448,30 @@ fn record_vram_sample(mut recorder: marrow_prof.TraceRecorder, ts_us: u64, peak_
         let pk = if peak_hint > used_b { peak_hint } else { used_b }
         recorder.record_vram_counter(ts_us, used_b, total_b, pk)
     }
+}
+
+fn rocm_detail_str() -> str needs { RunGpuSys } {
+    let cap = 192u64
+    let buf = Vec.with_capacity<u8>(cap)
+    for _i in 0u64..cap { buf.push(0u8) }
+    let n = RunGpuSys.rocm_detail(mut buf, cap)
+    if n == 0u64 || n >= cap { return "no compatible HIP runtime on this platform" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(buf[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn check_rocm_output(json_mode: bool) -> bool needs { RunGpuSys, std.sys.Stdio } {
+    let calls = RunGpuSys.rocm_calls()
+    if calls == 0i32 {
+        emit_error(json_mode, 7u8, "This graph has no ROCm-compatible F32 matrix products")
+        return false
+    }
+    if calls < 0i32 {
+        emit_error(json_mode, 7u8, "ROCm matrix product failed at stage ${calls}: ${rocm_detail_str()}")
+        return false
+    }
+    true
 }
 
 fn run_onnx_cli(
@@ -677,6 +705,7 @@ fn run_onnx_cli(
         sess.close()
     }
     let t3 = std.perf.now_ns()
+    if dev_name == "rocm" && !check_rocm_output(json_mode) { return 7u8 }
     recorder.record("onnx.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${prog.nodes.len()}")
     record_vram_sample(mut recorder, (t3 - t0) / 1000u64, 0u64)
     for i in 0u64..outs.len() {
@@ -710,7 +739,8 @@ fn run_onnx_cli(
     }
     if json_mode || bench_mode {
         let timing = timing_json(mut times_ms, t1 - t0, warmup)
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"device\":\"${dev_name}\",\"backend\":\"${backend_name}\",\"threads\":${threads},\"cuda_graph\":${used_cuda_graph},${timing},\"nodes\":${prog.nodes.len()},\"outputs\":${outs.len()}}\n") catch { _ => return 11u8 }
+        let rocm_calls = RunGpuSys.rocm_calls()
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"rocm_gemm_calls\":${rocm_calls},\"opset\":${prog.opset},\"device\":\"${dev_name}\",\"backend\":\"${backend_name}\",\"threads\":${threads},\"cuda_graph\":${used_cuda_graph},${timing},\"nodes\":${prog.nodes.len()},\"outputs\":${outs.len()}}\n") catch { _ => return 11u8 }
     } else {
         std.sys.Stdio.write_out("onnx: ran ${prog.nodes.len()} nodes -> ${outs.len()} output(s)\n") catch { _ => {} }
     }
@@ -852,8 +882,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
             let dv = args[idx + 1u64].clone()
             let cuda_idx_ok = parse_cuda_device_index(dv.clone()).is_some()
-            if dv != "auto" && dv != "cpu" && dv != "cuda" && dv != "metal" && dv != "accelerate" && !cuda_idx_ok {
-                emit_error(json_mode, 2u8, "invalid --device value '${dv}' (expected auto|cpu|cuda[:N]|metal|accelerate)")
+            if dv != "auto" && dv != "cpu" && dv != "cuda" && dv != "metal" && dv != "accelerate" && dv != "rocm" && !cuda_idx_ok {
+                emit_error(json_mode, 2u8, "invalid --device value '${dv}' (expected auto|cpu|cuda[:N]|metal|accelerate|rocm)")
                 return 2u8
             }
             device_req = dv
@@ -982,7 +1012,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             let hc = RunGpuSys.has_cuda() != 0i32
             let hm = RunGpuSys.has_metal() != 0i32
             let ha = RunGpuSys.has_accel() != 0i32
-            std.sys.Stdio.write_out(runtime_info_json(hc, hm, ha)) catch { _ => return 3u8 }
+            std.sys.Stdio.write_out(runtime_info_json(hc, hm, ha, RunGpuSys.has_rocm() != 0i32)) catch { _ => return 3u8 }
             return 0u8
         }
         if model_path.is_empty() {
@@ -1031,8 +1061,28 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                         threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Metal { index: 0u8 }, "metal", "marrow_metal")
                 }
             }
+            if device_req == "rocm" {
+                if RunGpuSys.has_rocm() == 0i32 {
+                    emit_error_with_fix(json_mode, 4u8, "ROCm unavailable: ${rocm_detail_str()}", "Check the AMD GPU, HIP runtime and rocBLAS library path")
+                    return 4u8
+                }
+                return provide { RunAccelBackend } {
+                    run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
+                        threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Cpu, "rocm", "rocBLAS+CpuSimd")
+                }
+            }
+            if device_req == "accelerate" {
+                if RunGpuSys.has_accel() == 0i32 {
+                    emit_error(json_mode, 4u8, "Apple Accelerate unavailable on this platform")
+                    return 4u8
+                }
+                return provide { RunAccelBackend } {
+                    run_onnx_cli(model_path, input_paths.view_of(), output_paths.view_of(), inspect, json_mode,
+                        threads, warmup, iters, bench_mode, trace_path, view_path, marrow_core.Device.Cpu, "accelerate", "Accelerate")
+                }
+            }
             if device_req != "auto" && device_req != "cpu" {
-                emit_error_with_fix(json_mode, 2u8, "ONNX CLI does not support --device ${device_req}", "Pass --device cpu, --device metal, or --device cuda")
+                emit_error_with_fix(json_mode, 2u8, "ONNX CLI does not support --device ${device_req}", "Pass --device cpu, --device metal, --device accelerate, --device rocm or --device cuda")
                 return 2u8
             }
             if threads == 1u64 {
@@ -1095,6 +1145,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             active_backend = "marrow_metal"
             active_dev = marrow_core.Device.Metal { index: 0u8 }
             use_gpu = true
+        } else if device_req == "rocm" {
+            if RunGpuSys.has_rocm() == 0i32 {
+                emit_error_with_fix(json_mode, 4u8, "ROCm unavailable: ${rocm_detail_str()}", "Check the AMD GPU, HIP runtime and rocBLAS library path")
+                return 4u8
+            }
+            active_dev_name = "rocm"
+            active_backend = "rocBLAS+CpuSimd"
+            use_accel = true
         } else if device_req == "accelerate" {
             if RunGpuSys.has_accel() == 0i32 {
                 emit_error(json_mode, 4u8, "Apple Accelerate unavailable on this platform")
@@ -1352,6 +1410,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             }
         }
         let t3 = std.perf.now_ns()
+        if active_dev_name == "rocm" && !check_rocm_output(json_mode) { return 7u8 }
         recorder.record("pt2.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${program.nodes.len()}")
 
         if output_paths.len() > last_outputs.len() {
@@ -1402,7 +1461,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
         if bench_mode || json_mode {
             let timing = timing_json(mut times_ms, t1 - t0, warmup)
-            std.sys.Stdio.write_out("{\"status\":\"ok\",\"device\":\"${active_dev_name}\",\"backend\":\"${active_backend}\",\"threads\":${threads},\"cuda_graph\":${used_cuda_graph},${timing},\"nodes\":${program.nodes.len()},\"outputs\":${last_outputs.len()}}\n") catch {
+            let rocm_calls = RunGpuSys.rocm_calls()
+            std.sys.Stdio.write_out("{\"status\":\"ok\",\"rocm_gemm_calls\":${rocm_calls},\"device\":\"${active_dev_name}\",\"backend\":\"${active_backend}\",\"threads\":${threads},\"cuda_graph\":${used_cuda_graph},${timing},\"nodes\":${program.nodes.len()},\"outputs\":${last_outputs.len()}}\n") catch {
                 err => {
                     emit_error(json_mode, 11u8, "failed to write bench json: ${std.text.show(err)}")
                     return 11u8
