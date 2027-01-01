@@ -2,6 +2,12 @@
 
 Issues come first here so nobody wastes time building something that conflicts with active work.
 
+## Issue triage
+
+- Bug reports missing a minimal reproduction or `marrow_run doctor --json` get labeled `needs-repro` until the details are added.
+- Open a PR for a new feature, backend path, format change, or refactor only after the linked issue carries the `accepted` label.
+- Performance regressions and benchmark disputes require raw JSON timing output, hardware details, and a parity check against the same model and precision.
+
 ## Pull requests
 
 - Open an issue first for new operators, backends, CLI commands, serving endpoints, file format changes, or refactors.

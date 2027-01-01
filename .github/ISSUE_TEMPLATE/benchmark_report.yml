@@ -1,0 +1,55 @@
+name: Benchmark or performance report
+description: Report a speedup regression, question a published benchmark, or share new hardware timings
+title: "[Perf]: "
+labels: ["area:benchmarks", "needs-triage"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Report type
+      options:
+        - Performance regression
+        - Discrepancy vs published chart or JSON
+        - New hardware measurement
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and system state
+      description: Exact GPU/CPU model, RAM, OS, storage type (NVMe vs SATA HDD), driver/CUDA/Metal versions, and GPU clock mode (default vs locked).
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Model and workload
+      description: Exact model ID plus revision or quantization, precision mode, batch size, prompt/output token lengths, and cold vs warm cache state.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and build hash
+      description: Exact command(s) you ran and the runner/cubin SHA-256 or git commit.
+      placeholder: |
+        git rev-parse HEAD
+        marrow_run ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Raw JSON output and parity check
+      description: Paste raw timing JSON or full logs, plus cosine similarity or exact token IDs confirming numerical equivalence.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Methodology checklist
+      options:
+        - label: I read `docs/benchmark-methodology.md`.
+          required: true
+        - label: Comparisons use the same hardware, precision, batch size, and warm/cold state.
+          required: true

@@ -1,6 +1,7 @@
-name: Feature or design proposal
+name: Feature or design proposal (RFC)
 description: Propose a new operator, backend path, CLI option, or architecture change before opening a PR
-labels: ["enhancement"]
+title: "[RFC]: "
+labels: ["enhancement", "needs-triage"]
 body:
   - type: textarea
     id: motivation
@@ -37,3 +38,14 @@ body:
       description: Any trade-offs or simpler approaches you considered.
     validations:
       required: false
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Architecture and PR rules
+      options:
+        - label: "Pure core packages (`marrow_core` through `marrow_cblas`) stay at `caps: []` with zero `unsafe`."
+          required: true
+        - label: Any C, CUDA, Metal, BLAS, Python, or OS FFI lives in opt-in packages outside root `workspace.blood`.
+          required: true
+        - label: I will wait for the `accepted` label before opening a large PR.
+          required: true

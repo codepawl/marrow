@@ -2,7 +2,7 @@
 
 Explain what changed and why.
 
-- Related issue: `#` (required for new features or refactors, optional for small bug fixes)
+- Related issue: `#` (required with an `accepted` label for new features or refactors, optional for small bug fixes)
 
 ## Verification
 

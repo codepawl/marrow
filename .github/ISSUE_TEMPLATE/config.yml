@@ -3,3 +3,9 @@ contact_links:
   - name: Report a security vulnerability
     url: https://github.com/codepawl/marrow/security/advisories/new
     about: Privately report security issues instead of opening a public issue.
+  - name: Getting Started and Troubleshooting
+    url: https://github.com/codepawl/marrow/blob/main/docs/getting-started.md
+    about: Install bundles, verify checksums, check prerequisites, and run CPU smoke tests.
+  - name: Benchmark Methodology and Raw JSON
+    url: https://github.com/codepawl/marrow/blob/main/docs/benchmark-methodology.md
+    about: Check measurement rules, hardware limits, and published result JSON files before comparing numbers.

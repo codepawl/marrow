@@ -1,0 +1,50 @@
+name: Model or format support
+description: Request support for a model architecture, weight format, or quantization scheme
+title: "[Model]: "
+labels: ["area:model-support", "needs-triage"]
+body:
+  - type: input
+    id: model_id
+    attributes:
+      label: Model ID or checkpoint link
+      description: Exact Hugging Face repo ID or public checkpoint URL.
+      placeholder: Qwen/Qwen3-0.6B
+    validations:
+      required: true
+  - type: input
+    id: architecture
+    attributes:
+      label: Architecture family
+      description: Exact `model_type` or architecture name (for example `qwen3_5_moe`, `llama`, `gemma3`).
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Weight format
+      options:
+        - GGUF
+        - Safetensors
+        - ONNX
+        - PyTorch Export (.pt2)
+        - Native .marrow pack (MRW1)
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target backend
+      options:
+        - CPU
+        - CUDA
+        - Apple Metal
+        - All backends
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Quantization, context, and current gap
+      description: List the quantization modes and context lengths you need, plus any error or missing op when running with existing loaders.
+    validations:
+      required: true
