@@ -655,21 +655,13 @@ fn softmax_row(input: [f32], mut out: [f32]) {
     let e_idx: u64 = 0u64
     while e_idx + 8u64 <= cols {
         let dv = std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, e_idx), max_vec)
-        if std.simd.boolx8.all(dv >= neg_floor) {
-            let ev = simd_exp_f32x8(dv)
-            std.simd.f32x8.store_slice(ev, mut out, e_idx)
-            // Widen before summing so tiny probabilities survive wide rows.
-            let values = std.simd.f32x8.to_array(ev)
-            let lo = std.simd.f64x4.from_array([values[0].to_f64(), values[1].to_f64(), values[2].to_f64(), values[3].to_f64()])
-            let hi = std.simd.f64x4.from_array([values[4].to_f64(), values[5].to_f64(), values[6].to_f64(), values[7].to_f64()])
-            lanes = std.simd.f64x4.add(lanes, std.simd.f64x4.add(lo, hi))
-        } else {
-            for j in 0u64..8u64 {
-                let e = std.f32.exp(input[e_idx + j] - row_max)
-                out[e_idx + j] = e
-                sum += e.to_f64()
-            }
-        }
+        let ev = if std.simd.boolx8.all(dv >= neg_floor) { simd_exp_f32x8(dv) } else { exp_mixed(dv, false) }
+        std.simd.f32x8.store_slice(ev, mut out, e_idx)
+        // Widen before summing so tiny probabilities survive wide rows.
+        let values = std.simd.f32x8.to_array(ev)
+        let lo = std.simd.f64x4.from_array([values[0].to_f64(), values[1].to_f64(), values[2].to_f64(), values[3].to_f64()])
+        let hi = std.simd.f64x4.from_array([values[4].to_f64(), values[5].to_f64(), values[6].to_f64(), values[7].to_f64()])
+        lanes = std.simd.f64x4.add(lanes, std.simd.f64x4.add(lo, hi))
         e_idx += 8u64
     }
     sum += lanes.reduce_add()

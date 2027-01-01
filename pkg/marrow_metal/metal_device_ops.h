@@ -3493,7 +3493,9 @@ int32_t marrow_metal_dev_exec(
             }
             case 28: { /* SDPA_FWD */
                 MDevSdpaP p = mdev_sdpa_params(ints, n_ints, dtype_code, floats[0], ptrs[5] ? 1 : 0);
-                id<MTLBuffer> lse_b = ptrs[5] ? mt_buf(ptrs[5]) : mdev_scratch_ensure(p.batch * p.heads * p.sq * 4u + 256u);
+                // The no-LSE kernels still need a valid binding, but never write it.
+                id<MTLBuffer> lse_b = ptrs[5] ? mt_buf(ptrs[5]) : mdev_scratch_ensure(sizeof(float));
+                if (!lse_b) return -1;
                 if (p.has_mask == 0 && p.window_size == 0u && (p.sq >= 16u || p.sk >= 16u)) {
                     uint64_t nax_bq = 64u;
                     id<MTLComputePipelineState> nax_pso = mdev_pick_nax_sdpa_fwd(dtype_code, p.hd, p.sq, p.sk, p.causal, p.write_lse, &nax_bq);
@@ -3506,7 +3508,13 @@ int32_t marrow_metal_dev_exec(
                         [e setBuffer:mt_buf(ptrs[4]) offset:0 atIndex:3];
                         [e setBuffer:lse_b offset:0 atIndex:4];
                         [e setBytes:&p length:sizeof(p) atIndex:5];
-                        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((p.sq + nax_bq - 1u) / nax_bq), (NSUInteger)(p.batch * p.heads), 1)
+                        // The aligned causal kernels run the longest rows first.
+                        // Adjacent heads share K/V and finish similar amounts of work.
+                        NSUInteger tiles = (p.sq + nax_bq - 1u) / nax_bq;
+                        NSUInteger heads = p.batch * p.heads;
+                        MTLSize grid = p.causal && nax_bq == 32u
+                            ? MTLSizeMake(heads, tiles, 1) : MTLSizeMake(tiles, heads, 1);
+                        [e dispatchThreadgroups:grid
                             threadsPerThreadgroup:MTLSizeMake((NSUInteger)((nax_bq / 16u) * 32u), 1, 1)];
                         return 0;
                     }

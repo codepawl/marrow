@@ -57,6 +57,24 @@ fn exp_lane(x: f32, sigmoid: bool) -> f32 {
     if sigmoid { 1.0f32 / (1.0f32 + std.f32.exp(-x)) } else { std.f32.exp(x) }
 }
 
+// F32 exp(-104) rounds to zero. Keep masked lanes out of the exponent
+// reconstruction and preserve subnormals and non-finite values elsewhere.
+@inline @overflow(wrap)
+fn exp_mixed(x: simd<f32, 8>, sigmoid: bool) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let masked = x <= std.simd.f32x8.splat(-104.0f32)
+    if std.simd.boolx8.all(masked) { return zero }
+    let ok = std.simd.f32x8.abs(x) <= std.simd.f32x8.splat(87.0f32)
+    if std.simd.boolx8.all(ok | masked) {
+        let safe = std.simd.f32x8.select(masked, zero, x)
+        let y = if sigmoid { simd_sigmoid_f32x8(safe) } else { simd_exp_f32x8(safe) }
+        return std.simd.f32x8.select(masked, zero, y)
+    }
+    let values = std.simd.f32x8.to_array(x)
+    for j in 0u64..8u64 { values[j] = exp_lane(values[j], sigmoid) }
+    std.simd.f32x8.from_array(values)
+}
+
 // Both operations require the same range check. Process independent
 // pairs first so the CPU can overlap two polynomial evaluations.
 @inline @overflow(wrap)
@@ -81,7 +99,7 @@ fn vector_exp(input: [f32], mut out: [f32], sigmoid: bool) {
         if std.simd.boolx8.all(std.simd.f32x8.abs(v) <= limit) {
             std.simd.f32x8.store_slice(if sigmoid { simd_sigmoid_f32x8(v) } else { simd_exp_f32x8(v) }, mut out, i)
         } else {
-            for j in 0u64..8u64 { out[i + j] = exp_lane(input[i + j], sigmoid) }
+            std.simd.f32x8.store_slice(exp_mixed(v, sigmoid), mut out, i)
         }
         i += 8u64
     }
@@ -796,8 +814,7 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
 pub fn Context.sdpa(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, is_causal: bool, scale: f32) -> Tensor needs { Backend } fails { MarrowError } {
     let qm0 = ctx.resolve_meta(q)?
     if dev_is_gpu(qm0.device) {
-        let (out, _lse) = ctx.dev_sdpa(q, k, v, .None, is_causal, scale)?
-        return out
+        return ctx.sdpa_output(q, k, v, .None, is_causal, 0u64, scale)?
     }
     let args = ctx.sdpa_args(q, k, v, .None, is_causal)?
     let qc = ctx.contiguous(q)?

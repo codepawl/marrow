@@ -401,6 +401,12 @@ test "vector exp agrees with scalar across the normal exponent range and excepti
             let ctx = Context.default(21u64)
             let xs = Vec.new<f32>()
             for i in 0u64..22273u64 { xs.push(i.to_f32() / 128.0f32 - 87.0f32) }
+            for _i in 0u64..7u64 { xs.push(0.0f32) }
+            // Aligned blocks for the zero shortcut, mixed masks and the
+            // smallest subnormals on the other side of the cutoff.
+            for _i in 0u64..8u64 { xs.push(-104.0f32) }
+            for v in [-128.0f32, -2.0f32, 0.0f32, -104.0f32, 1.0f32, -87.0f32, 87.0f32, -1.0f32 / 0.0f32] { xs.push(v) }
+            for v in [-103.9f32, -104.01f32, -103.99f32, -100.0f32, -90.0f32, -87.1f32, -87.0f32, 1.0f32] { xs.push(v) }
             xs.push(-100.0f32)
             xs.push(-87.0001f32)
             xs.push(87.0001f32)
