@@ -554,26 +554,119 @@ fn run_onnx_cli(
     }
     let times_ms = Vec.new<f64>()
     let outs = Vec.new<marrow_io.OnnxTensor>()
+    let used_cuda_graph = false
     let t2 = std.perf.now_ns()
-    for pass in 0u64..2u64 {
-        let count = if pass == 0u64 { warmup } else { iters }
-        for it in 0u64..count {
-            let start = std.perf.now_ns()
-            let output = if target_dev == marrow_core.Device.Cpu {
-                marrow_io.run_onnx_f32(prog, inputs.view_of()) catch {
+    if target_dev == marrow_core.Device.Cpu {
+        for pass in 0u64..2u64 {
+            let count = if pass == 0u64 { warmup } else { iters }
+            for it in 0u64..count {
+                let start = std.perf.now_ns()
+                let output = marrow_io.run_onnx_f32(prog, inputs.view_of()) catch {
                     err => { emit_error(json_mode, 7u8, "ONNX execution failed: ${std.text.show(err)}"); return 7u8 }
                 }
-            } else {
-                marrow_io.run_onnx_device(prog, inputs.view_of(), target_dev) catch {
-                    err => { emit_error(json_mode, 7u8, "ONNX ${dev_name} execution failed: ${std.text.show(err)}"); return 7u8 }
+                let end = std.perf.now_ns()
+                if pass == 1u64 {
+                    times_ms.push((end - start).to_f64() / 1.0e6f64)
+                    if it + 1u64 == iters { outs = output }
                 }
             }
-            let end = std.perf.now_ns()
-            if pass == 1u64 {
-                times_ms.push((end - start).to_f64() / 1.0e6f64)
-                if it + 1u64 == iters { outs = output }
+        }
+    } else {
+        let sess = marrow_io.OnnxDeviceSession.prepare(prog, inputs.view_of(), target_dev) catch {
+            err => { emit_error(json_mode, 7u8, "ONNX ${dev_name} session prepare failed: ${std.text.show(err)}"); return 7u8 }
+        }
+        let eff_warmup = if warmup > 0u64 { warmup } else { 1u64 }
+        for _w in 0u64..eff_warmup {
+            let mark = sess.ctx.begin_scope()
+            let (_wout, _wg) = sess.run_dev_only(prog, inputs.view_of()) catch {
+                err => {
+                    sess.ctx.end_scope_backend(mark)
+                    sess.close()
+                    emit_error(json_mode, 7u8, "ONNX ${dev_name} warmup failed: ${std.text.show(err)}")
+                    return 7u8
+                }
+            }
+            let _sr = RunGpuSys.dev_sync()
+            sess.ctx.end_scope_backend(mark)
+        }
+        let graph_exec: u64 = 0u64
+        let last_dev_outs = Vec.new<marrow_core.Tensor>()
+        let cap_mark = sess.ctx.begin_scope()
+        let keep_cap_mark = false
+        if dev_name == "cuda" && sess.all_gpu_static && RunGpuSys.graph_begin() == 0i32 {
+            let prev_skip = sess.ctx.skip_checked_classes
+            sess.ctx.skip_checked_classes = true
+            let (cap_out, cap_all_gpu) = sess.run_dev_only(prog, inputs.view_of()) catch {
+                _ => (Vec.new<marrow_core.Tensor>(), false)
+            }
+            sess.ctx.skip_checked_classes = prev_skip
+            let rc_end = RunGpuSys.graph_end(mut graph_exec)
+            if rc_end == 0i32 && graph_exec != 0u64 && cap_all_gpu && cap_out.len() == prog.output_names.len() {
+                used_cuda_graph = true
+                keep_cap_mark = true
+                let _sr = RunGpuSys.dev_sync()
+                last_dev_outs = cap_out
+            } else {
+                if graph_exec != 0u64 { RunGpuSys.graph_destroy(graph_exec); graph_exec = 0u64 }
+                sess.ctx.end_scope_backend(cap_mark)
+            }
+        } else {
+            sess.ctx.end_scope_backend(cap_mark)
+        }
+        t2 = std.perf.now_ns()
+        if used_cuda_graph {
+            for _it in 0u64..iters {
+                let s0 = std.perf.now_ns()
+                let lrc = RunGpuSys.graph_launch(graph_exec)
+                let s1 = std.perf.now_ns()
+                if lrc != 0i32 {
+                    RunGpuSys.graph_destroy(graph_exec)
+                    sess.ctx.end_scope_backend(cap_mark)
+                    sess.close()
+                    emit_error(json_mode, 7u8, "ONNX CUDA graph launch failed: ${lrc}")
+                    return 7u8
+                }
+                times_ms.push((s1 - s0).to_f64() / 1.0e6f64)
+            }
+        } else {
+            for it in 0u64..iters {
+                let is_last = (it + 1u64) == iters
+                let mark = sess.ctx.begin_scope()
+                let s0 = std.perf.now_ns()
+                let (out, _og) = sess.run_dev_only(prog, inputs.view_of()) catch {
+                    err => {
+                        sess.ctx.end_scope_backend(mark)
+                        sess.close()
+                        emit_error(json_mode, 7u8, "ONNX ${dev_name} execution failed: ${std.text.show(err)}")
+                        return 7u8
+                    }
+                }
+                let _sr = RunGpuSys.dev_sync()
+                let s1 = std.perf.now_ns()
+                times_ms.push((s1 - s0).to_f64() / 1.0e6f64)
+                if is_last {
+                    last_dev_outs = out
+                    cap_mark = mark
+                    keep_cap_mark = true
+                } else {
+                    sess.ctx.end_scope_backend(mark)
+                }
             }
         }
+        if !last_dev_outs.is_empty() {
+            outs = sess.read_outputs(prog, last_dev_outs.view_of()) catch {
+                err => {
+                    if graph_exec != 0u64 { RunGpuSys.graph_destroy(graph_exec) }
+                    if keep_cap_mark { sess.ctx.end_scope_backend(cap_mark) }
+                    sess.close()
+                    emit_error(json_mode, 8u8, "ONNX ${dev_name} output readback failed: ${std.text.show(err)}")
+                    return 8u8
+                }
+            }
+        }
+        if graph_exec != 0u64 { RunGpuSys.graph_destroy(graph_exec) }
+        if keep_cap_mark { sess.ctx.end_scope_backend(cap_mark) }
+        sess.close()
     }
     let t3 = std.perf.now_ns()
     recorder.record("onnx.run", "exec", (t2 - t0) / 1000u64, (t3 - t2) / 1000u64, "nodes=${prog.nodes.len()}")
@@ -609,7 +702,7 @@ fn run_onnx_cli(
     }
     if json_mode || bench_mode {
         let timing = timing_json(mut times_ms, t1 - t0, warmup)
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"device\":\"${dev_name}\",\"backend\":\"${backend_name}\",\"threads\":${threads},${timing},\"nodes\":${prog.nodes.len()},\"outputs\":${outs.len()}}\n") catch { _ => return 11u8 }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"onnx\",\"opset\":${prog.opset},\"device\":\"${dev_name}\",\"backend\":\"${backend_name}\",\"threads\":${threads},\"cuda_graph\":${used_cuda_graph},${timing},\"nodes\":${prog.nodes.len()},\"outputs\":${outs.len()}}\n") catch { _ => return 11u8 }
     } else {
         std.sys.Stdio.write_out("onnx: ran ${prog.nodes.len()} nodes -> ${outs.len()} output(s)\n") catch { _ => {} }
     }

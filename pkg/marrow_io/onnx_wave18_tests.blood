@@ -195,3 +195,45 @@ test "onnx P0 i64 initializers and dynamic Shape-to-Reshape vectors work without
         assert(outs[8u64].dims.len() == 2u64 && outs[8u64].dims[0u64] == 2u64 && outs[8u64].dims[1u64] == 3u64)
     }
 }
+
+test "onnx OnnxDeviceSession prepare run update_inputs shape guard and close" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let inits = Map.new<str, OnnxTensor>()
+        inits.insert("bias", onnx_test_operand("bias", [2u64], [10.0f32, -5.0f32]))
+        let nodes = Vec.new<OnnxNode>()
+        nodes.push(OnnxNode { op_type: "Add", inputs: ["x", "bias"], outputs: ["h"], attrs: Vec.new<OnnxAttr>() })
+        nodes.push(OnnxNode { op_type: "Relu", inputs: ["h"], outputs: ["y"], attrs: Vec.new<OnnxAttr>() })
+        let prog = OnnxProgram {
+            ir_version: 9i64,
+            opset: 18i64,
+            input_names: ["x"],
+            output_names: ["y"],
+            initializers: move inits,
+            i64_initializers: Map.new<str, Vec<i64>>(),
+            nodes: move nodes,
+        }
+        let x0 = onnx_test_operand("x", [2u64, 2u64], [1.0f32, 2.0f32, -20.0f32, 8.0f32])
+        let sess = OnnxDeviceSession.prepare(prog, [clone_onnx_tensor(x0)], marrow_core.Device.Cpu) catch { _ => { assert(false); return } }
+        let (douts0, all_gpu0) = sess.run_dev_only(prog, [clone_onnx_tensor(x0)]) catch { _ => { assert(false); return } }
+        assert(all_gpu0)
+        let outs0 = sess.read_outputs(prog, douts0.view_of()) catch { _ => { assert(false); return } }
+        assert(outs0.len() == 1u64 && outs0[0u64].data.len() == 4u64)
+        assert(outs0[0u64].data[0u64] == 11.0f32 && outs0[0u64].data[1u64] == 0.0f32)
+        assert(outs0[0u64].data[2u64] == 0.0f32 && outs0[0u64].data[3u64] == 3.0f32)
+
+        let x1 = onnx_test_operand("x", [2u64, 2u64], [-5.0f32, 7.0f32, 0.0f32, 6.0f32])
+        let ok_same = sess.update_inputs([clone_onnx_tensor(x1)]) catch { _ => { assert(false); return } }
+        assert(ok_same)
+        let (douts1, all_gpu1) = sess.run_dev_only(prog, [clone_onnx_tensor(x1)]) catch { _ => { assert(false); return } }
+        assert(all_gpu1)
+        let outs1 = sess.read_outputs(prog, douts1.view_of()) catch { _ => { assert(false); return } }
+        assert(outs1[0u64].data[0u64] == 5.0f32 && outs1[0u64].data[1u64] == 2.0f32)
+        assert(outs1[0u64].data[2u64] == 10.0f32 && outs1[0u64].data[3u64] == 1.0f32)
+
+        let x_bad = onnx_test_operand("x", [1u64, 4u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+        let ok_bad = sess.update_inputs([x_bad]) catch { _ => { assert(false); return } }
+        assert(!ok_bad)
+
+        sess.close()
+    }
+}
