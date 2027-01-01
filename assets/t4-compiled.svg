@@ -27,8 +27,11 @@
       <feGaussianBlur stdDeviation=".72"/>
     </filter>
     <style>
-      text { font-family:Arial, "Liberation Sans", sans-serif }
-      .num, .time, .ratio, .mono { font-family:Consolas, "Liberation Mono", monospace; font-variant-numeric:tabular-nums }
+      @font-face { font-family: "OpenMono"; font-style: normal; font-weight: 400; src: url("data:font/woff2;base64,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") format("woff2") }
+      @font-face { font-family: "OpenMono"; font-style: normal; font-weight: 500; src: url("data:font/woff2;base64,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") format("woff2") }
+      @font-face { font-family: "OpenMono"; font-style: normal; font-weight: 700; src: url("data:font/woff2;base64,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") format("woff2") }
+      text { font-family: "OpenMono", ui-monospace, monospace }
+      .num, .time, .ratio, .mono { font-family: "OpenMono", ui-monospace, monospace; font-variant-numeric: tabular-nums }
       .label, .num, .time, .ratio { font-weight:700 }
       .muted { fill:#c8bab2 }
       .track { fill:none }
@@ -49,8 +52,8 @@
     <path transform="translate(330)" d="M0 40Q30 34 41 3H86L88 203H36L32 72L1 79Z"/>
     <path transform="translate(431)" fill-rule="evenodd" d="M43 0Q86 0 86 39V68Q86 107 43 107Q0 107 0 68V39Q0 0 43 0ZM43 27Q34 27 34 37V70Q34 80 43 80Q52 80 52 70V37Q52 27 43 27ZM132 3H161L49 203H20ZM138 99Q181 99 181 138V167Q181 206 138 206Q95 206 95 167V138Q95 99 138 99ZM138 126Q129 126 129 136V169Q129 179 138 179Q147 179 147 169V136Q147 126 138 126Z"/>
   </g>
-  <text x="596" y="216" font-size="65" font-weight="700" fill="#fff8f1" text-anchor="start" letter-spacing="-2">less time for 16 tokens</text>
-  <text x="598" y="293" font-size="43" font-weight="400" fill="#c8bab2" text-anchor="start">4,096 input tokens, FP16, batch 1</text>
+  <text x="596" y="216" font-size="54" font-weight="700" fill="#fff8f1" text-anchor="start" letter-spacing="-1.4">less time for 16 tokens</text>
+  <text x="598" y="293" font-size="36" font-weight="400" fill="#c8bab2" text-anchor="start">4,096 input tokens, FP16, batch 1</text>
   <path d="M64 365H1404" fill="none" stroke="#493e38" stroke-width="2"/>
   <text x="64" y="424" font-size="32" font-weight="500" fill="#c8bab2" text-anchor="start">Measurement</text>
   <text x="498" y="424" font-size="32" font-weight="500" fill="#c8bab2" text-anchor="end">Input</text>
@@ -62,35 +65,35 @@
   <text x="64" y="500" font-size="37" font-weight="700" fill="#fff8f1" text-anchor="start">16 tokens</text>
   <text x="64" y="550" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">Default clocks</text>
   <g aria-label="4/4">
-  <text x="64" y="629" font-size="53" font-weight="700" fill="#ff3951" text-anchor="start">4/4</text>
-  <text x="162" y="627" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">faster</text>
+  <text x="64" y="629" font-size="48" font-weight="700" fill="#ff3951" text-anchor="start">4/4</text>
+  <text x="176" y="627" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">faster</text>
   </g>
   <path d="M1223 467v202" stroke="#faf1ea" stroke-width="2.5"/>
   <g class="gain" data-clock="default_clock" data-metric="total_ms" data-tokens="512" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="501">512</text>
-    <text class="muted" x="732" y="501" style="font-family:Consolas,monospace">111.8 ms</text>
-    <text class="baseline" x="945" y="501" style="font-family:Consolas,monospace">154.2 ms</text>
+    <text class="muted" x="732" y="501">111.8 ms</text>
+    <text class="baseline" x="945" y="501">154.2 ms</text>
     <rect class="delta" x="1016.996" y="474" width="206.004" height="29" rx="1"/>
     <text class="num" x="1404" y="501">−27.5%</text>
   </g>
   <g class="gain" data-clock="default_clock" data-metric="total_ms" data-tokens="1024" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="552">1,024</text>
-    <text class="muted" x="732" y="552" style="font-family:Consolas,monospace">141.9 ms</text>
-    <text class="baseline" x="945" y="552" style="font-family:Consolas,monospace">209.6 ms</text>
+    <text class="muted" x="732" y="552">141.9 ms</text>
+    <text class="baseline" x="945" y="552">209.6 ms</text>
     <rect class="delta" x="980.772" y="525" width="242.228" height="29" rx="1"/>
     <text class="num" x="1404" y="552">−32.3%</text>
   </g>
   <g class="gain" data-clock="default_clock" data-metric="total_ms" data-tokens="2048" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="603">2,048</text>
-    <text class="muted" x="732" y="603" style="font-family:Consolas,monospace">224.1 ms</text>
-    <text class="baseline" x="945" y="603" style="font-family:Consolas,monospace">333.9 ms</text>
+    <text class="muted" x="732" y="603">224.1 ms</text>
+    <text class="baseline" x="945" y="603">333.9 ms</text>
     <rect class="delta" x="976.287" y="576" width="246.713" height="29" rx="1"/>
     <text class="num" x="1404" y="603">−32.9%</text>
   </g>
   <g class="gain" data-clock="default_clock" data-metric="total_ms" data-tokens="4096" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="654">4,096</text>
-    <text class="muted" x="732" y="654" style="font-family:Consolas,monospace">427.8 ms</text>
-    <text class="baseline" x="945" y="654" style="font-family:Consolas,monospace">630.2 ms</text>
+    <text class="muted" x="732" y="654">427.8 ms</text>
+    <text class="baseline" x="945" y="654">630.2 ms</text>
     <rect class="delta" x="982.08" y="627" width="240.92" height="29" rx="1"/>
     <text class="num" x="1404" y="654">−32.1%</text>
   </g>
@@ -98,35 +101,35 @@
   <text x="64" y="736" font-size="37" font-weight="700" fill="#fff8f1" text-anchor="start">First token</text>
   <text x="64" y="786" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">Default clocks</text>
   <g aria-label="3/4">
-  <text x="64" y="865" font-size="53" font-weight="700" fill="#ff3951" text-anchor="start">3/4</text>
-  <text x="162" y="863" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">faster</text>
+  <text x="64" y="865" font-size="48" font-weight="700" fill="#ff3951" text-anchor="start">3/4</text>
+  <text x="176" y="863" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">faster</text>
   </g>
   <path d="M1223 703v202" stroke="#faf1ea" stroke-width="2.5"/>
   <g class="loss" data-clock="default_clock" data-metric="prefill_ms" data-tokens="512" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="737">512</text>
-    <text class="muted" x="732" y="737" style="font-family:Consolas,monospace">22.7 ms</text>
-    <text class="baseline" x="945" y="737" style="font-family:Consolas,monospace">22.4 ms</text>
+    <text class="muted" x="732" y="737">22.7 ms</text>
+    <text class="baseline" x="945" y="737">22.4 ms</text>
     <rect class="delta" x="1223" y="710" width="11.057" height="29" rx="1"/>
     <text class="num" x="1404" y="737">+1.5%</text>
   </g>
   <g class="gain" data-clock="default_clock" data-metric="prefill_ms" data-tokens="1024" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="788">1,024</text>
-    <text class="muted" x="732" y="788" style="font-family:Consolas,monospace">47.0 ms</text>
-    <text class="baseline" x="945" y="788" style="font-family:Consolas,monospace">59.0 ms</text>
+    <text class="muted" x="732" y="788">47.0 ms</text>
+    <text class="baseline" x="945" y="788">59.0 ms</text>
     <rect class="delta" x="1070.364" y="761" width="152.636" height="29" rx="1"/>
     <text class="num" x="1404" y="788">−20.4%</text>
   </g>
   <g class="gain" data-clock="default_clock" data-metric="prefill_ms" data-tokens="2048" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="839">2,048</text>
-    <text class="muted" x="732" y="839" style="font-family:Consolas,monospace">122.3 ms</text>
-    <text class="baseline" x="945" y="839" style="font-family:Consolas,monospace">154.0 ms</text>
+    <text class="muted" x="732" y="839">122.3 ms</text>
+    <text class="baseline" x="945" y="839">154.0 ms</text>
     <rect class="delta" x="1068.479" y="812" width="154.521" height="29" rx="1"/>
     <text class="num" x="1404" y="839">−20.6%</text>
   </g>
   <g class="gain" data-clock="default_clock" data-metric="prefill_ms" data-tokens="4096" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="890">4,096</text>
-    <text class="muted" x="732" y="890" style="font-family:Consolas,monospace">312.2 ms</text>
-    <text class="baseline" x="945" y="890" style="font-family:Consolas,monospace">391.1 ms</text>
+    <text class="muted" x="732" y="890">312.2 ms</text>
+    <text class="baseline" x="945" y="890">391.1 ms</text>
     <rect class="delta" x="1071.603" y="863" width="151.397" height="29" rx="1"/>
     <text class="num" x="1404" y="890">−20.2%</text>
   </g>
@@ -134,38 +137,38 @@
   <text x="64" y="972" font-size="37" font-weight="700" fill="#fff8f1" text-anchor="start">16 tokens</text>
   <text x="64" y="1022" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">900 MHz</text>
   <g>
-  <text x="64" y="1101" font-size="53" font-weight="700" fill="#ff3951" text-anchor="start">4/4</text>
-  <text x="162" y="1099" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">faster</text>
+  <text x="64" y="1101" font-size="48" font-weight="700" fill="#ff3951" text-anchor="start">4/4</text>
+  <text x="176" y="1099" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">faster</text>
   </g>
   <path d="M1223 939v202" stroke="#faf1ea" stroke-width="2.5"/>
   <g class="gain" data-clock="locked_900mhz" data-metric="total_ms" data-tokens="512" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="973">512</text>
-    <text class="muted" x="732" y="973" style="font-family:Consolas,monospace">121.8 ms</text>
-    <text class="baseline" x="945" y="973" style="font-family:Consolas,monospace">163.3 ms</text>
+    <text class="muted" x="732" y="973">121.8 ms</text>
+    <text class="baseline" x="945" y="973">163.3 ms</text>
     <rect class="delta" x="1032.101" y="946" width="190.899" height="29" rx="1"/>
     <text class="num" x="1404" y="973">−25.5%</text>
   </g>
   <g class="gain" data-clock="locked_900mhz" data-metric="total_ms" data-tokens="1024" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="1024">1,024</text>
-    <text class="muted" x="732" y="1024" style="font-family:Consolas,monospace">157.2 ms</text>
-    <text class="baseline" x="945" y="1024" style="font-family:Consolas,monospace">223.3 ms</text>
+    <text class="muted" x="732" y="1024">157.2 ms</text>
+    <text class="baseline" x="945" y="1024">223.3 ms</text>
     <rect class="delta" x="1001.014" y="997" width="221.986" height="29" rx="1"/>
     <text class="num" x="1404" y="1024">−29.6%</text>
   </g>
   <g class="gain" data-clock="locked_900mhz" data-metric="total_ms" data-tokens="2048" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="1075">2,048</text>
-    <text class="muted" x="732" y="1075" style="font-family:Consolas,monospace">255.5 ms</text>
-    <text class="baseline" x="945" y="1075" style="font-family:Consolas,monospace">365.1 ms</text>
+    <text class="muted" x="732" y="1075">255.5 ms</text>
+    <text class="baseline" x="945" y="1075">365.1 ms</text>
     <rect class="delta" x="997.821" y="1048" width="225.179" height="29" rx="1"/>
     <text class="num" x="1404" y="1075">−30.0%</text>
   </g>
   <g class="gain" data-clock="locked_900mhz" data-metric="total_ms" data-tokens="4096" fill="#fff8f1" font-size="32" text-anchor="end">
     <text class="label" x="498" y="1126">4,096</text>
-    <text class="muted" x="732" y="1126" style="font-family:Consolas,monospace">494.3 ms</text>
-    <text class="baseline" x="945" y="1126" style="font-family:Consolas,monospace">695.8 ms</text>
+    <text class="muted" x="732" y="1126">494.3 ms</text>
+    <text class="baseline" x="945" y="1126">695.8 ms</text>
     <rect class="delta" x="1005.844" y="1099" width="217.156" height="29" rx="1"/>
     <text class="num" x="1404" y="1126">−29.0%</text>
   </g>
   <path d="M64 1160H1404" fill="none" stroke="#493e38" stroke-width="2"/>
-  <text x="64" y="1221" font-size="32" font-weight="400" fill="#c8bab2" text-anchor="start">Median of 8 runs after 3 warmups. Negative percentages mean less time than GQA.</text>
+  <text x="64" y="1221" font-size="25" font-weight="400" fill="#c8bab2" text-anchor="start">Median of 8 runs after 3 warmups. Negative percentages mean less time than GQA.</text>
 </svg>

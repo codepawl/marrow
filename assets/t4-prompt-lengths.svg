@@ -27,8 +27,11 @@
       <feGaussianBlur stdDeviation=".72"/>
     </filter>
     <style>
-      text { font-family:Arial, "Liberation Sans", sans-serif }
-      .num, .time, .ratio, .mono { font-family:Consolas, "Liberation Mono", monospace; font-variant-numeric:tabular-nums }
+      @font-face { font-family: "OpenMono"; font-style: normal; font-weight: 400; src: url("data:font/woff2;base64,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") format("woff2") }
+      @font-face { font-family: "OpenMono"; font-style: normal; font-weight: 500; src: url("data:font/woff2;base64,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") format("woff2") }
+      @font-face { font-family: "OpenMono"; font-style: normal; font-weight: 700; src: url("data:font/woff2;base64,d09GMgABAAAAAA5cAA4AAAAAGLQAAA4LAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGhYbIBw2BmAAgSQRCMqmKgE2AiQDXsteBCAFg0IHIBu5F1GUUVoWhM4Dm8iwBUfJbOreXcLNcfzo+tQfo4lExeeEIySZhefpvd5zJ1nWSh/kCuAX5J3B36w+CRa0QBKgJRWgU+ojDOM3e6I2u8updZ/JmdnsPbFfFRkOYW4XdEIulBr53zUtUnrNERQo1OYHykbs+Slgo1Ca/Tj3afMOAByROuGIlJqdKqW5Nu0/BnYD4zZFjJbQ7fspNW+nepRnuOTDrdZaiGfJKbxXOl8IkBmg6swKBb49pFthiiKlp3JtnJgsW63BTtyjiMHUpoKtBvTsjE+7nm064dO5Re+u+HgCjm6qleowNlAL0GVgWnsYeUu0uMoVOF2JUxwJuQ5aomq1KizHMsA443kKTqoUcVarnGonHkGBIeUuVEZrk+nuFot5ZYGGxpYpQWnlVFFDbR10px8DtHakG6A/s7vKqqulhc70rP5e+rF+qO/re/quvqav6Ev6nD6jT+v9eq/eo3cjXI9EEK1xc1AHlKF2YuAkM9nJQwGKQHSO4jmmJPeWXLwdeXzicKJRRb7o+FyY/8njZKtnmNQuz27x6753enfLlZK7OaH75rHd86qd/6vulVadPev8Ze6I/9zo/wWp1tezpOWuPns/Xx8IzfVc2WrkxBtwZkgxl3M0f5MzHA9E5tCGmJVfae21vjI79zEO2rOn9b0svqw2oaaFvfljfJ7iNgeL1xIWNFp77RFPMlcp1GovO8bl3/kybKoqgOCFN++B/46kws/lTWy+uZjkMpU3WPILYQ4Wn9rxMIOGpjgtyr9z2Qj4tTfb5YvB1cC6LelNyGcaMLUQ1JfGcWDvP8YO29+fdjrD2eDqq5trS9Kb7W8BQIKUKWJ/G+Q+HvMw/W+ko4+CBGwDxwBETMTkqp0MiAgxKB3lmoJQEmKR/pYgXU7FnGBMeLzopN1v2qu+zxxVdZg7zvvUnJiSZBJvOTgWsMnCpEPhLtpJQmaeib1Fed3RCiSpFU+Hu3SvokroMCuvO8AHscM0rjEHv+eyDGdf3tVoE8gARI6SWkCwctbe669CS/fXB7cOB1aNkII+CgagnKa9CbniKIktxFiSq5uYyVTM5hurMCVix/3J4p6h8y4lHW5NrMZgzkR8SZFYt5td9ir0i7LSTFJGu3VDq00REYc5TyhWvc7sIW6sznMPfqQAEByi/40I2gRjFkwUc+o1aqBM3lAKdpXk1ha6wEpDut5NEU7zJcUye+I0u8wfNgyjNfLPD+4pfwyff5Xn+2Wg6vXhwgVjFovFWEQ0DTQ7GY9HsVX41xXFY7AS9mZt3FjLt6EGAASHiV25BUCUb0blzEoDvrKEwY3y91DZVf73wUvm5v4K+Mly5Y47imsBBMcyCiNThskuTCEVJh4zp2TRiRRl4hL9CtXmdtuMCG8RSdiyvR7XzGjkfxj7sPintZSuLfKmrof9/IQVp9GdCe3QUeyYeP6wZRTQKp7HQQqXRn1lflNVxKSVmyAtrQ0JYm6tM88SlHUh2pzOOqJepiJTQB8FtFYXSKRpdn24ul+VADo4bC1V9Ua7S8P5beLIWjhYOCsDrml84NMpbiMIKP7lChq9o46sXGZhE52Ge+uH9xEnuNIaz+moEewhC7c9Go/arsHbVDYVH3HA6h+H5MTMoeFPCi/8oPwifOUH6LA2xdZuYYOR5qjMFKJFLrCb2CU2hCwpCF02c9NE94tHBe1FYKll1HsBiz3NCHvT80qJTWhofoyDXt2wGqPMttueplfjaVzVNa+ddkUVvD/sc8LpdrHKkumFOJzniW5E/XFQy2jMuOhx0SwMxv3I0JPxfMQXxIyp8BGn2SFO7Ot6ECPSaTrlp/RaOvEGsePExKNpqBPKGKD30U7Zal1YHAgJh5P89ZDJ3A0tGjWxdRq7STNhjXxxNQikjCk2DMIMQrz5cKPFJLvFAIH5EkBttAkUYAOQOZmTpIlC0mUnlWVFmf+/7o23t19rf2IsqdIuj81Jh2WPQvHTrMdy1qcBIjTonR3QBCCKnCh3VQ61xFQiKOqfIDy1/A9U/FE/9lTVi7ejZ28zgookVQLjNrSp0GZv5JcP+aNekyqFRqoG3GlUiQYAZBOQJiybJy6aVJboJ8FQZUpj9X4jJMtwRNSuSZ2+KlG706HhApC0MqnUO8RpNZnmMt/TqzPumd+a+XQKiknCKCXwvaQThdRUBExjlseqSKeqmmjW7PKdXTtdCar45aL8YKMFAATvBgCpaBNI5pkdu2HvvgoStLm1u3AAixDpelUOyVDC3U+qmggNgbHFr8sue98lSMbowmO7KCwjtFk+Cje2Dp+YPRY7s/J1eET20KbIbgAAgfMAUJBZLmgGiIV8iyRxHKVz+efd58tyXVXVanfuGG9ssI6Psd9hG2hTq/WzQ2I/D1fTy//C8914Q1kvcgGbOuvPo5XMDtjbdCY05G+gxfsEpPhTc8auMs/sNYGfH/DVBtDAKTVuauebwyNs4MM8f7W4edVFy5rLvCuLudqnLeevbgVzlAIRv7yY8p29asC0S25H4kvHyOk6tbAEoYQtqkeFL1RgMjjh2uIgAMRFgEPFEjaARRiTMWi8qnieWWViN9IJ6TRd3p0eD3tJzazUB7PamD1JrInJp4jb5nbYG49HvaRq2c1RZloKjTlXXAxmCakO64R49fZgJgjnaUQVTJNRHnEQ8dKxH4+N+rMoTyDKhCNA1VH2leQFTpy/PAE/+oROxMq9UkA2WFAgqq8v4jNwNnIhNsUcgRiUORAWy1OJekYb1t7nf7J+N/Y0Z2rOHpNDs7sucTW7VfeudFvDmX3gtpO4Vfe0K/V4M+QaY9Q1Ds1aC6uepTmMeViuhO2ex5dI4siHu3RZRKIZ2kipziyqFQlJmsV44pRXZJC6K++Egqy72uFKUiu+RSBbBI6r+jmog1mxbYlSnDgZMk+41+QqnG+uers36kbaZKJF3ZHnD3sthjFr9YZLRUppI4rfPRiMSYseoH5e/oC2CFZoK2XeF71R2qJKIVnc+aLDLWkk6sPeBqshacI9SRrYJL5Hi792xImiBE3lOCmc1pfqZ3+2MchMS8AW5fGKfJGkU04t3JLkHFCrTlFR5TmbUkxoHiRcY7oWId/JxoXrAkbj/wnLeB+uSUYQDUSFw8sNJlv8gCEbXQR6XlbaZxSEP5FFHNUfmhSSa4CdYHBA0+VUVMa9wvJDqss833CiZnAlidkM3Lkdz/MD3/McrVxrxONJv9jt9v68x2xVQqJZc7itxTKwJLj+/VUhSbWZkZcABHsCgAL0c1AFIEqcJAfxUDAlWfeOwCP7LnwAs5hMBzffbNYq0qc/DZ8s+sEMmTJcGD63+kXGKRezvKXSoUVOkl9spQlJUI4LIANqbYSDYFbQiEx0h1Cq2VGdcC+m1Cat1nAWetr8c8kMknFV1B1dEaFk1e1rWJpn9i/w/yO1uXVoy3AvApIilvXPAe8nYjlO4qT1ZJzjJu5md+D5g26L4Ilbj1qmcSUoHtNwp6FX3g3Pt7kxjuc2PC0AENgBAPwH+jVQgQlApgFrF5RhmJ/jjnuu+f815f+uLuB6sacVsePqqwGAnuDnZMDO2xaoVmy9pzCJtjaYoTi5ych/R1I98LzGxVeF+DXTbtSILJFaw/b63DhXMy3LMrVzhtNHuKMTXVLsaqVStRU7GnrlDnlYMXhnEUP5GAds+na44OXhAzoiSNwjozDoa32mr4GN/gMiLz4xhclkX3winPDFDn8W1DK09exxfub5sgSnpRdDbruM4yZMPfHKZfvfRz8/gH+3X/4ALre29wCg+kSQpf8aEL6390zUespnVGC3Ws1mg/uugvB1QT8OKtKFUJBVw/bCpl3+HkBwjKEcf3QRIFY0EIMYuGBNjW3XZFaQmFxpOIQyulwdg9XqlxSGNY9YitPqj6dnBO+3nCtZWOf1kNGQUcF5WPXb7SbRcHq2JZl+Mg5kqLmGLEIoKJqrVQILK1jVTZv6Yb0SjJPAksRcGnF3qOLpgqCxhjM0LZuA0I5a031M0D0pM/34ydumOweV4NlgZjtj+P77Jz/9qVSpWs9iFpMZ/y/FffcVf7G4bwAAwXGg5GDATUo6ytCNUArK10n+y9R0wum4jofnD7FmYNLWv4maAwB8QMjAwOioekjP8xeMdbLqr99417kiFvddnPuuNxAunzZrZoqHp8hZIaSBZmXSHLqaCMKNO88br21PGZ/Xevu2bTnzYbhjZZ4CeFV5g9R1X92uUKQ1kZIFY63/J1Hmb7O45b/09os6vv37/WP7MpaS355RMgQEhFFXTXv0plm2te/OYsYrgJfpi8Hb02v8vAh+urBKShcBFMD4e4wz2oe9VH1+NFQSyCVJ8FTrAM15gVu8oYp21FJJFbUn1MmqIuat63Di6ZhTSbWGG2nGR/+taEU8dVznUovfP0kM/uwLkqw4n8Xs5YSEnW3yVjkot1VO1Sb6qudGvFE/xxu3jaem68abM80Ppra1eGttX+xx9inyDiWPI8Nx0u/k2KY8cAY7L3HOdP50ha7pjR7Sc4AAYY7lAEBxHctGSQZiuiAxUHsK2SXGU+GU0p4mBaUy2K+0LaV0050B9KSDdrSnN5YoIogkltDhUFHEEaKlpja6MpAGHWjlNxUBbOjUryxMS0ltdKYzbfSlDUsFutKXDnoFMLGlg4YZXMEAugPf3bQlzEXWvQmcXitREMUFVlGC9nTpUmvoWl4LvaELDXAu9ZY37EWSaaYHdNhVe/poSZgddKNah7OBPY4sUv042tV7RgudiVVhjqA7HAVVdBN0VlK3yVsP07Nqw9Akg2vz9FWiAAEAAA==") format("woff2") }
+      text { font-family: "OpenMono", ui-monospace, monospace }
+      .num, .time, .ratio, .mono { font-family: "OpenMono", ui-monospace, monospace; font-variant-numeric: tabular-nums }
       .label, .num, .time, .ratio { font-weight:700 }
       .muted { fill:#c8bab2 }
       .track { fill:none }
@@ -47,22 +50,22 @@
     <path id="slash" d="M190 0H222L164 202H132Z"/>
     <use xlink:href="#four" x="217"/>
   </g>
-  <text x="384" y="216" font-size="60" font-weight="700" fill="#fff8f1" text-anchor="start" letter-spacing="-1.8">Lowest median at all four lengths</text>
-  <text x="385" y="281" font-size="39" font-weight="400" fill="#c8bab2" text-anchor="start">16 output tokens, FP16, batch 1, model loaded</text>
+  <text x="384" y="216" font-size="48" font-weight="700" fill="#fff8f1" text-anchor="start" letter-spacing="-1.2">Lowest median at all four lengths</text>
+  <text x="385" y="281" font-size="33" font-weight="400" fill="#c8bab2" text-anchor="start">16 output tokens, FP16, batch 1, model loaded</text>
   <text x="64" y="365" font-size="33" font-weight="700" fill="#fff8f1" text-anchor="start">Total time (ms)</text>
   <text x="1376" y="365" font-size="32" font-weight="400" fill="#c8bab2" text-anchor="end">Both axes double at each tick</text>
   <path d="M205 763H1097" fill="none" stroke="#413732" stroke-width="2"/>
-  <text x="174" y="773" font-size="31" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">100</text>
+  <text x="174" y="773" font-size="28" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">100</text>
   <path d="M205 691H1097" fill="none" stroke="#413732" stroke-width="2"/>
-  <text x="174" y="701" font-size="31" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">200</text>
+  <text x="174" y="701" font-size="28" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">200</text>
   <path d="M205 619H1097" fill="none" stroke="#413732" stroke-width="2"/>
-  <text x="174" y="629" font-size="31" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">400</text>
+  <text x="174" y="629" font-size="28" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">400</text>
   <path d="M205 547H1097" fill="none" stroke="#413732" stroke-width="2"/>
-  <text x="174" y="557" font-size="31" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">800</text>
+  <text x="174" y="557" font-size="28" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">800</text>
   <path d="M205 475H1097" fill="none" stroke="#413732" stroke-width="2"/>
-  <text x="174" y="485" font-size="31" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">1,600</text>
+  <text x="174" y="485" font-size="28" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">1,600</text>
   <path d="M205 403H1097" fill="none" stroke="#413732" stroke-width="2"/>
-  <text x="174" y="413" font-size="31" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">3,200</text>
+  <text x="174" y="413" font-size="28" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">3,200</text>
   <path stroke="#3c322e" stroke-width="2" d="M218 390V763"/>
   <path stroke="#3c322e" stroke-width="2" d="M504 390V763"/>
   <path stroke="#3c322e" stroke-width="2" d="M790 390V763"/>
@@ -73,80 +76,80 @@
   <circle cx="790" cy="679.2" r="12" fill="#ff3951" stroke="#160e0d" stroke-width="2"/>
   <circle cx="1076" cy="612.03" r="12" fill="#ff3951" stroke="#160e0d" stroke-width="2"/>
   <path d="M1089 612.03L1134 692" stroke="#ff3951" stroke-width="2.5"/>
-  <text x="1148" y="703" font-size="33" font-weight="700" fill="#ff3951" text-anchor="start">marrow</text>
+  <text x="1148" y="703" font-size="28" font-weight="700" fill="#ff3951" text-anchor="start">marrow</text>
   <polyline id="torch_gqa" points="218,718.04 504,686.15 790,637.77 1076,571.78" stroke="#ffe0a8" stroke-width="5.5" fill="none" stroke-linejoin="round"/>
   <circle cx="218" cy="718.04" r="8" fill="#ffe0a8" stroke="#160e0d" stroke-width="2"/>
   <circle cx="504" cy="686.15" r="8" fill="#ffe0a8" stroke="#160e0d" stroke-width="2"/>
   <circle cx="790" cy="637.77" r="8" fill="#ffe0a8" stroke="#160e0d" stroke-width="2"/>
   <circle cx="1076" cy="571.78" r="8" fill="#ffe0a8" stroke="#160e0d" stroke-width="2"/>
   <path d="M1089 571.78L1134 640" stroke="#ffe0a8" stroke-width="2.5"/>
-  <text x="1148" y="651" font-size="33" font-weight="700" fill="#ffe0a8" text-anchor="start">torch GQA</text>
+  <text x="1148" y="651" font-size="28" font-weight="700" fill="#ffe0a8" text-anchor="start">torch GQA</text>
   <polyline id="torch_sdpa" points="218,709.77 504,678.1600000000001 790,630.31 1076,563.51" stroke="#b8c4f0" stroke-width="5.5" fill="none" stroke-linejoin="round"/>
   <circle cx="218" cy="709.77" r="8" fill="#b8c4f0" stroke="#160e0d" stroke-width="2"/>
   <circle cx="504" cy="678.1600000000001" r="8" fill="#b8c4f0" stroke="#160e0d" stroke-width="2"/>
   <circle cx="790" cy="630.31" r="8" fill="#b8c4f0" stroke="#160e0d" stroke-width="2"/>
   <circle cx="1076" cy="563.51" r="8" fill="#b8c4f0" stroke="#160e0d" stroke-width="2"/>
   <path d="M1089 563.51L1134 592" stroke="#b8c4f0" stroke-width="2.5"/>
-  <text x="1148" y="603" font-size="33" font-weight="700" fill="#b8c4f0" text-anchor="start">torch SDPA</text>
+  <text x="1148" y="603" font-size="28" font-weight="700" fill="#b8c4f0" text-anchor="start">torch SDPA</text>
   <polyline id="llama_cpp" points="218,686.31 504,659.8299999999999 790,614.81 1076,547.62" stroke="#c6a790" stroke-width="5.5" fill="none" stroke-linejoin="round"/>
   <circle cx="218" cy="686.31" r="8" fill="#c6a790" stroke="#160e0d" stroke-width="2"/>
   <circle cx="504" cy="659.8299999999999" r="8" fill="#c6a790" stroke="#160e0d" stroke-width="2"/>
   <circle cx="790" cy="614.81" r="8" fill="#c6a790" stroke="#160e0d" stroke-width="2"/>
   <circle cx="1076" cy="547.62" r="8" fill="#c6a790" stroke="#160e0d" stroke-width="2"/>
   <path d="M1089 547.62L1134 547" stroke="#c6a790" stroke-width="2.5"/>
-  <text x="1148" y="558" font-size="33" font-weight="700" fill="#c6a790" text-anchor="start">llama.cpp</text>
+  <text x="1148" y="558" font-size="28" font-weight="700" fill="#c6a790" text-anchor="start">llama.cpp</text>
   <polyline id="vllm" points="218,683.54 504,619.1600000000001 790,521.97 1076,400.49" stroke="#f8f4ee" stroke-width="5.5" fill="none" stroke-linejoin="round"/>
   <circle cx="218" cy="683.54" r="8" fill="#f8f4ee" stroke="#160e0d" stroke-width="2"/>
   <circle cx="504" cy="619.1600000000001" r="8" fill="#f8f4ee" stroke="#160e0d" stroke-width="2"/>
   <circle cx="790" cy="521.97" r="8" fill="#f8f4ee" stroke="#160e0d" stroke-width="2"/>
   <circle cx="1076" cy="400.49" r="8" fill="#f8f4ee" stroke="#160e0d" stroke-width="2"/>
   <path d="M1089 400.49L1134 419" stroke="#f8f4ee" stroke-width="2.5"/>
-  <text x="1148" y="430" font-size="33" font-weight="700" fill="#f8f4ee" text-anchor="start">vLLM</text>
-  <text x="218" y="807" font-size="34" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">512</text>
-  <text x="504" y="807" font-size="34" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">1,024</text>
-  <text x="790" y="807" font-size="34" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">2,048</text>
-  <text x="1076" y="807" font-size="34" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">4,096</text>
-  <text x="64" y="807" font-size="31" font-weight="500" fill="#c8bab2" text-anchor="start">Input</text>
-  <text x="64" y="879" font-size="34" font-weight="500" fill="#c8bab2" text-anchor="start">Total (ms)</text>
-  <text x="601" y="879" font-size="33" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">512 in</text>
-  <text x="861" y="879" font-size="33" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">1,024 in</text>
-  <text x="1120" y="879" font-size="33" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">2,048 in</text>
-  <text x="1373" y="879" font-size="33" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">4,096 in</text>
+  <text x="1148" y="430" font-size="28" font-weight="700" fill="#f8f4ee" text-anchor="start">vLLM</text>
+  <text x="218" y="822" font-size="30" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">512</text>
+  <text x="504" y="822" font-size="30" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">1,024</text>
+  <text x="790" y="822" font-size="30" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">2,048</text>
+  <text x="1076" y="822" font-size="30" font-weight="700" fill="#fff8f1" text-anchor="middle" class="mono">4,096</text>
+  <text x="64" y="822" font-size="28" font-weight="500" fill="#c8bab2" text-anchor="start">Input</text>
+  <text x="64" y="879" font-size="30" font-weight="500" fill="#c8bab2" text-anchor="start">Total (ms)</text>
+  <text x="601" y="879" font-size="30" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">512 in</text>
+  <text x="861" y="879" font-size="30" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">1,024 in</text>
+  <text x="1120" y="879" font-size="30" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">2,048 in</text>
+  <text x="1373" y="879" font-size="30" font-weight="700" fill="#c8bab2" text-anchor="end" class="mono">4,096 in</text>
   <path d="M64 898H1376" fill="none" stroke="#493e38" stroke-width="2"/>
   <g data-runtime="marrow_f2f2">
-      <text x="64" y="943" font-size="35" font-weight="700" fill="#ff3951" text-anchor="start">marrow</text>
-  <text x="601" y="943" font-size="36" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="512">111.8</text>
-  <text x="861" y="943" font-size="36" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="1024">141.9</text>
-  <text x="1120" y="943" font-size="36" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="2048">224.1</text>
-  <text x="1373" y="943" font-size="36" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="4096">427.8</text>
+      <text x="64" y="943" font-size="31" font-weight="700" fill="#ff3951" text-anchor="start">marrow</text>
+  <text x="601" y="943" font-size="32" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="512">111.8</text>
+  <text x="861" y="943" font-size="32" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="1024">141.9</text>
+  <text x="1120" y="943" font-size="32" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="2048">224.1</text>
+  <text x="1373" y="943" font-size="32" font-weight="700" fill="#ff3951" text-anchor="end" class="mono" data-length="4096">427.8</text>
   </g>
   <g data-runtime="torch_gqa">
-      <text x="64" y="991" font-size="35" font-weight="700" fill="#fff8f1" text-anchor="start">torch.compile GQA</text>
-  <text x="601" y="991" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">154.2</text>
-  <text x="861" y="991" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">209.6</text>
-  <text x="1120" y="991" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">333.9</text>
-  <text x="1373" y="991" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">630.2</text>
+      <text x="64" y="991" font-size="31" font-weight="700" fill="#fff8f1" text-anchor="start">torch.compile GQA</text>
+  <text x="601" y="991" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">154.2</text>
+  <text x="861" y="991" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">209.6</text>
+  <text x="1120" y="991" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">333.9</text>
+  <text x="1373" y="991" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">630.2</text>
   </g>
   <g data-runtime="torch_sdpa">
-      <text x="64" y="1039" font-size="35" font-weight="700" fill="#fff8f1" text-anchor="start">torch.compile SDPA</text>
-  <text x="601" y="1039" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">166.9</text>
-  <text x="861" y="1039" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">226.3</text>
-  <text x="1120" y="1039" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">358.7</text>
-  <text x="1373" y="1039" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">682.4</text>
+      <text x="64" y="1039" font-size="31" font-weight="700" fill="#fff8f1" text-anchor="start">torch.compile SDPA</text>
+  <text x="601" y="1039" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">166.9</text>
+  <text x="861" y="1039" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">226.3</text>
+  <text x="1120" y="1039" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">358.7</text>
+  <text x="1373" y="1039" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">682.4</text>
   </g>
   <g data-runtime="llama_cpp">
-      <text x="64" y="1087" font-size="35" font-weight="700" fill="#fff8f1" text-anchor="start">llama.cpp</text>
-  <text x="601" y="1087" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">209.2</text>
-  <text x="861" y="1087" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">270.0</text>
-  <text x="1120" y="1087" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">416.5</text>
-  <text x="1373" y="1087" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">795.2</text>
+      <text x="64" y="1087" font-size="31" font-weight="700" fill="#fff8f1" text-anchor="start">llama.cpp</text>
+  <text x="601" y="1087" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">209.2</text>
+  <text x="861" y="1087" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">270.0</text>
+  <text x="1120" y="1087" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">416.5</text>
+  <text x="1373" y="1087" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">795.2</text>
   </g>
   <g data-runtime="vllm">
-      <text x="64" y="1135" font-size="35" font-weight="700" fill="#fff8f1" text-anchor="start">vLLM</text>
-  <text x="601" y="1135" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">214.9</text>
-  <text x="861" y="1135" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">399.4</text>
-  <text x="1120" y="1135" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">1017.9</text>
-  <text x="1373" y="1135" font-size="36" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">3278.3</text>
+      <text x="64" y="1135" font-size="31" font-weight="700" fill="#fff8f1" text-anchor="start">vLLM</text>
+  <text x="601" y="1135" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="512">214.9</text>
+  <text x="861" y="1135" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="1024">399.4</text>
+  <text x="1120" y="1135" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="2048">1017.9</text>
+  <text x="1373" y="1135" font-size="32" font-weight="700" fill="#fff8f1" text-anchor="end" class="mono" data-length="4096">3278.3</text>
   </g>
-  <text x="64" y="1180" font-size="29" font-weight="400" fill="#c8bab2" text-anchor="start">Dev build. Median of 8 runs after 3 warmups at default GPU clocks.</text>
+  <text x="64" y="1184" font-size="26" font-weight="400" fill="#c8bab2" text-anchor="start">Dev build. Median of 8 runs after 3 warmups at default GPU clocks.</text>
 </svg>
