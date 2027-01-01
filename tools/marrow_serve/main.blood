@@ -60,6 +60,8 @@ extern service ServeGpuSys {
     fn kv_batch_fork_slot(pool_handle: u64, src_slot: u64, dst_slot: u64) -> i32 = "marrow_run_kv_batch_fork_slot"
     fn kv_batch_slot_pos(pool_handle: u64, slot: u64) -> u64 = "marrow_run_kv_batch_slot_pos"
     fn kv_batch_close(pool_handle: u64) = "marrow_run_kv_batch_close"
+    fn kv_batch_lora_register(pool_handle: u64, adapter_id: i32, layer_idx: u64, proj_kind: i32, rank: u64, in_dim: u64, out_dim: u64, scale: f32, @ptr h_a: [f32], @ptr h_b: [f32]) -> i32 = "marrow_run_kv_batch_lora_register"
+    fn kv_batch_set_slot_lora(pool_handle: u64, slot: u64, adapter_id: i32) -> i32 = "marrow_run_kv_batch_set_slot_lora"
 }
 
 layer DiskByteSource: marrow_io.ByteSource needs { DiskFsSys } {
@@ -297,7 +299,6 @@ fn validate_extra_request(es: view ExtraSampling, lora_reg: view marrow_serve.Mu
         if lora_reg.resolve(es.lora_adapter.clone()).is_none() {
             return .Some((400u32, "Bad Request", "unknown lora_adapter"))
         }
-        return .Some((501u32, "Not Implemented", "runtime hot-swap lora_adapter inference is not yet implemented in paged batch decode"))
     }
     if !es.grammar_src.is_empty() {
         let ok = try {
@@ -309,9 +310,121 @@ fn validate_extra_request(es: view ExtraSampling, lora_reg: view marrow_serve.Mu
         if !ok {
             return .Some((400u32, "Bad Request", "invalid gbnf grammar"))
         }
-        return .Some((501u32, "Not Implemented", "streaming GBNF token masking is not yet wired; use response_format.json_schema"))
     }
     .None
+}
+
+fn resolve_lora_id(lora_specs: [(str, str)], name: str) -> i32 {
+    if name.is_empty() { return -1i32 }
+    for i in 0u64..lora_specs.len() {
+        if lora_specs[i].0 == name { return i.to_i32() }
+    }
+    -1i32
+}
+
+fn parse_peft_lora_key(key: str) -> Option<(u64, i32, bool)> {
+    let pair_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(key.clone(), ".layers.")?) } catch { _ => .None }
+    let .Some(p0) = pair_opt else { return .None }
+    let p1_opt: Option<std.text.Pair> = try { .Some(std.text.split_once(p0.after.clone(), ".")?) } catch { _ => .None }
+    let .Some(p1) = p1_opt else { return .None }
+    let layer_idx = std.num.parse_u64(p1.before.clone()) catch { _ => return .None }
+    let rest = p1.after.clone()
+    let is_a = std.text.contains(rest.clone(), ".lora_A.")
+    let is_b = std.text.contains(rest.clone(), ".lora_B.")
+    if !is_a && !is_b { return .None }
+    let pk: i32 = if std.text.contains(rest.clone(), "self_attn.q_proj.") { 0i32 }
+        else if std.text.contains(rest.clone(), "self_attn.k_proj.") { 1i32 }
+        else if std.text.contains(rest.clone(), "self_attn.v_proj.") { 2i32 }
+        else if std.text.contains(rest.clone(), "self_attn.o_proj.") { 3i32 }
+        else if std.text.contains(rest.clone(), "mlp.gate_proj.") { 4i32 }
+        else if std.text.contains(rest.clone(), "mlp.up_proj.") { 5i32 }
+        else if std.text.contains(rest.clone(), "mlp.down_proj.") { 6i32 }
+        else { return .None }
+    .Some((layer_idx, pk, is_a))
+}
+
+fn load_peft_lora_adapter(
+    batch_pool: u64,
+    adapter_id: i32,
+    dir_path: str,
+) -> Result<u64, str> needs { std.sys.Fs, DiskFsSys, marrow_io.ByteSource, ServeGpuSys } {
+    let cfg_path = "${dir_path}/adapter_config.json"
+    let st_path = "${dir_path}/adapter_model.safetensors"
+    let r_val: f64 = 8.0f64
+    let alpha_val: f64 = 8.0f64
+    let cfg_bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(cfg_path)?) } catch { _ => .None }
+    if cfg_bytes_opt is .Some(cb) {
+        let doc_opt: Option<std.json.Doc> = try { .Some(std.json.Doc.parse_bytes(cb.view_of())?) } catch { _ => .None }
+        if doc_opt is .Some(doc) {
+            let root = doc.root()
+            if root.get("r") is .Some(rv) {
+                if rv.as_f64() is .Some(rf) && rf > 0.0f64 { r_val = rf; alpha_val = rf }
+                else if rv.as_i64() is .Some(ri) && ri > 0i64 { r_val = ri.to_f64(); alpha_val = ri.to_f64() }
+            }
+            if root.get("lora_alpha") is .Some(av) {
+                if av.as_f64() is .Some(af) { alpha_val = af }
+                else if av.as_i64() is .Some(ai) { alpha_val = ai.to_f64() }
+            }
+        }
+    }
+    let scale = (alpha_val / r_val).to_f32()
+    let (entries, data_base) = marrow_io.inspect_safetensors_streaming(st_path.clone()) catch {
+        err => return .Err("failed reading ${st_path}: ${std.text.show(err)}")
+    }
+    let a_data = Map.new<str, Vec<f32>>()
+    let a_r = Map.new<str, u64>()
+    let a_k = Map.new<str, u64>()
+    let b_data = Map.new<str, Vec<f32>>()
+    let b_n = Map.new<str, u64>()
+    let b_r = Map.new<str, u64>()
+    let pair_keys = Vec.new<str>()
+    let pair_meta = Vec.new<(u64, i32)>()
+    let seen = Map.new<str, bool>()
+    for ei in 0u64..entries.len() {
+        let ent = entries[ei]
+        let parsed = parse_peft_lora_key(ent.name.clone())
+        let .Some((li, pk, is_a)) = parsed else { continue }
+        if ent.rank != 2u8 { continue }
+        let d0 = ent.shape[0u64]
+        let d1 = ent.shape[1u64]
+        let buf = marrow_io.stream_safetensors_f32(st_path.clone(), data_base, ent) catch {
+            err => return .Err("failed streaming LoRA tensor ${ent.name}: ${std.text.show(err)}")
+        }
+        let tag = "${li}_${pk}"
+        if seen.lookup(tag.clone()).is_none() {
+            seen.insert(tag.clone(), true)
+            pair_keys.push(tag.clone())
+            pair_meta.push((li, pk))
+        }
+        if is_a {
+            a_data.insert(tag.clone(), move buf)
+            a_r.insert(tag.clone(), d0)
+            a_k.insert(tag, d1)
+        } else {
+            b_data.insert(tag.clone(), move buf)
+            b_n.insert(tag.clone(), d0)
+            b_r.insert(tag, d1)
+        }
+    }
+    let loaded: u64 = 0u64
+    for pi in 0u64..pair_keys.len() {
+        let tag = pair_keys[pi].clone()
+        let (li, pk) = pair_meta[pi]
+        let ha_opt = a_data.lookup(tag.clone())
+        let hb_opt = b_data.lookup(tag.clone())
+        let ar_opt = a_r.lookup(tag.clone())
+        let ak_opt = a_k.lookup(tag.clone())
+        let bn_opt = b_n.lookup(tag.clone())
+        let br_opt = b_r.lookup(tag.clone())
+        if ha_opt is .Some(ha) && hb_opt is .Some(hb) && ar_opt is .Some(ar) && ak_opt is .Some(ak) && bn_opt is .Some(bn) && br_opt is .Some(br) {
+            if ar != br || ar == 0u64 { return .Err("LoRA rank mismatch for ${tag}: A=[${ar},${ak}] B=[${bn},${br}]") }
+            let rc = ServeGpuSys.kv_batch_lora_register(batch_pool, adapter_id, li, pk, ar, ak, bn, scale, ha.view_of(), hb.view_of())
+            if rc != 0i32 { return .Err("kv_batch_lora_register failed for ${tag}: rc=${rc}") }
+            loaded += 1u64
+        }
+    }
+    if loaded == 0u64 { return .Err("no supported LoRA tensors found in ${st_path}") }
+    .Ok(loaded)
 }
 
 struct ActiveGen {
@@ -328,6 +441,10 @@ struct ActiveGen {
     buffer_tools: bool
     tool_stream_decided: bool
     use_grammar: bool
+    use_gbnf: bool
+    gbnf_grammar: Option<marrow_grammar.GbnfGrammar>
+    gbnf_prefix: str
+    lora_adapter_id: i32
     has_tools: bool
     schema: marrow_grammar.GrammarSchema
     gstate: marrow_grammar.GrammarState
@@ -814,6 +931,31 @@ fn park_prompt(
     radix.insert(tokens, slot)
 }
 
+fn park_or_reset_prompt(
+    mut radix: marrow_serve.RadixPrefixCache, pool: u64, slot: u64, tokens: [u32], lora_id: i32,
+) needs { ServeGpuSys } {
+    if lora_id >= 0i32 {
+        radix.clear_slot(slot)
+        let _ = ServeGpuSys.kv_batch_reset_slot(pool, slot)
+        return ()
+    }
+    park_prompt(mut radix, pool, slot, tokens)
+}
+
+fn checkout_prompt_lora(
+    mut radix: marrow_serve.RadixPrefixCache, pool: u64, fallback: u64, tokens: [u32], lora_id: i32,
+) -> (u64, u64) needs { ServeGpuSys } {
+    if lora_id >= 0i32 {
+        radix.clear_slot(fallback)
+        let _ = ServeGpuSys.kv_batch_reset_slot(pool, fallback)
+        let _ = ServeGpuSys.kv_batch_set_slot_lora(pool, fallback, lora_id)
+        return (fallback, 0u64)
+    }
+    let (slot, cached_n) = checkout_prompt(mut radix, pool, fallback, tokens)
+    let _ = ServeGpuSys.kv_batch_set_slot_lora(pool, slot, -1i32)
+    (slot, cached_n)
+}
+
 // Raw batch clients cannot append to or fork a chat's private history.
 fn prepare_raw_slots(
     mut radix: marrow_serve.RadixPrefixCache, pool: u64, gens: [ActiveGen], slots: [u64],
@@ -875,6 +1017,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let kv_quant_start: u64 = 0u64
     let reasoning_budget: u64 = 0u64
     let lora_reg = marrow_serve.MultiLoraRegistry.new()
+    let lora_specs = Vec.new<(str, str)>()
     let dmode = marrow_nn.DecodeMode.Fp16
 
     let idx: u64 = 0u64
@@ -1051,7 +1194,12 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                     return 2u8
                 }
             }
+            if lora_specs.len() >= 8u64 {
+                std.sys.Stdio.write_err_bytes("marrow_serve: at most 8 --lora adapters are supported\n") catch { _ => {} }
+                return 2u8
+            }
             lora_reg.register(pair.before.clone(), pair.after.clone())
+            lora_specs.push((pair.before.clone(), pair.after.clone()))
             idx += 2u64
         } else if std.text.starts_with(arg.clone(), "-") {
             std.sys.Stdio.write_err_bytes("marrow_serve: unknown option '${arg}'. Run marrow_serve --help.\n") catch { _ => {} }
@@ -1248,6 +1396,23 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let batch_rc = ServeGpuSys.kv_batch_create(g.session, max_batch, max_seq, 0u64, mut batch_pool)
     let have_batch = batch_rc == 0i32 && batch_pool != 0u64
     let radix = marrow_serve.RadixPrefixCache.new(max_batch)
+    if have_batch && !lora_specs.is_empty() {
+        for li in 0u64..lora_specs.len() {
+            let (lname, ldir) = lora_specs[li]
+            let lres = provide { DiskByteSource } { load_peft_lora_adapter(batch_pool, li.to_i32(), ldir.clone()) }
+            match lres {
+                .Ok(cnt) => {
+                    std.sys.Stdio.write_out("marrow_serve: loaded --lora '${lname}' id=${li} (${cnt} matrices) from ${ldir}\n") catch { _ => {} }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.write_err_bytes("marrow_serve: --lora '${lname}' failed: ${msg}\n") catch { _ => {} }
+                    ServeGpuSys.kv_batch_close(batch_pool)
+                    provide { ServeKvBackend } { g.close() catch { _ => {} } }
+                    return 6u8
+                }
+            }
+        }
+    }
 
     let ip = std.sys.Ipv4Addr.parse(host.clone()) catch { _ => std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]) }
     let addr = std.sys.SocketAddr.v4(ip, port)
@@ -1746,7 +1911,20 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         let tki = tkv.as_i64() ?? 0i64
                                         if tki > 0i64 { tki.to_u64() } else { 0u64 }
                                     } else { 0u64 }
-                                    let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
+                                    let lora_id_x = resolve_lora_id(lora_specs.view_of(), es.lora_adapter.clone())
+                                    let (slot, cached_n) = checkout_prompt_lora(mut radix, batch_pool, fallback, p_u.view_of(), lora_id_x)
+                                    let gbnf_opt_x: Option<marrow_grammar.GbnfGrammar> = if !es.grammar_src.is_empty() {
+                                        let parsed_g = marrow_grammar.parse_gbnf(es.grammar_src.clone()) catch { _ => {
+                                            let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("invalid gbnf grammar"), ka))
+                                            serve_metrics.http_errors_total += 1u64; handled += 1u64
+                                            if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                            continue
+                                        } }
+                                        let (vp, vm) = ensure_vocab_grammar_cache(tok, vocab_n, move vocab_pieces, move vocab_mask_opt)
+                                        vocab_pieces = move vp; vocab_mask_opt = move vm
+                                        .Some(move parsed_g)
+                                    } else { .None }
+                                    let use_gbnf_x = gbnf_opt_x.is_some()
                                     let gcfg = marrow_nn.GenerateConfig.default(max_toks)
                                     if p_u.len() + gcfg.max_new_tokens > max_seq { gcfg.max_new_tokens = max_seq - p_u.len() }
                                     gcfg.temperature = temp
@@ -1784,6 +1962,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         buffer_tools: false,
                                         tool_stream_decided: true,
                                         use_grammar: false,
+                                        use_gbnf: use_gbnf_x,
+                                        gbnf_grammar: move gbnf_opt_x,
+                                        gbnf_prefix: "",
+                                        lora_adapter_id: lora_id_x,
                                         has_tools: false,
                                         schema: marrow_grammar.GrammarSchema.any_json(),
                                         gstate: marrow_grammar.GrammarState.new(marrow_grammar.GrammarSchema.any_json()),
@@ -1911,8 +2093,19 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
                                         continue
                                     }
-                                    let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
-                                    if use_grammar {
+                                    let lora_id_c = resolve_lora_id(lora_specs.view_of(), es_chat.lora_adapter.clone())
+                                    let (slot, cached_n) = checkout_prompt_lora(mut radix, batch_pool, fallback, p_u.view_of(), lora_id_c)
+                                    let gbnf_opt_c: Option<marrow_grammar.GbnfGrammar> = if !es_chat.grammar_src.is_empty() {
+                                        let parsed_g = marrow_grammar.parse_gbnf(es_chat.grammar_src.clone()) catch { _ => {
+                                            let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("invalid gbnf grammar"), ka))
+                                            serve_metrics.http_errors_total += 1u64; handled += 1u64
+                                            if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                            continue
+                                        } }
+                                        .Some(move parsed_g)
+                                    } else { .None }
+                                    let use_gbnf_c = gbnf_opt_c.is_some()
+                                    if use_grammar || use_gbnf_c {
                                         let (vp, vm) = ensure_vocab_grammar_cache(tok, vocab_n, move vocab_pieces, move vocab_mask_opt)
                                         vocab_pieces = move vp
                                         vocab_mask_opt = move vm
@@ -1960,6 +2153,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         buffer_tools: force_tool_grammar,
                                         tool_stream_decided: !has_tools || force_tool_grammar,
                                         use_grammar: use_grammar,
+                                        use_gbnf: use_gbnf_c,
+                                        gbnf_grammar: move gbnf_opt_c,
+                                        gbnf_prefix: "",
+                                        lora_adapter_id: lora_id_c,
                                         has_tools: has_tools,
                                         schema: move schema,
                                         gstate: move gstate,
@@ -2026,7 +2223,20 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     handled += 1u64
                                     if !ka { drop_conn = true }
                                 } else {
-                                    let (slot, cached_n) = checkout_prompt(mut radix, batch_pool, fallback, p_u.view_of())
+                                    let lora_id_t = resolve_lora_id(lora_specs.view_of(), es_txt.lora_adapter.clone())
+                                    let (slot, cached_n) = checkout_prompt_lora(mut radix, batch_pool, fallback, p_u.view_of(), lora_id_t)
+                                    let gbnf_opt_t: Option<marrow_grammar.GbnfGrammar> = if !es_txt.grammar_src.is_empty() {
+                                        let parsed_g = marrow_grammar.parse_gbnf(es_txt.grammar_src.clone()) catch { _ => {
+                                            let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("invalid gbnf grammar"), ka))
+                                            serve_metrics.http_errors_total += 1u64; handled += 1u64
+                                            if !ka { close_raw_fd(fd_raw); try { let _ = idles.remove(ii)? } catch { _ => {} } } else { ii += 1u64 }
+                                            continue
+                                        } }
+                                        let (vp, vm) = ensure_vocab_grammar_cache(tok, vocab_n, move vocab_pieces, move vocab_mask_opt)
+                                        vocab_pieces = move vp; vocab_mask_opt = move vm
+                                        .Some(move parsed_g)
+                                    } else { .None }
+                                    let use_gbnf_t = gbnf_opt_t.is_some()
                                     let gcfg = marrow_nn.GenerateConfig.default(treq.max_tokens)
                                     if p_u.len() + gcfg.max_new_tokens > max_seq { gcfg.max_new_tokens = max_seq - p_u.len() }
                                     gcfg.temperature = treq.temperature
@@ -2067,6 +2277,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         buffer_tools: false,
                                         tool_stream_decided: true,
                                         use_grammar: false,
+                                        use_gbnf: use_gbnf_t,
+                                        gbnf_grammar: move gbnf_opt_t,
+                                        gbnf_prefix: "",
+                                        lora_adapter_id: lora_id_t,
                                         has_tools: false,
                                         schema: marrow_grammar.GrammarSchema.any_json(),
                                         gstate: marrow_grammar.GrammarState.new(marrow_grammar.GrammarSchema.any_json()),
@@ -2198,7 +2412,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 let all_greedy = true
                 for bi in 0u64..bn {
                     let gi = b_gidx[bi]
-                    if gens[gi].use_grammar || gens[gi].want_logprobs ||
+                    if gens[gi].use_grammar || gens[gi].use_gbnf || gens[gi].want_logprobs ||
                        !gens[gi].extra_samp.bias_ids.is_empty() ||
                        gens[gi].extra_samp.dry_mult > 0.0f32 ||
                        (gens[gi].extra_samp.typical_p > 0.0f32 && gens[gi].extra_samp.typical_p < 1.0f32) ||
@@ -2267,6 +2481,12 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     .None => { vocab_mask_opt = .None }
                                 }
                             }
+                            if gens[gi].use_gbnf {
+                                if gens[gi].gbnf_grammar is .Some(gg) {
+                                    let eos_u64 = if gens[gi].gcfg.eos_token_id >= 0i64 { gens[gi].gcfg.eos_token_id.to_u64() } else { vocab_n }
+                                    let _ = marrow_grammar.mask_logits_gbnf(gg, gens[gi].gbnf_prefix.clone(), vocab_pieces.view_of(), mut step_logits.view_of_mut(), eos_u64)
+                                }
+                            }
                             if !gens[gi].extra_samp.bias_ids.is_empty() {
                                 marrow_nn.apply_logit_bias(mut step_logits.view_of_mut(), gens[gi].extra_samp.bias_ids.view_of(), gens[gi].extra_samp.bias_vals.view_of())
                             }
@@ -2326,8 +2546,19 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                         }
 
                         let text_out = ""
-                        if done || gens[gi].stream_sse || gens[gi].use_grammar || !gens[gi].stop_strs.is_empty() {
+                        if done || gens[gi].stream_sse || gens[gi].use_grammar || gens[gi].use_gbnf || !gens[gi].stop_strs.is_empty() {
                             let full = tok.decode_prefix(gens[gi].gen_u.view_of(), false)
+                            if gens[gi].use_gbnf {
+                                gens[gi].gbnf_prefix = full.clone()
+                                if gens[gi].gbnf_grammar is .Some(gg) {
+                                    if marrow_grammar.gbnf_accepts_text(gg, gens[gi].gbnf_prefix.clone()) {
+                                        let nb = marrow_grammar.gbnf_allowed_next_bytes(gg, gens[gi].gbnf_prefix.clone())
+                                        let any_next = false
+                                        for nbi in 0u64..nb.len() { if nb[nbi] { any_next = true; break } }
+                                        if !any_next { gens[gi].finish_reason = "stop"; done = true }
+                                    }
+                                }
+                            }
                             // A pending stop prefix must still advance the grammar.
                             if gens[gi].use_grammar {
                                 let (piece, _) = marrow_serve.completion_delta(full, gens[gi].grammar_bytes, [], true)
@@ -2403,7 +2634,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 serve_metrics.e2e.observe((fin_ns - gens[gi].start_ns).to_f64() / 1.0e9f64)
                             }
                             if gens[gi].stream_sse {
-                                park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
+                                park_or_reset_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of(), gens[gi].lora_adapter_id)
                                 if (gens[gi].buffer_tools || !gens[gi].tool_stream_decided) && !text_out.is_empty() {
                                     if gens[gi].buffer_tools {
                                         if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
@@ -2468,12 +2699,12 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 close_raw_fd(gens[gi].raw_fd)
                             } else {
                                 if gens[gi].extra_n_left > 0u64 {
-                                    park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
+                                    park_or_reset_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of(), gens[gi].lora_adapter_id)
                                     gens[gi].completed_choices.push(format_choice_object_json(gens[gi], text_out, gens[gi].choice_idx))
                                     gens[gi].total_completion_tokens += gens[gi].gen_u.len()
                                     gens[gi].extra_n_left -= 1u64
                                     gens[gi].choice_idx += 1u64
-                                    let (ns, cn) = checkout_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
+                                    let (ns, cn) = checkout_prompt_lora(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of(), gens[gi].lora_adapter_id)
                                     gens[gi].slot = ns
                                     gens[gi].prefill_idx = cn
                                     gens[gi].choice_first_tok_ns = 0u64
@@ -2483,6 +2714,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     gens[gi].logprobs_entries.clear()
                                     gens[gi].emitted_bytes = 0u64
                                     gens[gi].grammar_bytes = 0u64
+                                    gens[gi].gbnf_prefix = ""
                                     gens[gi].finish_reason = "length"
                                     gens[gi].stream_detok = marrow_tokenizer.StreamDetokenizer.new()
                                     gens[gi].reasoning_parser = marrow_serve.ReasoningStreamParser.new(reasoning_budget, false)
@@ -2495,7 +2727,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     }
                                     continue
                                 }
-                                park_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of())
+                                park_or_reset_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of(), gens[gi].lora_adapter_id)
                                 let body = format_final_completion_json(model_id.clone(), gens[gi], text_out)
                                 let sent = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, gens[gi].keep_alive))
                                 if sent && gens[gi].keep_alive {

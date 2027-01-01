@@ -7,6 +7,16 @@
 #define CUDA_KV_PAGE_TOKENS 16u
 #define CUDA_KV_MAX_BATCH 32u
 #define CUDA_KV_MAX_PAGED_POOLS 16
+#define CUDA_KV_MAX_LORA_ADAPTERS 8
+#define CUDA_KV_LORA_PROJS 7u
+
+typedef struct {
+    uint64_t d_a;    /* [rank, in_dim] F32 */
+    uint64_t d_b;    /* [out_dim, rank] F32, pre-scaled by lora_alpha / rank */
+    uint64_t rank;
+    uint64_t in_dim;
+    uint64_t out_dim;
+} CudaKvLoraProj;
 
 typedef struct {
     uint64_t a16;
@@ -64,6 +74,10 @@ typedef struct {
     uint8_t warmed_greedy[CUDA_KV_MAX_BATCH + 1];
     uint8_t graph_logits_failed[CUDA_KV_MAX_BATCH + 1];
     uint8_t graph_greedy_failed[CUDA_KV_MAX_BATCH + 1];
+    int32_t slot_lora[CUDA_KV_MAX_BATCH];
+    CudaKvLoraProj* lora_projs; /* lazy [CUDA_KV_MAX_LORA_ADAPTERS * depth * 7] */
+    uint64_t d_lora_tmp;
+    uint64_t lora_tmp_bytes;
 } CudaKvPagedPool;
 
 typedef struct {
@@ -122,6 +136,7 @@ static void kv_paged_free_slot_pages(CudaKvPagedPool* p, uint64_t slot) {
         p->h_block_table[base + b] = -1;
     }
     p->h_slot_pos[slot] = 0u;
+    p->slot_lora[slot] = -1;
 }
 
 MARROW_API void marrow_cuda_kv_batch_close(uint64_t pool_handle) {
@@ -173,7 +188,106 @@ MARROW_API void marrow_cuda_kv_batch_close(uint64_t pool_handle) {
             if (p->graph_greedy[i]) p_cuGraphExecDestroy(p->graph_greedy[i]);
         }
     }
+    if (p->lora_projs) {
+        uint64_t total_lora = (uint64_t)CUDA_KV_MAX_LORA_ADAPTERS * p->depth * CUDA_KV_LORA_PROJS;
+        for (uint64_t i = 0u; i < total_lora; ++i) {
+            if (p->lora_projs[i].d_a) marrow_cuda_train_free(p->lora_projs[i].d_a);
+            if (p->lora_projs[i].d_b) marrow_cuda_train_free(p->lora_projs[i].d_b);
+        }
+        free(p->lora_projs);
+    }
+    if (p->d_lora_tmp) marrow_cuda_train_free(p->d_lora_tmp);
     memset(p, 0, sizeof(CudaKvPagedPool));
+}
+
+static void kv_paged_apply_lora_rows(
+    CudaKvPagedPool* p, int32_t adapter_id, uint64_t layer, uint64_t proj_kind,
+    uint64_t d_in, uint64_t d_out, uint64_t rows, CUstream st
+) {
+    if (!p->lora_projs || !g_train.fn_gemv_f32 || adapter_id < 0 || adapter_id >= CUDA_KV_MAX_LORA_ADAPTERS || rows == 0u) return;
+    if (layer >= p->depth || proj_kind >= CUDA_KV_LORA_PROJS) return;
+    uint64_t idx = ((uint64_t)adapter_id * p->depth + layer) * CUDA_KV_LORA_PROJS + proj_kind;
+    const CudaKvLoraProj* lp = &p->lora_projs[idx];
+    if (!lp->d_a || !lp->d_b || lp->rank == 0u) return;
+    uint64_t need = rows * lp->rank * sizeof(float);
+    if (!p->d_lora_tmp || need > p->lora_tmp_bytes) return;
+    int32_t add0 = 0, add1 = 1;
+    uint64_t da = lp->d_a, db = lp->d_b, tmp = p->d_lora_tmp;
+    uint64_t r = lp->rank, id = lp->in_dim, od = lp->out_dim;
+    void* p0[6] = { &d_in, &da, &tmp, &r, &id, &add0 };
+    p_cuLaunchKernel(g_train.fn_gemv_f32, (unsigned int)((r + 7u) / 8u), (unsigned int)rows, 1, 128, 1, 1, 0, st, p0, NULL);
+    void* p1[6] = { &tmp, &db, &d_out, &od, &r, &add1 };
+    p_cuLaunchKernel(g_train.fn_gemv_f32, (unsigned int)((od + 7u) / 8u), (unsigned int)rows, 1, 128, 1, 1, 0, st, p1, NULL);
+}
+
+static void kv_paged_apply_lora_batch(
+    CudaKvPagedPool* p, const uint64_t* slots, uint64_t batch_n,
+    uint64_t layer, uint64_t proj_kind, uint64_t d_in, uint64_t d_out, uint64_t in_dim, uint64_t out_dim, CUstream st
+) {
+    if (!p->lora_projs || !slots) return;
+    for (uint64_t b = 0u; b < batch_n; ++b) {
+        int32_t aid = p->slot_lora[slots[b]];
+        if (aid >= 0) {
+            kv_paged_apply_lora_rows(p, aid, layer, proj_kind,
+                d_in + b * in_dim * sizeof(float),
+                d_out + b * out_dim * sizeof(float), 1u, st);
+        }
+    }
+}
+
+MARROW_API int32_t marrow_cuda_kv_batch_lora_register(
+    uint64_t pool_handle, int32_t adapter_id, uint64_t layer_idx, int32_t proj_kind,
+    uint64_t rank, uint64_t in_dim, uint64_t out_dim, float scale, const float* h_a, const float* h_b
+) {
+    CudaKvPagedPool* p = kv_get_paged(pool_handle);
+    if (!p || !h_a || !h_b || adapter_id < 0 || adapter_id >= CUDA_KV_MAX_LORA_ADAPTERS) return -1;
+    if (layer_idx >= p->depth || proj_kind < 0 || (uint64_t)proj_kind >= CUDA_KV_LORA_PROJS) return -2;
+    if (rank == 0u || in_dim == 0u || out_dim == 0u) return -3;
+    if (!p->lora_projs) {
+        uint64_t total_lora = (uint64_t)CUDA_KV_MAX_LORA_ADAPTERS * p->depth * CUDA_KV_LORA_PROJS;
+        p->lora_projs = (CudaKvLoraProj*)calloc((size_t)total_lora, sizeof(CudaKvLoraProj));
+        if (!p->lora_projs) return -4;
+    }
+    uint64_t max_rows = (p->max_seq > 512u) ? 512u : p->max_seq;
+    if (p->max_batch > max_rows) max_rows = p->max_batch;
+    uint64_t need_tmp = max_rows * rank * sizeof(float);
+    if (need_tmp > p->lora_tmp_bytes) {
+        uint64_t new_tmp = 0u;
+        if (marrow_cuda_train_alloc(need_tmp, &new_tmp) != 0) return -5;
+        if (p->d_lora_tmp) marrow_cuda_train_free(p->d_lora_tmp);
+        p->d_lora_tmp = new_tmp;
+        p->lora_tmp_bytes = need_tmp;
+    }
+    uint64_t a_bytes = rank * in_dim * sizeof(float);
+    uint64_t b_elems = out_dim * rank;
+    uint64_t b_bytes = b_elems * sizeof(float);
+    uint64_t d_a = 0u, d_b = 0u;
+    if (marrow_cuda_train_alloc(a_bytes, &d_a) != 0) return -5;
+    if (marrow_cuda_train_alloc(b_bytes, &d_b) != 0) { marrow_cuda_train_free(d_a); return -5; }
+    float* b_scaled = (float*)malloc((size_t)b_bytes);
+    if (!b_scaled) { marrow_cuda_train_free(d_a); marrow_cuda_train_free(d_b); return -4; }
+    for (uint64_t i = 0u; i < b_elems; ++i) b_scaled[i] = h_b[i] * scale;
+    CUresult ra = p_cuMemcpyHtoD_v2((CUdeviceptr)d_a, h_a, (size_t)a_bytes);
+    CUresult rb = p_cuMemcpyHtoD_v2((CUdeviceptr)d_b, b_scaled, (size_t)b_bytes);
+    free(b_scaled);
+    if (ra != 0 || rb != 0) { marrow_cuda_train_free(d_a); marrow_cuda_train_free(d_b); return -6; }
+    uint64_t idx = ((uint64_t)adapter_id * p->depth + layer_idx) * CUDA_KV_LORA_PROJS + (uint64_t)proj_kind;
+    if (p->lora_projs[idx].d_a) marrow_cuda_train_free(p->lora_projs[idx].d_a);
+    if (p->lora_projs[idx].d_b) marrow_cuda_train_free(p->lora_projs[idx].d_b);
+    p->lora_projs[idx].d_a = d_a;
+    p->lora_projs[idx].d_b = d_b;
+    p->lora_projs[idx].rank = rank;
+    p->lora_projs[idx].in_dim = in_dim;
+    p->lora_projs[idx].out_dim = out_dim;
+    return 0;
+}
+
+MARROW_API int32_t marrow_cuda_kv_batch_set_slot_lora(uint64_t pool_handle, uint64_t slot, int32_t adapter_id) {
+    CudaKvPagedPool* p = kv_get_paged(pool_handle);
+    if (!p || slot >= p->max_batch) return -1;
+    if (adapter_id < -1 || adapter_id >= CUDA_KV_MAX_LORA_ADAPTERS) return -2;
+    p->slot_lora[slot] = adapter_id;
+    return 0;
 }
 
 MARROW_API int32_t marrow_cuda_kv_batch_create(
@@ -193,6 +307,7 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     CudaKvPagedPool* p = &g_pages.paged[idx];
     memset(p, 0, sizeof(CudaKvPagedPool));
     p->active = 1;
+    for (uint64_t si = 0u; si < CUDA_KV_MAX_BATCH; ++si) p->slot_lora[si] = -1;
     p->session_handle = session_handle;
     p->max_batch = max_batch;
     p->max_seq = max_seq;
@@ -338,6 +453,27 @@ static void kv_paged_maybe_scale_emb(const CudaKvSession* s, uint64_t d_x, uint6
     }
 }
 
+static int32_t kv_paged_residual_proj_lora(
+    CudaKvPagedPool* p, const uint64_t* slots, uint64_t layer, uint64_t proj_kind,
+    CudaKvSession* s, const CudaKvWeight* w, uint64_t d_in, uint64_t d_x, uint64_t d_scratch,
+    uint64_t d_rstd, uint64_t post_norm, uint64_t rows, uint64_t n, uint64_t k, CUstream st
+) {
+    if (post_norm && g_train.fn_add_inplace) {
+        int32_t rc = kv_linear_dispatch_s(s, w, d_in, d_scratch, rows, n, k, 0, 0);
+        if (rc != 0) return rc;
+        if (slots && p->lora_projs) kv_paged_apply_lora_batch(p, slots, rows, layer, proj_kind, d_in, d_scratch, k, n, st);
+        kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
+                         d_scratch, post_norm, d_scratch, d_rstd, rows, n, s->eps, 256, st);
+        uint64_t total = rows * n;
+        void* ap[3] = { &d_x, &d_scratch, &total };
+        kv_launch_1d_s(g_train.fn_add_inplace, total, ap, st);
+        return 0;
+    }
+    int32_t rc = kv_linear_dispatch_s(s, w, d_in, d_x, rows, n, k, 1, 0);
+    if (rc == 0 && slots && p->lora_projs) kv_paged_apply_lora_batch(p, slots, rows, layer, proj_kind, d_in, d_x, k, n, st);
+    return rc;
+}
+
 static int32_t kv_paged_residual_proj(
     CudaKvSession* s, const CudaKvWeight* w, uint64_t d_in, uint64_t d_x, uint64_t d_scratch,
     uint64_t d_rstd, uint64_t post_norm, uint64_t rows, uint64_t n, uint64_t k, CUstream st
@@ -421,8 +557,8 @@ static int32_t kv_paged_prevalidate_batch_pages(const CudaKvPagedPool* p, const 
     return 0;
 }
 
-static int32_t kv_paged_launch_forward(
-    CudaKvPagedPool* p, CudaKvSession* s, uint64_t batch_n, int32_t want_logits, int32_t want_argmax, CUstream st
+static int32_t kv_paged_launch_forward_ex(
+    CudaKvPagedPool* p, CudaKvSession* s, const uint64_t* slots, uint64_t batch_n, int32_t want_logits, int32_t want_argmax, CUstream st
 ) {
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     s->q8_last_x = 0u;
@@ -441,6 +577,11 @@ static int32_t kv_paged_launch_forward(
         if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 2u], p->d_h, p->d_k_in, batch_n, s->kv_dim, s->dim, 0, qk_reuse);
         if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 3u], p->d_h, p->d_v_in, batch_n, s->kv_dim, s->dim, 0, qv_reuse);
         if (rc != 0) return rc;
+        if (slots && p->lora_projs) {
+            kv_paged_apply_lora_batch(p, slots, batch_n, l, 0u, p->d_h, p->d_q_in, s->dim, qd, st);
+            kv_paged_apply_lora_batch(p, slots, batch_n, l, 1u, p->d_h, p->d_k_in, s->dim, s->kv_dim, st);
+            kv_paged_apply_lora_batch(p, slots, batch_n, l, 2u, p->d_h, p->d_v_in, s->dim, s->kv_dim, st);
+        }
 
         if (s->d_q_bias[l]) {
             void* bp[4] = { &p->d_q_in, &s->d_q_bias[l], &batch_n, &qd };
@@ -541,7 +682,7 @@ static int32_t kv_paged_launch_forward(
             }
         }
 
-        rc = kv_paged_residual_proj(s, &s->weights[base_w + 4u], p->d_attn_out, p->d_x, p->d_q_in, p->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, batch_n, s->dim, qd, st);
+        rc = kv_paged_residual_proj_lora(p, slots, l, 3u, s, &s->weights[base_w + 4u], p->d_attn_out, p->d_x, p->d_q_in, p->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, batch_n, s->dim, qd, st);
         if (rc != 0) return rc;
 
         kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
@@ -551,6 +692,10 @@ static int32_t kv_paged_launch_forward(
         rc = kv_linear_dispatch_s(s, &s->weights[base_w + 6u], p->d_h, p->d_gate, batch_n, s->hidden, s->dim, 0, 0);
         if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 7u], p->d_h, p->d_up, batch_n, s->hidden, s->dim, 0, gu_reuse);
         if (rc != 0) return rc;
+        if (slots && p->lora_projs) {
+            kv_paged_apply_lora_batch(p, slots, batch_n, l, 4u, p->d_h, p->d_gate, s->dim, s->hidden, st);
+            kv_paged_apply_lora_batch(p, slots, batch_n, l, 5u, p->d_h, p->d_up, s->dim, s->hidden, st);
+        }
         uint64_t sw_n = batch_n * s->hidden;
         void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
         if (s->ffn_act == 1 && g_train.fn_geglu_fwd) {
@@ -558,7 +703,7 @@ static int32_t kv_paged_launch_forward(
         } else {
             kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
         }
-        rc = kv_paged_residual_proj(s, &s->weights[base_w + 8u], p->d_gate, p->d_x, p->d_q_in, p->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, batch_n, s->dim, s->hidden, st);
+        rc = kv_paged_residual_proj_lora(p, slots, l, 6u, s, &s->weights[base_w + 8u], p->d_gate, p->d_x, p->d_q_in, p->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, batch_n, s->dim, s->hidden, st);
         if (rc != 0) return rc;
     }
 
@@ -583,6 +728,12 @@ static int32_t kv_paged_launch_forward(
         }
     }
     return 0;
+}
+
+static int32_t kv_paged_launch_forward(
+    CudaKvPagedPool* p, CudaKvSession* s, uint64_t batch_n, int32_t want_logits, int32_t want_argmax, CUstream st
+) {
+    return kv_paged_launch_forward_ex(p, s, NULL, batch_n, want_logits, want_argmax, st);
 }
 
 static int32_t kv_paged_decode_step_impl(
@@ -642,7 +793,13 @@ static int32_t kv_paged_decode_step_impl(
     p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_slot_pos, pos_tmp, (size_t)(batch_n * sizeof(uint32_t)), st);
     p_cuMemcpyHtoDAsync_v2((CUdeviceptr)p->d_tokens, tok_src ? tok_src : tokens, (size_t)(batch_n * sizeof(uint32_t)), st);
 
-    int32_t can_graph = (p_cuStreamBeginCapture_v2 && p_cuStreamEndCapture &&
+    int32_t any_lora = 0;
+    if (p->lora_projs) {
+        for (uint64_t b = 0u; b < batch_n; ++b) {
+            if (p->slot_lora[slots[b]] >= 0) { any_lora = 1; break; }
+        }
+    }
+    int32_t can_graph = (!any_lora && p_cuStreamBeginCapture_v2 && p_cuStreamEndCapture &&
                          p_cuGraphInstantiateWithFlags && p_cuGraphLaunch &&
                          (want_logits || want_argmax)) ? 1 : 0;
     CUgraphExec* gslot = want_argmax ? &p->graph_greedy[batch_n] : &p->graph_logits[batch_n];
@@ -700,7 +857,9 @@ static int32_t kv_paged_decode_step_impl(
             if (r2 != 0) return r2;
         }
     } else {
-        int32_t r2 = kv_paged_launch_forward(p, s, batch_n, want_logits, want_argmax, st);
+        int32_t r2 = any_lora
+            ? kv_paged_launch_forward_ex(p, s, slots, batch_n, want_logits, want_argmax, st)
+            : kv_paged_launch_forward(p, s, batch_n, want_logits, want_argmax, st);
         if (r2 != 0) return r2;
         if (can_graph && !*fslot) *wslot = 1u;
     }
@@ -845,6 +1004,12 @@ static int32_t kv_paged_prefill_chunk_internal(
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 2u], s->d_h, s->d_k_in, chunk, s->kv_dim, s->dim, 0, qk_reuse);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 3u], s->d_h, s->d_v_in, chunk, s->kv_dim, s->dim, 0, qv_reuse);
             if (rc != 0) return rc;
+            if (p->lora_projs && p->slot_lora[slot] >= 0) {
+                int32_t aid = p->slot_lora[slot];
+                kv_paged_apply_lora_rows(p, aid, l, 0u, s->d_h, s->d_q_in, chunk, st);
+                kv_paged_apply_lora_rows(p, aid, l, 1u, s->d_h, s->d_k_in, chunk, st);
+                kv_paged_apply_lora_rows(p, aid, l, 2u, s->d_h, s->d_v_in, chunk, st);
+            }
             if (s->d_q_bias[l]) { void* bp[4] = { &s->d_q_in, &s->d_q_bias[l], &chunk, &qd }; kv_launch_1d_s(g_train.fn_add_row_bias, chunk * qd, bp, st); }
             if (s->d_k_bias[l]) { void* bp[4] = { &s->d_k_in, &s->d_k_bias[l], &chunk, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, chunk * s->kv_dim, bp, st); }
             if (s->d_v_bias[l]) { void* bp[4] = { &s->d_v_in, &s->d_v_bias[l], &chunk, &s->kv_dim }; kv_launch_1d_s(g_train.fn_add_row_bias, chunk * s->kv_dim, bp, st); }
@@ -933,20 +1098,61 @@ static int32_t kv_paged_prefill_chunk_internal(
                 }
             }
 
-            rc = kv_paged_residual_proj(s, &s->weights[bw + 4u], s->d_attn_out, s->d_x, s->d_q_in, s->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, chunk, s->dim, qd, st);
-            if (rc != 0) return rc;
+            if (p->lora_projs && p->slot_lora[slot] >= 0) {
+                int32_t aid = p->slot_lora[slot];
+                uint64_t pn = s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u;
+                if (pn && g_train.fn_add_inplace) {
+                    rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], s->d_attn_out, s->d_q_in, chunk, s->dim, qd, 0, 0);
+                    if (rc != 0) return rc;
+                    kv_paged_apply_lora_rows(p, aid, l, 3u, s->d_attn_out, s->d_q_in, chunk, st);
+                    kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, s->d_q_in, pn, s->d_q_in, s->d_rstd, chunk, s->dim, s->eps, 256, st);
+                    uint64_t total = chunk * s->dim;
+                    void* ap[3] = { &s->d_x, &s->d_q_in, &total };
+                    kv_launch_1d_s(g_train.fn_add_inplace, total, ap, st);
+                } else {
+                    rc = kv_linear_dispatch_s(s, &s->weights[bw + 4u], s->d_attn_out, s->d_x, chunk, s->dim, qd, 1, 0);
+                    if (rc != 0) return rc;
+                    kv_paged_apply_lora_rows(p, aid, l, 3u, s->d_attn_out, s->d_x, chunk, st);
+                }
+            } else {
+                rc = kv_paged_residual_proj(s, &s->weights[bw + 4u], s->d_attn_out, s->d_x, s->d_q_in, s->d_rstd, s->d_post_attn_norm ? s->d_post_attn_norm[l] : 0u, chunk, s->dim, qd, st);
+                if (rc != 0) return rc;
+            }
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              s->d_x, s->weights[bw + 5u].d_f32, s->d_h, s->d_rstd, chunk, s->dim, s->eps, 256, st);
             int32_t gu_reuse = kv_paged_can_reuse_act(s->weights[bw + 6u].kind, s->weights[bw + 7u].kind, chunk, s->dim);
             rc = kv_linear_dispatch_s(s, &s->weights[bw + 6u], s->d_h, s->d_gate, chunk, s->hidden, s->dim, 0, 0);
             if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[bw + 7u], s->d_h, s->d_up, chunk, s->hidden, s->dim, 0, gu_reuse);
             if (rc != 0) return rc;
+            if (p->lora_projs && p->slot_lora[slot] >= 0) {
+                int32_t aid = p->slot_lora[slot];
+                kv_paged_apply_lora_rows(p, aid, l, 4u, s->d_h, s->d_gate, chunk, st);
+                kv_paged_apply_lora_rows(p, aid, l, 5u, s->d_h, s->d_up, chunk, st);
+            }
             uint64_t sw_n = chunk * s->hidden;
             void* swp[4] = { &s->d_gate, &s->d_up, &s->d_gate, &sw_n };
             if (s->ffn_act == 1 && g_train.fn_geglu_fwd) kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
             else kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
-            rc = kv_paged_residual_proj(s, &s->weights[bw + 8u], s->d_gate, s->d_x, s->d_q_in, s->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, chunk, s->dim, s->hidden, st);
-            if (rc != 0) return rc;
+            if (p->lora_projs && p->slot_lora[slot] >= 0) {
+                int32_t aid = p->slot_lora[slot];
+                uint64_t pn = s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u;
+                if (pn && g_train.fn_add_inplace) {
+                    rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], s->d_gate, s->d_q_in, chunk, s->dim, s->hidden, 0, 0);
+                    if (rc != 0) return rc;
+                    kv_paged_apply_lora_rows(p, aid, l, 6u, s->d_gate, s->d_q_in, chunk, st);
+                    kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset, s->d_q_in, pn, s->d_q_in, s->d_rstd, chunk, s->dim, s->eps, 256, st);
+                    uint64_t total = chunk * s->dim;
+                    void* ap[3] = { &s->d_x, &s->d_q_in, &total };
+                    kv_launch_1d_s(g_train.fn_add_inplace, total, ap, st);
+                } else {
+                    rc = kv_linear_dispatch_s(s, &s->weights[bw + 8u], s->d_gate, s->d_x, chunk, s->dim, s->hidden, 1, 0);
+                    if (rc != 0) return rc;
+                    kv_paged_apply_lora_rows(p, aid, l, 6u, s->d_gate, s->d_x, chunk, st);
+                }
+            } else {
+                rc = kv_paged_residual_proj(s, &s->weights[bw + 8u], s->d_gate, s->d_x, s->d_q_in, s->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, chunk, s->dim, s->hidden, st);
+                if (rc != 0) return rc;
+            }
         }
         p->h_slot_pos[slot] += (uint32_t)chunk;
         done += chunk;

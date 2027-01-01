@@ -449,6 +449,17 @@ MARROW_API void marrow_run_kv_batch_close(uint64_t pool_handle) {
     marrow_cuda_kv_batch_close(pool_handle);
 }
 
+MARROW_API int32_t marrow_run_kv_batch_lora_register(
+    uint64_t pool_handle, int32_t adapter_id, uint64_t layer_idx, int32_t proj_kind,
+    uint64_t rank, uint64_t in_dim, uint64_t out_dim, float scale, const float* h_a, const float* h_b
+) {
+    return marrow_cuda_kv_batch_lora_register(pool_handle, adapter_id, layer_idx, proj_kind, rank, in_dim, out_dim, scale, h_a, h_b);
+}
+
+MARROW_API int32_t marrow_run_kv_batch_set_slot_lora(uint64_t pool_handle, uint64_t slot, int32_t adapter_id) {
+    return marrow_cuda_kv_batch_set_slot_lora(pool_handle, slot, adapter_id);
+}
+
 MARROW_API int32_t marrow_run_kv_forward_logits(uint64_t handle, const uint32_t* tokens, uint64_t seq_q, float* logits_out) {
     return marrow_cuda_kv_e4_forward_logits(handle, tokens, seq_q, logits_out);
 }

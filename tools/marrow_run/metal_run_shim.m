@@ -289,6 +289,20 @@ void marrow_run_kv_batch_close(uint64_t pool_handle) {
     marrow_metal_kv_batch_close(pool_handle);
 }
 
+int32_t marrow_run_kv_batch_lora_register(
+    uint64_t pool_handle, int32_t adapter_id, uint64_t layer_idx, int32_t proj_kind,
+    uint64_t rank, uint64_t in_dim, uint64_t out_dim, float scale, const float* h_a, const float* h_b
+) {
+    (void)pool_handle; (void)adapter_id; (void)layer_idx; (void)proj_kind;
+    (void)rank; (void)in_dim; (void)out_dim; (void)scale; (void)h_a; (void)h_b;
+    return -1;
+}
+
+int32_t marrow_run_kv_batch_set_slot_lora(uint64_t pool_handle, uint64_t slot, int32_t adapter_id) {
+    (void)pool_handle; (void)slot; (void)adapter_id;
+    return (adapter_id < 0) ? 0 : -1;
+}
+
 int32_t marrow_run_kv_forward_logits(uint64_t handle, const uint32_t* tokens, uint64_t seq_q, float* logits_out) {
     return marrow_metal_kv_forward_logits(handle, tokens, seq_q, logits_out);
 }

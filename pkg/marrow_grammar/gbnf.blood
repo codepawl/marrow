@@ -348,6 +348,272 @@ pub fn gbnf_allowed_first_bytes(g: view GbnfGrammar) -> Vec<u8> {
     out
 }
 
+priv fn prefix_push_unique_pos(mut out: Vec<u64>, p: u64) {
+    for i in 0u64..out.len() { if out[i] == p { return () } }
+    out.push(p)
+}
+
+priv fn prefix_add_atom_first_bytes(g: view GbnfGrammar, at: view GbnfAtom, mut allowed: Vec<bool>, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    match at.kind {
+        GbnfAtomKind.Literal => {
+            let lb = std.bytes.of_str(at.literal)
+            if lb.is_empty() { return true }
+            allowed[lb[0u64].to_u64()] = true
+            false
+        }
+        GbnfAtomKind.CharClass => {
+            for ch in 0u64..256u64 {
+                if char_class_matches(at, ch.to_u8()) { allowed[ch] = true }
+            }
+            false
+        }
+        GbnfAtomKind.RuleRef => {
+            let ri = g.find_rule(at.rule_name)
+            if ri >= 0i64 {
+                return prefix_add_alts_first_bytes(g, g.rules[ri.to_u64()].alts.view_of(), mut allowed, depth + 1u64)
+            }
+            false
+        }
+        GbnfAtomKind.Group => {
+            prefix_add_alts_first_bytes(g, at.sub_alts.view_of(), mut allowed, depth + 1u64)
+        }
+    }
+}
+
+priv fn prefix_add_alts_first_bytes(g: view GbnfGrammar, alts: [Vec<GbnfAtom>], mut allowed: Vec<bool>, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    let any_nullable = false
+    for ai in 0u64..alts.len() {
+        let seq = alts[ai].view_of()
+        let seq_null = true
+        for si in 0u64..seq.len() {
+            let at = seq[si]
+            let a_null = prefix_add_atom_first_bytes(g, at, mut allowed, depth + 1u64)
+            if at.min_rep > 0u64 && !a_null { seq_null = false; break }
+        }
+        if seq_null { any_nullable = true }
+    }
+    any_nullable
+}
+
+priv fn prefix_match_atom_once(
+    g: view GbnfGrammar,
+    at: view GbnfAtom,
+    text: [u8],
+    pos: u64,
+    depth: u64,
+    mut hit_prefix: bool,
+    mut next_bytes: Vec<bool>,
+    mut budget: u64,
+) -> Vec<u64> {
+    let ends = Vec.new<u64>()
+    if depth > 48u64 || budget == 0u64 { return ends }
+    budget -= 1u64
+    if pos == text.len() {
+        hit_prefix = true
+        let _ = prefix_add_atom_first_bytes(g, at, mut next_bytes, 0u64)
+        return ends
+    }
+    match at.kind {
+        GbnfAtomKind.Literal => {
+            let lb = std.bytes.of_str(at.literal)
+            let rem = text.len() - pos
+            if rem < lb.len() {
+                let ok = true
+                for i in 0u64..rem {
+                    if text[pos + i] != lb[i] { ok = false; break }
+                }
+                if ok {
+                    hit_prefix = true
+                    next_bytes[lb[rem].to_u64()] = true
+                }
+            } else {
+                let ok = true
+                for i in 0u64..lb.len() {
+                    if text[pos + i] != lb[i] { ok = false; break }
+                }
+                if ok { ends.push(pos + lb.len()) }
+            }
+        }
+        GbnfAtomKind.CharClass => {
+            if char_class_matches(at, text[pos]) {
+                ends.push(pos + 1u64)
+            }
+        }
+        GbnfAtomKind.RuleRef => {
+            let ri = g.find_rule(at.rule_name)
+            if ri >= 0i64 {
+                return prefix_match_alts(g, g.rules[ri.to_u64()].alts.view_of(), text, pos, depth + 1u64, mut hit_prefix, mut next_bytes, mut budget)
+            }
+        }
+        GbnfAtomKind.Group => {
+            return prefix_match_alts(g, at.sub_alts.view_of(), text, pos, depth + 1u64, mut hit_prefix, mut next_bytes, mut budget)
+        }
+    }
+    ends
+}
+
+priv fn prefix_match_seq(
+    g: view GbnfGrammar,
+    seq: [GbnfAtom],
+    idx: u64,
+    text: [u8],
+    pos: u64,
+    depth: u64,
+    mut hit_prefix: bool,
+    mut next_bytes: Vec<bool>,
+    mut budget: u64,
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if depth > 48u64 || budget == 0u64 { return out }
+    budget -= 1u64
+    if pos == text.len() {
+        hit_prefix = true
+        for si in idx..seq.len() {
+            let at_n = seq[si]
+            let a_null = prefix_add_atom_first_bytes(g, at_n, mut next_bytes, 0u64)
+            if at_n.min_rep > 0u64 && !a_null { break }
+        }
+        out.push(pos)
+        return out
+    }
+    if idx >= seq.len() {
+        out.push(pos)
+        return out
+    }
+    let at = seq[idx]
+    let min_r = at.min_rep
+    let max_r = at.max_rep
+    let frontier = Vec.new<u64>()
+    frontier.push(pos)
+    let matched_after = Vec.new<u64>()
+    if min_r == 0u64 { matched_after.push(pos) }
+    let rep: u64 = 1u64
+    let limit = if max_r < 0i64 { text.len() - pos + 1u64 } else { max_r.to_u64() }
+    while rep <= limit && !frontier.is_empty() && budget > 0u64 {
+        let next_f = Vec.new<u64>()
+        for fi in 0u64..frontier.len() {
+            let fp = frontier[fi]
+            if fp == text.len() {
+                hit_prefix = true
+                let _ = prefix_add_atom_first_bytes(g, at, mut next_bytes, 0u64)
+                prefix_push_unique_pos(mut matched_after, fp)
+                continue
+            }
+            let step_ends = prefix_match_atom_once(g, at, text, fp, depth + 1u64, mut hit_prefix, mut next_bytes, mut budget)
+            for ei in 0u64..step_ends.len() {
+                let ep = step_ends[ei]
+                if max_r < 0i64 && ep == fp { continue }
+                prefix_push_unique_pos(mut next_f, ep)
+            }
+        }
+        if rep >= min_r {
+            for ni in 0u64..next_f.len() { prefix_push_unique_pos(mut matched_after, next_f[ni]) }
+        }
+        frontier = move next_f
+        rep += 1u64
+    }
+    for mi in 0u64..matched_after.len() {
+        if budget == 0u64 { break }
+        let mp = matched_after[mi]
+        let tail = prefix_match_seq(g, seq, idx + 1u64, text, mp, depth + 1u64, mut hit_prefix, mut next_bytes, mut budget)
+        for ti in 0u64..tail.len() { prefix_push_unique_pos(mut out, tail[ti]) }
+    }
+    out
+}
+
+priv fn prefix_match_alts(
+    g: view GbnfGrammar,
+    alts: [Vec<GbnfAtom>],
+    text: [u8],
+    pos: u64,
+    depth: u64,
+    mut hit_prefix: bool,
+    mut next_bytes: Vec<bool>,
+    mut budget: u64,
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if depth > 48u64 || budget == 0u64 { return out }
+    budget -= 1u64
+    for ai in 0u64..alts.len() {
+        if budget == 0u64 { break }
+        let res = prefix_match_seq(g, alts[ai].view_of(), 0u64, text, pos, depth + 1u64, mut hit_prefix, mut next_bytes, mut budget)
+        for ri in 0u64..res.len() { prefix_push_unique_pos(mut out, res[ri]) }
+    }
+    out
+}
+
+/// Returns true if `prefix` can be extended to a valid string under the GBNF root rule.
+pub fn gbnf_accepts_prefix(g: view GbnfGrammar, prefix: str) -> bool {
+    if g.root_idx < 0i64 { return false }
+    let tb = std.bytes.of_str(prefix)
+    let hit = false
+    let next_b = Vec.with_capacity<bool>(256u64)
+    for _i in 0u64..256u64 { next_b.push(false) }
+    let budget: u64 = 4096u64
+    let _ends = prefix_match_alts(g, g.rules[g.root_idx.to_u64()].alts.view_of(), tb.view_of(), 0u64, 0u64, mut hit, mut next_b, mut budget)
+    hit
+}
+
+/// Returns a 256-entry table of bytes allowed immediately after `prefix` (conservative superset if truncated).
+pub fn gbnf_allowed_next_bytes(g: view GbnfGrammar, prefix: str) -> Vec<bool> {
+    let next_b = Vec.with_capacity<bool>(256u64)
+    for _i in 0u64..256u64 { next_b.push(false) }
+    if g.root_idx < 0i64 { return next_b }
+    let tb = std.bytes.of_str(prefix)
+    let hit = false
+    let budget: u64 = 8192u64
+    let _ends = prefix_match_alts(g, g.rules[g.root_idx.to_u64()].alts.view_of(), tb.view_of(), 0u64, 0u64, mut hit, mut next_b, mut budget)
+    if budget == 0u64 {
+        for i in 0u64..256u64 { next_b[i] = true }
+    }
+    next_b
+}
+
+/// Masks `logits` in place so only tokens that keep `prefix + tok` a valid GBNF prefix remain unmasked.
+/// Allows `eos_id` iff `gbnf_accepts_text(g, prefix)` is true. Returns the number of allowed tokens.
+pub fn mask_logits_gbnf(
+    g: view GbnfGrammar,
+    prefix: str,
+    vocab_tokens: [str],
+    mut logits: [f32],
+    eos_id: u64,
+) -> u64 {
+    let n = logits.len()
+    let vn = vocab_tokens.len()
+    let lim = if n < vn { n } else { vn }
+    let allowed_next = gbnf_allowed_next_bytes(g, prefix)
+    let eos_ok = gbnf_accepts_text(g, prefix)
+    let allowed_count: u64 = 0u64
+    for i in 0u64..lim {
+        if i == eos_id {
+            if eos_ok {
+                allowed_count += 1u64
+            } else {
+                logits[i] = -1.0e30f32
+            }
+            continue
+        }
+        let tok = vocab_tokens[i]
+        let tb = std.bytes.of_str(tok)
+        if tb.is_empty() {
+            logits[i] = -1.0e30f32
+            continue
+        }
+        if !allowed_next[tb[0u64].to_u64()] {
+            logits[i] = -1.0e30f32
+            continue
+        }
+        if tb.len() == 1u64 || gbnf_accepts_prefix(g, "${prefix}${tok}") {
+            allowed_count += 1u64
+        } else {
+            logits[i] = -1.0e30f32
+        }
+    }
+    allowed_count
+}
+
 priv fn push_unique_byte(mut out: Vec<u8>, b: u8) {
     for i in 0u64..out.len() { if out[i] == b { return () } }
     out.push(b)
