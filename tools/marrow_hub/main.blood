@@ -65,7 +65,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
     }
     let action = args[0u64]
     if action == "--version" {
-        std.sys.Stdio.write_out("marrow_hub 0.3.9\n") catch { _ => return 1u8 }
+        std.sys.Stdio.write_out("marrow_hub 0.3.10\n") catch { _ => return 1u8 }
         return 0u8
     }
     if action != "pull" && action != "resolve" && action != "inspect" {

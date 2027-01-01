@@ -403,7 +403,7 @@ fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool, has_rocm:
     if has_rocm { devs.push_str(",\"rocm\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
-    "{\"tool\":\"marrow_run\",\"version\":\"0.3.9\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".marrow\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"pack\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
+    "{\"tool\":\"marrow_run\",\"version\":\"0.3.10\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".marrow\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"pack\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
 }
 
 fn emit_error(json_mode: bool, code: u8, msg: str) needs { std.sys.Stdio } {
@@ -992,7 +992,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             std.sys.Stdio.write_out(help_text()) catch { _ => {} }
             return 0u8
         } else if arg == "--version" || arg == "-V" || arg == "-v" {
-            std.sys.Stdio.write_out("marrow_run 0.3.9\n") catch { _ => {} }
+            std.sys.Stdio.write_out("marrow_run 0.3.10\n") catch { _ => {} }
             return 0u8
         } else if std.text.starts_with(arg, "-") {
             emit_error_with_fix(json_mode, 2u8, "unknown option: ${arg}", usage_line())

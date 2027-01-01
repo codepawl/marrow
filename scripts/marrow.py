@@ -20,7 +20,7 @@ REGISTRY = Path(os.environ.get("MARROW_HOME", Path.home() / ".marrow")) / "model
 TOOLS = {"hub": "hub", "serve": "serve", "mcp": "mcp", "bench": "bench"}
 NATIVE = {"doctor", "chat", "generate", "train", "inspect", "export", "eval", "fit", "perplexity",
           "quantize", "pack", "hybrid", "finetune", "merge-lora", "ls", "models"}
-COMMANDS = NATIVE | set(TOOLS) | {"dashboard", "new", "templates", "register", "registry", "resume", "benchmark", "pull"}
+COMMANDS = NATIVE | set(TOOLS) | {"update", "dashboard", "new", "templates", "register", "registry", "resume", "benchmark", "pull"}
 HELP = """marrow   |   Build, train and run models
 usage: marrow COMMAND [options]
 
@@ -43,6 +43,7 @@ usage: marrow COMMAND [options]
     pull   hub   pack   quantize   finetune   merge-lora   eval   hybrid
 
   Tools
+    update [--check] [--json]              Check for or install a stable release
     doctor   serve   bench   mcp   --version
 
 Try:  marrow new demo     then inside demo:  marrow train
@@ -158,6 +159,12 @@ def export(args, project):
 
 
 def main(argv):
+    if argv[:1] == ["update"]:
+        from marrow_update import command
+        return command(ROOT, BIN, argv[1:])
+    if ui.TTY:
+        from marrow_update import notify
+        notify(ROOT, BIN, argv)
     if not argv or argv[0] in ("--help", "-h", "help"):
         if ui.TTY:
             project = projects.CONFIG.is_file()

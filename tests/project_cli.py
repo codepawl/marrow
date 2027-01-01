@@ -31,6 +31,12 @@ def test(args, work):
             return json.loads(p.stdout if success else p.stderr)
         return (p.stdout + p.stderr).decode("utf8", errors="replace")
 
+    assert "marrow update" in call("update", "--help", cwd=work)
+    assert "update [--check]" in call("--help", cwd=work)
+    env["MARROW_OFFLINE"] = "1"
+    err = call("update", "--check", cwd=work, success=False, machine=True)
+    assert err["status"] == "error" and "MARROW_OFFLINE" in err["message"]
+    del env["MARROW_OFFLINE"]
     call("new", project, cwd=work)
     call("new", project, cwd=work, success=False)
     ignored = (project / ".gitignore").read_text(encoding="utf8").splitlines()

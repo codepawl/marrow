@@ -103,6 +103,7 @@ def help_screen(project, trained):
         ("marrow dashboard", "Watch training and compare runs"),
         ("marrow templates", "See training recipes and Blood examples"),
         ("marrow doctor", "Check devices and memory"),
+        ("marrow update", "Install the latest stable release"),
         ("marrow models", "List downloaded models"),
     ])
     print(f"\n  {style('More commands', '1')}")

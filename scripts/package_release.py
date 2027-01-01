@@ -84,6 +84,8 @@ def prepare(folder, dist, target):
 
 
 def verify(folder, version, target):
+    from marrow_bundle import verify as verify_release
+    verify_release(folder, version, target)
     build = folder / "build"
     if not (folder / "AGENTS.md").is_file() or not (build / ("marrow_hybrid25" + EXT)).is_file():
         raise ValueError("Missing agent instructions or hybrid trainer")
@@ -127,6 +129,8 @@ def verify(folder, version, target):
 
         if run("--version") != "marrow_run " + version:
             raise ValueError("The portable launcher selected a different runner")
+        if "marrow update" not in run("update", "--help"):
+            raise ValueError("Missing release updater")
         run("new", "birds")
         work = work / "birds"
         run("train", "--steps", "1", "--device", "cpu", "--json")
@@ -141,6 +145,8 @@ def package(dist, target):
     stem = f"marrow-{version}"
     with tempfile.TemporaryDirectory(prefix="marrow bundle ") as tmp:
         prepare(Path(tmp) / stem, dist, target)
+        marker = Path(tmp) / stem / "build/marrow-release.json"
+        marker.write_text(json.dumps(dict(version=version, target=target)), encoding="utf8")
         archive = Path(shutil.make_archive(
             str(dist / f"{stem}-{target}"), "zip" if EXT else "gztar", root_dir=tmp, base_dir=stem,
         ))
