@@ -4,6 +4,18 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+### Performance and CUDA
+
+- Added `OnnxDeviceSession` (`pkg/marrow_io/onnx_session.blood`, `caps: []`, `0 unsafe`) and CUDA Graph replay in `marrow_run` for static ONNX graphs (`resnet18_224_f32.onnx` `182.859 -> 1.876 ms`, `97.5x` faster, `bge_small_en_v1_5_f32.onnx` `221.429 -> 4.338 ms`, `51.0x` faster, both `cos=1.00000000` on RTX 3060).
+- Extended `t_gemm_{q4_k,q5_k,q6_k,q8_0}_dp4a_f32` from `M<=8` to `M=2..32` via `blockIdx.y` tiling (zero register spills, backwards-compatible signature) and pre-allocated `d_q8_1`/`d_row_tmp` for `max_batch` inside `marrow_cuda_kv_batch_create` so paged CUDA Graph capture never reallocates.
+- Implemented real symmetric paged `q4_0` KV cache (`kv_dtype == 3`, `e4_kv_paged_rope_append_q4`, `e4_kv_paged_rope_chunk_q4`, `e4_kv_paged_gqa_sdpa_q4`, `e4_kv_paged_causal_sdpa_q4`, `e4_kv_paged_flash_tc_q4` at `0` spills across `sm_75..90`), saving `2,111 MiB` VRAM on Qwen3-4B (`4608x16`: `8,998 -> 6,887 MiB`), lifting 4K prefill to `1,663.2 tok/s` (`+8.0%`), and reaching `221.0 tok/s` at `C=32` (`512x32`) with `cos(fp16, q4_0) = 1.000000`.
+
+### Serving, grammar, and packaging
+
+- Eliminated both `501 Not Implemented` stubs in `marrow_serve` by wiring live streaming GBNF prefix/EOS logit masking (`gbnf_accepts_prefix`, `gbnf_allowed_next_bytes`, `mask_logits_gbnf` in `pkg/marrow_grammar/gbnf.blood`) and live `--lora name=dir` PEFT multi-adapter hot-swap across `marrow_serve`, CUDA (`cuda_kv_paged.h`), `stream_shim.c`, and Metal link stubs (`metal_run_shim.m`), preserving CUDA Graph replay on base steps and isolating LoRA slots from the shared radix prefix cache.
+- Bundled and verified the `marrow_dlpack` shared library (`marrow_dlpack.dll` / `libmarrow_dlpack.so` / `libmarrow_dlpack.dylib`) in `scripts/package_release.py`, checking unpacked Python `Tensor`, matmul, DLPack round-trip, and `live_handles()==0`.
+- Expanded workspace test coverage to `477/477` passing tests under `blood test --frozen`.
+
 ## [0.3.7] - 2027-01-01
 
 ### Pure core, runtime, and CLI
