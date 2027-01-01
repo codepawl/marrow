@@ -4,8 +4,11 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+## [0.3.7] - 2027-01-01
+
 ### Pure core, runtime, and CLI
 
+- Switched all 8 README and benchmark SVG charts plus the `--view` HTML visualizer to OpenMono (subsetted WOFF2 embedded per SVG), with updated RTX 3060 serving and CUDA Graph visuals.
 - Highlighted the 8 pure core packages at `caps: []` and `0 unsafe` (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) alongside `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood`, expanding workspace coverage to `475/475` passing tests under `blood test --frozen`.
 - Added `--trace <FILE>` Perfetto JSON span and `gpu_mem_info` VRAM counter recording (`allocated_bytes`, `reserved_bytes`, `peak_bytes`) across `.pt2`, `.onnx`, `generate`, `hybrid`, `train`, and `finetune`.
 - Added `--view <FILE>` self-contained 3-level semantic HTML visualizer (`pkg/marrow_prof/visualizer.blood`, `caps: []`, `0 unsafe`) across `.pt2`, `.onnx`, `generate`, `hybrid`, `fit`, and `--inspect --view` (`marrow_run model.pt2 --inspect --view report.html` and `marrow_run model.onnx --inspect --view report.html`).

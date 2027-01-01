@@ -1,7 +1,7 @@
 /// Opt-in Hugging Face Hub CLI (`build/marrow_hub.exe`) keeping `.Process` out of `marrow_run`.
 Package {
     name: "marrow_hub_bin"
-    version: "0.3.6"
+    version: "0.3.7"
     entry: "marrow_hub_bin.main"
     caps: [.Stdio, .Fs, .Env, .Process]
     deps: [

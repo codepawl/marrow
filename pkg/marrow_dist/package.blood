@@ -1,7 +1,7 @@
 /// Opt-in file collectives for independent Marrow processes.
 Package {
     name: "marrow_dist"
-    version: "0.3.6"
+    version: "0.3.7"
     caps: [.Fs, .Clock]
     deps: [
         Dep { name: "marrow_core" }
