@@ -4,6 +4,8 @@ Install the [full bundle](getting-started.md#run-a-prebuilt-executable) and keep
 
 The standalone `marrow_run` v0.3.5 and later support Hybrid 25M inference on CPU. Upgrade older runners before using Hybrid weights. Version 0.3.4 can silently treat SSD layers as attention.
 
+The [portable launcher](getting-started.md#upgrade-an-existing-installation) checks for new releases in the background during interactive use. Run `marrow update` to install or `marrow update --check --json` to see the installed and latest versions. Set `MARROW_NO_UPDATE_CHECK=1` to turn off reminders.
+
 ## Try a byte model
 
 Start outside the checkout in a writable directory. Choose a new directory name.

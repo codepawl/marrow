@@ -112,6 +112,7 @@ jobs:
           "$PYTHON" tests/train_flow.py "$OUT"
           "$PYTHON" tests/ssd_route.py --runner "$OUT"
           "$PYTHON" tests/project_cli.py --runner "$OUT" --hub "$HUB"
+          "$PYTHON" tests/update_cli.py
           "$PYTHON" tests/dashboard_server.py --runner "$OUT"
           "$PYTHON" tests/hub_cli.py --hub "$HUB"
           "$PYTHON" tests/new_project.py
