@@ -33,6 +33,36 @@ def add_sources(folder):
         shutil.copy2(src, path)
 
 
+def dlpack_lib_name(target):
+    if target == "windows-x86_64":
+        return "marrow_dlpack.dll"
+    if target == "macos-arm64":
+        return "libmarrow_dlpack.dylib"
+    return "libmarrow_dlpack.so"
+
+
+def build_dlpack_bridge(build, target):
+    src = ROOT / "pkg/marrow_py/dlpack_bridge.c"
+    out = build / dlpack_lib_name(target)
+    if target == "windows-x86_64":
+        cc = os.environ.get("BLOOD_CC") or shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            raise RuntimeError("No C compiler found for marrow_dlpack.dll (set BLOOD_CC or install clang)")
+        cmd = [cc, "-O2", "-shared", str(src), "-o", str(out)]
+    elif target == "macos-arm64":
+        cc = shutil.which("clang") or shutil.which("cc")
+        if not cc:
+            raise RuntimeError("No C compiler found for libmarrow_dlpack.dylib")
+        cmd = [cc, "-O2", "-fPIC", "-dynamiclib", str(src), "-o", str(out), "-lpthread", "-lm"]
+    else:
+        cc = shutil.which("cc") or shutil.which("clang")
+        if not cc:
+            raise RuntimeError("No C compiler found for libmarrow_dlpack.so")
+        cmd = [cc, "-O2", "-fPIC", "-shared", str(src), "-o", str(out), "-lpthread", "-ldl", "-lm"]
+    subprocess.run(cmd, check=True, cwd=ROOT)
+    return out
+
+
 def prepare(folder, dist, target):
     add_sources(folder)
     build = folder / "build"
@@ -42,6 +72,7 @@ def prepare(folder, dist, target):
     subprocess.run([
         sys.executable, ROOT / "scripts/build_cli.py", build, "--portable", "--with-hybrid",
     ], check=True, cwd=ROOT)
+    build_dlpack_bridge(build, target)
     if target != "macos-arm64":
         for module in MODULES:
             src = ROOT / "build/cuda" / f"{module}.fatbin"
@@ -52,10 +83,32 @@ def prepare(folder, dist, target):
             shutil.copyfile(src, build / f"marrow_cuda_{module}.cubin")
 
 
-def verify(folder, version):
+def verify(folder, version, target):
     build = folder / "build"
     if not (folder / "AGENTS.md").is_file() or not (build / ("marrow_hybrid25" + EXT)).is_file():
         raise ValueError("Missing agent instructions or hybrid trainer")
+    dlpack_path = build / dlpack_lib_name(target)
+    if not dlpack_path.is_file():
+        raise ValueError(f"Missing DLPack shared library: {dlpack_path}")
+    py_env = os.environ.copy()
+    py_env["PYTHONPATH"] = str(folder / "python")
+    py_env.pop("MARROW_DLPACK_LIB", None)
+    check_code = (
+        "import marrow\n"
+        "lib = marrow.load_dlpack_bridge()\n"
+        "a = marrow.Tensor.from_f32([1.0, 2.0, 3.0, 4.0], (2, 2), lib=lib)\n"
+        "b = marrow.Tensor.from_f32([5.0, 6.0, 7.0, 8.0], (2, 2), lib=lib)\n"
+        "c = a @ b\n"
+        "assert c.shape == (2, 2), c.shape\n"
+        "assert c.to_list() == [19.0, 22.0, 43.0, 50.0], c.to_list()\n"
+        "assert a.__dlpack_device__() == (1, 0), a.__dlpack_device__()\n"
+        "d = marrow.Tensor.from_dlpack(a, lib=lib)\n"
+        "assert d.to_list() == [1.0, 2.0, 3.0, 4.0], d.to_list()\n"
+        "d.close(); c.close(); b.close(); a.close()\n"
+        "live = int(lib.marrow_py_live_handles())\n"
+        "assert live == 0, f'live_handles={live}'\n"
+    )
+    subprocess.run([sys.executable, "-c", check_code], check=True, cwd=folder.parent, env=py_env)
     for test, arg in (("agent_quickstart", build), ("mcp_client_regression", build / ("marrow_mcp" + EXT))):
         subprocess.run([sys.executable, folder / f"tests/{test}.py", arg], check=True, cwd=folder.parent)
     cli = build / ("marrow" + EXT)
@@ -93,7 +146,7 @@ def package(dist, target):
         ))
     with tempfile.TemporaryDirectory(prefix="installed marrow ") as tmp:
         shutil.unpack_archive(archive, tmp)
-        verify(Path(tmp) / stem, version)
+        verify(Path(tmp) / stem, version, target)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_name(archive.name + ".sha256").write_bytes(f"{digest} *{archive.name}\n".encode())
     print(f"Verified {archive.name} ({digest})")
