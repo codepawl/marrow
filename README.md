@@ -22,17 +22,17 @@
 
 ## Install
 
-Download the **[v0.3.8 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.8)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required.
+Download the **[v0.3.9 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.9)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required. [Upgrade an existing installation](docs/getting-started.md#upgrade-an-existing-installation).
 
 | Platform | Full download | Setup and checksum |
 | --- | --- | --- |
-| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.8/marrow-0.3.8-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
-| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.8/marrow-0.3.8-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
-| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.8/marrow-0.3.8-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.9/marrow-0.3.9-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
+| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.9/marrow-0.3.9-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.9/marrow-0.3.9-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
 
 The runner, Hub, HTTP server, MCP server and CPU benchmark run without Python. Windows and Linux bundles include CUDA kernels. For NVIDIA acceleration, install a compatible driver and cuBLASLt. The macOS build includes Metal support.
 
-The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.8) are also available without the CUDA modules or project files.
+The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.9) are also available without the CUDA modules or project files.
 
 The eleven core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`, `marrow_distributions`, `marrow_test`, `marrow_cblas`) are pure Blood with `caps: []` and zero `unsafe` blocks. CUDA, Metal, CBLAS FFI, and host OS shims live in separate opt-in packages outside the core workspace.
 
@@ -184,7 +184,7 @@ Measurements below ran on an RTX 3060 12 GB (`sm_86`):
 
 ### Native .marrow pack (MRW1) and pure Blood CPU SIMD
 
-`marrow_run pack` converts Qwen3.5 and Qwen3.5-MoE GGUF files to MRW1. It embeds the tokenizer, groups GPU weights on 4096-byte boundaries and keeps quantized output projections packed. Both loaders map host experts directly from disk. On Windows, the router can prefetch the experts selected for each token.
+`marrow_run pack` converts Qwen3.5 and Qwen3.5-MoE GGUF files to MRW1. It embeds the tokenizer, groups GPU weights on 4096-byte boundaries and keeps quantized output projections packed. Both loaders map host experts directly from disk. New MoE packs group the three projections of each expert together and load untied input embeddings by row. Repack from GGUF for the version 2 layout, or use `--planar` to write version 1 for older runners.
 
 ```sh
 marrow_run pack model.gguf -o model.marrow
@@ -192,7 +192,7 @@ marrow_run inspect model.marrow --json
 marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 12
 ```
 
-[Qwen3.5-35B-A3B Q4_K_M on RTX 3060 12 GB](results/marrow_startup_qwen35_pc.json). Each trial ran five prompt tokens and generated 12 identical token IDs. Times are medians of three trials per format on the same NVMe drive using the same Windows build. [Reproduce the comparison](docs/agent-quickstart.md#pack-and-inspect-qwen35-models).
+[Qwen3.5-35B-A3B Q4_K_M on RTX 3060 12 GB](results/marrow_startup_qwen35_pc.json), using version 1. Each trial ran five prompt tokens and generated 12 identical token IDs. Times are medians of three trials per format on the same NVMe drive using the same Windows build. [Reproduce the comparison](docs/agent-quickstart.md#pack-and-inspect-qwen35-models).
 
 | Run | Precision | GGUF load | MRW1 load | GGUF launch to exit | MRW1 launch to exit |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -201,7 +201,15 @@ marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 
 
 Each trial used an unbuffered file copy followed by a second process opening the same file. File preparation and model packing were outside the timer. No OS or drive cache flush was performed. The 35B pack adds 3.1 MB to the 22.02 GB source. [Packing Qwen3.5-9B Q4_K_M](results/marrow_pack_qwen35_9b_pc.json) took 4.54 s versus 10.25 s previously, with three trials per build and a 5.69 GB output instead of 6.21 GB.
 
-On a [WD10EZEX SATA hard drive](results/marrow_startup_qwen35_hdd.json), the median time from command entry through token 12 was **83.74 s for GGUF** and **74.55 s for MRW1**. The same build ran three alternating pairs on fresh copies, with identical output IDs. Both formats won at least one pair. The JSON includes drive-wide read counters and separate warm reruns.
+The [version 2 HDD comparison](results/marrow_startup_qwen35_hdd_v2.json) used the same Qwen3.5 35B A3B Q4_K_M prompt and timed the hybrid command through token 12. Across three alternating pairs the medians were **78.71 s for GGUF** and **58.93 s for MRW1 version 2**, a 25.1% reduction. Each first run used a fresh file on the same WD10EZEX drive. All 12 output IDs matched. Copying and packing were outside the timer.
+
+On a [WD10EZEX SATA hard drive](results/marrow_startup_qwen35_hdd.json), the median time from command entry through token 12 was **83.74 s for GGUF** and **74.55 s for MRW1 version 1**. The same build ran three alternating pairs on fresh copies, with identical output IDs. Both formats won at least one pair. The JSON includes drive-wide read counters and separate warm reruns.
+
+With [three alternating pairs of fresh files](results/marrow_stream_qwen35_hdd128.json), llama.cpp b13665 and Marrow took **117.84 s** and **31.09 s** to print token one. Median times from launch to token 128 were **126.33 s** and **105.44 s**, respectively. Marrow finished first twice. The five-token prompt loops. After token one, llama.cpp generated the remaining output faster in every pair.
+
+For [one more pair on a nonrepeating continuation](results/marrow_stream_qwen35_hdd128_ice.json) about why ice floats, llama.cpp and Marrow printed the first token in **177.30 s** and **46.18 s** and token 128 in **194.56 s** and **127.42 s**. All 128 output pieces matched. Fresh unbuffered copies do not flush OS or device caches. Disk performance varied between runs.
+
+In a separate [CLI comparison](results/marrow_stream_qwen35_hdd.json), one new file per engine took **113.38 s for llama.cpp** with GGUF and mmap and **65.67 s for Marrow** with a version 2 pack, from process launch through the last printed token. The same 12 output pieces appeared in both. After token one, llama.cpp took 8.17 s to finish and Marrow took 22.11 s. See the [exact settings and limitations](docs/agent-quickstart.md#compare-visible-cli-output-with-llamacpp).
 
 The [original pack results](results/marrow_pack_qwen35_pc.json) measured **116x for warm loading alone** on 35B (114.60 s to 0.99 s). Adding load, prefill and decode gives 116.68 s to 2.01 s warm and 189.87 s to 170.00 s cold, with one run per case. The cold MRW1 run spent 88.16 s in prefill and 63.20 s in decode as it accessed mapped weights. Those sums exclude process overhead. On 9B the median load across all three original samples was 6.13 s for GGUF and 9.01 s for MRW1. The previously quoted 5.53 s and 2.45 s were the fastest samples.
 
@@ -232,7 +240,7 @@ $env:Path = "$PWD\build;$env:Path"
 
 On NVIDIA machines, you can skip CUDA compilation with `-CpuOnly` on Windows or `MARROW_CPU_ONLY=1 ./scripts/install.sh` on Linux. The PATH change lasts for this shell. Keep the checkout for the Python project launcher.
 
-The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `480` passing tests. Check for `failed=0` and `refused=0`.
+The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `483` passing tests. Check for `failed=0` and `refused=0`.
 
 ### Train a text model
 

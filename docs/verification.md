@@ -165,7 +165,7 @@ Memory samples include other applications. The RTX 3060 was shared. Validation m
 
 ### Verify a published build
 
-For the published build, match the tag to the merged commit and check [the Actions runs](https://github.com/codepawl/marrow/actions). Download [the bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.8) in an empty directory. Follow the [installation and checkpoint steps](getting-started.md#run-a-prebuilt-executable), then generate text from a compatible language model. Record the commit, run URLs, checksums, device and generated token IDs in the release notes.
+For the published build, match the tag to the merged commit and check [the Actions runs](https://github.com/codepawl/marrow/actions). Download [the bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.9) in an empty directory. Follow the [installation and checkpoint steps](getting-started.md#run-a-prebuilt-executable), then generate text from a compatible language model. Record the commit, run URLs, checksums, device and generated token IDs in the release notes.
 
 ## Hybrid 25M synchronization
 

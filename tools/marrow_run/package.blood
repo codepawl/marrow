@@ -1,7 +1,7 @@
 /// Zero-CPython native runner for `.pt2`, `.gguf`, and Hugging Face safetensors models.
 Package {
     name: "marrow_run"
-    version: "0.3.8"
+    version: "0.3.9"
     entry: "marrow_run.main"
     caps: [.Stdio, .Fs, .Env, .Scheduler]
     ffi: Ffi {

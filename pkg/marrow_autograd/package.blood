@@ -1,7 +1,7 @@
 /// Enum-based reverse-mode autograd tape, hooks, custom backward registry, and Philox checkpointing (`caps: []`, zero `unsafe`).
 Package {
     name: "marrow_autograd"
-    version: "0.3.8"
+    version: "0.3.9"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

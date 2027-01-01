@@ -4,6 +4,16 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+## [0.3.9] - 2027-01-02
+
+### Model loading and inference
+
+- Pack Qwen3.5 MoE models from GGUF with `marrow_run pack`. Existing version 1 packs remain readable. Repack from GGUF to get version 2 or use `--planar` for version 1.
+- Add [launch to token 128 measurements](results/marrow_stream_qwen35_hdd128.json) on a SATA hard drive and [a second prompt](results/marrow_stream_qwen35_hdd128_ice.json). These runs compare the two CLIs on fresh files, including time spent reading weights during generation.
+- Group each MoE expert's gate, up and down projections in version 2 packs. Read untied embedding rows on demand. Limit the Windows worker pool to the number of active experts.
+- Read raw BOOL and typed or raw INT8 and UINT8 ONNX initializers. Order nodes by dependency before execution and reject cycles. Add ReduceMax, Mod and spatial nearest or linear Resize for NCHW images.
+- Accept `--device accelerate` for ONNX on macOS. Add an experimental `--device rocm` option for FP32 matrix multiplication with host tensors. Hardware validation on AMD is pending.
+
 ### Toolchain, CUDA, and Serving
 
 - Upgraded the Blood toolchain, CI workflows, lockfile, scripts, and active docs from `0.0.28` to `0.0.30`, adding explicit `std.os.Libc` capabilities in `tools/marrow_serve/main.blood` where raw socket handles are used (`477/477` tests passing).

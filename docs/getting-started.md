@@ -23,15 +23,27 @@ Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct d
 
 ## Run a prebuilt executable
 
-The [v0.3.8 bundles](https://github.com/codepawl/marrow/releases/tag/v0.3.8) include the five native tools, a project launcher, the Hybrid 25M trainer, examples, docs and the agent skill. Start in a writable directory. The commands check SHA-256 before extraction and set PATH for this shell.
+The [v0.3.9 bundles](https://github.com/codepawl/marrow/releases/tag/v0.3.9) include the five native tools, a project launcher, the Hybrid 25M trainer, examples, docs and the agent skill. Start in a writable directory. The commands check SHA-256 before extraction and set PATH for this shell.
+
+### Upgrade an existing installation
+
+Marrow does not check for updates or install them automatically. Download
+the full bundle from [Releases](https://github.com/codepawl/marrow/releases),
+verify its checksum and extract it into a new directory. Put the new
+`build` directory first on PATH and run `marrow_run --version` and
+`marrow_run doctor --json`. Keep the CUDA modules from the same bundle
+alongside the executables. Your weights and checkpoints can stay where they are.
+
+To use the new Qwen3.5 MoE layout, [pack the original GGUF](agent-quickstart.md#pack-and-inspect-qwen35-models)
+to a new file. Version 1 packs still work.
 
 ### Windows x64 (PowerShell)
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$base = "https://github.com/codepawl/marrow/releases/download/v0.3.8"
-$file = "marrow-0.3.8-windows-x86_64.zip"
-if (Test-Path ./marrow-0.3.8) { throw "Choose an empty directory" }
+$base = "https://github.com/codepawl/marrow/releases/download/v0.3.9"
+$file = "marrow-0.3.9-windows-x86_64.zip"
+if (Test-Path ./marrow-0.3.9) { throw "Choose an empty directory" }
 foreach ($suffix in "", ".sha256") {
     curl.exe --max-time 180 -fsSL "$base/$file$suffix" -o "$file$suffix"
     if ($LASTEXITCODE) { throw "Download failed for $file$suffix" }
@@ -41,7 +53,7 @@ if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) {
     throw "Checksum mismatch for $file"
 }
 Expand-Archive -LiteralPath $file -DestinationPath .
-$env:Path = "$PWD\marrow-0.3.8\build;$env:Path"
+$env:Path = "$PWD\marrow-0.3.9\build;$env:Path"
 marrow_run --version
 marrow_run doctor --json
 ```
@@ -56,9 +68,9 @@ marrow_run doctor --json
     Linux-x86_64) target=linux-x86_64 ;;
     *) echo "Use the source installer for this platform." >&2; exit 1 ;;
   esac
-  test ! -e marrow-0.3.8 || { echo "Choose an empty directory." >&2; exit 1; }
-  base=https://github.com/codepawl/marrow/releases/download/v0.3.8
-  file=marrow-0.3.8-$target.tar.gz
+  test ! -e marrow-0.3.9 || { echo "Choose an empty directory." >&2; exit 1; }
+  base=https://github.com/codepawl/marrow/releases/download/v0.3.9
+  file=marrow-0.3.9-$target.tar.gz
   curl -fsSLO "$base/$file"
   curl -fsSLO "$base/$file.sha256"
   if command -v sha256sum >/dev/null; then
@@ -67,10 +79,10 @@ marrow_run doctor --json
     shasum -a 256 -c "$file.sha256"
   fi
   tar -xzf "$file"
-) && export PATH="$PWD/marrow-0.3.8/build:$PATH" && marrow_run --version && marrow_run doctor --json
+) && export PATH="$PWD/marrow-0.3.9/build:$PATH" && marrow_run --version && marrow_run doctor --json
 ```
 
-Expect `marrow_run 0.3.8`. Keep the entire folder and add its absolute `build` path to your shell profile for future sessions. The Linux executables target Ubuntu 24.04 x86-64. Use `Get-Command marrow_run` or `command -v marrow_run` to find an older copy on PATH.
+Expect `marrow_run 0.3.9`. Keep the entire folder and add its absolute `build` path to your shell profile for future sessions. The Linux executables target Ubuntu 24.04 x86-64. Use `Get-Command marrow_run` or `command -v marrow_run` to find an older copy on PATH.
 
 The [runner](#marrow_run-cli-reference), [Hub](model-hub.md), HTTP server, [MCP server](agent-quickstart.md#connect-an-mcp-client) and CPU benchmark run without Python. The [project CLI](project-cli.md) and [dashboard](dashboard.md) require Python 3.10+ (or uv on Windows). Run `marrow --version` to check the launcher. Blood and Clang are only needed to compile source or custom Blood projects.
 

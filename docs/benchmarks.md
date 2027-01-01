@@ -684,7 +684,7 @@ Source: [phase6-metal4-nax-bench.json](../results/phase6-metal4-nax-bench.json) 
 
 ## RTX 3060 ONNX CUDA Graph, paged `q4_0` KV, and hybrid serving
 
-Measured on RTX 3060 (`sm_86`) across `v0.3.8` (`820df4a`, `f4488ce`, `5ed62ab`) and unreleased `main` (`d4267d8`, `2f966c4`, Blood `0.0.30`).
+Measured on RTX 3060 (`sm_86`) across `v0.3.8` (`820df4a`, `f4488ce`, `5ed62ab`) and development builds for `v0.3.9` (`d4267d8`, `2f966c4`, Blood `0.0.30`).
 
 ![marrow serving on RTX 3060 with Qwen3-4B Q4_K_M, paged q4_0 and INT8 KV cache.](../assets/rtx3060-serve-4k.svg)
 
