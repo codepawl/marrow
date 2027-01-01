@@ -174,70 +174,7 @@ pub layer Backend.CpuSimd: Backend {
         }
         for r in 0u64..rows {
             let base = r * cols
-            let row_max = input[base]
-            let m_idx: u64 = 0u64
-            if cols >= 8u64 {
-                let mv = std.simd.f32x8.load_slice(input, base)
-                m_idx = 8u64
-                while m_idx + 8u64 <= cols {
-                    mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(input, base + m_idx))
-                    m_idx += 8u64
-                }
-                row_max = mv.reduce_max()
-                while m_idx < cols {
-                    let val = input[base + m_idx]
-                    if val > row_max {
-                        row_max = val
-                    }
-                    m_idx += 1u64
-                }
-            } else {
-                for c in 1u64..cols {
-                    let val = input[base + c]
-                    if val > row_max {
-                        row_max = val
-                    }
-                }
-            }
-            let sum: f64 = 0.0f64
-            let max_vec = std.simd.f32x8.splat(row_max)
-            let neg_floor = std.simd.f32x8.splat(-87.0f32)
-            let e_idx: u64 = 0u64
-            while e_idx + 8u64 <= cols {
-                let dv = std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, base + e_idx), max_vec)
-                if vec8_all_no_nan(dv) && dv.reduce_min() >= -87.0f32 && dv.reduce_max() <= 87.0f32 {
-                    let ev = simd_exp_f32x8(std.simd.f32x8.max(dv, neg_floor))
-                    std.simd.f32x8.store_slice(ev, mut out, base + e_idx)
-                    for j in 0u64..8u64 {
-                        sum += out[base + e_idx + j].to_f64()
-                    }
-                } else {
-                    for j in 0u64..8u64 {
-                        let e = std.f32.exp(input[base + e_idx + j] - row_max)
-                        out[base + e_idx + j] = e
-                        sum += e.to_f64()
-                    }
-                }
-                e_idx += 8u64
-            }
-            while e_idx < cols {
-                let e = std.f32.exp(input[base + e_idx] - row_max)
-                out[base + e_idx] = e
-                sum += e.to_f64()
-                e_idx += 1u64
-            }
-            let inv_sum = (1.0f64 / sum).to_f32()
-            let inv_vec = std.simd.f32x8.splat(inv_sum)
-            let c_idx: u64 = 0u64
-            while c_idx + 8u64 <= cols {
-                let v = std.simd.f32x8.load_slice(out, base + c_idx)
-                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, inv_vec), mut out, base + c_idx)
-                c_idx += 8u64
-            }
-            while c_idx < cols {
-                out[base + c_idx] = out[base + c_idx] * inv_sum
-                c_idx += 1u64
-            }
+            softmax_row(input[base..(base + cols)], mut out[base..(base + cols)])
         }
     }
 
@@ -680,5 +617,78 @@ pub layer Backend.CpuSimd: Backend {
     }
     fn dev_sync(_device: Device) -> Result<(), MarrowError> {
         .Ok(())
+    }
+}
+
+@overflow(wrap)
+fn softmax_row(input: [f32], mut out: [f32]) {
+    let cols = input.len()
+    // Four independent maxima shorten the dependency chain on wide rows.
+    let m_idx = 0u64
+    let mv = std.simd.f32x8.splat(input[0u64])
+    if cols >= 32u64 {
+        let m1 = mv
+        let m2 = mv
+        let m3 = mv
+        while m_idx + 32u64 <= cols {
+            mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(input, m_idx))
+            m1 = std.simd.f32x8.max(m1, std.simd.f32x8.load_slice(input, m_idx + 8u64))
+            m2 = std.simd.f32x8.max(m2, std.simd.f32x8.load_slice(input, m_idx + 16u64))
+            m3 = std.simd.f32x8.max(m3, std.simd.f32x8.load_slice(input, m_idx + 24u64))
+            m_idx += 32u64
+        }
+        mv = std.simd.f32x8.max(std.simd.f32x8.max(mv, m1), std.simd.f32x8.max(m2, m3))
+    }
+    while m_idx + 8u64 <= cols {
+        mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(input, m_idx))
+        m_idx += 8u64
+    }
+    let row_max = if m_idx == 0u64 { input[0u64] } else { mv.reduce_max() }
+    while m_idx < cols {
+        if input[m_idx] > row_max { row_max = input[m_idx] }
+        m_idx += 1u64
+    }
+    let sum: f64 = 0.0f64
+    let lanes = std.simd.f64x4.splat(0.0f64)
+    let max_vec = std.simd.f32x8.splat(row_max)
+    let neg_floor = std.simd.f32x8.splat(-87.0f32)
+    let e_idx: u64 = 0u64
+    while e_idx + 8u64 <= cols {
+        let dv = std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, e_idx), max_vec)
+        if std.simd.boolx8.all(dv >= neg_floor) {
+            let ev = simd_exp_f32x8(dv)
+            std.simd.f32x8.store_slice(ev, mut out, e_idx)
+            // Widen before summing so tiny probabilities survive wide rows.
+            let values = std.simd.f32x8.to_array(ev)
+            let lo = std.simd.f64x4.from_array([values[0].to_f64(), values[1].to_f64(), values[2].to_f64(), values[3].to_f64()])
+            let hi = std.simd.f64x4.from_array([values[4].to_f64(), values[5].to_f64(), values[6].to_f64(), values[7].to_f64()])
+            lanes = std.simd.f64x4.add(lanes, std.simd.f64x4.add(lo, hi))
+        } else {
+            for j in 0u64..8u64 {
+                let e = std.f32.exp(input[e_idx + j] - row_max)
+                out[e_idx + j] = e
+                sum += e.to_f64()
+            }
+        }
+        e_idx += 8u64
+    }
+    sum += lanes.reduce_add()
+    while e_idx < cols {
+        let e = std.f32.exp(input[e_idx] - row_max)
+        out[e_idx] = e
+        sum += e.to_f64()
+        e_idx += 1u64
+    }
+    let inv_sum = (1.0f64 / sum).to_f32()
+    let inv_vec = std.simd.f32x8.splat(inv_sum)
+    let c_idx: u64 = 0u64
+    while c_idx + 8u64 <= cols {
+        let v = std.simd.f32x8.load_slice(out, c_idx)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, inv_vec), mut out, c_idx)
+        c_idx += 8u64
+    }
+    while c_idx < cols {
+        out[c_idx] = out[c_idx] * inv_sum
+        c_idx += 1u64
     }
 }

@@ -394,3 +394,95 @@ test "SIMD f32x8 unary exp sigmoid tanh gelu_tanh abs rsqrt and softmax match sc
         }
     }
 }
+
+test "vector exp agrees with scalar across the normal exponent range and exceptional lanes" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(21u64)
+            let xs = Vec.new<f32>()
+            for i in 0u64..22273u64 { xs.push(i.to_f32() / 128.0f32 - 87.0f32) }
+            xs.push(-100.0f32)
+            xs.push(-87.0001f32)
+            xs.push(87.0001f32)
+            xs.push(89.0f32)
+            xs.push(std.f32.from_bits(0x7fc00000u32))
+            xs.push(-1.0f32 / 0.0f32)
+            xs.push(1.0f32 / 0.0f32)
+            // Exercise a second block and a scalar tail after leaving the paired loop.
+            for i in 0u64..19u64 { xs.push(i.to_f32() - 9.0f32) }
+            let x = ctx.from_f32_slice(xs.view_of(), [xs.len()], false)?
+            let exp = ctx.to_f32_vec(ctx.exp(x)?)?
+            let sigmoid = ctx.to_f32_vec(ctx.sigmoid(x)?)?
+            for i in 0u64..xs.len() {
+                let v = xs[i]
+                if v.is_nan() {
+                    assert(exp[i].is_nan() && sigmoid[i].is_nan())
+                } else {
+                    let expected = std.f32.exp(v)
+                    if expected.is_infinite() || expected == 0.0f32 {
+                        assert(exp[i] == expected)
+                    } else {
+                        assert(std.f64.abs(exp[i].to_f64() / expected.to_f64() - 1.0f64) < 3.0e-7f64)
+                    }
+                    let s = 1.0f32 / (1.0f32 + std.f32.exp(-v))
+                    assert(std.f32.abs(sigmoid[i] - s) < 2.0e-7f32)
+                    if s == 0.0f32 { assert(sigmoid[i] == 0.0f32) }
+                }
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "vector exp and softmax overwrite pooled outputs without changing zero allocation" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(15u64)
+            let x = ctx.zeros([3u64, 5u64], DType.F32, false)?
+            let xt = ctx.transpose(x, 0i64, 1i64)?
+            let y = ctx.zeros([2u64, 5u64], DType.F32, false)?
+            let mark = ctx.begin_scope()
+            let _poison = ctx.full_f32([16u64], std.f32.from_bits(0x7fc00000u32), false)?
+            ctx.end_scope(mark)
+            let mark2 = ctx.begin_scope()
+            let probs = ctx.to_f32_vec(ctx.softmax(y, 0i64)?)?
+            assert(probs.len() == 10u64)
+            for i in 0u64..10u64 { assert(probs[i] == 0.5f32) }
+            ctx.end_scope(mark2)
+            let mark3 = ctx.begin_scope()
+            let exps = ctx.to_f32_vec(ctx.exp(xt)?)?
+            assert(exps.len() == 15u64)
+            for i in 0u64..15u64 { assert(exps[i] == 1.0f32) }
+            ctx.end_scope(mark3)
+            let clean = ctx.to_f32_vec(ctx.zeros([15u64], DType.F32, false)?)?
+            for i in 0u64..15u64 { assert(clean[i] == 0.0f32) }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "softmax handles masked lanes and ragged vector tails" {
+    provide { Backend.CpuSimd } {
+        let neg_inf = -1.0f32 / 0.0f32
+        let widths = [1u64, 7u64, 8u64, 15u64, 31u64, 32u64, 33u64, 64u64, 79u64, 513u64]
+        for w in widths {
+            let xs = Vec.with_capacity<f32>(w * 2u64)
+            let ys = Vec.with_capacity<f32>(w * 2u64)
+            for i in 0u64..w {
+                let v = if i == w - 1u64 { 2.0f32 } else if i % 3u64 == 0u64 { neg_inf } else { -2.0f32 }
+                xs.push(v)
+                ys.push(9.0f32)
+            }
+            for _i in 0u64..w {
+                xs.push(neg_inf)
+                ys.push(9.0f32)
+            }
+            Backend.softmax_f32(xs.view_of(), 2u64, w, mut ys)
+            let sum = 0.0f64
+            for i in 0u64..w { sum += std.f64.exp(xs[i].to_f64() - 2.0f64) }
+            for i in 0u64..w {
+                let expected = std.f64.exp(xs[i].to_f64() - 2.0f64) / sum
+                assert(std.f64.abs(ys[i].to_f64() - expected) < 1.0e-7f64)
+                assert(ys[w + i].is_nan())
+            }
+        }
+    }
+}

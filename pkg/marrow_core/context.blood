@@ -623,8 +623,9 @@ pub fn Context.storage_total_elems(ctx: Context, storage_key_raw: u64, dtype: DT
     s_view.byte_len / dtype.byte_size()
 }
 
-// Reserve pooled storage for callers that initialize every element themselves.
-fn Context.take_f32_capacity(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
+// Keep the initialized length of recycled storage until the caller chooses
+// whether to overwrite existing elements or append new ones.
+fn Context.take_f32_storage(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
     let byte_len = numel * 4u64
     let bucket_opt = bucket_for_bytes(byte_len)
     let bucket = match bucket_opt {
@@ -655,7 +656,21 @@ fn Context.take_f32_capacity(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
     } else {
         Vec.with_capacity<f32>(cap_elems)
     }
+    (data, bucket)
+}
+
+fn Context.take_f32_capacity(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
+    let (data, bucket) = ctx.take_f32_storage(numel)
     data.clear()
+    (data, bucket)
+}
+
+// Only for kernels that write every element before registering the tensor.
+// A bucket can return a different length, even with the same capacity.
+fn Context.take_f32_for_overwrite(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
+    let (data, bucket) = ctx.take_f32_storage(numel)
+    if data.len() > numel { data.truncate(numel) }
+    while data.len() < numel { data.push(0.0f32) }
     (data, bucket)
 }
 

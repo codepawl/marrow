@@ -1,41 +1,36 @@
 /// Extended Tier-0 math, reduction, dropout, conv2d, and SDPA operators on Context (`caps: []`, zero `unsafe`).
 namespace marrow_core
 
-@inline
-fn vec8_all_no_nan(v: simd<f32, 8>) -> bool {
-    !v.reduce_add().is_nan()
-}
-
 @inline @overflow(wrap)
-fn simd_exp_f32x8(x0: simd<f32, 8>) -> simd<f32, 8> {
-    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-87.0f32)), std.simd.f32x8.splat(88.0f32))
+fn simd_exp_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    // Callers bound every lane to [-87, 87] before exponent reconstruction.
     let magic = std.simd.f32x8.splat(12582912.0f32)
     let nm = std.simd.f32x8.fma(x, std.simd.f32x8.splat(1.4426950408889634f32), magic)
     let n = std.simd.f32x8.sub(nm, magic)
     let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375f32), x)
     r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.000212194440f32), r)
-    let p = std.simd.f32x8.splat(0.00019875691500f32)
-    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0013981999507f32))
-    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0083334519073f32))
-    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041665795894f32))
-    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666665459f32))
-    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.50000001201f32))
+    // Degree-four Chebyshev interpolation of (exp(r) - 1 - r) / r²
+    // on [-0.346575, 0.346575], just beyond ±ln(2)/2.
+    let p = std.simd.f32x8.splat(0.0013926176424f32)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.0083631733177f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.04166655466f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666577024f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5f32))
     let one = std.simd.f32x8.splat(1.0f32)
     p = std.simd.f32x8.fma(p, r, one)
     p = std.simd.f32x8.fma(p, r, one)
-    let raw: [u8; 32] = [0u8; 32]
-    std.simd.f32x8.store(nm, mut raw, 0u64)
-    // bits(nm) = 0x4B400000 + n, so (bits + 127 - 0x4B400000) << 23 produces bits(2^n).
-    let e = (std.simd.i32x8.load(raw, 0u64) + std.simd.i32x8.splat(127i32 - 1262485504i32)) << std.simd.i32x8.splat(23i32)
-    std.simd.i32x8.store(e, mut raw, 0u64)
-    std.simd.f32x8.mul(p, std.simd.f32x8.load(raw, 0u64))
+    // bits(nm) = 0x4B400000 + n. Shifting drops the bias, leaving n
+    // in the exponent field. The bounded result is normal, so adding
+    // that offset to the polynomial bits scales it exactly by 2^n.
+    let scale = std.simd.f32x8.to_bits(nm) << std.simd.u32x8.splat(23u32)
+    std.simd.f32x8.from_bits(std.simd.f32x8.to_bits(p) + scale)
 }
 
 @inline @overflow(wrap)
 fn simd_sigmoid_f32x8(x0: simd<f32, 8>) -> simd<f32, 8> {
     let one = std.simd.f32x8.splat(1.0f32)
-    let x = std.simd.f32x8.min(std.simd.f32x8.max(x0, std.simd.f32x8.splat(-87.0f32)), std.simd.f32x8.splat(87.0f32))
-    std.simd.f32x8.div(one, std.simd.f32x8.add(one, simd_exp_f32x8(std.simd.f32x8.neg(x))))
+    let x = std.simd.f32x8.neg(x0)
+    std.simd.f32x8.div(one, std.simd.f32x8.add(one, simd_exp_f32x8(x)))
 }
 
 @inline @overflow(wrap)
@@ -55,6 +50,42 @@ fn simd_gelu_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let x2 = std.simd.f32x8.mul(x, x)
     let inner = std.simd.f32x8.mul(k, std.simd.f32x8.fma(std.simd.f32x8.mul(c, x2), x, x))
     std.simd.f32x8.mul(std.simd.f32x8.mul(half, x), std.simd.f32x8.add(one, simd_tanh_f32x8(inner)))
+}
+
+@inline
+fn exp_lane(x: f32, sigmoid: bool) -> f32 {
+    if sigmoid { 1.0f32 / (1.0f32 + std.f32.exp(-x)) } else { std.f32.exp(x) }
+}
+
+// Both operations require the same range check. Process independent
+// pairs first so the CPU can overlap two polynomial evaluations.
+@inline @overflow(wrap)
+fn vector_exp(input: [f32], mut out: [f32], sigmoid: bool) {
+    let n = input.len()
+    let limit = std.simd.f32x8.splat(87.0f32)
+    let i = 0u64
+    while i + 16u64 <= n {
+        let v0 = std.simd.f32x8.load_slice(input, i)
+        let v1 = std.simd.f32x8.load_slice(input, i + 8u64)
+        let valid = (std.simd.f32x8.abs(v0) <= limit) & (std.simd.f32x8.abs(v1) <= limit)
+        if std.simd.boolx8.all(valid) {
+            std.simd.f32x8.store_slice(if sigmoid { simd_sigmoid_f32x8(v0) } else { simd_exp_f32x8(v0) }, mut out, i)
+            std.simd.f32x8.store_slice(if sigmoid { simd_sigmoid_f32x8(v1) } else { simd_exp_f32x8(v1) }, mut out, i + 8u64)
+            i += 16u64
+        } else {
+            break
+        }
+    }
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(input, i)
+        if std.simd.boolx8.all(std.simd.f32x8.abs(v) <= limit) {
+            std.simd.f32x8.store_slice(if sigmoid { simd_sigmoid_f32x8(v) } else { simd_exp_f32x8(v) }, mut out, i)
+        } else {
+            for j in 0u64..8u64 { out[i + j] = exp_lane(input[i + j], sigmoid) }
+        }
+        i += 8u64
+    }
+    while i < n { out[i] = exp_lane(input[i], sigmoid); i += 1u64 }
 }
 
 // Rational evaluation of erf(x/sqrt(2)) for contiguous F32 GELU. Fit x*P(x²)/Q(x²)
@@ -121,7 +152,7 @@ fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor 
     check_cpu_f32(meta)?
     let numel = compute_numel(meta.shape, meta.rank)
     let a_idx = ctx.storage_index(meta.storage_key_raw)?
-    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let (out_data, bucket) = ctx.take_f32_for_overwrite(numel)
     let contig = is_contiguous(meta.shape, meta.strides, meta.rank)
     let a_off = meta.storage_offset.to_u64()
     let storages_view = ctx.storages.values_view()
@@ -145,23 +176,7 @@ fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor 
                     }
                     while i < numel { out_data[i] = std.f32.abs(a_sl[i]); i += 1u64 }
                 } else if op_kind == 2u8 {
-                    let i: u64 = 0u64
-                    while i + 8u64 <= numel {
-                        let v = std.simd.f32x8.load_slice(a_sl, i)
-                        if vec8_all_no_nan(v) {
-                            let lo = v.reduce_min()
-                            let hi = v.reduce_max()
-                            if lo >= -87.0f32 && hi <= 87.0f32 {
-                                std.simd.f32x8.store_slice(simd_exp_f32x8(v), mut out_data, i)
-                            } else {
-                                for j in 0u64..8u64 { out_data[i + j] = std.f32.exp(a_sl[i + j]) }
-                            }
-                        } else {
-                            for j in 0u64..8u64 { out_data[i + j] = std.f32.exp(a_sl[i + j]) }
-                        }
-                        i += 8u64
-                    }
-                    while i < numel { out_data[i] = std.f32.exp(a_sl[i]); i += 1u64 }
+                    vector_exp(a_sl, mut out_data, false)
                 } else if op_kind == 3u8 {
                     for i in 0u64..numel { out_data[i] = std.f32.ln(a_sl[i]) }
                 } else if op_kind == 4u8 {
@@ -183,40 +198,20 @@ fn unary_f32_op(mut ctx: Context, a: Tensor, op_kind: u8, param: f32) -> Tensor 
                     let i: u64 = 0u64
                     while i + 8u64 <= numel {
                         let v = std.simd.f32x8.load_slice(a_sl, i)
-                        if vec8_all_no_nan(v) {
-                            std.simd.f32x8.store_slice(simd_tanh_f32x8(v), mut out_data, i)
-                        } else {
-                            for j in 0u64..8u64 { out_data[i + j] = std.f32.tanh(a_sl[i + j]) }
-                        }
+                        let y = simd_tanh_f32x8(v)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.select(v == v, y, v), mut out_data, i)
                         i += 8u64
                     }
                     while i < numel { out_data[i] = std.f32.tanh(a_sl[i]); i += 1u64 }
                 } else if op_kind == 7u8 {
-                    let i: u64 = 0u64
-                    while i + 8u64 <= numel {
-                        let v = std.simd.f32x8.load_slice(a_sl, i)
-                        if vec8_all_no_nan(v) {
-                            std.simd.f32x8.store_slice(simd_sigmoid_f32x8(v), mut out_data, i)
-                        } else {
-                            for j in 0u64..8u64 { out_data[i + j] = 1.0f32 / (1.0f32 + std.f32.exp(-a_sl[i + j])) }
-                        }
-                        i += 8u64
-                    }
-                    while i < numel { out_data[i] = 1.0f32 / (1.0f32 + std.f32.exp(-a_sl[i])); i += 1u64 }
+                    vector_exp(a_sl, mut out_data, true)
                 } else if op_kind == 8u8 {
                     let k = 0.7978845608028654f32
                     let i: u64 = 0u64
                     while i + 8u64 <= numel {
                         let v = std.simd.f32x8.load_slice(a_sl, i)
-                        if vec8_all_no_nan(v) && v.reduce_min() >= -1.0e10f32 && v.reduce_max() <= 1.0e10f32 {
-                            std.simd.f32x8.store_slice(simd_gelu_tanh_f32x8(v), mut out_data, i)
-                        } else {
-                            for j in 0u64..8u64 {
-                                let sv = a_sl[i + j]
-                                let inner = k * (sv + 0.044715f32 * sv * sv * sv)
-                                out_data[i + j] = 0.5f32 * sv * (1.0f32 + std.f32.tanh(inner))
-                            }
-                        }
+                        let y = simd_gelu_tanh_f32x8(v)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.select(v == v, y, v), mut out_data, i)
                         i += 8u64
                     }
                     while i < numel {
