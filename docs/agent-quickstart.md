@@ -58,6 +58,19 @@ marrow_run fit model.marrow --max-seq 768 --vram-mb 8192 --json
 marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 12 --json
 ```
 
+Check the version in the JSON output. Dense packs use MRW1 version 1.
+New Qwen3.5-MoE packs use version 2. The runner reads both versions.
+To use an older runner, pass `--planar` to `pack` for a version 1 MoE file.
+Repack from GGUF to benefit from the new disk layout.
+
+In version 2, each layer stores one record per expert. Each record contains
+the gate, up and down projections in that order with their original quantization.
+The layer starts on a 4096-byte boundary. Each projection's index offset points
+to its first slice. Its length counts all experts. Divide the sum of the three
+lengths by the expert count to get the stride between consecutive records.
+For untied input embeddings the runner reserves the full GPU table and uploads
+rows when their token IDs first appear. A tied output head needs the whole table.
+
 Inspection reads the header, metadata and tensor index. It reports the embedded
 tokenizer flag, GPU weight bytes and mapped host weight bytes. It does not read
 every tensor payload. The fit estimate includes session buffers and the Q8_0
@@ -103,6 +116,79 @@ The median of a sum can differ from the sum of individual medians.
 uv run --no-project python tests/marrow_pack_regression.py build/marrow_run.exe
 uv run --no-project python tests/benchmark_marrow_startup.py build/marrow_run.exe model.marrow --baseline model.gguf --fresh-dir . --volume-io --repeats 3 --output startup.json
 ```
+
+### Compare visible CLI output with llama.cpp
+
+The Windows [stream capture](../tests/benchmark_marrow_stream.py) compares
+the Qwen3.5 35B A3B Q4_K_M source with its version 2 pack. Use
+`llama-completion` from the CUDA b13665 build. The script checks the prompt
+IDs in its verbose log, the CUDA buffer, mmap and all twelve output pieces.
+It fails if the terminals produce different text after newline normalization.
+This fixed prompt is for a latency comparison and does not measure quality.
+
+```sh
+uv run --no-project python tests/benchmark_marrow_stream.py --marrow build/marrow_run.exe --llama llama-completion.exe --gguf model.gguf --pack model.marrow --fresh-dir . --output stream.json
+```
+
+Pass an explicit executable path for each runner. To sample physical disk
+read bytes, add `--with psutil` before `python` and `--disk PhysicalDriveN`
+after the other options. Replace N with the disk number for the target
+volume. The script captures one new file per engine, then three repeat
+processes on that file. It records when each stdout chunk arrives and
+counts a token when its last byte arrives. Pipe buffering can group tokens.
+Both processes run separately. Model preparation is outside the clock.
+
+The llama.cpp command uses `--load-mode mmap --lazy-mode on` and
+`--cpu-moe -ngl all --no-repack --no-warmup` with eight CPU threads. The runtime warns
+that CPU tensor overrides with mmap may benefit from a different load mode.
+This comparison specifically exercises mmap. Marrow keeps expert weights
+on the CPU as well. Differences between these two programs include startup
+and execution costs as well as their file layouts.
+
+Use `--count 128 --pairs 3 --repeats 1` for the extended comparison. Each
+launch yields times at tokens 1, 12, 32, 64 and 128. The five-token prompt
+repeats the same sentence. To check a different continuation, pass
+`--reference FILE.json` with `prompt`, `prompt_ids` and an array of output
+`pieces` in token order. The script rejects output that differs from this
+reference. Reopening a file can still involve physical disk reads.
+
+## ONNX and optional matrix backends
+
+The importer resolves node dependencies, including a Cast serialized after
+its consumers. It accepts BOOL and byte initializers. Byte tensors are
+decoded into the existing numeric representation. Quantized operator
+coverage is separate. Spatial Resize supports nearest and linear sampling
+of NCHW images. On macOS, `--device accelerate` selects Accelerate for
+matrix operations. Compare the small graphs against ONNX Runtime with
+
+```sh
+uv run --no-project --with numpy --with onnx --with onnxruntime python tests/onnx_vision_gate.py build/marrow_run cpu metal accelerate
+```
+
+On Linux or Windows, `--device rocm` is experimental. It requires a visible
+HIP device and loadable HIP and rocBLAS libraries. The ONNX and `.pt2`
+runners keep tensors on the host and copy operands for FP32 matrix
+multiplication. Other operations run on the CPU. The runner rejects a
+graph with no successful offload. Check `rocm_gemm_calls` in the JSON
+output. Automatic device selection and the CUDA hybrid model path are
+unchanged. Verification on AMD hardware is pending.
+
+```sh
+uv run --no-project --with numpy --with onnx python tests/rocm_gemm.py build/marrow_run --require-gpu
+```
+
+For an exported linear layer, add `--with torch` before `python` and
+`--pt2` after the runner path. The ONNX cases cover all four transpose
+combinations and two consecutive products with different shapes. Test
+padded matrix rows and nonzero beta directly on Linux with
+
+```sh
+cc -O2 -std=c11 tests/rocm_gemm_native.c -ldl -o build/rocm_gemm_native
+build/rocm_gemm_native
+```
+
+Exit 77 means the native backend was unavailable. Only exit zero
+confirms that all 24 HIP and rocBLAS products passed.
 
 ## Inspect and run `.pt2` models without Python
 

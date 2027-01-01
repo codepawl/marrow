@@ -994,9 +994,14 @@ static void* mcm_pool_worker(void* unused) {
 #ifdef _WIN32
 static McmInitOnce g_mcm_moe_pool_once = { NULL };
 static int MCM_WINCALL mcm_pool_init_once_win(McmInitOncePtr once, void* param, void** ctx) {
-    (void)once; (void)param; (void)ctx;
+    (void)once;
+    (void)ctx;
     McmMoePool* pool = &g_mcm_moe_pool;
     int target = mcm_detect_workers();
+    /* The caller runs tasks too. Waking more threads than routed experts
+       adds a barrier at every layer without parallelizing another GEMV. */
+    int tasks = *(const int*)param;
+    if (target > tasks) target = tasks;
     if (target <= 1) {
         pool->num_workers = 0;
         pool->initialized = 1;
@@ -1038,17 +1043,18 @@ static void mcm_pool_init_once_posix(void) {
 }
 #endif
 
-static inline int mcm_pool_ensure(void) {
+static inline int mcm_pool_ensure(int tasks) {
 #ifdef _WIN32
-    InitOnceExecuteOnce(&g_mcm_moe_pool_once, mcm_pool_init_once_win, NULL, NULL);
+    InitOnceExecuteOnce(&g_mcm_moe_pool_once, mcm_pool_init_once_win, &tasks, NULL);
 #else
+    (void)tasks;
     pthread_once(&g_mcm_moe_pool_once, mcm_pool_init_once_posix);
 #endif
     return g_mcm_moe_pool.num_workers;
 }
 
 static inline int32_t mcm_pool_run_job(McmMoeJob* job) {
-    int workers = mcm_pool_ensure();
+    int workers = mcm_pool_ensure(job->num_tasks);
     if (workers <= 0 || job->num_tasks <= 1) {
         for (int ki = 0; ki < job->num_tasks; ++ki) {
             int32_t rc = mcm_eval_one_expert(job, ki);

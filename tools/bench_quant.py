@@ -209,7 +209,7 @@ def build_runner(workspace: Path) -> Path:
     (app / "package.blood").write_text(
         f"""Package {{
     name: "gpu_quant_verify"
-    version: "0.3.8"
+    version: "0.3.9"
     entry: "gpu_quant_verify.main"
     caps: [.Stdio, .Env]
     deps: [

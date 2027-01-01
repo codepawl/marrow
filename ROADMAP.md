@@ -2,7 +2,7 @@
 
 All planned milestones from Phase 0 through Phase 15 are implemented and verified across Windows RTX 3060 and macOS Apple M5.
 
-The [v0.3.8 verification checklist](docs/verification.md) tracks training continuity, distributed execution and release checks by device.
+The [v0.3.9 verification checklist](docs/verification.md) tracks training continuity, distributed execution and release checks by device.
 
 ## Phase Overview
 
@@ -39,7 +39,7 @@ The [v0.3.8 verification checklist](docs/verification.md) tracks training contin
 | Wave D (D1..D5) | Agent-native upgrade: `skill/SKILL.md` + `marrow.sig`, JSON `suggested_fix`, CoW paged KV fork, OpenAI `tools` grammar, zero-Python `marrow_mcp`, `--deterministic` + `SimDecoderBackend` | COMPLETE (RTX 3060 & M5 tests) | [d_agent_pc.json](results/d_agent_pc.json) |
 | Wave E (E0..E5) | 15 P0 fixes, `GraphBuilder` DSL + Model Zoo, GPU QLoRA/grad-checkpoint/mckpt v2, CUDA/Metal perf push, trie grammar + continuous-batching `marrow_serve`, CPU-GPU offload, DDP/TP/VLM, ONNX/DLPack/AOT v3, standalone native training demo and QLoRA serving benchmark | COMPLETE (RTX 3060 & M5) | [e0_p0_sweep_pc.json](results/e0_p0_sweep_pc.json), [e5_scaling_ecosystem_pc.json](results/e5_scaling_ecosystem_pc.json) |
 | Native Hybrid DeltaNet / MoE / MTP | `marrow_run hybrid` Qwen3.5 (`16/16` parity, `prefill_ms=91.989`, `pp512_ms=424.041`), batched `m=2..8` `dp4a`, real `Qwen3.5-35B-A3B` CPU+GPU MoE (`20.38 tok/s` AVX2 MT, `0` expert VRAM), MTP draft + DeltaNet rollback | COMPLETE (RTX 3060 & M5 build/tests) | [hybrid_backlog_pc.json](results/hybrid_backlog_pc.json), [cuda-native-optimizations.md](docs/cuda-native-optimizations.md) |
-| `v0.3.8` + Unreleased (Blood `0.0.30`) | ONNX persistent GPU session + CUDA Graph (`97.5x` `resnet18`, `51.0x` `bge_small`), `M=2..32` `dp4a`, symmetric paged `q4_0` KV (`-2,111 MiB` VRAM, `221.0 tok/s` `C=32`), live GBNF + multi-LoRA, bundled `marrow_dlpack`, fatbin-to-cubin auto-sync, VRAM auto-budget, native `qwen35`/`qwen35moe` hybrid serving | COMPLETE (`v0.3.8` 4/4 Release, `v0.3.9` local) | [CHANGELOG.md](CHANGELOG.md), [benchmarks.md](docs/benchmarks.md), [cuda-native-optimizations.md](docs/cuda-native-optimizations.md) |
+| `v0.3.8` and `v0.3.9` (Blood `0.0.30`) | ONNX persistent GPU session + CUDA Graph (`97.5x` `resnet18`, `51.0x` `bge_small`), `M=2..32` `dp4a`, symmetric paged `q4_0` KV (`-2,111 MiB` VRAM, `221.0 tok/s` `C=32`), live GBNF + multi-LoRA, bundled `marrow_dlpack`, fatbin-to-cubin auto-sync, VRAM auto-budget, native `qwen35`/`qwen35moe` hybrid serving, version 2 MoE packs and ONNX vision operators | COMPLETE | [CHANGELOG.md](CHANGELOG.md), [benchmarks.md](docs/benchmarks.md), [cuda-native-optimizations.md](docs/cuda-native-optimizations.md) |
 
 ## Milestones for `v0.2.0`
 

@@ -1,0 +1,139 @@
+namespace marrow_io
+
+struct OnnxSample {
+    lo: u64
+    hi: u64
+    weight: f32
+}
+
+fn onnx_text_attr(node: view OnnxNode, key: str, fallback: str) -> str {
+    for i in 0u64..node.attrs.len() {
+        if node.attrs[i].name == key { return node.attrs[i].s_val.clone() }
+    }
+    fallback.clone()
+}
+
+fn onnx_sample_axis(
+    count: u64, out: u64, scale: f64, mode: str, transform: str, nearest: str,
+) -> Vec<OnnxSample> fails { marrow_core.MarrowError } {
+    let positions = Vec.with_capacity<OnnxSample>(out)
+    for i in 0u64..out {
+        let at = i.to_f64()
+        let x = if transform == "asymmetric" { at / scale }
+            else if transform == "align_corners" {
+                if out == 1u64 { 0.0f64 } else { at * (count - 1u64).to_f64() / (out - 1u64).to_f64() }
+            } else if transform == "pytorch_half_pixel" && out == 1u64 { 0.0f64 }
+            else if transform == "half_pixel" || transform == "pytorch_half_pixel" {
+                (at + 0.5f64) / scale - 0.5f64
+            } else {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize coordinates ${transform}" }
+            }
+        let last = count - 1u64
+        let clipped = if x < 0.0f64 { 0.0f64 } else if x > last.to_f64() { last.to_f64() } else { x }
+        let lo = std.f64.floor(clipped).to_u64()
+        let hi = if lo < last { lo + 1u64 } else { last }
+        let frac = clipped - lo.to_f64()
+        if mode == "nearest" {
+            let upper = if nearest == "floor" { false }
+                else if nearest == "ceil" { frac > 0.0f64 }
+                else if nearest == "round_prefer_floor" { frac > 0.5f64 }
+                else if nearest == "round_prefer_ceil" { frac >= 0.5f64 }
+                else { fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize nearest_mode ${nearest}" } }
+            let pos = if upper { hi } else { lo }
+            positions.push(OnnxSample { lo: pos, hi: pos, weight: 0.0f32 })
+        } else {
+            positions.push(OnnxSample { lo: lo, hi: hi, weight: frac.to_f32() })
+        }
+    }
+    positions
+}
+
+fn onnx_mix(a: f32, b: f32, w: f32) -> f32 {
+    if w == 0.0f32 { a } else { (1.0f32 - w) * a + w * b }
+}
+
+// Spatial resize of NCHW images. Resolve dimensions and coordinates before
+// touching the output so invalid graphs cannot silently pick another mode.
+fn onnx_resize(
+    env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
+    node: view OnnxNode, name: str,
+) -> OnnxTensor fails { marrow_core.MarrowError } {
+    let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Resize missing input" }
+    }
+    let mode = onnx_text_attr(node, "mode", "nearest")
+    let transform = onnx_text_attr(node, "coordinate_transformation_mode",
+        if prog.opset < 11i64 { "asymmetric" } else { "half_pixel" })
+    let nearest = onnx_text_attr(node, "nearest_mode",
+        if prog.opset < 11i64 { "floor" } else { "round_prefer_floor" })
+    if x.dims.len() != 4u64 || (mode != "nearest" && mode != "linear") ||
+       attr_i(node, "antialias", 0i64) != 0i64 || attr_i(node, "exclude_outside", 0i64) != 0i64 ||
+       onnx_text_attr(node, "keep_aspect_ratio_policy", "stretch") != "stretch" {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize requires NCHW nearest or linear interpolation" }
+    }
+    onnx_check_size(x.dims.view_of(), x.data.len())?
+    let sizes = onnx_vector(env, prog, inputs, node, 3u64)?
+    let si = if prog.opset < 11i64 { 1u64 } else { 2u64 }
+    let scales = Vec.new<f32>()
+    if si < node.inputs.len() && !node.inputs[si].is_empty() {
+        let .Some(v) = onnx_lookup(env, prog, inputs, node.inputs[si]) else {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Resize missing scales" }
+        }
+        if v.dims.len() != 1u64 || v.data.len() > 4u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize expected scale vector" }
+        }
+        for i in 0u64..v.data.len() { scales.push(v.data[i]) }
+    }
+    let axes = attr_ints(node, "axes")
+    if axes.is_empty() { for i in 0u64..4u64 { axes.push(i.to_i64()) } }
+    if scales.is_empty() == sizes.is_empty() || scales.len() + sizes.len() != axes.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize expects one scale or size per axis" }
+    }
+    let dims = onnx_shape_to_u64(x.dims.view_of())
+    let ratios = [1.0f64, 1.0f64, 1.0f64, 1.0f64]
+    let seen = [false, false, false, false]
+    for j in 0u64..axes.len() {
+        let a = onnx_axis(axes[j], 4u64)?
+        if seen[a] || x.dims[a] == 0u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize invalid axis" }
+        }
+        seen[a] = true
+        let src = x.dims[a].to_f64()
+        let ratio = if sizes.is_empty() { scales[j].to_f64() } else { sizes[j].to_f64() / src }
+        let length = if sizes.is_empty() { std.f64.floor(src * ratio) } else { sizes[j].to_f64() }
+        if !(length >= 1.0f64 && length <= 2147483647.0f64) {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize invalid length" }
+        }
+        if a < 2u64 && ratio != 1.0f64 {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize changes batch or channels" }
+        }
+        ratios[a] = ratio
+        dims[a] = length.to_u64()
+    }
+    let total = 1u64
+    for i in 0u64..4u64 {
+        if dims[i] == 0u64 || total > 2147483647u64 / dims[i] {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize output size" }
+        }
+        total *= dims[i]
+    }
+    let ys = onnx_sample_axis(x.dims[2], dims[2], ratios[2], mode, transform, nearest)?
+    let xs = onnx_sample_axis(x.dims[3], dims[3], ratios[3], mode, transform, nearest)?
+    let data = Vec.with_capacity<f32>(total)
+    let w = x.dims[3]
+    for plane in 0u64..(dims[0] * dims[1]) {
+        let base = plane * w * x.dims[2]
+        for i in 0u64..ys.len() {
+            let top = base + ys[i].lo * w
+            let bot = base + ys[i].hi * w
+            for j in 0u64..xs.len() {
+                let l = xs[j].lo
+                let r = xs[j].hi
+                let a = onnx_mix(x.data[top + l], x.data[top + r], xs[j].weight)
+                let b = onnx_mix(x.data[bot + l], x.data[bot + r], xs[j].weight)
+                data.push(onnx_mix(a, b, ys[i].weight))
+            }
+        }
+    }
+    OnnxTensor { name: name.clone(), dims: move dims, data: move data }
+}

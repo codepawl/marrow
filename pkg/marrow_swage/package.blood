@@ -1,7 +1,7 @@
 /// Opt-in dynamic bridge to swage_native.dll / libswage_native.so (outside default workspace).
 Package {
     name: "marrow_swage"
-    version: "0.3.8"
+    version: "0.3.9"
     caps: []
     deps: [
         Dep { name: "marrow_core" }

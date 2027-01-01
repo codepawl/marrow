@@ -1,0 +1,60 @@
+namespace marrow_io
+
+// Some FP16 exporters append Cast after its consumers. Compute the order
+// once at import, before either the host or device session sees the graph.
+fn onnx_order_nodes(mut prog: OnnxProgram) fails { marrow_core.MarrowError } {
+    let n = prog.nodes.len()
+    let producers = Map.new<str, u64>()
+    let starts = Vec.with_capacity<u64>(n)
+    let counts = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        starts.push(0u64)
+        counts.push(0u64)
+        for j in 0u64..prog.nodes[i].outputs.len() {
+            let name = prog.nodes[i].outputs[j].clone()
+            if name.is_empty() { continue }
+            if producers.lookup(name.clone()).is_some() {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate ONNX producer for ${name}" }
+            }
+            producers.insert(move name, i)
+        }
+    }
+    let queue = Vec.with_capacity<u64>(n)
+    let target = Vec.new<u64>()
+    let links = Vec.new<u64>()
+    let ordered = true
+    for i in 0u64..n {
+        for j in 0u64..prog.nodes[i].inputs.len() {
+            let name = prog.nodes[i].inputs[j].clone()
+            if name.is_empty() { continue }
+            if producers.lookup(name) is .Some(src) {
+                if src >= i { ordered = false }
+                counts[i] += 1u64
+                target.push(i)
+                links.push(starts[src])
+                starts[src] = target.len()
+            }
+        }
+        if counts[i] == 0u64 { queue.push(i) }
+    }
+    if ordered { return () }
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let edge = starts[queue[cursor]]
+        cursor += 1u64
+        while edge != 0u64 {
+            let dest = target[edge - 1u64]
+            counts[dest] -= 1u64
+            if counts[dest] == 0u64 { queue.push(dest) }
+            edge = links[edge - 1u64]
+        }
+    }
+    if queue.len() != n {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX graph contains a cycle" }
+    }
+    let sorted = Vec.with_capacity<OnnxNode>(n)
+    for i in 0u64..n {
+        if prog.nodes.get_view(queue[i]) is .Some(node) { sorted.push(node.to_owned()) }
+    }
+    prog.nodes = move sorted
+}

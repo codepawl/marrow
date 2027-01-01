@@ -1,0 +1,37 @@
+namespace marrow_io
+
+test "onnx raw bool scalars and int8 sign extension use byte widths" {
+    let scalar = [16u8, 9, 74, 1, 1]
+    let signed = [8u8, 2, 16, 3, 74, 2, 128, 127]
+    let bad = [16u8, 2, 40, 128, 2]
+    try {
+        let (b, _bi) = parse_onnx_tensor(scalar, 0u64, scalar.len())?
+        assert(b.dims.is_empty() && b.data[0] == 1.0f32)
+        let (s, _si) = parse_onnx_tensor(signed, 0u64, signed.len())?
+        assert(s.data[0] == -128.0f32 && s.data[1] == 127.0f32)
+        let rejected = try {
+            let _invalid = parse_onnx_tensor(bad, 0u64, bad.len())?
+            false
+        } catch { marrow_core.MarrowError.InvalidArchive { .. } => true, _ => false }
+        assert(rejected)
+    } catch { _ => assert(false) }
+}
+
+test "onnx modulo distinguishes integer divisor sign and fmod dividend sign" {
+    assert(onnx_binary_f32("Mod", -5.0f32, 3.0f32) == 1.0f32)
+    assert(onnx_binary_f32("Mod", 5.0f32, -3.0f32) == -1.0f32)
+    assert(onnx_binary_f32("Fmod", -5.25f32, 3.0f32) == -2.25f32)
+}
+
+test "onnx reduce max over negative values and nearest sampling ties" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("x", [1u64, 3], [-9.0f32, -7.0f32, -8.0f32])
+            let y = onnx_test_product("ReduceMax", [x])?
+            assert(y[0].data[0] == -7.0f32 && y[0].dims[1] == 1u64)
+            let down = onnx_sample_axis(2u64, 3u64, 1.5f64, "nearest", "align_corners", "round_prefer_floor")?
+            let up = onnx_sample_axis(2u64, 3u64, 1.5f64, "nearest", "align_corners", "round_prefer_ceil")?
+            assert(down[1].lo == 0u64 && up[1].lo == 1u64)
+        } catch { _ => assert(false) }
+    }
+}

@@ -349,18 +349,86 @@ def check_docs_and_benchmark_consistency() -> list[str]:
             decode_par = q_data.get("decode_parity", {})
             if float(decode_par.get("i8_cos_vs_f32", 0.0)) < 0.999 or float(decode_par.get("i4_cos_vs_f32", 0.0)) < 0.98:
                 errs.append(f"results/{quant_receipt} quantized cosine similarity below gate")
-    for name in ("marrow_startup_qwen35_pc.json", "marrow_startup_qwen35_hdd.json"):
+    for name in ("marrow_startup_qwen35_pc.json", "marrow_startup_qwen35_hdd.json",
+                 "marrow_startup_qwen35_hdd_v2.json"):
         startup = REPO_ROOT / "results" / name
         if startup.is_file():
             report = json.loads(startup.read_text(encoding="utf-8"))
-            errors = check_startup_results(report, readme_text, hdd=name.endswith("_hdd.json"))
+            errors = check_startup_results(report, readme_text, hdd_file=name if "_hdd" in name else "")
             errs.extend(f"{name}: {error}" for error in errors)
         else:
             errs.append(f"missing {name}")
+    errs.extend(check_stream_results(readme_text))
     return errs
 
 
-def check_startup_results(report: dict, readme: str, hdd: bool = False) -> list[str]:
+def check_stream_results(readme: str) -> list[str]:
+    """Recompute the CLI numbers from captured stdout, including coalesced writes."""
+    errors = []
+    for suffix, count, pairs, repeats in (("", 12, 1, 3), ("128", 128, 3, 1), ("128_ice", 128, 1, 1)):
+        name = f"results/marrow_stream_qwen35_hdd{suffix}.json"
+        if not (REPO_ROOT / name).is_file():
+            errors.append(f"missing {name}")
+            continue
+        report = json.loads((REPO_ROOT / name).read_text(encoding="utf-8"))
+        errors.extend(f"{name}: {e}" for e in verify_stream(report, readme, name, count, pairs, repeats))
+    return errors
+
+
+def verify_stream(report, readme, name, count, pairs, repeats):
+    rows = report["runs"]
+    pieces = report["pieces"]
+    engines = ("llama.cpp", "Marrow")
+    order = [(e, p, i) for p in range(1, pairs + 1)
+             for e in (engines if p % 2 else reversed(engines)) for i in range(repeats + 1)]
+    if not report["pieces_matched"] or len(rows) != len(order) or len(pieces) != count:
+        return ["Incomplete CLI comparison"]
+    if count == 128:
+        if (report["count"], report["pairs"], report["repeats"]) != (count, pairs, repeats):
+            return ["Wrong CLI sample counts"]
+        for exe in ("marrow_run.exe", "llama-completion.exe", "llama.dll", "ggml-cuda.dll"):
+            if not re.fullmatch("[0-9a-f]{64}", report["binaries"].get(exe, "")):
+                return ["Missing benchmark binary hash"]
+    for row, (engine, pair, repeat) in zip(rows, order):
+        if row["engine"] != engine or row["phase"] != ("repeat" if repeat else "first"):
+            return ["Unexpected CLI engine or repeat order"]
+        output = ""
+        times = []
+        prev = 0
+        for ms, chunk in row["stdout"]:
+            if not prev <= ms <= row["exit_ms"]:
+                return ["Out-of-order CLI output"]
+            prev = ms
+            output += chunk.replace("\r", "")
+            while len(times) < count and output.startswith("".join(pieces[:len(times) + 1])):
+                times.append(ms)
+        if output.rstrip("\n") != "".join(pieces) or len(times) != count or times != row["piece_ms"]:
+            return ["CLI output pieces disagree with the recorded stream"]
+        if not (0 < times[0] == row["first_ms"] <= row["final_ms"] == times[-1] <= row["exit_ms"]):
+            return ["CLI timing does not match stdout"]
+        if count == 128:
+            if (row["pair"], row["repeat"]) != (pair, repeat) or report["prompt"] not in row["command"]:
+                return ["Unexpected CLI prompt or pair"]
+            if row["milestones_ms"] != {str(k): times[k - 1] for k in (1, 12, 32, 64, 128)}:
+                return ["Invalid CLI milestones"]
+            samples = row["disk_read_samples"]
+            if not samples or (not repeat and row["volume_io"]["read_bytes"] <= 0):
+                return ["Missing CLI drive counters"]
+            if any(a[0] > b[0] or a[1] > b[1] for a, b in zip(samples, samples[1:])):
+                return ["Out-of-order drive samples"]
+    first = [r for r in rows if r["phase"] == "first"]
+    if count == 12:
+        values = [r["final_ms"] for r in first] + [r["final_ms"] - r["first_ms"] for r in first]
+    else:
+        values = [statistics.median(r["piece_ms"][k - 1] for r in first if r["engine"] == engine)
+                  for k in (1, 128) for engine in engines]
+    line = next((s for s in readme.splitlines() if name in s), "")
+    if re.findall(r"\d+\.\d+ s", line) != [f"{v / 1000:.2f} s" for v in values]:
+        return ["README.md timing mismatch for the streamed CLI comparison"]
+    return []
+
+
+def check_startup_results(report: dict, readme: str, hdd_file: str = "") -> list[str]:
     """Verify paired samples and use the matching timer for each README comparison."""
     errors = []
     rows = report["runs"]
@@ -374,7 +442,7 @@ def check_startup_results(report: dict, readme: str, hdd: bool = False) -> list[
         errors.append("MRW1 benchmark token IDs disagree")
     fields = ("load_ms", "wall_ms", "prefill_ms", "decode_ms", "first_token_ms", "generation_ms")
     quoted = ("load_ms", "wall_ms")
-    if hdd:
+    if hdd_file:
         fields += ("phase_sum_ms",)
         quoted = ("generation_ms",)
         for row in rows:
@@ -395,9 +463,9 @@ def check_startup_results(report: dict, readme: str, hdd: bool = False) -> list[
                     errors.append(f"Stale MRW1 median for {phase} {case} {field}")
                 if field in quoted:
                     values.append(f"{measured / 1000:.2f} s")
-        if hdd and phase == "repeat":
+        if hdd_file and phase == "repeat":
             continue
-        marker = "results/marrow_startup_qwen35_hdd.json" if hdd else f"| {label} |"
+        marker = f"results/{hdd_file}" if hdd_file else f"| {label} |"
         line = next((r for r in readme.splitlines() if marker in r), "")
         if re.findall(r"\d+\.\d+ s", line) != values:
             errors.append(f"README.md {label} timings disagree with the paired MRW1 samples")

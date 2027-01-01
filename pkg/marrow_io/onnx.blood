@@ -155,7 +155,8 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
         }
     }
     if raw_end > raw_start {
-        let width = if data_type == 7i64 { 8u64 } else if data_type == 10i64 || data_type == 16i64 { 2u64 } else { 4u64 }
+        let width = if data_type == 2i64 || data_type == 3i64 || data_type == 9i64 { 1u64 }
+            else if data_type == 7i64 { 8u64 } else if data_type == 10i64 || data_type == 16i64 { 2u64 } else { 4u64 }
         if !f_vals.is_empty() || !i_vals.is_empty() || (raw_end - raw_start) % width != 0u64 {
             fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX mixed or truncated raw initializer" }
         }
@@ -164,6 +165,11 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
             while pos + 4u64 <= raw_end {
                 f_vals.push(std.f32.from_bits(std.bytes.load_u32_le(data, pos)))
                 pos += 4u64
+            }
+        } else if width == 1u64 {
+            for pos in raw_start..raw_end {
+                let v = data[pos].to_i64()
+                i_vals.push(if data_type == 3i64 && v >= 128i64 { v - 256i64 } else { v })
             }
         } else if data_type == 6i64 {
             let pos = raw_start
@@ -199,7 +205,19 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
         }
         i_vals.clear()
     }
-    if data_type == 6i64 || data_type == 7i64 {
+    if data_type == 2i64 || data_type == 3i64 || data_type == 9i64 {
+        onnx_check_size(dims.view_of(), i_vals.len())?
+        for j in 0u64..i_vals.len() {
+            let v = i_vals[j]
+            if (data_type == 2i64 && (v < 0i64 || v > 255i64)) ||
+               (data_type == 3i64 && (v < -128i64 || v > 127i64)) ||
+               (data_type == 9i64 && v != 0i64 && v != 1i64) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX byte initializer value out of range" }
+            }
+            f_vals.push(v.to_f32())
+        }
+        i_vals.clear()
+    } else if data_type == 6i64 || data_type == 7i64 {
         onnx_check_size(dims.view_of(), i_vals.len())?
         for j in 0u64..i_vals.len() { f_vals.push(i_vals[j].to_f32()) }
     } else if data_type == 1i64 || data_type == 10i64 || data_type == 16i64 {
@@ -453,6 +471,7 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
             pb_skip(mut c, wire)?
         }
     }
+    onnx_order_nodes(mut prog)?
     // Fold Constant nodes into initializers so shape/slice/reshape consumers resolve them directly.
     for ni in 0u64..prog.nodes.len() {
         if prog.nodes[ni].op_type == "Constant" && !prog.nodes[ni].outputs.is_empty() {
@@ -553,6 +572,12 @@ fn onnx_binary_f32(op: str, x: f32, y: f32) -> f32 {
     else if op == "Sub" { x - y }
     else if op == "Div" { x / y }
     else if op == "Pow" { std.f32.pow(x, y) }
+    else if op == "Mod" || op == "Fmod" {
+        if y == 0.0f32 { return std.f32.from_bits(0x7FC0_0000u32) }
+        let q = x.to_f64() / y.to_f64()
+        let whole = if op == "Fmod" && q < 0.0f64 { -std.f64.floor(-q) } else { std.f64.floor(q) }
+        (x.to_f64() - whole * y.to_f64()).to_f32()
+    }
     else if op == "Equal" { if x == y { 1.0f32 } else { 0.0f32 } }
     else if op == "Less" { if x < y { 1.0f32 } else { 0.0f32 } }
     else if op == "Greater" { if x > y { 1.0f32 } else { 0.0f32 } }
@@ -726,6 +751,11 @@ fn onnx_eval_node_ext(
     move out_name: str,
 ) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_type.clone()
+    if op == "Resize" {
+        let resized = onnx_resize(env, prog, inputs, node, out_name.clone())?
+        env.insert(out_name, move resized)
+        return true
+    }
     if op == "Sqrt" || op == "Tanh" || op == "Erf" {
         let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing input for ${op}" } }
         let ctx = marrow_core.Context.default(0u64)
@@ -1088,10 +1118,11 @@ fn onnx_eval_node_ext(
         env.insert(out_name, move res)
         return true
     }
-    if op == "Equal" || op == "Less" || op == "Greater" {
+    if op == "Mod" || op == "Equal" || op == "Less" || op == "Greater" {
         let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} A" } }
         let .Some(b) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} B" } }
-        let res = onnx_compute_broadcast_f32(a, b, op)?
+        let kind = if op == "Mod" && attr_i(node, "fmod", 0i64) == 1i64 { "Fmod" } else { op }
+        let res = onnx_compute_broadcast_f32(a, b, kind)?
         res.name = out_name.clone()
         env.insert(out_name, move res)
         return true
@@ -1194,8 +1225,8 @@ fn onnx_eval_node_ext(
         }
         return true
     }
-    if op == "ReduceSum" {
-        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ReduceSum input" } }
+    if op == "ReduceSum" || op == "ReduceMax" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} input" } }
         let keepdims = attr_i(node, "keepdims", 1i64) != 0i64
         let axes = if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
             match onnx_lookup_i64(env, prog, inputs, node.inputs[1u64])? {
@@ -1203,6 +1234,12 @@ fn onnx_eval_node_ext(
                 .None => attr_ints(node, "axes")
             }
         } else { attr_ints(node, "axes") }
+        if axes.is_empty() && attr_i(node, "noop_with_empty_axes", 0i64) == 1i64 {
+            let same = clone_onnx_tensor(x)
+            same.name = out_name.clone()
+            env.insert(out_name, move same)
+            return true
+        }
         let mask = Vec.with_capacity<bool>(x.dims.len())
         if axes.is_empty() {
             for _i in 0u64..x.dims.len() { mask.push(true) }
@@ -1217,7 +1254,9 @@ fn onnx_eval_node_ext(
             else { odims.push(x.dims[i]); out_total *= x.dims[i] }
         }
         let od = Vec.with_capacity<f32>(out_total)
-        for _i in 0u64..out_total { od.push(0.0f32) }
+        let is_max = op == "ReduceMax"
+        let init = if is_max { std.f32.from_bits(0xFF80_0000u32) } else { 0.0f32 }
+        for _i in 0u64..out_total { od.push(init) }
         for idx in 0u64..x.data.len() {
             let rem = idx
             let oi: u64 = 0u64
@@ -1230,7 +1269,8 @@ fn onnx_eval_node_ext(
                 rem = rem / d
                 if !mask[ax] { oi += coord * ost; ost *= d }
             }
-            od[oi] += x.data[idx]
+            if !is_max { od[oi] += x.data[idx] }
+            else if x.data[idx] > od[oi] || x.data[idx] != x.data[idx] { od[oi] = x.data[idx] }
         }
         env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move odims, data: move od })
         return true
@@ -1360,6 +1400,7 @@ pub fn check_onnx_cpu_ops(prog: view OnnxProgram) fails { marrow_core.MarrowErro
             if op == "Identity" || op == "Transpose" || op == "Squeeze" || op == "Unsqueeze" { continue }
             if op == "Constant" || op == "Cast" || op == "Shape" || op == "ConstantOfShape" || op == "Range" { continue }
             if op == "Expand" || op == "Where" || op == "Equal" || op == "Less" || op == "Greater" { continue }
+            if op == "ReduceMax" || op == "Mod" || op == "Resize" { continue }
             if op == "Clip" || op == "Split" || op == "ReduceSum" || op == "ArgMax" || op == "TopK" { continue }
             fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX node ${i}: ${op}" }
         }
