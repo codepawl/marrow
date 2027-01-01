@@ -7,7 +7,7 @@ fn onnx_check_arity(node: view OnnxNode) fails { marrow_core.MarrowError } {
         else if op == "BatchNormalization" { 5u64 }
         else if op == "Slice" || op == "Range" || op == "Where" { 3u64 }
         else if op == "Conv" || op == "Gather" || op == "Reshape" || op == "Gemm" || op == "MatMul" ||
-                op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Pow" ||
+                op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Mod" || op == "Pow" ||
                 op == "Expand" || op == "Equal" || op == "Less" || op == "Greater" || op == "TopK" { 2u64 }
         else { 1u64 }
     if count < need || node.outputs.is_empty() || node.outputs[0u64].is_empty() {
