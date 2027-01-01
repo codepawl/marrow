@@ -4,6 +4,13 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+### Toolchain, CUDA, and Serving
+
+- Upgraded the Blood toolchain, CI workflows, lockfile, scripts, and active docs from `0.0.28` to `0.0.30`, adding explicit `std.os.Libc` capabilities in `tools/marrow_serve/main.blood` where raw socket handles are used (`477/477` tests passing).
+- Updated `tools/cuda_build.py` to validate fatbin magic (`50ed55ba`) and auto-sync `build/cuda/*.fatbin` to `build/marrow_cuda_<name>.cubin` so runtime binaries never load stale kernels.
+- Added VRAM-aware auto-budgeting in `marrow_cuda_kv_batch_create` (`pkg/marrow_cuda/cuda_kv_paged.h`) using `cuMemGetInfo_v2` with 10% (min 256 MiB) headroom so large `--max-seq`/`--max-batch` configs clamp `total_pages` cleanly inside VRAM (`Qwen3-4B` `4608x32 int8` on RTX 3060 auto-budgets `9216 -> 6002` pages, `11,689 / 12,288 MiB` VRAM, 3.6K prefill `1,749.6 tok/s`, zero WDDM paging).
+- Added native `qwen35`/`qwen35moe` hybrid DeltaNet/MoE GGUF serving in `tools/marrow_serve/hybrid_serve.blood`, supporting `/health`, `/v1/models`, `/metrics`, `/v1/tokenize`, `/v1/detokenize`, `/v1/chat/completions`, `/v1/completions`, and `/v1/messages` (sync JSON and SSE streaming with Qwen3.5 ChatML special tokens, `enable_thinking: false`, reasoning separation, and CUDA graph greedy decode).
+
 ## [0.3.8] - 2027-01-01
 
 ### Performance and CUDA
