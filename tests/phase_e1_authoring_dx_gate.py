@@ -291,7 +291,7 @@ def main() -> int:
     is_macos = sys.platform == "darwin"
     process_env = dict(os.environ)
     if os.name == "nt":
-        process_env["PATH"] = f"D:\\tools\\blood-0.0.28\\bin;D:\\tools\\llvm-21.1.8\\bin;{process_env.get('PATH', '')}"
+        process_env["PATH"] = f"D:\\tools\\blood-0.0.30\\bin;D:\\tools\\llvm-21.1.8\\bin;{process_env.get('PATH', '')}"
         process_env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
 
     receipt: dict = {"platform": sys.platform}

@@ -6,7 +6,7 @@ For training, inference and serving, [install the bundle](#run-a-prebuilt-execut
 
 Only source builds need the following tools.
 
-- [Blood `v0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on `PATH`.
+- [Blood `v0.0.30`](https://github.com/anomalyco/blood/releases/tag/v0.0.30) on `PATH`.
 - **Clang / LLVM** (`BLOOD_CC` on Windows).
 - Python 3.10+ to run `marrow`. Install uv on Windows.
 - Optional: **CUDA toolkit** for `marrow_cuda` on Windows or Linux.
@@ -15,11 +15,11 @@ Only source builds need the following tools.
 
 ## Upgrade from Blood 0.0.25
 
-1. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md) for `0.0.28` and open a new terminal. On macOS or Linux, install the pinned release or run `blood update`.
-2. Check that `blood --version` reports `0.0.28`.
+1. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md) for `0.0.30` and open a new terminal. On macOS or Linux, install the pinned release or run `blood update`.
+2. Check that `blood --version` reports `0.0.30`.
 3. Rerun the setup script below to fetch the locked dependencies and rebuild the executables and CUDA kernels.
 
-Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct dependencies for `0.0.28`.
+Updated `package.lock`, `marrow_grammar`, `marrow_io`, and `marrow_run` direct dependencies for `0.0.30`.
 
 ## Run a prebuilt executable
 
@@ -127,7 +127,7 @@ Blood prints a summary line such as `ok listed=0 picked=N executed=... passed=N 
 
 ## Create a standalone project
 
-Run the generator from the same checkout you built with Blood `0.0.28`. Use the bundled manifests and lockfile together.
+Run the generator from the same checkout you built with Blood `0.0.30`. Use the bundled manifests and lockfile together.
 
 ```bash
 uv run --no-project python scripts/new_project.py ../my-model

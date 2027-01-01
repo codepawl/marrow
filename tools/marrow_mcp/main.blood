@@ -206,7 +206,7 @@ fn tool_marrow_info() -> str needs { McpGpuSys } {
     let free_b: u64 = 0u64
     let tot_b: u64 = 0u64
     let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
-    "{\"version\":\"0.3.8\",\"blood\":\"0.0.28\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
+    "{\"version\":\"0.3.8\",\"blood\":\"0.0.30\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
 }
 
 fn tool_marrow_doctor() -> str needs { McpGpuSys, McpDiskFs } {

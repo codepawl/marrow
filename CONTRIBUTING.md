@@ -18,7 +18,7 @@ All pull requests must preserve these repository boundaries (checked automatical
 
 ## Local verification
 
-Install the pinned Blood toolchain (`0.0.28`, matching `.github/workflows/ci.yml`), then run:
+Install the pinned Blood toolchain (`0.0.30`, matching `.github/workflows/ci.yml`), then run:
 
 ```sh
 blood check --frozen --all-errors

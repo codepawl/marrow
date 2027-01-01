@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 if ! command -v blood >/dev/null 2>&1; then
-    echo "Missing 'blood' CLI (requires v0.0.28+)."
+    echo "Missing 'blood' CLI (requires v0.0.30+)."
     echo "Install Blood from https://github.com/anomalyco/blood/releases and add it to PATH."
     exit 1
 fi

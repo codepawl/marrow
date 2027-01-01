@@ -390,7 +390,7 @@ def main() -> int:
     env = dict(os.environ)
     env["MARROW_CUDA_CUBIN"] = str(ROOT / "build" / "marrow_cuda_train_ops.cubin")
     if os.name == "nt":
-        env["PATH"] = f"D:\\tools\\blood-0.0.28\\bin;D:\\tools\\llvm-21.1.8\\bin;{env.get('PATH', '')}"
+        env["PATH"] = f"D:\\tools\\blood-0.0.30\\bin;D:\\tools\\llvm-21.1.8\\bin;{env.get('PATH', '')}"
         env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
 
     receipt: dict = {"platform": sys.platform}

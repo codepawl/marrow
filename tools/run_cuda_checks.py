@@ -117,7 +117,7 @@ def prepare_workspace() -> None:
 
 
 def main() -> int:
-    blood_exe = shutil.which("blood.exe") or r"D:\tools\blood-0.0.28\bin\blood.exe"
+    blood_exe = shutil.which("blood.exe") or r"D:\tools\blood-0.0.30\bin\blood.exe"
     if not CUBIN_PATH.exists():
         print("Missing cubin, run tools/marrow_nvptx.py first")
         return 2

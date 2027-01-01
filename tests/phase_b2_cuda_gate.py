@@ -47,7 +47,7 @@ def find_blood_bin() -> str:
     env_bin = os.environ.get("BLOOD_BIN")
     if env_bin and Path(env_bin).exists():
         return env_bin
-    win_alt = Path("D:" + os.sep) / "tools" / "blood-0.0.28" / "bin" / "blood.exe"
+    win_alt = Path("D:" + os.sep) / "tools" / "blood-0.0.30" / "bin" / "blood.exe"
     if win_alt.exists():
         return str(win_alt)
     found = shutil.which("blood")

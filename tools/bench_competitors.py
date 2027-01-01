@@ -61,11 +61,11 @@ def find_blood_bin() -> str:
     if env_bin and Path(env_bin).exists():
         return env_bin
     if os.name == "nt":
-        candidate = Path(r"D:\tools\blood-0.0.28\bin\blood.exe")
+        candidate = Path(r"D:\tools\blood-0.0.30\bin\blood.exe")
         if candidate.exists():
             return str(candidate)
     else:
-        for candidate in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.28" / "blood"):
+        for candidate in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.30" / "blood"):
             if candidate.exists():
                 return str(candidate)
     found = shutil.which("blood")
@@ -78,7 +78,7 @@ def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if os.name == "nt":
         llvm_bin = r"D:\tools\llvm-21.1.8\bin"
-        env["PATH"] = f"D:\\tools\\blood-0.0.28\\bin;{llvm_bin};{env.get('PATH', '')}"
+        env["PATH"] = f"D:\\tools\\blood-0.0.30\\bin;{llvm_bin};{env.get('PATH', '')}"
         env["BLOOD_CC"] = os.path.join(llvm_bin, "clang.exe")
     else:
         hb_bin = os.path.join(os.sep, "opt", "homebrew", "bin")

@@ -6,7 +6,7 @@ For each rerun, record the commit or source tree hash, toolchain, device, input 
 
 ## Start with the CPU checks
 
-Use Blood 0.0.28, a C toolchain and uv. Run these commands from the source root. Fetching dependencies needs network access on a fresh machine. The versions in the [original specifications](../specs/README.md) describe the initial implementation.
+Use Blood 0.0.30, a C toolchain and uv. Run these commands from the source root. Fetching dependencies needs network access on a fresh machine. The versions in the [original specifications](../specs/README.md) describe the initial implementation.
 
 ~~~sh
 blood --version

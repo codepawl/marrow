@@ -10,7 +10,7 @@
 
 - Keep the 8 highlighted pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) along with `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood` at `caps: []` with `0 unsafe`.
 - Isolate all FFI packages (`marrow_cblas_sys`, `marrow_cuda`, `marrow_metal`, `marrow_cuda_nn`, `marrow_metal_nn`) outside root `workspace.blood`, and keep host capabilities and C ABI bridges in opt-in packages (`marrow_cpu_mt`, `marrow_data`, `marrow_dist`, `marrow_hub`, `marrow_serve`, `marrow_py`).
-- On Windows, use Blood `0.0.28` with LLVM `21.1.8` on `PATH` and set `BLOOD_CC` to the matching `clang.exe`.
+- On Windows, use Blood `0.0.30` with LLVM `21.1.8` on `PATH` and set `BLOOD_CC` to the matching `clang.exe`.
 - Run Python scripts through `uv run --no-project` with UTF-8 stdout reconfiguration on Windows.
 - Follow the locked contracts in `specs/README.md` (`specs/01..04`) and the phase gates in `ROADMAP.md`.
 - Log experimental pivots, benchmark outcomes, and architectural decisions in `decisions.tsv` using `~/.agents/skills/decision-log/scripts/log.py`.

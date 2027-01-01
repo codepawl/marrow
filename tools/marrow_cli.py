@@ -22,7 +22,7 @@ def detect_blood_bin() -> str | None:
     if env_bin and Path(env_bin).exists():
         return env_bin
     if sys.platform == "win32":
-        default_win = Path(r"D:\tools\blood-0.0.28\bin\blood.exe")
+        default_win = Path(r"D:\tools\blood-0.0.30\bin\blood.exe")
         if default_win.exists():
             return str(default_win)
     return shutil.which("blood.exe") if sys.platform == "win32" else shutil.which("blood")
@@ -32,7 +32,7 @@ def blood_env() -> dict[str, str]:
     env = dict(os.environ)
     if sys.platform == "win32":
         extra = []
-        for candidate in (r"D:\tools\blood-0.0.28\bin", r"D:\tools\llvm-21.1.8\bin"):
+        for candidate in (r"D:\tools\blood-0.0.30\bin", r"D:\tools\llvm-21.1.8\bin"):
             if Path(candidate).exists():
                 extra.append(candidate)
         if extra:

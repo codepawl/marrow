@@ -37,7 +37,7 @@ SFT_ROWS = [
 def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if sys.platform == "win32":
-        blood_dir = r"D:\tools\blood-0.0.28\bin"
+        blood_dir = r"D:\tools\blood-0.0.30\bin"
         llvm_dir = r"D:\tools\llvm-21.1.8\bin"
         env["PATH"] = f"{blood_dir};{llvm_dir};{env.get('PATH', '')}"
         env["BLOOD_CC"] = rf"{llvm_dir}\clang.exe"

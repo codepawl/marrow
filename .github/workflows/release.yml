@@ -26,7 +26,7 @@ jobs:
             target: windows-x86_64
             ext: ".exe"
     env:
-      BLOOD_VERSION: "0.0.28"
+      BLOOD_VERSION: "0.0.30"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

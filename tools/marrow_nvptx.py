@@ -120,7 +120,7 @@ def main() -> int:
         shutil.rmtree(ir_dir)
     ir_dir.mkdir(parents=True, exist_ok=True)
 
-    blood_exe = find_tool("blood.exe" if os.name == "nt" else "blood", ["D:/tools/blood-0.0.28/bin"])
+    blood_exe = find_tool("blood.exe" if os.name == "nt" else "blood", ["D:/tools/blood-0.0.30/bin"])
     opt_exe = find_tool("opt.exe" if os.name == "nt" else "opt", ["D:/tools/llvm-21.1.8/bin"])
     llc_exe = find_tool("llc.exe" if os.name == "nt" else "llc", ["D:/tools/llvm-21.1.8/bin"])
     cuda_root = os.environ.get("CUDA_PATH", r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5")

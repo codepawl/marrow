@@ -25,7 +25,7 @@ def find_blood() -> str:
     found = shutil.which("blood") or shutil.which("blood.exe")
     if found:
         return found
-    candidate = Path("D:/tools/blood-0.0.28/bin/blood.exe")
+    candidate = Path("D:/tools/blood-0.0.30/bin/blood.exe")
     if candidate.exists():
         return str(candidate)
     return str(Path.home() / ".local" / "bin" / "blood")

@@ -45,7 +45,7 @@ def find_blood_bin() -> str:
         return env_bin
     for candidate in (
         Path.home() / ".local" / "bin" / "blood",
-        Path.home() / "tools" / "blood-0.0.28" / "blood",
+        Path.home() / "tools" / "blood-0.0.30" / "blood",
     ):
         if candidate.exists():
             return str(candidate)

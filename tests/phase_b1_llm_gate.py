@@ -34,13 +34,13 @@ def find_blood_bin() -> str:
     if env_bin and Path(env_bin).exists():
         return env_bin
     if sys.platform == "win32":
-        for cand in Path(os.environ.get("BLOOD_TOOLS_DIR", ".")).glob("blood-0.0.28/bin/blood.exe"):
+        for cand in Path(os.environ.get("BLOOD_TOOLS_DIR", ".")).glob("blood-0.0.30/bin/blood.exe"):
             return str(cand)
-        win_alt = Path("D:" + os.sep) / "tools" / "blood-0.0.28" / "bin" / "blood.exe"
+        win_alt = Path("D:" + os.sep) / "tools" / "blood-0.0.30" / "bin" / "blood.exe"
         if win_alt.exists():
             return str(win_alt)
     else:
-        for cand in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.28" / "blood"):
+        for cand in (Path.home() / ".local" / "bin" / "blood", Path.home() / "tools" / "blood-0.0.30" / "blood"):
             if cand.exists():
                 return str(cand)
     found = shutil.which("blood")

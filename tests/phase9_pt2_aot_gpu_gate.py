@@ -34,14 +34,14 @@ def find_blood_bin() -> str:
     if found:
         return found
     if sys.platform == "win32":
-        return r"D:\tools\blood-0.0.28\bin\blood.exe"
+        return r"D:\tools\blood-0.0.30\bin\blood.exe"
     return str(Path.home() / ".local" / "bin" / "blood")
 
 
 def blood_env() -> dict[str, str]:
     env = dict(os.environ)
     if sys.platform == "win32":
-        env["PATH"] = r"D:\tools\blood-0.0.28\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
+        env["PATH"] = r"D:\tools\blood-0.0.30\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
         env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
     else:
         brew_bin = os.path.join(os.sep, "opt", "homebrew", "bin")

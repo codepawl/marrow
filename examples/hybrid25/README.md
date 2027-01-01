@@ -4,7 +4,7 @@ With the [release bundle](../../docs/getting-started.md#run-a-prebuilt-executabl
 
 Copy this directory outside a marrow source checkout and pass that checkout with `--marrow`. The launcher stages six packages in a temporary Blood workspace. It fetches the pinned dependencies, compiles the app and builds kernels when CUDA is selected. Training, gradients and checkpoint serialization run in Blood. Python moves the finished checkpoint into place after the executable succeeds.
 
-Use Blood 0.0.28 and Clang. Select `--device cpu` on macOS. For CUDA on Windows or Linux, install nvcc and the NVIDIA driver. Set `MARROW_GPU_ARCH` if the compiler cannot detect your target.
+Use Blood 0.0.30 and Clang. Select `--device cpu` on macOS. For CUDA on Windows or Linux, install nvcc and the NVIDIA driver. Set `MARROW_GPU_ARCH` if the compiler cannot detect your target.
 
 ## Run
 

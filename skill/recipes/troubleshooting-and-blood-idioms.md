@@ -1,6 +1,6 @@
-# Troubleshooting and Blood v0.0.28 Idioms
+# Troubleshooting and Blood v0.0.30 Idioms
 
-## 1. Blood v0.0.28 Language Rules
+## 1. Blood v0.0.30 Language Rules
 
 - Pass `mut ctx` explicitly. `let mut` is not Blood syntax.
 - Do not escape quotes inside `${...}` interpolation. Write inner string literals unescaped: `"${helper("arg")}"`.
@@ -14,11 +14,11 @@
 - `std.sys.Stdio` has `write_err_bytes` and `eprintln` (no `eprint`). `str` uses `.push(...)` (not `.push_str(...)`, which belongs to `std.bytes.Bytes`).
 - `Context.from_f32_slice(values, shape, pinned)` takes `pinned`, not `requires_grad`. Call `ctx.set_requires_grad(t, true)?` explicitly on every trainable leaf tensor.
 - `Context.to_f32_vec(t)` requires `Device.Cpu`. Move GPU tensors with `let cpu_t = ctx.to_device_backend(t, Device.Cpu)?` before reading values back on the host.
-- Leading-dot `.Some(...)` or `.None` in a `let x = match ...` expression needs an explicit `Option<T>` annotation in Blood `0.0.28`.
+- Leading-dot `.Some(...)` or `.None` in a `let x = match ...` expression needs an explicit `Option<T>` annotation in Blood `0.0.30`.
 
 ## 2. Windows Setup and Global Install
 
-Install Blood 0.0.28, LLVM and uv as described in [Getting Started](../../docs/getting-started.md#build-from-source). In PowerShell, resolve Clang from PATH before running the installer.
+Install Blood 0.0.30, LLVM and uv as described in [Getting Started](../../docs/getting-started.md#build-from-source). In PowerShell, resolve Clang from PATH before running the installer.
 
 ```powershell
 $env:BLOOD_CC = (Get-Command clang.exe -ErrorAction Stop).Source
@@ -65,7 +65,7 @@ For GPU profiling, `marrow_cuda` loads NVTX dynamically (`nvToolsExt64_1.dll` on
 
 ## 5. macOS on Apple Silicon
 
-Use Blood 0.0.28, Xcode Command Line Tools and Python 3.10 or later. Check `python3 --version` first. In the checkout, run the installer and verify the Metal backend.
+Use Blood 0.0.30, Xcode Command Line Tools and Python 3.10 or later. Check `python3 --version` first. In the checkout, run the installer and verify the Metal backend.
 
 ```bash
 ./scripts/install.sh

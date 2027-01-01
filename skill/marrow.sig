@@ -1,4 +1,4 @@
-// Compact API signature sheet for AI coding agents (source checkout, Blood v0.0.28)
+// Compact API signature sheet for AI coding agents (source checkout, Blood v0.0.30)
 
 // Hardware Backend Selection
 //   CPU SIMD:  provide { marrow_core.Backend.CpuSimd } { ... }

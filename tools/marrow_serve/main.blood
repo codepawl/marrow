@@ -493,7 +493,7 @@ enum ReadState {
 }
 
 // recv_upto appends to the inbox. EOF still permits a response to a half-closed writer.
-fn read_inbox(raw_fd: i32, mut inbox: std.bytes.Bytes) -> ReadState needs { std.sys.Net } {
+fn read_inbox(raw_fd: i32, mut inbox: std.bytes.Bytes) -> ReadState needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw_fd)
     let state: ReadState = .Open
     let max_inbox = marrow_serve.MAX_HTTP_BODY_BYTES + marrow_serve.MAX_HTTP_HEADER_BYTES
@@ -552,7 +552,7 @@ fn contains_str(haystack: str, needle: str) -> bool {
     false
 }
 
-fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let tx = std.bytes.Bytes.new()
     tx.push_str(text)
     let total = tx.len()
@@ -614,7 +614,7 @@ fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll
     ok
 }
 
-fn close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
+fn close_raw_fd(raw_fd: i32) needs { std.sys.Net, std.os.Libc } {
     if raw_fd < 0i32 { return () }
     let f = std.os.from_raw(raw_fd)
     std.sys.Net.shutdown_write(f) catch { _ => {} }
@@ -996,13 +996,13 @@ fn resolve_model_arg(req: str) -> Result<str, str> needs { DiskFsSys } {
     marrow_io.resolve_cached_model(req, models.view_of())
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.os.Libc } {
     provide { DiskFsSys, ServeGpuSys } {
         run_server_main()
     }
 }
 
-fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, DiskFsSys, ServeGpuSys } {
+fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.os.Libc, DiskFsSys, ServeGpuSys } {
     let args = std.os.args()
     let model_path = ""
     let tok_path = ""

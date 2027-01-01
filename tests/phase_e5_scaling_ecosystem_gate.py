@@ -171,7 +171,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 def blood_env() -> dict[str, str]:
     env = os.environ.copy()
     if sys.platform == "win32":
-        env["PATH"] = r"D:\tools\blood-0.0.28\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
+        env["PATH"] = r"D:\tools\blood-0.0.30\bin;D:\tools\llvm-21.1.8\bin;" + env.get("PATH", "")
         env["BLOOD_CC"] = r"D:\tools\llvm-21.1.8\bin\clang.exe"
     return env
 
