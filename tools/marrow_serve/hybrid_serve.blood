@@ -75,6 +75,9 @@ fn hybrid_srv_build_chat_ids(
             out.push_str("<|im_start|>")
             out.push_str(msgs[i].role.clone())
             out.push_str("\n")
+            if disable_thinking && msgs[i].role == "assistant" {
+                out.push_str("<think>\n\n</think>\n")
+            }
             out.push_str(msgs[i].content.clone())
             out.push_str("<|im_end|>\n")
         }
@@ -94,6 +97,12 @@ fn hybrid_srv_build_chat_ids(
         out.push(im_start)
         hybrid_srv_push_encoded(mut out, tok, msgs[i].role.clone())
         hybrid_srv_push_encoded(mut out, tok, "\n")
+        if disable_thinking && msgs[i].role == "assistant" {
+            out.push(think_s)
+            hybrid_srv_push_encoded(mut out, tok, "\n\n")
+            out.push(think_e)
+            hybrid_srv_push_encoded(mut out, tok, "\n")
+        }
         hybrid_srv_push_encoded(mut out, tok, msgs[i].content.clone())
         out.push(im_end)
         hybrid_srv_push_encoded(mut out, tok, "\n")
@@ -138,6 +147,7 @@ fn hybrid_srv_format_openai_json(
     finish_reason: str,
     pt: u64,
     ct: u64,
+    cached_n: u64,
     ttft_ms: f64,
     tps: f64,
 ) -> str {
@@ -167,7 +177,7 @@ fn hybrid_srv_format_openai_json(
     }
     out.push_str(",\"finish_reason\":")
     marrow_serve.push_json_string(mut out, finish_reason)
-    out.push_str("}],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":0},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
+    out.push_str("}],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":${cached_n}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s}}}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -332,13 +342,23 @@ fn run_hybrid_server(
     }
     let logits = Vec.with_capacity<f32>(gmeta.vocab)
     for _z in 0u64..gmeta.vocab { logits.push(0.0f32) }
+    let has_mtp = ServeGpuSys.hybrid_has_mtp(handle) == 1i32
+    let mtp_draft_k: u64 = 4u64
+    let mtp_gate = marrow_nn.MtpAdaptiveGate.new(marrow_nn.MtpSpecConfig {
+        enabled: has_mtp,
+        draft_k: mtp_draft_k,
+        window_steps: 8u64,
+        min_accept_rate: 0.25,
+    })
+    let fed_tokens = Vec.new<i32>()
+    let prefix_hits: u64 = 0u64
     let serve_metrics = marrow_serve.ServeMetrics.new()
     let handled: u64 = 0u64
     let tokens_generated_total: u64 = 0u64
     let call_seq: u64 = 0u64
     let server_id = std.perf.now_ns()
     let use_qwen_specials = gmeta.vocab >= 248070u64
-    std.sys.Stdio.write_out("marrow_serve ready http://${host}:${port} model=${model_id} arch=${gmeta.arch} paged_batch=false max_batch=1\n") catch { _ => {} }
+    std.sys.Stdio.write_out("marrow_serve ready http://${host}:${port} model=${model_id} arch=${gmeta.arch} paged_batch=false max_batch=1 mtp=${has_mtp}\n") catch { _ => {} }
 
     while max_requests == 0u64 || handled < max_requests {
         let conn = std.sys.Net.accept(listener) catch { _ => { continue } }
@@ -396,7 +416,7 @@ fn run_hybrid_server(
                 let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(401u32, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}", false))
                 serve_metrics.http_errors_total += 1u64; handled += 1u64; keep_conn = false
             } else if req.method == "GET" && req.path == "/health" {
-                let body = "{\"status\":\"ok\",\"model\":${model_json},\"arch\":\"${gmeta.arch}\",\"prefix_cache_hits\":0,\"paged_batch\":false,\"active_slots\":0}"
+                let body = "{\"status\":\"ok\",\"model\":${model_json},\"arch\":\"${gmeta.arch}\",\"prefix_cache_hits\":${prefix_hits},\"paged_batch\":false,\"active_slots\":0,\"mtp\":${has_mtp}}"
                 let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, ka))
                 handled += 1u64
                 if !ka { keep_conn = false }
@@ -413,7 +433,7 @@ fn run_hybrid_server(
                 let vtot: u64 = 0u64
                 let _vmr = ServeGpuSys.gpu_mem_info(mut vfree, mut vtot)
                 let vused: u64 = if vtot >= vfree { vtot - vfree } else { 0u64 }
-                let mbody = marrow_serve.format_metrics_prometheus_full(model_id.clone(), handled, 0u64, tokens_generated_total, 0u64, 0u64, 0u64, 0u64, vused, vtot, serve_metrics)
+                let mbody = marrow_serve.format_metrics_prometheus_full(model_id.clone(), handled, 0u64, tokens_generated_total, prefix_hits, 0u64, 0u64, 0u64, vused, vtot, serve_metrics)
                 let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "text/plain; version=0.0.4", mbody, ka))
                 handled += 1u64
                 if !ka { keep_conn = false }
@@ -519,7 +539,38 @@ fn run_hybrid_server(
                 for hi in 0u64..prompt_ids.len() { history.push(prompt_ids[hi].to_i64()) }
 
                 let t_start = std.perf.now_ns()
-                if ServeGpuSys.hybrid_reset(handle) != 0i32 || ServeGpuSys.hybrid_prefill(handle, prompt_ids.view_of(), prompt_ids.len().to_i32(), mut logits) != 0i32 {
+                let cur_kv = ServeGpuSys.hybrid_kv_len(handle)
+                let can_reuse = !fed_tokens.is_empty() && cur_kv == fed_tokens.len().to_i32() && prompt_ids.len() > fed_tokens.len()
+                if can_reuse {
+                    for pi in 0u64..fed_tokens.len() {
+                        if prompt_ids[pi] != fed_tokens[pi] { can_reuse = false; break }
+                    }
+                }
+                let cached_n: u64 = 0u64
+                let pf_rc: i32 = 0i32
+                if can_reuse {
+                    cached_n = fed_tokens.len()
+                    prefix_hits += 1u64
+                    let suf = Vec.with_capacity<i32>(prompt_ids.len() - cached_n)
+                    for si in cached_n..prompt_ids.len() { suf.push(prompt_ids[si]) }
+                    pf_rc = ServeGpuSys.hybrid_prefill(handle, suf.view_of(), suf.len().to_i32(), mut logits)
+                    if pf_rc == 0i32 {
+                        for si in 0u64..suf.len() { fed_tokens.push(suf[si]) }
+                    }
+                } else {
+                    fed_tokens.clear()
+                    if ServeGpuSys.hybrid_reset(handle) != 0i32 {
+                        pf_rc = -1i32
+                    } else {
+                        pf_rc = ServeGpuSys.hybrid_prefill(handle, prompt_ids.view_of(), prompt_ids.len().to_i32(), mut logits)
+                        if pf_rc == 0i32 {
+                            for pi in 0u64..prompt_ids.len() { fed_tokens.push(prompt_ids[pi]) }
+                        }
+                    }
+                }
+                if pf_rc != 0i32 {
+                    fed_tokens.clear()
+                    let _ = ServeGpuSys.hybrid_reset(handle)
                     let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json("hybrid prefill failed: ${hybrid_srv_last_error()}"), ka))
                     serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
                 }
@@ -541,29 +592,85 @@ fn run_hybrid_server(
                 let first_tok_ns: u64 = 0u64
                 let send_failed = false
                 let cur: i32 = 0i32
-                for step in 0u64..max_new {
-                    let nxt: i32 = if step == 0u64 {
+                let produced: u64 = 0u64
+                let hit_stop = false
+                while !hit_stop && produced < max_new && !send_failed {
+                    if produced > 0u64 && temp <= 0.0f32 && mtp_gate.should_draft() && (max_new - produced) >= 2u64 {
+                        let rem_t = max_new - produced
+                        let k = if mtp_draft_k < rem_t - 1u64 { mtp_draft_k } else { rem_t - 1u64 }
+                        let drafts = Vec.with_capacity<i32>(k)
+                        for _d in 0u64..k { drafts.push(0i32) }
+                        if ServeGpuSys.hybrid_draft_mtp(handle, cur, k.to_i32(), mut drafts) != 0i32 { break }
+                        let verify_in = Vec.with_capacity<i32>(k + 1u64)
+                        verify_in.push(cur)
+                        for di in 0u64..k { verify_in.push(drafts[di]) }
+                        let verified_out = Vec.with_capacity<i32>(k + 1u64)
+                        for _vo in 0u64..(k + 1u64) { verified_out.push(0i32) }
+                        let acc: i32 = 0i32
+                        if ServeGpuSys.hybrid_verify_greedy(handle, verify_in.view_of(), (k + 1u64).to_i32(), mut acc, mut verified_out) != 0i32 {
+                            fed_tokens.clear()
+                            let _ = ServeGpuSys.hybrid_reset(handle)
+                            break
+                        }
+                        let consumed = (acc + 1i32).to_u64()
+                        for vi in 0u64..consumed { fed_tokens.push(verify_in[vi]) }
+                        mtp_gate.record_step(acc.to_u64(), k)
+                        for vi in 0u64..consumed {
+                            if produced >= max_new || send_failed { break }
+                            let vt = verified_out[vi]
+                            cur = vt
+                            produced += 1u64
+                            history.push(vt.to_i64())
+                            tokens_generated_total += 1u64
+                            if hybrid_srv_is_stop_tok(vt, eos_all.view_of()) { finish_reason = "stop"; hit_stop = true; break }
+                            gen_u.push(vt.to_u32())
+                            if want_stream {
+                                let full = tok.decode_prefix(gen_u.view_of(), false)
+                                let (delta, stopped) = marrow_serve.completion_delta(full, emitted_bytes, stop_strs.view_of(), false)
+                                if stopped { finish_reason = "stop"; hit_stop = true; break }
+                                if !delta.is_empty() {
+                                    let safe_d = detok.push_bytes(std.bytes.of_str(delta.clone()))
+                                    if api_fmt == 0u8 {
+                                        let (rp, cp) = rparser.push_delta(safe_d)
+                                        if !rp.is_empty() { if !send_raw_ok(fd_raw, marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(rid.clone(), model_id.clone(), rp))) { send_failed = true } }
+                                        if !send_failed && !cp.is_empty() { if !send_raw_ok(fd_raw, marrow_serve.build_sse_event(marrow_serve.format_sse_chunk_for(rid.clone(), model_id.clone(), cp))) { send_failed = true } }
+                                    } else if api_fmt == 1u8 {
+                                        if !send_raw_ok(fd_raw, marrow_serve.build_sse_event(marrow_serve.format_text_sse_chunk_for(rid.clone(), model_id.clone(), safe_d))) { send_failed = true }
+                                    } else {
+                                        if !send_raw_ok(fd_raw, marrow_serve.format_anthropic_sse_delta(safe_d)) { send_failed = true }
+                                    }
+                                    if send_failed { break }
+                                    emitted_bytes += std.bytes.of_str(delta).len()
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    let nxt: i32 = if produced == 0u64 {
                         if temp <= 0.0f32 { hybrid_srv_argmax(logits.view_of()) }
                         else { marrow_nn.sample_next_token(logits.view_of(), history.view_of(), gcfg, mut rng).to_i32() }
                     } else if temp <= 0.0f32 {
                         let out_t: i32 = 0i32
                         if ServeGpuSys.hybrid_decode_greedy(handle, cur, mut out_t) != 0i32 { break }
+                        fed_tokens.push(cur)
                         out_t
                     } else {
                         let one: [i32] = [cur]
                         if ServeGpuSys.hybrid_prefill(handle, one, 1i32, mut logits) != 0i32 { break }
+                        fed_tokens.push(cur)
                         marrow_nn.sample_next_token(logits.view_of(), history.view_of(), gcfg, mut rng).to_i32()
                     }
                     cur = nxt
-                    if step == 0u64 { first_tok_ns = std.perf.now_ns(); serve_metrics.ttft.observe((first_tok_ns - t_start).to_f64() / 1.0e9f64) }
+                    if produced == 0u64 { first_tok_ns = std.perf.now_ns(); serve_metrics.ttft.observe((first_tok_ns - t_start).to_f64() / 1.0e9f64) }
+                    produced += 1u64
                     history.push(nxt.to_i64())
                     tokens_generated_total += 1u64
-                    if hybrid_srv_is_stop_tok(nxt, eos_all.view_of()) { finish_reason = "stop"; break }
+                    if hybrid_srv_is_stop_tok(nxt, eos_all.view_of()) { finish_reason = "stop"; hit_stop = true; break }
                     gen_u.push(nxt.to_u32())
                     if want_stream {
                         let full = tok.decode_prefix(gen_u.view_of(), false)
                         let (delta, stopped) = marrow_serve.completion_delta(full, emitted_bytes, stop_strs.view_of(), false)
-                        if stopped { finish_reason = "stop"; break }
+                        if stopped { finish_reason = "stop"; hit_stop = true; break }
                         if !delta.is_empty() {
                             let safe_d = detok.push_bytes(std.bytes.of_str(delta.clone()))
                             if api_fmt == 0u8 {
@@ -611,7 +718,7 @@ fn run_hybrid_server(
                         let term = if api_fmt == 2u8 {
                             marrow_serve.format_anthropic_sse_finish(if finish_reason == "stop" { "end_turn" } else { "max_tokens" }, gen_u.len())
                         } else {
-                            marrow_serve.build_sse_finish_with_usage_for(rid, model_id.clone(), finish_reason, api_fmt == 1u8, false, prompt_ids.len(), gen_u.len(), 0u64)
+                            marrow_serve.build_sse_finish_with_usage_for(rid, model_id.clone(), finish_reason, api_fmt == 1u8, false, prompt_ids.len(), gen_u.len(), cached_n)
                         }
                         let _ = send_raw_ok(fd_raw, term)
                     }
@@ -625,11 +732,11 @@ fn run_hybrid_server(
                         let (_, cf) = rparser.flush()
                         marrow_serve.format_anthropic_message_json(rid, model_id.clone(), "${c_only}${cf}", prompt_ids.len(), gen_u.len(), if finish_reason == "stop" { "end_turn" } else { "max_tokens" })
                     } else if api_fmt == 1u8 {
-                        hybrid_srv_format_openai_json(rid, model_id.clone(), true, clean, "", finish_reason, prompt_ids.len(), gen_u.len(), ttft_ms, tps)
+                        hybrid_srv_format_openai_json(rid, model_id.clone(), true, clean, "", finish_reason, prompt_ids.len(), gen_u.len(), cached_n, ttft_ms, tps)
                     } else {
                         let (r1, c1) = rparser.push_delta(clean)
                         let (rf, cf) = rparser.flush()
-                        hybrid_srv_format_openai_json(rid, model_id.clone(), false, "${c1}${cf}", "${r1}${rf}", finish_reason, prompt_ids.len(), gen_u.len(), ttft_ms, tps)
+                        hybrid_srv_format_openai_json(rid, model_id.clone(), false, "${c1}${cf}", "${r1}${rf}", finish_reason, prompt_ids.len(), gen_u.len(), cached_n, ttft_ms, tps)
                     }
                     let sent = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, ka))
                     if !sent || !ka { keep_conn = false }

@@ -6542,6 +6542,97 @@ t_gemm_q4_k_dp4a_f32(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(128, 2)
+t_gemm_q4_k_swiglu_dp4a_f32(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const MarrowBlockQ8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int32_t m, int32_t rows, int32_t cols
+) {
+    __shared__ float smem_g[4][8];
+    __shared__ float smem_u[4][8];
+    const int row = (int)blockIdx.x;
+    const int m_base = (int)blockIdx.y * 8;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 8) ? 8 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int blk_off = lane >> 3;
+    const int lane_in_blk = lane & 7;
+    const int chunk = lane_in_blk >> 1;
+    const int half = lane_in_blk & 1;
+    const int sb0 = chunk * 2;
+    const int sb1 = sb0 + 1;
+    const int num_blocks = cols >> 8;
+    const size_t xq_stride = (size_t)(cols >> 5);
+    const size_t row_bytes = (size_t)num_blocks * 144u;
+    const uint8_t* wg_row = wg + (size_t)row * row_bytes;
+    const uint8_t* wu_row = wu + (size_t)row * row_bytes;
+
+    float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int b = warp * 4; b < num_blocks; b += 16) {
+        const int blk_idx = b + blk_off;
+        if (blk_idx < num_blocks) {
+            const size_t x_blk = (size_t)blk_idx * 8u;
+            const size_t boff = (size_t)blk_idx * 144u;
+            auto eval_mat = [&](const uint8_t* blk, float acc[8]) {
+                const uint4 hdr = __ldcs(reinterpret_cast<const uint4*>(blk));
+                const uint4 qv = __ldcs(reinterpret_cast<const uint4*>(blk + 16 + chunk * 32 + half * 16));
+                const uint8_t* hb = reinterpret_cast<const uint8_t*>(&hdr);
+                __half2_raw dm_raw;
+                dm_raw.x = (unsigned short)(hdr.x & 0xFFFFu);
+                dm_raw.y = (unsigned short)(hdr.x >> 16);
+                const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));
+                uint8_t sc0, m0, sc1, m1;
+                marrow_get_scale_min_k4(sb0, hb + 4, sc0, m0);
+                marrow_get_scale_min_k4(sb1, hb + 4, sc1, m1);
+                const float fsc0 = dm.x * (float)sc0;
+                const float fsc1 = dm.x * (float)sc1;
+                const float fm0 = -dm.y * (float)m0;
+                const float fm1 = -dm.y * (float)m1;
+                const int q0x = (int)(qv.x & 0x0F0F0F0Fu), q0y = (int)(qv.y & 0x0F0F0F0Fu);
+                const int q0z = (int)(qv.z & 0x0F0F0F0Fu), q0w = (int)(qv.w & 0x0F0F0F0Fu);
+                const int q1x = (int)((qv.x >> 4) & 0x0F0F0F0Fu), q1y = (int)((qv.y >> 4) & 0x0F0F0F0Fu);
+                const int q1z = (int)((qv.z >> 4) & 0x0F0F0F0Fu), q1w = (int)((qv.w >> 4) & 0x0F0F0F0Fu);
+                for (int t = 0; t < m_tile; ++t) {
+                    const MarrowBlockQ8_1* bx0 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb0;
+                    const MarrowBlockQ8_1* bx1 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb1;
+                    const int4 x_lo = __ldg(reinterpret_cast<const int4*>(bx0->qs + half * 4));
+                    const int4 x_hi = __ldg(reinterpret_cast<const int4*>(bx1->qs + half * 4));
+                    int s0 = 0, s1 = 0;
+                    s0 = __dp4a(q0x, x_lo.x, s0); s0 = __dp4a(q0y, x_lo.y, s0);
+                    s0 = __dp4a(q0z, x_lo.z, s0); s0 = __dp4a(q0w, x_lo.w, s0);
+                    s1 = __dp4a(q1x, x_hi.x, s1); s1 = __dp4a(q1y, x_hi.y, s1);
+                    s1 = __dp4a(q1z, x_hi.z, s1); s1 = __dp4a(q1w, x_hi.w, s1);
+                    acc[t] = fmaf(fsc0 * __ldg(&bx0->d), (float)s0, fmaf(fsc1 * __ldg(&bx1->d), (float)s1, acc[t]));
+                    if (half == 0) {
+                        acc[t] = fmaf(fm0, __ldg(&bx0->s), fmaf(fm1, __ldg(&bx1->s), acc[t]));
+                    }
+                }
+            };
+            eval_mat(wg_row + boff, acc_g);
+            eval_mat(wu_row + boff, acc_u);
+        }
+    }
+    for (int t = 0; t < m_tile; ++t) {
+        const float sum_g = marrow_warp_sum_f32(acc_g[t]);
+        const float sum_u = marrow_warp_sum_f32(acc_u[t]);
+        if (lane == 0) {
+            smem_g[warp][t] = sum_g;
+            smem_u[warp][t] = sum_u;
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < m_tile) {
+        const float g = smem_g[0][lane] + smem_g[1][lane] + smem_g[2][lane] + smem_g[3][lane];
+        const float u = smem_u[0][lane] + smem_u[1][lane] + smem_u[2][lane] + smem_u[3][lane];
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = (g / (1.0f + __expf(-g))) * u;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128, 4)
 t_gemm_q5_k_dp4a_f32(
     const uint8_t* __restrict__ w,

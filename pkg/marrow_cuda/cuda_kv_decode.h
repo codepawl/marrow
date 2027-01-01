@@ -165,6 +165,7 @@ typedef struct {
     CUfunction fn_gemv_iq4_xs;
     CUfunction fn_swiglu_vec4;
     CUfunction fn_gemm_q4_k_dp4a;
+    CUfunction fn_gemm_q4_k_swiglu_dp4a;
     CUfunction fn_gemm_q5_k_dp4a;
     CUfunction fn_gemm_q6_k_dp4a;
     CUfunction fn_gemm_q8_0_dp4a;
@@ -192,6 +193,7 @@ static void kv_ensure_ggml_fns(void) {
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q6_k_dp4a, g_train.mod, "t_gemv_q6_k_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q6_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q8_0_dp4a, g_train.mod, "t_gemv_q8_0_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q8_0_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_dp4a, g_train.mod, "t_gemm_q4_k_dp4a_f32") != 0) g_decode.fn_gemm_q4_k_dp4a = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_swiglu_dp4a, g_train.mod, "t_gemm_q4_k_swiglu_dp4a_f32") != 0) g_decode.fn_gemm_q4_k_swiglu_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q5_k_dp4a, g_train.mod, "t_gemm_q5_k_dp4a_f32") != 0) g_decode.fn_gemm_q5_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q6_k_dp4a, g_train.mod, "t_gemm_q6_k_dp4a_f32") != 0) g_decode.fn_gemm_q6_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q8_0_dp4a, g_train.mod, "t_gemm_q8_0_dp4a_f32") != 0) g_decode.fn_gemm_q8_0_dp4a = NULL;
@@ -949,6 +951,22 @@ static int32_t kv_swiglu_fused_dispatch(
             int32_t h32 = (int32_t)hidden, d32 = (int32_t)dim;
             void* sp[6] = { &pg, &pu, &q8_ptr, &d_out, &h32, &d32 };
             p_cuLaunchKernel(g_decode.fn_gemv_q4_k_swiglu_dp4a, (unsigned int)h32, 1, 1, 128, 1, 1, 0, st, sp, NULL);
+            return 0;
+        }
+    }
+    if (s->ffn_act == 0 && seq_q >= 2u && seq_q <= 32u && wg->kind == 4 && wu->kind == 4 && ((dim & 255u) == 0u) && s && g_decode.fn_quantize_q8_1 && g_decode.fn_gemm_q4_k_swiglu_dp4a) {
+        int32_t n_q8 = (int32_t)(seq_q * (dim >> 5));
+        size_t q8_need = (size_t)n_q8 * 48u;
+        if (kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, q8_need) == 0) {
+            uint64_t q8_ptr = (uint64_t)s->d_q8_1;
+            void* qp[3] = { &d_x, &q8_ptr, &n_q8 };
+            unsigned int q_grid = (unsigned int)((n_q8 + 7) / 8);
+            p_cuLaunchKernel(g_decode.fn_quantize_q8_1, q_grid, 1, 1, 256, 1, 1, 0, st, qp, NULL);
+            uint64_t pg = wg->d_q, pu = wu->d_q;
+            int32_t m32 = (int32_t)seq_q, h32 = (int32_t)hidden, d32 = (int32_t)dim;
+            unsigned int grid_y = (unsigned int)((seq_q + 7u) / 8u);
+            void* sp[7] = { &pg, &pu, &q8_ptr, &d_out, &m32, &h32, &d32 };
+            p_cuLaunchKernel(g_decode.fn_gemm_q4_k_swiglu_dp4a, (unsigned int)h32, grid_y, 1, 128, 1, 1, 0, st, sp, NULL);
             return 0;
         }
     }

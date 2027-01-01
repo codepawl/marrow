@@ -1851,7 +1851,7 @@ __device__ __forceinline__ void e4_paged_fa2_tc_body(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4)
+extern "C" __global__ void __launch_bounds__(128, 2)
 e4_kv_paged_flash_tc_f16(
     const float* q_rot,
     const __half* k_pool,
@@ -1881,7 +1881,7 @@ e4_kv_paged_flash_tc_f16(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4)
+extern "C" __global__ void __launch_bounds__(128, 2)
 e4_kv_paged_flash_tc_i8(
     const float* q_rot,
     const int8_t* k_pool,

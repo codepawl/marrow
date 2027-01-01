@@ -741,20 +741,63 @@ static int32_t kv_paged_launch_forward_ex(
         kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[base_w + 5u].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
 
-        int32_t gu_reuse = kv_paged_can_reuse_act(s->weights[base_w + 6u].kind, s->weights[base_w + 7u].kind, batch_n, s->dim);
-        rc = kv_linear_dispatch_s(s, &s->weights[base_w + 6u], p->d_h, p->d_gate, batch_n, s->hidden, s->dim, 0, 0);
-        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 7u], p->d_h, p->d_up, batch_n, s->hidden, s->dim, 0, gu_reuse);
-        if (rc != 0) return rc;
+        int32_t has_lora = 0;
         if (slots && p->lora_projs) {
-            kv_paged_apply_lora_batch(p, slots, batch_n, l, 4u, p->d_h, p->d_gate, s->dim, s->hidden, st);
-            kv_paged_apply_lora_batch(p, slots, batch_n, l, 5u, p->d_h, p->d_up, s->dim, s->hidden, st);
+            for (uint64_t b = 0u; b < batch_n; ++b) {
+                if (p->slot_lora[slots[b]] >= 0) { has_lora = 1; break; }
+            }
         }
-        uint64_t sw_n = batch_n * s->hidden;
-        void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
-        if (s->ffn_act == 1 && g_train.fn_geglu_fwd) {
-            kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
-        } else {
-            kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
+        const CudaKvWeight* wg = &s->weights[base_w + 6u];
+        const CudaKvWeight* wu = &s->weights[base_w + 7u];
+        int32_t fused_sw = 0;
+        if (!has_lora && s->ffn_act == 0 && wg->kind == 4 && wu->kind == 4 && ((s->dim & 255u) == 0u) &&
+            wg->d_q != 0u && wu->d_q != 0u) {
+            kv_ensure_ggml_fns();
+            int32_t n_q8 = (int32_t)(batch_n * (s->dim >> 5));
+            size_t q8_need = (size_t)n_q8 * 48u;
+            if (batch_n == 1u && g_decode.fn_quantize_q8_1 && g_decode.fn_gemv_q4_k_swiglu_dp4a &&
+                kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, q8_need) == 0) {
+                uint64_t q8_ptr = (uint64_t)s->d_q8_1;
+                void* qp[3] = { &p->d_h, &q8_ptr, &n_q8 };
+                unsigned int q_grid = (unsigned int)((n_q8 + 7) / 8);
+                p_cuLaunchKernel(g_decode.fn_quantize_q8_1, q_grid, 1, 1, 256, 1, 1, 0, st, qp, NULL);
+                uint64_t pg = wg->d_q, pu = wu->d_q;
+                int32_t h32 = (int32_t)s->hidden, d32 = (int32_t)s->dim;
+                void* sp[6] = { &pg, &pu, &q8_ptr, &p->d_gate, &h32, &d32 };
+                p_cuLaunchKernel(g_decode.fn_gemv_q4_k_swiglu_dp4a, (unsigned int)h32, 1, 1, 128, 1, 1, 0, st, sp, NULL);
+                fused_sw = 1;
+            } else if (batch_n >= 2u && batch_n <= 32u && g_decode.fn_quantize_q8_1 && g_decode.fn_gemm_q4_k_swiglu_dp4a &&
+                       kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, q8_need) == 0) {
+                uint64_t q8_ptr = (uint64_t)s->d_q8_1;
+                void* qp[3] = { &p->d_h, &q8_ptr, &n_q8 };
+                unsigned int q_grid = (unsigned int)((n_q8 + 7) / 8);
+                p_cuLaunchKernel(g_decode.fn_quantize_q8_1, q_grid, 1, 1, 256, 1, 1, 0, st, qp, NULL);
+                uint64_t pg = wg->d_q, pu = wu->d_q;
+                int32_t m32 = (int32_t)batch_n, h32 = (int32_t)s->hidden, d32 = (int32_t)s->dim;
+                unsigned int grid_y = (unsigned int)((batch_n + 7u) / 8u);
+                void* sp[7] = { &pg, &pu, &q8_ptr, &p->d_gate, &m32, &h32, &d32 };
+                p_cuLaunchKernel(g_decode.fn_gemm_q4_k_swiglu_dp4a, (unsigned int)h32, grid_y, 1, 128, 1, 1, 0, st, sp, NULL);
+                fused_sw = 1;
+            }
+        }
+        if (!fused_sw) {
+            int32_t gu_reuse = kv_paged_can_reuse_act(wg->kind, wu->kind, batch_n, s->dim);
+            rc = kv_linear_dispatch_s(s, wg, p->d_h, p->d_gate, batch_n, s->hidden, s->dim, 0, 0);
+            if (rc == 0) rc = kv_linear_dispatch_s(s, wu, p->d_h, p->d_up, batch_n, s->hidden, s->dim, 0, gu_reuse);
+            if (rc != 0) return rc;
+            if (slots && p->lora_projs) {
+                kv_paged_apply_lora_batch(p, slots, batch_n, l, 4u, p->d_h, p->d_gate, s->dim, s->hidden, st);
+                kv_paged_apply_lora_batch(p, slots, batch_n, l, 5u, p->d_h, p->d_up, s->dim, s->hidden, st);
+            }
+            uint64_t sw_n = batch_n * s->hidden;
+            void* swp[4] = { &p->d_gate, &p->d_up, &p->d_gate, &sw_n };
+            if (s->ffn_act == 1 && g_train.fn_geglu_fwd) {
+                kv_launch_1d_s(g_train.fn_geglu_fwd, sw_n, swp, st);
+            } else if (s->ffn_act == 0 && (sw_n & 3u) == 0u && g_decode.fn_swiglu_vec4) {
+                kv_launch_1d_s(g_decode.fn_swiglu_vec4, sw_n >> 2, swp, st);
+            } else {
+                kv_launch_1d_s(g_train.fn_swiglu_fwd, sw_n, swp, st);
+            }
         }
         rc = kv_paged_residual_proj_lora(p, slots, l, 6u, s, &s->weights[base_w + 8u], p->d_gate, p->d_x, p->d_q_in, p->d_rstd, s->d_post_ffn_norm ? s->d_post_ffn_norm[l] : 0u, batch_n, s->dim, s->hidden, st);
         if (rc != 0) return rc;
