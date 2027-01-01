@@ -5,8 +5,26 @@
  */
 #ifdef MARROW_HYBRID_EMBEDDED
 #define MH_API static
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#define MH_WINCALL __stdcall
+#define MH_GENERIC_READ 0x80000000u
+#define MH_FILE_SHARE_READ 0x00000001u
+#define MH_OPEN_EXISTING 3u
+#define MH_FILE_ATTRIBUTE_NORMAL 0x00000080u
+#define MH_PAGE_READONLY 0x02u
+#define MH_FILE_MAP_READ 0x0004u
+#define MH_INVALID_HANDLE ((void*)(intptr_t)-1)
+extern void* MH_WINCALL CreateFileA(const char* path, uint32_t access, uint32_t share, void* sec, uint32_t disp, uint32_t flags, void* tmpl);
+extern int MH_WINCALL GetFileSizeEx(void* file, int64_t* out_size);
+extern void* MH_WINCALL CreateFileMappingA(void* file, void* sec, uint32_t prot, uint32_t max_hi, uint32_t max_lo, const char* name);
+extern void* MH_WINCALL MapViewOfFile(void* map, uint32_t access, uint32_t off_hi, uint32_t off_lo, size_t bytes);
+extern int MH_WINCALL UnmapViewOfFile(const void* base);
+extern int MH_WINCALL CloseHandle(void* handle);
+#else
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #elif defined(_WIN32)
@@ -17,6 +35,9 @@
 #else
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define MH_API __attribute__((visibility("default")))
 #endif
@@ -482,6 +503,7 @@ typedef struct {
     int32_t cols;
     size_t bytes;
     uint8_t* data;
+    int32_t is_mmap;
 } MhHostMat;
 
 typedef struct {
@@ -625,6 +647,15 @@ typedef struct {
     int32_t graph_decode_failed;
     MhCUdeviceptr graph_a16;
     MhCUdeviceptr graph_b16;
+    /* Optional zero-copy OS mmap for MRW1 (.marrow) packed models */
+    void* mmap_base;
+    size_t mmap_len;
+#ifdef _WIN32
+    void* mmap_file;
+    void* mmap_mapping;
+#else
+    int mmap_fd;
+#endif
 } MhSession;
 
 static void mh_invalidate_graph(MhSession* s) {
@@ -654,8 +685,40 @@ static void mh_free_mat(MhMat* m) {
 }
 
 static void mh_free_host_mat(MhHostMat* m) {
-    if (m->data) { free(m->data); m->data = NULL; }
-    m->bytes = 0; m->rows = 0; m->cols = 0; m->ggml_type = 0;
+    if (m->data && !m->is_mmap) { free(m->data); }
+    m->data = NULL;
+    m->bytes = 0; m->rows = 0; m->cols = 0; m->ggml_type = 0; m->is_mmap = 0;
+}
+
+static void mh_close_mmap(MhSession* s) {
+    if (!s) return;
+#ifdef _WIN32
+    if (s->mmap_base) { UnmapViewOfFile(s->mmap_base); s->mmap_base = NULL; }
+    if (s->mmap_mapping) { CloseHandle(s->mmap_mapping); s->mmap_mapping = NULL; }
+    if (s->mmap_file) { CloseHandle(s->mmap_file); s->mmap_file = NULL; }
+#else
+    if (s->mmap_base && s->mmap_len > 0) { munmap(s->mmap_base, s->mmap_len); s->mmap_base = NULL; }
+    if (s->mmap_fd > 0) { close(s->mmap_fd); s->mmap_fd = 0; }
+#endif
+    s->mmap_len = 0;
+}
+
+static uint32_t mh_rd_u32(const uint8_t* p) {
+    uint32_t v = 0;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static int32_t mh_rd_i32(const uint8_t* p) {
+    int32_t v = 0;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static uint64_t mh_rd_u64(const uint8_t* p) {
+    uint64_t v = 0;
+    memcpy(&v, p, 8);
+    return v;
 }
 
 static int mh_ensure(MhCUdeviceptr* p, size_t* cap, size_t need) {
@@ -1430,6 +1493,142 @@ MH_API int32_t marrow_hybrid_load_tensor(
     return 0;
 }
 
+MH_API int32_t marrow_hybrid_load_mrw(
+    uint64_t handle, const uint8_t* path_ptr, uint64_t path_len,
+    uint64_t toc_offset, uint64_t toc_len, uint64_t n_tensors,
+    uint64_t* out_ggml, uint64_t* out_f32
+) {
+    if (!handle || !path_ptr || path_len == 0 || path_len >= 2048 || toc_len == 0 || n_tensors == 0) {
+        mh_err("invalid args to marrow_hybrid_load_mrw"); return -1;
+    }
+    if (mp_cuCtxSetCurrent && g_mh_ctx) mp_cuCtxSetCurrent(g_mh_ctx);
+    MhSession* s = (MhSession*)(uintptr_t)handle;
+    mh_close_mmap(s);
+
+    char path[2048];
+    memcpy(path, path_ptr, (size_t)path_len);
+    path[path_len] = '\0';
+
+    void* base = NULL;
+    size_t fsize = 0;
+#ifdef _WIN32
+#ifdef MARROW_HYBRID_EMBEDDED
+    void* hfile = CreateFileA(path, MH_GENERIC_READ, MH_FILE_SHARE_READ, NULL, MH_OPEN_EXISTING, MH_FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hfile == MH_INVALID_HANDLE) { mh_err("CreateFileA failed for .marrow"); return -2; }
+    int64_t fsz_i64 = 0;
+    if (!GetFileSizeEx(hfile, &fsz_i64) || fsz_i64 < 72) {
+        CloseHandle(hfile); mh_err("invalid .marrow file size"); return -2;
+    }
+    fsize = (size_t)fsz_i64;
+    void* hmap = CreateFileMappingA(hfile, NULL, MH_PAGE_READONLY, 0, 0, NULL);
+    if (!hmap) { CloseHandle(hfile); mh_err("CreateFileMappingA failed for .marrow"); return -2; }
+    base = MapViewOfFile(hmap, MH_FILE_MAP_READ, 0, 0, 0);
+    if (!base) { CloseHandle(hmap); CloseHandle(hfile); mh_err("MapViewOfFile failed for .marrow"); return -2; }
+    s->mmap_file = hfile;
+    s->mmap_mapping = hmap;
+#else
+    HANDLE hfile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hfile == INVALID_HANDLE_VALUE) { mh_err("CreateFileA failed for .marrow"); return -2; }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(hfile, &li) || li.QuadPart < 72) {
+        CloseHandle(hfile); mh_err("invalid .marrow file size"); return -2;
+    }
+    fsize = (size_t)li.QuadPart;
+    HANDLE hmap = CreateFileMappingA(hfile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hmap) { CloseHandle(hfile); mh_err("CreateFileMappingA failed for .marrow"); return -2; }
+    base = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+    if (!base) { CloseHandle(hmap); CloseHandle(hfile); mh_err("MapViewOfFile failed for .marrow"); return -2; }
+    s->mmap_file = (void*)hfile;
+    s->mmap_mapping = (void*)hmap;
+#endif
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { mh_err("open failed for .marrow"); return -2; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 72) {
+        close(fd); mh_err("invalid .marrow file size"); return -2;
+    }
+    fsize = (size_t)st.st_size;
+    base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) { close(fd); mh_err("mmap failed for .marrow"); return -2; }
+    s->mmap_fd = fd;
+#endif
+    s->mmap_base = base;
+    s->mmap_len = fsize;
+
+    const uint8_t* raw = (const uint8_t*)base;
+    if (toc_offset > fsize || toc_len > fsize - toc_offset) {
+        mh_close_mmap(s); mh_err("MRW1 TOC out of bounds"); return -3;
+    }
+    uint64_t pos = toc_offset;
+    uint64_t toc_end = toc_offset + toc_len;
+    uint64_t n_ggml = 0;
+    uint64_t n_f32 = 0;
+    uint64_t n_host_moe = 0;
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        if (pos + 4u > toc_end) { mh_close_mmap(s); mh_err("truncated MRW1 TOC name_len"); return -3; }
+        uint32_t name_len = mh_rd_u32(raw + pos); pos += 4u;
+        if (name_len == 0u || name_len >= 512u || pos + name_len + 32u > toc_end) {
+            mh_close_mmap(s); mh_err("invalid MRW1 TOC entry"); return -3;
+        }
+        const uint8_t* name_ptr = raw + pos; pos += name_len;
+        int32_t ggml_type = mh_rd_i32(raw + pos); pos += 4u;
+        int32_t rows = mh_rd_i32(raw + pos); pos += 4u;
+        int32_t cols = mh_rd_i32(raw + pos); pos += 4u;
+        uint8_t is_host_moe = raw[pos]; pos += 4u;
+        uint64_t data_offset = mh_rd_u64(raw + pos); pos += 8u;
+        uint64_t data_len = mh_rd_u64(raw + pos); pos += 8u;
+        if (rows <= 0 || cols <= 0 || data_offset > fsize || data_len > fsize - data_offset) {
+            mh_close_mmap(s); mh_err("MRW1 tensor data out of bounds"); return -3;
+        }
+        uint64_t numel = (uint64_t)rows * (uint64_t)cols;
+        uint64_t expect_bytes = 0u;
+        if (ggml_type == 0) expect_bytes = numel * 4u;
+        else if (ggml_type == 1) expect_bytes = numel * 2u;
+        else if (ggml_type == 8 && (cols % 32) == 0) expect_bytes = (uint64_t)rows * ((uint64_t)cols / 32u) * 34u;
+        else if (ggml_type == 12 && (cols % 256) == 0) expect_bytes = (uint64_t)rows * ((uint64_t)cols / 256u) * 144u;
+        else if (ggml_type == 13 && (cols % 256) == 0) expect_bytes = (uint64_t)rows * ((uint64_t)cols / 256u) * 176u;
+        else if (ggml_type == 14 && (cols % 256) == 0) expect_bytes = (uint64_t)rows * ((uint64_t)cols / 256u) * 210u;
+        else { mh_close_mmap(s); mh_err("unsupported ggml_type in MRW1"); return -3; }
+        if (data_len != expect_bytes) { mh_close_mmap(s); mh_err("MRW1 tensor byte_len mismatch"); return -3; }
+
+        char name[512];
+        memcpy(name, name_ptr, name_len); name[name_len] = '\0';
+        const uint8_t* tdata = raw + data_offset;
+        if (is_host_moe) {
+            MhHostMat* hm = mh_find_host_mat(s, name);
+            if (!hm) { mh_close_mmap(s); mh_err("unknown host MoE tensor in MRW1"); return -4; }
+            mh_free_host_mat(hm);
+            hm->data = (uint8_t*)tdata;
+            hm->bytes = (size_t)data_len;
+            hm->ggml_type = ggml_type;
+            hm->rows = rows;
+            hm->cols = cols;
+            hm->is_mmap = 1;
+            n_host_moe += 1u;
+            n_ggml += 1u;
+            continue;
+        }
+        MhMat* m = mh_find_mat(s, name);
+        if (!m) { mh_close_mmap(s); mh_err("unknown hybrid tensor in MRW1"); return -4; }
+        if (m == &s->embed && ggml_type != 0 && ggml_type != 8 && ggml_type != 12) {
+            mh_close_mmap(s); mh_err("embed_tokens only supports F32, Q8_0, or Q4_K"); return -4;
+        }
+        mh_free_mat(m);
+        if (mp_cuMemAlloc(&m->ptr, (size_t)data_len) != 0) { mh_close_mmap(s); mh_err("oom uploading MRW1 tensor"); return -5; }
+        if (mp_cuH2D(m->ptr, tdata, (size_t)data_len) != 0) { mh_free_mat(m); mh_close_mmap(s); mh_err("h2d failed for MRW1 tensor"); return -6; }
+        m->ggml_type = ggml_type; m->rows = rows; m->cols = cols;
+        if (ggml_type == 0) n_f32 += 1u;
+        else n_ggml += 1u;
+    }
+    if (n_host_moe == 0u) {
+        mh_close_mmap(s);
+    }
+    if (out_ggml) *out_ggml = n_ggml;
+    if (out_f32) *out_f32 = n_f32;
+    return 0;
+}
+
 MH_API int32_t marrow_hybrid_has_mtp(uint64_t handle) {
     if (!handle) return 0;
     MhSession* s = (MhSession*)(uintptr_t)handle;
@@ -1811,6 +2010,7 @@ MH_API void marrow_hybrid_close(uint64_t handle) {
     }
     free(s->h_moe_x); free(s->h_moe_logits); free(s->h_moe_out);
     free(s->h_moe_tmp_g); free(s->h_moe_tmp_u); free(s->h_moe_tmp_d);
+    mh_close_mmap(s);
     if (s->stream && mp_cuStreamDestroy) mp_cuStreamDestroy(s->stream);
     free(s);
 }

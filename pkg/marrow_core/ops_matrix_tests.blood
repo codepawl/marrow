@@ -305,3 +305,92 @@ test "conv1d pool pad upsample cdist pdist and fft r2c c2r round-trip" {
         }
     }
 }
+
+test "SIMD f32x8 unary exp sigmoid tanh gelu_tanh abs rsqrt and softmax match scalar" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(9u64)
+        let vals = Vec.with_capacity<f32>(205u64)
+        for i in 0u64..193u64 {
+            vals.push(-12.0f32 + i.to_f32() * 0.125f32)
+        }
+        let pos_inf = 1.0f32 / 0.0f32
+        let neg_inf = -1.0f32 / 0.0f32
+        let nan_v = std.f32.from_bits(0x7fc00000u32)
+        vals.push(0.0f32)
+        vals.push(-0.0f32)
+        vals.push(100.0f32)
+        vals.push(-100.0f32)
+        vals.push(pos_inf)
+        vals.push(neg_inf)
+        vals.push(nan_v)
+        vals.push(1.0f32)
+        vals.push(-1.0f32)
+        vals.push(0.5f32)
+        vals.push(-0.5f32)
+        vals.push(8.5f32)
+        assert(vals.len() == 205u64)
+
+        let x = ctx.from_f32_slice(vals.view_of(), [205u64], false) catch { _ => { assert(false); return } }
+        let e_v = ctx.to_f32_vec(ctx.exp(x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let s_v = ctx.to_f32_vec(ctx.sigmoid(x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let t_v = ctx.to_f32_vec(ctx.tanh(x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let g_v = ctx.to_f32_vec(ctx.gelu(x, true) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        let a_v = ctx.to_f32_vec(ctx.abs(x) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+
+        let k = 0.7978845608028654f32
+        for i in 0u64..vals.len() {
+            let v = vals[i]
+            if v.is_nan() {
+                assert(e_v[i].is_nan() && s_v[i].is_nan() && t_v[i].is_nan() && g_v[i].is_nan() && a_v[i].is_nan())
+            } else {
+                let ref_e = std.f32.exp(v)
+                if ref_e.is_infinite() {
+                    assert(e_v[i].is_infinite() && e_v[i] > 0.0f32)
+                } else {
+                    let denom = if std.f32.abs(ref_e) > 1.0f32 { std.f32.abs(ref_e) } else { 1.0f32 }
+                    assert(std.f32.abs(e_v[i] - ref_e) / denom <= 1.0e-5f32)
+                }
+                let ref_s = 1.0f32 / (1.0f32 + std.f32.exp(-v))
+                assert(std.f32.abs(s_v[i] - ref_s) <= 1.0e-5f32)
+                let ref_t = std.f32.tanh(v)
+                assert(std.f32.abs(t_v[i] - ref_t) <= 1.0e-5f32)
+                let inner = k * (v + 0.044715f32 * v * v * v)
+                let ref_g = 0.5f32 * v * (1.0f32 + std.f32.tanh(inner))
+                if std.f32.is_finite(ref_g) {
+                    let g_den = if std.f32.abs(ref_g) > 1.0f32 { std.f32.abs(ref_g) } else { 1.0f32 }
+                    assert(std.f32.abs(g_v[i] - ref_g) / g_den <= 1.0e-5f32)
+                }
+                assert(a_v[i] == std.f32.abs(v))
+            }
+        }
+
+        let pos = Vec.with_capacity<f32>(19u64)
+        for i in 0u64..19u64 { pos.push(0.25f32 + i.to_f32() * 0.5f32) }
+        let px = ctx.from_f32_slice(pos.view_of(), [19u64], false) catch { _ => { assert(false); return } }
+        let rs_v = ctx.to_f32_vec(ctx.rsqrt(px) catch { _ => { assert(false); return } }) catch { _ => { assert(false); return } }
+        for i in 0u64..19u64 {
+            assert(std.f32.abs(rs_v[i] - (1.0f32 / std.f32.sqrt(pos[i]))) <= 1.0e-6f32)
+        }
+
+        let sm_in = Vec.with_capacity<f32>(3u64 * 37u64)
+        for r in 0u64..3u64 {
+            for c in 0u64..37u64 {
+                sm_in.push(-6.0f32 + ((r * 7u64 + c) % 25u64).to_f32() * 0.5f32)
+            }
+        }
+        let sm_out = Vec.with_capacity<f32>(3u64 * 37u64)
+        for _i in 0u64..(3u64 * 37u64) { sm_out.push(0.0f32) }
+        Backend.softmax_f32(sm_in.view_of(), 3u64, 37u64, mut sm_out)
+        for r in 0u64..3u64 {
+            let base = r * 37u64
+            let mx = sm_in[base]
+            for c in 1u64..37u64 { if sm_in[base + c] > mx { mx = sm_in[base + c] } }
+            let total: f64 = 0.0f64
+            for c in 0u64..37u64 { total += std.f32.exp(sm_in[base + c] - mx).to_f64() }
+            for c in 0u64..37u64 {
+                let expected = (std.f32.exp(sm_in[base + c] - mx).to_f64() / total).to_f32()
+                assert(std.f32.abs(sm_out[base + c] - expected) <= 1.0e-5f32)
+            }
+        }
+    }
+}

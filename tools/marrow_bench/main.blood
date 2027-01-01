@@ -398,17 +398,97 @@ pub fn bench_gemm_f32_128(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+fn bench_unary_512_op(name: str, op_id: u8, rows: u64, cols: u64, warmup: u64, iters: u64) -> str {
+    let n = rows * cols
+    let x_vec = fill_ramp(n, 0.05f32)
+    let w_vec = fill_ramp(cols, 0.01f32)
+    let out_vec = fill_ramp(n, 0.0f32)
+    let times = Vec.with_capacity<f64>(iters)
+    let checksum: f64 = 0.0f64
+    provide { marrow_core.Backend.CpuSimd } {
+        let ctx = marrow_core.Context.default(1u64)
+        let xt = ctx.from_f32_slice(x_vec.view_of(), [rows, cols], false) catch { _ => return "{}" }
+        for _w in 0u64..warmup {
+            if op_id <= 3u8 {
+                let mark = ctx.begin_scope()
+                let yt = if op_id == 0u8 { ctx.exp(xt) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                    else if op_id == 1u8 { ctx.sigmoid(xt) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                    else if op_id == 2u8 { ctx.tanh(xt) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                    else { ctx.gelu(xt, true) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                let _bb = yt.key_raw.black_box()
+                ctx.end_scope(mark)
+            } else if op_id == 4u8 {
+                for r in 0u64..rows {
+                    let off = r * cols
+                    marrow_core.Backend.rmsnorm_f32(x_vec[off..(off + cols)], w_vec, 1.0e-5f32, mut out_vec[off..(off + cols)])
+                }
+                let _bb = out_vec[0u64].black_box()
+            } else {
+                marrow_core.Backend.softmax_f32(x_vec.view_of(), rows, cols, mut out_vec)
+                let _bb = out_vec[0u64].black_box()
+            }
+        }
+        for it in 0u64..iters {
+            let t0 = std.perf.now_ns()
+            if op_id <= 3u8 {
+                let mark = ctx.begin_scope()
+                let yt = if op_id == 0u8 { ctx.exp(xt) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                    else if op_id == 1u8 { ctx.sigmoid(xt) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                    else if op_id == 2u8 { ctx.tanh(xt) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                    else { ctx.gelu(xt, true) catch { _ => { ctx.end_scope(mark); return "{}" } } }
+                if it + 1u64 == iters {
+                    let yv = ctx.to_f32_vec(yt) catch { _ => Vec.new<f32>() }
+                    let acc: f64 = 0.0f64
+                    for i in 0u64..yv.len() { acc += yv[i].to_f64() }
+                    checksum = acc
+                }
+                let _bb = yt.key_raw.black_box()
+                ctx.end_scope(mark)
+            } else if op_id == 4u8 {
+                for r in 0u64..rows {
+                    let off = r * cols
+                    marrow_core.Backend.rmsnorm_f32(x_vec[off..(off + cols)], w_vec, 1.0e-5f32, mut out_vec[off..(off + cols)])
+                }
+                let _bb = out_vec[0u64].black_box()
+            } else {
+                marrow_core.Backend.softmax_f32(x_vec.view_of(), rows, cols, mut out_vec)
+                let _bb = out_vec[0u64].black_box()
+            }
+            let t1 = std.perf.now_ns()
+            times.push((t1 - t0).to_f64() / 1000.0f64)
+        }
+        if op_id >= 4u8 {
+            let acc: f64 = 0.0f64
+            for i in 0u64..out_vec.len() { acc += out_vec[i].to_f64() }
+            checksum = acc
+        }
+    }
+    sort_f64(mut times)
+    let med = percentile_sorted(times.view_of(), 0.5f64)
+    let min_v = times[0u64]
+    let med_s = ""; std.text.push_f64(mut med_s, med, 2u8)
+    let min_s = ""; std.text.push_f64(mut min_s, min_v, 2u8)
+    let sum_s = ""; std.text.push_f64(mut sum_s, checksum, 4u8)
+    "{\"op\":\"${name}\",\"median_us\":${med_s},\"min_us\":${min_s},\"sum\":${sum_s}}"
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let out_path = "results/phase1-bench-aa.json"
     let host_tag = "host"
+    let unary_512 = false
     let idx: u64 = 0u64
     while idx < args.len() {
         if args[idx] == "--help" || args[idx] == "-h" {
-            std.sys.Stdio.write_out("usage: marrow_bench [OUTPUT.json] [--host-tag NAME]\nRun CPU microbenchmarks. The default output is results/phase1-bench-aa.json.\n") catch {
+            std.sys.Stdio.write_out("usage: marrow_bench [OUTPUT.json] [--host-tag NAME] [--unary-512]\nRun CPU microbenchmarks. The default output is results/phase1-bench-aa.json.\n") catch {
                 _ => { return 3u8 }
             }
             return 0u8
+        }
+        if args[idx] == "--unary-512" {
+            unary_512 = true
+            idx += 1u64
+            continue
         }
         if args[idx] == "--host-tag" {
             if idx + 1u64 >= args.len() {
@@ -425,6 +505,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             out_path = args[idx].clone()
             idx += 1u64
         }
+    }
+    if unary_512 {
+        let rows: u64 = 512u64
+        let cols: u64 = 512u64
+        let r0 = bench_unary_512_op("exp_512x512", 0u8, rows, cols, 20u64, 50u64)
+        let r1 = bench_unary_512_op("sigmoid_512x512", 1u8, rows, cols, 20u64, 50u64)
+        let r2 = bench_unary_512_op("tanh_512x512", 2u8, rows, cols, 20u64, 50u64)
+        let r3 = bench_unary_512_op("gelu_tanh_512x512", 3u8, rows, cols, 20u64, 50u64)
+        let r4 = bench_unary_512_op("rmsnorm_512x512", 4u8, rows, cols, 20u64, 50u64)
+        let r5 = bench_unary_512_op("softmax_512x512", 5u8, rows, cols, 20u64, 50u64)
+        let j = "{\"schema\":\"marrow-unary-512/v1\",\"shape\":[512,512],\"threads\":1,\"ops\":[${r0},${r1},${r2},${r3},${r4},${r5}]}\n"
+        std.sys.Stdio.write_out(j) catch { _ => return 3u8 }
+        return 0u8
     }
     let num_samples: u64 = 25u64
     // Pre-warm CPU frequency governor and caches with compute + memory work before timing.

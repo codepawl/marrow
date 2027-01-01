@@ -16,7 +16,8 @@ fn help_text() -> str {
     out.push("Model tools\n")
     out.push("  fit          Estimate memory requirements\n")
     out.push("  export       Save checkpoint weights as safetensors\n")
-    out.push("  hybrid       Run Qwen3.5 GGUF models\n")
+    out.push("  hybrid       Run Qwen3.5 GGUF or .marrow models\n")
+    out.push("  pack         Pre-compile Qwen3.5 GGUF into zero-copy .marrow\n")
     out.push("  finetune     Train LoRA or QLoRA adapters\n")
     out.push("  eval         Evaluate a model on JSONL\n")
     out.push("  merge-lora   Merge an adapter\n")
@@ -170,6 +171,11 @@ fn command_usage(cmd: str) -> str {
         out.push("List locally cached GGUF and HF models. Alias: ls.\n")
         return out
     }
+    if cmd == "pack" {
+        out.push("usage: marrow_run pack <input.gguf|model> -o <output.marrow> [--json]\n")
+        out.push("Pre-bake Qwen3.5 transforms, FP16 projections, tokenizer, and 4096B page alignment.\n")
+        return out
+    }
     if cmd == "chat" {
         out.push("usage: marrow_run chat MODEL [options]\n")
         out.push("Enter a turn per line, /reset or /quit. --json emits one result per line.\n")
@@ -211,7 +217,7 @@ fn unknown_command(args: [str]) -> bool needs { std.sys.Stdio, std.sys.Fs, Train
         let c = bytes[i]
         if c == 46u8 || c == 47u8 || c == 92u8 || c == 58u8 { return false }
     }
-    let names = ["train", "generate", "inspect", "export", "fit", "perplexity", "quantize", "finetune", "merge-lora", "eval", "doctor", "models", "chat", "ls", "hybrid"]
+    let names = ["train", "generate", "inspect", "export", "fit", "perplexity", "quantize", "finetune", "merge-lora", "eval", "doctor", "models", "chat", "ls", "hybrid", "pack"]
     let hint = "Run marrow_run --help to list commands."
     for i in 0u64..names.len() {
         if word == names[i] { return false }

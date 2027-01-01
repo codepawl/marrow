@@ -115,6 +115,39 @@ int32_t marrow_fs_pread_f32(const uint8_t* path_ptr, uint64_t path_len, uint64_t
     return got == (size_t)numel ? 0 : -3;
 }
 
+uint64_t marrow_fs_wopen(const uint8_t* path_ptr, uint64_t path_len) {
+    char buf[2048];
+    if (path_len == 0 || path_len >= sizeof(buf)) return 0;
+    memcpy(buf, path_ptr, (size_t)path_len);
+    buf[path_len] = '\0';
+    FILE* f = fopen(buf, "wb");
+    return (uint64_t)(uintptr_t)f;
+}
+
+int32_t marrow_fs_write(uint64_t handle, const uint8_t* src, uint64_t count) {
+    if (!handle) return -1;
+    if (count == 0) return 0;
+    FILE* f = (FILE*)(uintptr_t)handle;
+    size_t put = fwrite(src, 1, (size_t)count, f);
+    return put == (size_t)count ? 0 : -2;
+}
+
+int32_t marrow_fs_wseek(uint64_t handle, uint64_t offset) {
+    if (!handle) return -1;
+    FILE* f = (FILE*)(uintptr_t)handle;
+#ifdef _WIN32
+    return _fseeki64(f, (int64_t)offset, SEEK_SET) == 0 ? 0 : -2;
+#else
+    return fseeko(f, (off_t)offset, SEEK_SET) == 0 ? 0 : -2;
+#endif
+}
+
+int32_t marrow_fs_wclose(uint64_t handle) {
+    if (!handle) return -1;
+    FILE* f = (FILE*)(uintptr_t)handle;
+    return fclose(f) == 0 ? 0 : -2;
+}
+
 /* --- Unified marrow_run GPU/Accelerate dispatch (CUDA on Windows/Linux) --- */
 
 static int run_try_cubin(const char* path) {
@@ -499,6 +532,13 @@ MARROW_API int32_t marrow_run_hybrid_load_tensor(
     int32_t ggml_type, const uint8_t* data, uint64_t byte_len, int32_t rows, int32_t cols
 ) {
     return marrow_hybrid_load_tensor(handle, name_ptr, name_len, ggml_type, data, byte_len, rows, cols);
+}
+MARROW_API int32_t marrow_run_hybrid_load_mrw(
+    uint64_t handle, const uint8_t* path_ptr, uint64_t path_len,
+    uint64_t toc_offset, uint64_t toc_len, uint64_t n_tensors,
+    uint64_t* out_ggml, uint64_t* out_f32
+) {
+    return marrow_hybrid_load_mrw(handle, path_ptr, path_len, toc_offset, toc_len, n_tensors, out_ggml, out_f32);
 }
 MARROW_API int32_t marrow_run_hybrid_prefill(uint64_t handle, const int32_t* ids, int32_t count, float* out_logits) {
     return marrow_hybrid_prefill(handle, ids, count, out_logits);

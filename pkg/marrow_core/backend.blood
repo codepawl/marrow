@@ -175,17 +175,56 @@ pub layer Backend.CpuSimd: Backend {
         for r in 0u64..rows {
             let base = r * cols
             let row_max = input[base]
-            for c in 1u64..cols {
-                let val = input[base + c]
-                if val > row_max {
-                    row_max = val
+            let m_idx: u64 = 0u64
+            if cols >= 8u64 {
+                let mv = std.simd.f32x8.load_slice(input, base)
+                m_idx = 8u64
+                while m_idx + 8u64 <= cols {
+                    mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(input, base + m_idx))
+                    m_idx += 8u64
+                }
+                row_max = mv.reduce_max()
+                while m_idx < cols {
+                    let val = input[base + m_idx]
+                    if val > row_max {
+                        row_max = val
+                    }
+                    m_idx += 1u64
+                }
+            } else {
+                for c in 1u64..cols {
+                    let val = input[base + c]
+                    if val > row_max {
+                        row_max = val
+                    }
                 }
             }
             let sum: f64 = 0.0f64
-            for c in 0u64..cols {
-                let e = std.f32.exp(input[base + c] - row_max)
-                out[base + c] = e
+            let max_vec = std.simd.f32x8.splat(row_max)
+            let neg_floor = std.simd.f32x8.splat(-87.0f32)
+            let e_idx: u64 = 0u64
+            while e_idx + 8u64 <= cols {
+                let dv = std.simd.f32x8.sub(std.simd.f32x8.load_slice(input, base + e_idx), max_vec)
+                if vec8_all_no_nan(dv) && dv.reduce_min() >= -87.0f32 && dv.reduce_max() <= 87.0f32 {
+                    let ev = simd_exp_f32x8(std.simd.f32x8.max(dv, neg_floor))
+                    std.simd.f32x8.store_slice(ev, mut out, base + e_idx)
+                    for j in 0u64..8u64 {
+                        sum += out[base + e_idx + j].to_f64()
+                    }
+                } else {
+                    for j in 0u64..8u64 {
+                        let e = std.f32.exp(input[base + e_idx + j] - row_max)
+                        out[base + e_idx + j] = e
+                        sum += e.to_f64()
+                    }
+                }
+                e_idx += 8u64
+            }
+            while e_idx < cols {
+                let e = std.f32.exp(input[base + e_idx] - row_max)
+                out[base + e_idx] = e
                 sum += e.to_f64()
+                e_idx += 1u64
             }
             let inv_sum = (1.0f64 / sum).to_f32()
             let inv_vec = std.simd.f32x8.splat(inv_sum)

@@ -1,0 +1,293 @@
+/// Pure-Blood `MRW1` (`.marrow`) compiled model pack helpers (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+pub const MRW1_HEADER_BYTES: u64 = 72u64
+pub const MRW1_VERSION: u32 = 1u32
+pub const MRW1_ALIGN_BYTES: u64 = 4096u64
+
+pub fn align_up_4096(n: u64) -> u64 {
+    (n + 4095u64) & 0xFFFFFFFFFFFFF000u64
+}
+
+pub fn is_mrw1_magic(buf: [u8]) -> bool {
+    if buf.len() < 8u64 { return false }
+    buf[0u64] == 77u8 && buf[1u64] == 82u8 && buf[2u64] == 87u8 && buf[3u64] == 49u8
+        && buf[4u64] == 0u8 && buf[5u64] == 0u8 && buf[6u64] == 0u8 && buf[7u64] == 0u8
+}
+
+/// IEEE-754 binary16 round-to-nearest-even conversion matching CUDA `__float2half_rn`.
+pub fn f32_to_f16_rne(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32()
+    let frac = bits & 0x7FFFFFu32
+
+    if exp == 255i32 {
+        if frac != 0u32 {
+            // Preserve NaN payload cleanly (quiet NaN).
+            return sign | 0x7E00u16 | ((frac >> 13u32) & 0x01FFu32).to_u16()
+        }
+        return sign | 0x7C00u16
+    }
+
+    let h_exp = exp - 127i32 + 15i32
+    if h_exp >= 31i32 {
+        return sign | 0x7C00u16
+    }
+    if h_exp <= 0i32 {
+        if h_exp < -10i32 {
+            return sign
+        }
+        let mant = frac | 0x800000u32
+        let shift = (14i32 - h_exp).to_u32()
+        let half_lsb = 1u32 << (shift - 1u32)
+        let rem_mask = (1u32 << shift) - 1u32
+        let rem = mant & rem_mask
+        let q = mant >> shift
+        let rounded = if rem > half_lsb || (rem == half_lsb && (q & 1u32) != 0u32) {
+            q + 1u32
+        } else {
+            q
+        }
+        return sign | rounded.to_u16()
+    }
+
+    let q = frac >> 13u32
+    let rem = frac & 0x1FFFu32
+    let rounded_frac = if rem > 0x1000u32 || (rem == 0x1000u32 && (q & 1u32) != 0u32) {
+        q + 1u32
+    } else {
+        q
+    }
+    let final_exp = h_exp.to_u32()
+    let final_frac = rounded_frac
+    if final_frac == 0x400u32 {
+        final_exp += 1u32
+        final_frac = 0u32
+        if final_exp >= 31u32 {
+            return sign | 0x7C00u16
+        }
+    }
+    sign | (final_exp << 10u32).to_u16() | final_frac.to_u16()
+}
+
+/// Converts an F32 slice into little-endian IEEE-754 binary16 bytes.
+pub fn f32_slice_to_f16_le_bytes(values: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 2u64)
+    for i in 0u64..values.len() {
+        let h = f32_to_f16_rne(values[i])
+        out.push((h & 255u16).to_u8())
+        out.push(((h >> 8u16) & 255u16).to_u8())
+    }
+    out
+}
+
+/// Matches the runtime FP16 auto-conversion rule in `marrow_hybrid_shim.c`.
+pub fn should_pack_hybrid_f16(hf_name: str, cols: u64) -> bool {
+    if cols < 1024u64 || (cols % 8u64) != 0u64 { return false }
+    str_ends_with(hf_name, "out_proj.weight")
+        || str_ends_with(hf_name, "in_proj_a.weight")
+        || str_ends_with(hf_name, "in_proj_b.weight")
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+pub fn mrw_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+pub fn mrw_push_i32_le(mut out: Vec<u8>, v: i32) {
+    mrw_push_u32_le(mut out, v.to_u32())
+}
+
+pub fn mrw_push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255u64).to_u8())
+    out.push(((v >> 8u64) & 255u64).to_u8())
+    out.push(((v >> 16u64) & 255u64).to_u8())
+    out.push(((v >> 24u64) & 255u64).to_u8())
+    out.push(((v >> 32u64) & 255u64).to_u8())
+    out.push(((v >> 40u64) & 255u64).to_u8())
+    out.push(((v >> 48u64) & 255u64).to_u8())
+    out.push(((v >> 56u64) & 255u64).to_u8())
+}
+
+pub struct MrwHeader {
+    pub version: u32
+    pub flags: u32
+    pub meta_offset: u64
+    pub meta_len: u64
+    pub tok_offset: u64
+    pub tok_len: u64
+    pub toc_offset: u64
+    pub toc_len: u64
+    pub n_tensors: u64
+}
+
+pub fn encode_mrw_header(hdr: MrwHeader) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(MRW1_HEADER_BYTES)
+    out.push(77u8)
+    out.push(82u8)
+    out.push(87u8)
+    out.push(49u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    mrw_push_u32_le(mut out, hdr.version)
+    mrw_push_u32_le(mut out, hdr.flags)
+    mrw_push_u64_le(mut out, hdr.meta_offset)
+    mrw_push_u64_le(mut out, hdr.meta_len)
+    mrw_push_u64_le(mut out, hdr.tok_offset)
+    mrw_push_u64_le(mut out, hdr.tok_len)
+    mrw_push_u64_le(mut out, hdr.toc_offset)
+    mrw_push_u64_le(mut out, hdr.toc_len)
+    mrw_push_u64_le(mut out, hdr.n_tensors)
+    out
+}
+
+pub fn decode_mrw_header(bytes: [u8]) -> MrwHeader fails { marrow_core.MarrowError } {
+    if bytes.len() < MRW1_HEADER_BYTES || !is_mrw1_magic(bytes) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 header magic or truncated file" }
+    }
+    let version = std.bytes.load_u32_le(bytes, 8u64)
+    if version != MRW1_VERSION {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 version ${version}" }
+    }
+    MrwHeader {
+        version: version,
+        flags: std.bytes.load_u32_le(bytes, 12u64),
+        meta_offset: std.bytes.load_u64_le(bytes, 16u64),
+        meta_len: std.bytes.load_u64_le(bytes, 24u64),
+        tok_offset: std.bytes.load_u64_le(bytes, 32u64),
+        tok_len: std.bytes.load_u64_le(bytes, 40u64),
+        toc_offset: std.bytes.load_u64_le(bytes, 48u64),
+        toc_len: std.bytes.load_u64_le(bytes, 56u64),
+        n_tensors: std.bytes.load_u64_le(bytes, 64u64),
+    }
+}
+
+pub struct MrwTocEntry {
+    pub name: str
+    pub ggml_type: i32
+    pub rows: i32
+    pub cols: i32
+    pub is_host_moe: u8
+    pub data_offset: u64
+    pub data_len: u64
+}
+
+pub fn encode_mrw_toc_entry(mut out: Vec<u8>, e: view MrwTocEntry) {
+    let nb = std.bytes.of_str(e.name)
+    mrw_push_u32_le(mut out, nb.len().to_u32())
+    for i in 0u64..nb.len() { out.push(nb[i]) }
+    mrw_push_i32_le(mut out, e.ggml_type)
+    mrw_push_i32_le(mut out, e.rows)
+    mrw_push_i32_le(mut out, e.cols)
+    out.push(e.is_host_moe)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    mrw_push_u64_le(mut out, e.data_offset)
+    mrw_push_u64_le(mut out, e.data_len)
+}
+
+pub struct MrwTokenizerBlob {
+    pub kind: str
+    pub bos_token_id: u32
+    pub eos_token_id: u32
+    pub tokens: Vec<str>
+    pub scores: Vec<f32>
+    pub token_types: Vec<u32>
+    pub merges: Vec<str>
+}
+
+pub fn encode_mrw_tokenizer(tok: view MrwTokenizerBlob) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64u64 + tok.tokens.len() * 16u64 + tok.merges.len() * 12u64)
+    let kb = std.bytes.of_str(tok.kind)
+    mrw_push_u32_le(mut out, kb.len().to_u32())
+    for i in 0u64..kb.len() { out.push(kb[i]) }
+    mrw_push_u32_le(mut out, tok.bos_token_id)
+    mrw_push_u32_le(mut out, tok.eos_token_id)
+    let n_tok = tok.tokens.len()
+    mrw_push_u32_le(mut out, n_tok.to_u32())
+    for i in 0u64..n_tok {
+        let tb = std.bytes.of_str(tok.tokens[i])
+        mrw_push_u32_le(mut out, tb.len().to_u32())
+        for j in 0u64..tb.len() { out.push(tb[j]) }
+        let sc = if i < tok.scores.len() { tok.scores[i] } else { 0.0f32 }
+        mrw_push_u32_le(mut out, sc.to_bits())
+        let tt = if i < tok.token_types.len() { tok.token_types[i] } else { 1u32 }
+        mrw_push_u32_le(mut out, tt)
+    }
+    let n_m = tok.merges.len()
+    mrw_push_u32_le(mut out, n_m.to_u32())
+    for i in 0u64..n_m {
+        let mb = std.bytes.of_str(tok.merges[i])
+        mrw_push_u32_le(mut out, mb.len().to_u32())
+        for j in 0u64..mb.len() { out.push(mb[j]) }
+    }
+    out
+}
+
+fn mrw_read_str(buf: [u8], mut off: u64) -> str fails { marrow_core.MarrowError } {
+    if off + 4u64 > buf.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 tokenizer string length" }
+    }
+    let slen = std.bytes.load_u32_le(buf, off).to_u64()
+    off += 4u64
+    if off + slen > buf.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 tokenizer string bytes" }
+    }
+    let out = std.bytes.Bytes.with_capacity(slen)
+    for i in 0u64..slen { out.push_byte(buf[off + i]) }
+    off += slen
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_mrw_tokenizer(buf: [u8]) -> MrwTokenizerBlob fails { marrow_core.MarrowError } {
+    let off: u64 = 0u64
+    let kind = mrw_read_str(buf, mut off)?
+    if off + 12u64 > buf.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 tokenizer header" }
+    }
+    let bos_id = std.bytes.load_u32_le(buf, off); off += 4u64
+    let eos_id = std.bytes.load_u32_le(buf, off); off += 4u64
+    let n_tok = std.bytes.load_u32_le(buf, off).to_u64(); off += 4u64
+    let tokens = Vec.with_capacity<str>(n_tok)
+    let scores = Vec.with_capacity<f32>(n_tok)
+    let token_types = Vec.with_capacity<u32>(n_tok)
+    for _i in 0u64..n_tok {
+        let s = mrw_read_str(buf, mut off)?
+        if off + 8u64 > buf.len() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 token entry" }
+        }
+        let sc = std.f32.from_bits(std.bytes.load_u32_le(buf, off)); off += 4u64
+        let tt = std.bytes.load_u32_le(buf, off); off += 4u64
+        tokens.push(move s)
+        scores.push(sc)
+        token_types.push(tt)
+    }
+    if off + 4u64 > buf.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 merge count" }
+    }
+    let n_m = std.bytes.load_u32_le(buf, off).to_u64(); off += 4u64
+    let merges = Vec.with_capacity<str>(n_m)
+    for _i in 0u64..n_m {
+        merges.push(mrw_read_str(buf, mut off)?)
+    }
+    MrwTokenizerBlob {
+        kind: move kind,
+        bos_token_id: bos_id,
+        eos_token_id: eos_id,
+        tokens: move tokens,
+        scores: move scores,
+        token_types: move token_types,
+        merges: move merges,
+    }
+}

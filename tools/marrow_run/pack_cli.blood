@@ -1,0 +1,433 @@
+/// Native `marrow_run pack <model.gguf> -o <model.marrow>` compiler and `MRW1` metadata loader.
+namespace marrow_run
+
+fn mrw_write_zeros(wh: u64, count: u64) -> bool needs { DiskFsSys } {
+    if count == 0u64 { return true }
+    let chunk: u64 = 4096u64
+    let z = Vec.with_capacity<u8>(chunk)
+    for _i in 0u64..chunk { z.push(0u8) }
+    let rem = count
+    while rem > 0u64 {
+        let take = if rem < chunk { rem } else { chunk }
+        if DiskFsSys.write(wh, z.view_of(), take) != 0i32 { return false }
+        rem -= take
+    }
+    true
+}
+
+fn mrw_build_meta_json(
+    arch: str,
+    shape: [i32],
+    is_lin: [i32],
+    rms_eps: f32,
+    rope_theta: f32,
+    eos_token_id: u32,
+    bos_token_id: u32,
+    vocab: u64,
+    n_tensors: u64,
+    n_host_moe: u64,
+    source_bytes: u64,
+    f16_converted: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"mrw1\",\"arch\":")
+    json_string(mut out, arch)
+    out.push_str(",\"shape\":[")
+    for i in 0u64..shape.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${shape[i]}")
+    }
+    out.push_str("],\"is_lin\":[")
+    for i in 0u64..is_lin.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${is_lin[i]}")
+    }
+    let eps_s = ""
+    std.text.push_f64_shortest(mut eps_s, rms_eps.to_f64())
+    let th_s = ""
+    std.text.push_f64_shortest(mut th_s, rope_theta.to_f64())
+    out.push_str("],\"rms_eps\":${eps_s},\"rope_theta\":${th_s}")
+    out.push_str(",\"eos_token_id\":${eos_token_id},\"bos_token_id\":${bos_token_id}")
+    out.push_str(",\"vocab\":${vocab},\"n_tensors\":${n_tensors},\"n_host_moe\":${n_host_moe}")
+    out.push_str(",\"source_bytes\":${source_bytes},\"f16_converted\":${f16_converted}}")
+    let raw_s = std.bytes.Bytes.into_str_lossy(move out)
+    let sb = std.bytes.of_str(raw_s)
+    let res = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { res.push(sb[i]) }
+    res
+}
+
+struct MrwMeta {
+    pub arch: str
+    pub shape: Vec<i32>
+    pub is_lin: Vec<i32>
+    pub rms_eps: f32
+    pub rope_theta: f32
+    pub eos_token_id: u32
+    pub bos_token_id: u32
+    pub vocab: u64
+    pub n_tensors: u64
+    pub n_host_moe: u64
+}
+
+fn mrw_parse_meta(bytes: [u8]) -> MrwMeta fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 meta JSON" }
+    }
+    let root = doc.root()
+    let .Some(an) = root.get("arch") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing arch" } }
+    let .Some(arch) = an.as_str() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 arch must be string" } }
+    let shape = Vec.new<i32>()
+    let .Some(shn) = root.get("shape") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing shape" } }
+    for i in 0u64..shn.len() {
+        let .Some(el) = shn.at(i) else { break }
+        let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 shape element must be int" } }
+        shape.push(v.to_i32())
+    }
+    let is_lin = Vec.new<i32>()
+    let .Some(ln) = root.get("is_lin") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing is_lin" } }
+    for i in 0u64..ln.len() {
+        let .Some(el) = ln.at(i) else { break }
+        let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 is_lin element must be int" } }
+        is_lin.push(v.to_i32())
+    }
+    let rms_eps = if root.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-6f64).to_f32() } else { 1.0e-6f32 }
+    let rope_theta = if root.get("rope_theta") is .Some(n) { (n.as_f64() ?? 10000000.0f64).to_f32() } else { 10000000.0f32 }
+    let eos_id = if root.get("eos_token_id") is .Some(n) { (n.as_i64() ?? 0i64).to_u32() } else { 0u32 }
+    let bos_id = if root.get("bos_token_id") is .Some(n) { (n.as_i64() ?? 0i64).to_u32() } else { 0u32 }
+    let vocab = if root.get("vocab") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let n_tensors = if root.get("n_tensors") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let n_host_moe = if root.get("n_host_moe") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    MrwMeta {
+        arch: arch.clone(),
+        shape: move shape,
+        is_lin: move is_lin,
+        rms_eps: rms_eps,
+        rope_theta: rope_theta,
+        eos_token_id: eos_id,
+        bos_token_id: bos_id,
+        vocab: vocab,
+        n_tensors: n_tensors,
+        n_host_moe: n_host_moe,
+    }
+}
+
+fn run_pack_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys } {
+    let model_path = ""
+    let out_path = ""
+    let json_mode = wants_json_output(args)
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let arg = args[idx].clone()
+        if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out(command_usage("pack")) catch { _ => {} }
+            return 0u8
+        } else if arg == "--json" {
+            json_mode = true
+            idx += 1u64
+        } else if arg == "--format" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --format"); return 2u8 }
+            let fv = args[idx + 1u64].clone()
+            if fv == "json" { json_mode = true }
+            else if fv == "text" { json_mode = false }
+            else { emit_error(json_mode, 2u8, "invalid --format value '${fv}'"); return 2u8 }
+            idx += 2u64
+        } else if arg == "-o" || arg == "--out" {
+            if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for ${arg}"); return 2u8 }
+            out_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if !arg.starts_with("-") {
+            if model_path.is_empty() { model_path = arg }
+            else { emit_error(json_mode, 2u8, "unexpected extra argument: ${arg}"); return 2u8 }
+            idx += 1u64
+        } else {
+            emit_error(json_mode, 2u8, "unknown pack argument: ${arg}")
+            return 2u8
+        }
+    }
+    if model_path.is_empty() || out_path.is_empty() {
+        emit_error(json_mode, 2u8, "usage: marrow_run pack <input.gguf|model> -o <output.marrow> [--json]")
+        return 2u8
+    }
+    let resolved = match resolve_model_arg(model_path.clone()) {
+        .Ok(rp) => rp
+        .Err(msg) => { emit_error(json_mode, 3u8, msg); return 3u8 }
+    }
+    model_path = resolved
+    let t0 = std.perf.now_ns()
+    let pb = std.bytes.of_str(model_path)
+    let fsize = DiskFsSys.file_size(pb.view_of(), pb.len())
+    if fsize < 1024u64 {
+        emit_error(json_mode, 3u8, "input GGUF not found or empty: ${model_path}")
+        return 3u8
+    }
+
+    let hdr_cap: u64 = if fsize < 16777216u64 { fsize } else { 16777216u64 }
+    let max_hdr_cap: u64 = if fsize < 67108864u64 { fsize } else { 67108864u64 }
+    let hdr = Vec.new<u8>()
+    let info = gguf.inspect(hdr.view_of(), fsize)
+    loop {
+        hdr = Vec.with_capacity<u8>(hdr_cap)
+        for _i in 0u64..hdr_cap { hdr.push(0u8) }
+        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut hdr, hdr_cap) != 0i32 {
+            emit_error(json_mode, 4u8, "failed reading GGUF header")
+            return 4u8
+        }
+        info = gguf.inspect(hdr.view_of(), fsize)
+        if info.is_ok() { break }
+        if hdr_cap >= max_hdr_cap {
+            emit_error(json_mode, 4u8, "invalid or oversized GGUF header")
+            return 4u8
+        }
+        let next_cap = hdr_cap * 2u64
+        hdr_cap = if next_cap < max_hdr_cap { next_cap } else { max_hdr_cap }
+    }
+    let meta = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize) catch {
+        err => { emit_error(json_mode, 4u8, "gguf metadata error: ${err}"); return 4u8 }
+    }
+    if meta.arch != "qwen35" && meta.arch != "qwen35moe" {
+        emit_error(json_mode, 4u8, "pack v1 currently supports 'qwen35' and 'qwen35moe' GGUF (got '${meta.arch}')")
+        return 4u8
+    }
+    let layout = marrow_io.read_qwen35_head_layout(hdr.view_of(), meta.arch) catch {
+        err => { emit_error(json_mode, 4u8, "qwen35 layout error: ${err}"); return 4u8 }
+    }
+    let full_int = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.full_attention_interval", 4u64)
+    let rotary_dim = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.rope.dimension_count", 64u64)
+    let num_experts = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_count", 0u64)
+    let top_k_exp = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_used_count", 0u64)
+    let moe_inter = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_feed_forward_length", 0u64)
+    let shared_inter = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_shared_feed_forward_length", 0u64)
+    let dense_hidden = if meta.hidden > 0u64 { meta.hidden } else if shared_inter > 0u64 { shared_inter } else if moe_inter > 0u64 { moe_inter } else { meta.dim }
+    let tie_emb: i32 = if meta.tied_lm_head { 1i32 } else { 0i32 }
+    let shape: [i32] = [
+        768i32, meta.dim.to_i32(), dense_hidden.to_i32(), meta.depth.to_i32(), meta.vocab.to_i32(),
+        meta.heads.to_i32(), meta.kv_heads.to_i32(), meta.head_dim.to_i32(), rotary_dim.to_i32(),
+        layout.num_k_heads.to_i32(), layout.num_v_heads.to_i32(), layout.key_head_dim.to_i32(),
+        layout.val_head_dim.to_i32(), layout.conv_kernel.to_i32(), tie_emb,
+        num_experts.to_i32(), top_k_exp.to_i32(), moe_inter.to_i32(), shared_inter.to_i32(),
+    ]
+    let is_lin = Vec.with_capacity<i32>(meta.depth)
+    for l in 0u64..meta.depth {
+        is_lin.push(if ((l + 1u64) % full_int) != 0u64 { 1i32 } else { 0i32 })
+    }
+
+    let tok_bytes = Vec.new<u8>()
+    let gt_opt: Option<marrow_io.GgufTokenizerData> = try {
+        let gtv = marrow_io.read_gguf_tokenizer_full(hdr.view_of())?
+        .Some(move gtv)
+    } catch {
+        _ => .None
+    }
+    if gt_opt is .Some(gt) {
+        if !gt.tokens.is_empty() {
+            let kind = gt.tokenizer_kind(hdr.view_of())
+            let blob = marrow_io.MrwTokenizerBlob {
+                kind: kind,
+                bos_token_id: gt.bos_token_id.to_u32(),
+                eos_token_id: gt.eos_token_id.to_u32(),
+                tokens: move gt.tokens,
+                scores: move gt.scores,
+                token_types: move gt.token_types,
+                merges: move gt.merges,
+            }
+            tok_bytes = marrow_io.encode_mrw_tokenizer(blob)
+        }
+    }
+
+    // First scan to compute exact tensor count and TOC byte length.
+    let n_tensors: u64 = 0u64
+    let n_host_moe: u64 = 0u64
+    let toc_len: u64 = 0u64
+    let scan_it = gguf.TensorIter.new(info)
+    loop {
+        let .Some(t_info) = scan_it.next(hdr.view_of()) else { break }
+        let .Some(gname) = t_info.name.to_str(hdr.view_of()) else { continue }
+        let hf_name = marrow_io.gguf_to_hf_name_for_arch(meta.arch, gname)
+        if hf_name == "" { continue }
+        n_tensors += 1u64
+        if is_moe_expert_tensor(hf_name) { n_host_moe += 1u64 }
+        toc_len += std.bytes.of_str(hf_name).len() + 36u64
+    }
+    if n_tensors == 0u64 {
+        emit_error(json_mode, 6u8, "no compatible qwen35 tensors found in GGUF")
+        return 6u8
+    }
+
+    let meta_bytes = mrw_build_meta_json(
+        meta.arch, shape, is_lin.view_of(), meta.rms_eps, meta.rope_theta,
+        meta.eos_token_id.to_u32(), meta.bos_token_id.to_u32(), meta.vocab, n_tensors, n_host_moe, fsize, 0u64,
+    )
+    let meta_off = marrow_io.MRW1_HEADER_BYTES
+    let tok_off = meta_off + meta_bytes.len()
+    let toc_off = tok_off + tok_bytes.len()
+    let payload_start = marrow_io.align_up_4096(toc_off + toc_len)
+
+    let ob = std.bytes.of_str(out_path)
+    let wh = DiskFsSys.wopen(ob.view_of(), ob.len())
+    if wh == 0u64 {
+        emit_error(json_mode, 5u8, "failed creating output file: ${out_path}")
+        return 5u8
+    }
+    let mrw_hdr = marrow_io.MrwHeader {
+        version: marrow_io.MRW1_VERSION,
+        flags: 0u32,
+        meta_offset: meta_off,
+        meta_len: meta_bytes.len(),
+        tok_offset: tok_off,
+        tok_len: tok_bytes.len(),
+        toc_offset: toc_off,
+        toc_len: toc_len,
+        n_tensors: n_tensors,
+    }
+    let hdr_bytes = marrow_io.encode_mrw_header(mrw_hdr)
+    if DiskFsSys.write(wh, hdr_bytes.view_of(), hdr_bytes.len()) != 0i32
+        || DiskFsSys.write(wh, meta_bytes.view_of(), meta_bytes.len()) != 0i32
+        || (tok_bytes.len() > 0u64 && DiskFsSys.write(wh, tok_bytes.view_of(), tok_bytes.len()) != 0i32)
+        || !mrw_write_zeros(wh, payload_start - toc_off) {
+        let _cr = DiskFsSys.wclose(wh)
+        emit_error(json_mode, 5u8, "failed writing MRW1 header/metadata")
+        return 5u8
+    }
+
+    let has_q35_layout = layout.group_ratio() > 0u64
+    let cur_off = payload_start
+    let toc_bytes = Vec.with_capacity<u8>(toc_len)
+    let f16_converted: u64 = 0u64
+    let it = gguf.TensorIter.new(info)
+    loop {
+        let .Some(t_info) = it.next(hdr.view_of()) else { break }
+        let .Some(gname) = t_info.name.to_str(hdr.view_of()) else { continue }
+        let hf_name = marrow_io.gguf_to_hf_name_for_arch(meta.arch, gname)
+        if hf_name == "" { continue }
+        let .Some(span) = gguf.tensor_data_span(info, t_info) else {
+            let _cr = DiskFsSys.wclose(wh)
+            emit_error(json_mode, 6u8, "bad tensor span for ${hf_name}")
+            return 6u8
+        }
+        let raw = Vec.with_capacity<u8>(span.len)
+        for _k in 0u64..span.len { raw.push(0u8) }
+        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
+            let _cr = DiskFsSys.wclose(wh)
+            emit_error(json_mode, 6u8, "failed reading tensor ${hf_name}")
+            return 6u8
+        }
+        let cols: u64 = if t_info.n_dims >= 1u32 { t_info.dims[0u64] } else { 1u64 }
+        let rows: u64 = 1u64
+        for di in 1u32..t_info.n_dims { rows = rows * t_info.dims[di.to_u64()] }
+        let numel = rows * cols
+        let gtype: u32 = t_info.elem_type
+        let (blk_e, blk_b) = marrow_io.ggml_type_geometry(gtype) catch {
+            err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "ggml geometry error: ${err}"); return 6u8 }
+        }
+        let out_bytes = Vec.new<u8>()
+        let out_type: i32 = gtype.to_i32()
+        let host_moe: u8 = 0u8
+        let handled = false
+        if is_moe_expert_tensor(hf_name) {
+            host_moe = 1u8
+            out_bytes = move raw
+            handled = true
+        } else {
+            let is_2d = t_info.n_dims == 2u32
+            let is_conv = hybrid_ends_with(hf_name, ".linear_attn.conv1d.weight")
+            let is_direct_emb = hf_name == "model.language_model.embed_tokens.weight" && (gtype == 12u32 || gtype == 8u32)
+            let can_ggml = is_2d && !is_conv
+                && (gtype == 8u32 || gtype == 12u32 || gtype == 13u32 || gtype == 14u32)
+                && (marrow_io.is_supported_q35_ggml_name(hf_name, meta.tied_lm_head, has_q35_layout) || is_direct_emb)
+                && (cols % blk_e) == 0u64
+            if can_ggml {
+                let row_bytes = (cols / blk_e) * blk_b
+                let ok_g = marrow_io.unpermute_qwen35_v_heads_ggml(hf_name, mut raw, rows, row_bytes, layout) catch {
+                    err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "unpermute ggml error: ${err}"); return 6u8 }
+                }
+                if ok_g {
+                    out_bytes = move raw
+                    handled = true
+                } else {
+                    let vals = marrow_io.decode_gguf_raw_to_f32(raw.view_of(), gtype, numel) catch {
+                        err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "dequant error ${hf_name}: ${err}"); return 6u8 }
+                    }
+                    marrow_io.transform_qwen35_gguf_f32(meta.arch, hf_name, mut vals) catch {
+                        err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "transform error ${hf_name}: ${err}"); return 6u8 }
+                    }
+                    marrow_io.unpermute_qwen35_v_heads_f32(hf_name, mut vals, rows, cols, layout) catch {
+                        err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "unpermute f32 error ${hf_name}: ${err}"); return 6u8 }
+                    }
+                    if marrow_io.should_pack_hybrid_f16(hf_name, cols) {
+                        out_bytes = marrow_io.f32_slice_to_f16_le_bytes(vals.view_of())
+                        out_type = 1i32
+                        f16_converted += 1u64
+                    } else {
+                        out_bytes = marrow_io.f32_slice_to_le_bytes(vals.view_of())
+                        out_type = 0i32
+                    }
+                    handled = true
+                }
+            } else {
+                let vals = marrow_io.decode_gguf_raw_to_f32(raw.view_of(), gtype, numel) catch {
+                    err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "dequant error ${hf_name}: ${err}"); return 6u8 }
+                }
+                marrow_io.transform_qwen35_gguf_f32(meta.arch, hf_name, mut vals) catch {
+                    err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "transform error ${hf_name}: ${err}"); return 6u8 }
+                }
+                marrow_io.unpermute_qwen35_v_heads_f32(hf_name, mut vals, rows, cols, layout) catch {
+                    err => { let _cr = DiskFsSys.wclose(wh); emit_error(json_mode, 6u8, "unpermute f32 error ${hf_name}: ${err}"); return 6u8 }
+                }
+                if marrow_io.should_pack_hybrid_f16(hf_name, cols) {
+                    out_bytes = marrow_io.f32_slice_to_f16_le_bytes(vals.view_of())
+                    out_type = 1i32
+                    f16_converted += 1u64
+                } else {
+                    out_bytes = marrow_io.f32_slice_to_le_bytes(vals.view_of())
+                    out_type = 0i32
+                }
+                handled = true
+            }
+        }
+        let dlen = out_bytes.len()
+        if DiskFsSys.write(wh, out_bytes.view_of(), dlen) != 0i32 {
+            let _cr = DiskFsSys.wclose(wh)
+            emit_error(json_mode, 5u8, "failed writing tensor payload: ${hf_name}")
+            return 5u8
+        }
+        let next_off = marrow_io.align_up_4096(cur_off + dlen)
+        if !mrw_write_zeros(wh, next_off - (cur_off + dlen)) {
+            let _cr = DiskFsSys.wclose(wh)
+            emit_error(json_mode, 5u8, "failed writing 4096-byte alignment padding")
+            return 5u8
+        }
+        let entry = marrow_io.MrwTocEntry {
+            name: hf_name,
+            ggml_type: out_type,
+            rows: rows.to_i32(),
+            cols: cols.to_i32(),
+            is_host_moe: host_moe,
+            data_offset: cur_off,
+            data_len: dlen,
+        }
+        marrow_io.encode_mrw_toc_entry(mut toc_bytes, entry)
+        cur_off = next_off
+    }
+    if DiskFsSys.wseek(wh, toc_off) != 0i32
+        || DiskFsSys.write(wh, toc_bytes.view_of(), toc_bytes.len()) != 0i32
+        || DiskFsSys.wclose(wh) != 0i32 {
+        emit_error(json_mode, 5u8, "failed finalizing MRW1 TOC")
+        return 5u8
+    }
+    let t1 = std.perf.now_ns()
+    let out_size = cur_off
+    let pack_ms = (t1 - t0).to_f64() / 1.0e6f64
+    let saved_i64 = fsize.to_i64() - out_size.to_i64()
+    let pack_s = ""; std.text.push_f64(mut pack_s, pack_ms, 1u8)
+    if json_mode {
+        let out_b = std.bytes.Bytes.new()
+        out_b.push_str("{\"status\":\"ok\",\"format\":\"mrw1\",\"arch\":")
+        json_string(mut out_b, meta.arch)
+        out_b.push_str(",\"input_bytes\":${fsize},\"output_bytes\":${out_size},\"saved_bytes\":${saved_i64},\"n_tensors\":${n_tensors},\"n_host_moe\":${n_host_moe},\"f16_converted\":${f16_converted},\"pack_ms\":${pack_s}}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out_b)) catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("packed ${meta.arch}: ${fsize} -> ${out_size} bytes (saved ${saved_i64} B, ${f16_converted} fp16 tensors, ${n_host_moe} mmap moe) in ${pack_s} ms\n") catch { _ => {} }
+    }
+    0u8
+}

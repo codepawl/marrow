@@ -179,6 +179,24 @@ In `marrow_serve`, symmetric paged `q4_0` KV (`--kv-dtype q4_0`) cut `Qwen3-4B-I
 
 ![marrow CUDA Graph and ONNX on RTX 3060. ONNX persistent GPU session with CUDA Graph replay cut resnet18.onnx from 182.9 ms to 1.876 ms (97.5x) and bge_small.onnx from 221.4 ms to 4.338 ms (51.0x vs eager, 1,699x vs Wave 1), both cos=1.00000000. .pt2 CUDA Graph replay ran at 4.402 ms median for bge_small, 7.428 ms for llama_85m, and 1.691 ms for resnet18, while Hybrid Qwen3.5-9B Q4_K_M hit 49.66 tok/s tg128 and 1,150.8 tok/s pp512 with native HTTP+SSE serving.](assets/rtx3060-graph-speedups.svg)
 
+### Native .marrow pack (MRW1) and pure Blood CPU SIMD
+
+`marrow_run pack` converts GGUF models into the native `MRW1` `.marrow` format. It pre-bakes hot weights to `FP16`, embeds the tokenizer, and aligns tensors to 4096-byte OS `mmap` pages so hybrid MoE runs map host weights directly without copying.
+
+```sh
+marrow_run pack model.gguf -o model.marrow
+marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 16
+```
+
+Measured on RTX 3060 12 GB ([`results/marrow_pack_qwen35_pc.json`](results/marrow_pack_qwen35_pc.json)):
+
+| Model | Warm load (.gguf to .marrow) | Cold load | Parity | Disk size |
+| --- | ---: | ---: | --- | ---: |
+| `Qwen3.5-9B-Q4_K_M` | `5.53 s` to `2.45 s` (`2.25x`) | n/a | `16/16` exact tokens | `5.68 GB` to `6.21 GB` (`+534 MB`, 72 `FP16` baked) |
+| `Qwen3.5-35B-A3B-Q4_K_M` (256 experts, `4.43 GB` VRAM used / `7.57 GB` free) | `114.6 s` to `0.99 s` (`116x`) | `189.0 s` to `18.6 s` (`10.1x`) | `12/12` exact tokens | `22.02 GB` to `22.26 GB` |
+
+In pure Blood `f32x8` CPU SIMD (`caps: []`, `0 unsafe`, Windows 1T, `512x512` F32, [`results/cpu_simd_unary_pc.json`](results/cpu_simd_unary_pc.json)), `marrow` hits **2.66x** vs PyTorch 1T on RMSNorm (`44.95` vs `119.70 us`), **2.33x** on GELU tanh (`239.40` vs `558.50 us`), and **1.62x** on Tanh (`169.20` vs `273.50 us`).
+
 ## Build from source
 
 Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and Python 3.10 or later. Windows also needs [uv](https://docs.astral.sh/uv/). See [GPU prerequisites](docs/getting-started.md#build-from-source) before building on NVIDIA.
@@ -204,7 +222,7 @@ $env:Path = "$PWD\build;$env:Path"
 
 On NVIDIA machines, you can skip CUDA compilation with `-CpuOnly` on Windows or `MARROW_CPU_ONLY=1 ./scripts/install.sh` on Linux. The PATH change lasts for this shell. Keep the checkout for the Python project launcher.
 
-The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `477` passing tests. Check for `failed=0` and `refused=0`.
+The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `479` passing tests. Check for `failed=0` and `refused=0`.
 
 ### Train a text model
 

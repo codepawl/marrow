@@ -1,0 +1,80 @@
+{
+  "schema": "marrow-cpu-unary-vs-pytorch/v1",
+  "platform": "Windows-11-AMD64",
+  "torch_version": "2.16.0+cpu",
+  "threads": 1,
+  "shape": [
+    512,
+    512
+  ],
+  "warmup": 20,
+  "iters": 50,
+  "ops": [
+    {
+      "op": "exp_512x512",
+      "marrow_1t_med_us": 160.3,
+      "marrow_1t_min_us": 159.7,
+      "pytorch_1t_med_us": 41.8,
+      "pytorch_1t_min_us": 41.3,
+      "speedup_vs_pt_1t": 0.261,
+      "marrow_sum": 985872.2307,
+      "pytorch_sum": 985872.2313,
+      "sum_rel_err": 6.08598162570512e-10
+    },
+    {
+      "op": "sigmoid_512x512",
+      "marrow_1t_med_us": 170.15,
+      "marrow_1t_min_us": 162.8,
+      "pytorch_1t_med_us": 107.1,
+      "pytorch_1t_min_us": 104.6,
+      "speedup_vs_pt_1t": 0.629,
+      "marrow_sum": 131064.9604,
+      "pytorch_sum": 131064.9603,
+      "sum_rel_err": 7.629803569843213e-10
+    },
+    {
+      "op": "tanh_512x512",
+      "marrow_1t_med_us": 169.2,
+      "marrow_1t_min_us": 164.6,
+      "pytorch_1t_med_us": 273.5,
+      "pytorch_1t_min_us": 263.6,
+      "speedup_vs_pt_1t": 1.616,
+      "marrow_sum": -15.8629,
+      "pytorch_sum": -15.8627,
+      "sum_rel_err": 1.260819406529367e-05
+    },
+    {
+      "op": "gelu_tanh_512x512",
+      "marrow_1t_med_us": 239.4,
+      "marrow_1t_min_us": 236.2,
+      "pytorch_1t_med_us": 558.5,
+      "pytorch_1t_min_us": 555.1,
+      "speedup_vs_pt_1t": 2.333,
+      "marrow_sum": 187497.9787,
+      "pytorch_sum": 187497.9778,
+      "sum_rel_err": 4.800051841646453e-09
+    },
+    {
+      "op": "rmsnorm_512x512",
+      "marrow_1t_med_us": 44.95,
+      "marrow_1t_min_us": 43.8,
+      "pytorch_1t_med_us": 119.7,
+      "pytorch_1t_min_us": 110.8,
+      "speedup_vs_pt_1t": 2.663,
+      "marrow_sum": 415.1136,
+      "pytorch_sum": 415.1133,
+      "sum_rel_err": 7.226942621168262e-07
+    },
+    {
+      "op": "softmax_512x512",
+      "marrow_1t_med_us": 226.4,
+      "marrow_1t_min_us": 225.4,
+      "pytorch_1t_med_us": 192.8,
+      "pytorch_1t_min_us": 182.5,
+      "speedup_vs_pt_1t": 0.852,
+      "marrow_sum": 512.0,
+      "pytorch_sum": 512.0,
+      "sum_rel_err": 0.0
+    }
+  ]
+}

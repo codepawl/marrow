@@ -25,6 +25,10 @@ extern service DiskFsSys {
     fn mkdir_all(@ptr path_ptr: [u8], path_len: u64) -> i32 = "marrow_fs_mkdir_all"
     fn scan_models(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_fs_scan_models"
     fn read_line(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_fs_read_line"
+    fn wopen(@ptr path_ptr: [u8], path_len: u64) -> u64 = "marrow_fs_wopen"
+    fn write(handle: u64, @ptr src: [u8], count: u64) -> i32 = "marrow_fs_write"
+    fn wseek(handle: u64, offset: u64) -> i32 = "marrow_fs_wseek"
+    fn wclose(handle: u64) -> i32 = "marrow_fs_wclose"
 }
 
 extern service RunGpuSys {
@@ -102,6 +106,7 @@ extern service RunGpuSys {
     fn hybrid_last_error(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_run_hybrid_last_error"
     fn hybrid_create(mut out_handle: u64, @ptr shape: [i32], shape_len: u64, @ptr is_lin: [i32], lin_len: u64, eps: f32, theta: f32) -> i32 = "marrow_run_hybrid_create"
     fn hybrid_load_tensor(handle: u64, @ptr name: [u8], name_len: u64, ggml_type: i32, @ptr data: [u8], byte_len: u64, rows: i32, cols: i32) -> i32 = "marrow_run_hybrid_load_tensor"
+    fn hybrid_load_mrw(handle: u64, @ptr path_ptr: [u8], path_len: u64, toc_offset: u64, toc_len: u64, n_tensors: u64, mut out_ggml: u64, mut out_f32: u64) -> i32 = "marrow_run_hybrid_load_mrw"
     fn hybrid_prefill(handle: u64, @ptr ids: [i32], count: i32, @ptr mut out_logits: [f32]) -> i32 = "marrow_run_hybrid_prefill"
     fn hybrid_decode_greedy(handle: u64, token_id: i32, mut out_next: i32) -> i32 = "marrow_run_hybrid_decode_greedy"
     fn hybrid_kv_len(handle: u64) -> i32 = "marrow_run_hybrid_kv_len"
@@ -803,6 +808,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if args.len() > 0u64 && args[0u64] == "hybrid" {
         return provide { RunGpuSys, DiskFsSys } { run_hybrid_subcommand(args.view_of()) }
+    }
+    if args.len() > 0u64 && args[0u64] == "pack" {
+        return provide { DiskFsSys } { run_pack_subcommand(args.view_of()) }
     }
     let model_path = ""
     let device_req = "auto"

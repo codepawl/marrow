@@ -682,233 +682,365 @@ fn run_hybrid_subcommand_mode(
         return 3u8
     }
 
-    let hdr_cap: u64 = if fsize < 16777216u64 { fsize } else { 16777216u64 }
-    let max_hdr_cap: u64 = if fsize < 67108864u64 { fsize } else { 67108864u64 }
-    let hdr = Vec.new<u8>()
-    let info = gguf.inspect(hdr.view_of(), fsize)
-    loop {
-        hdr = Vec.with_capacity<u8>(hdr_cap)
-        for _i in 0u64..hdr_cap { hdr.push(0u8) }
-        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut hdr, hdr_cap) != 0i32 {
-            emit_error(json_mode, 4u8, "failed reading GGUF header")
-            return 4u8
-        }
-        info = gguf.inspect(hdr.view_of(), fsize)
-        if info.is_ok() { break }
-        if hdr_cap >= max_hdr_cap {
-            emit_error(json_mode, 4u8, "invalid or oversized GGUF header")
-            return 4u8
-        }
-        let next_cap = hdr_cap * 2u64
-        hdr_cap = if next_cap < max_hdr_cap { next_cap } else { max_hdr_cap }
-    }
-
-    let meta = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize) catch {
-        err => { emit_error(json_mode, 4u8, "gguf metadata error: ${err}"); return 4u8 }
-    }
-    if meta.arch != "qwen35" && meta.arch != "qwen35moe" {
-        emit_error(json_mode, 4u8, "unsupported hybrid architecture '${meta.arch}' (supports 'qwen35', 'qwen35moe')")
+    let magic = Vec.with_capacity<u8>(8u64)
+    for _mi in 0u64..8u64 { magic.push(0u8) }
+    if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut magic, 8u64) != 0i32 {
+        emit_error(json_mode, 4u8, "failed reading model header magic")
         return 4u8
     }
-    let layout = marrow_io.read_qwen35_head_layout(hdr.view_of(), meta.arch) catch {
-        err => { emit_error(json_mode, 4u8, "qwen35 layout error: ${err}"); return 4u8 }
-    }
-    let full_int = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.full_attention_interval", 4u64)
-    let rotary_dim = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.rope.dimension_count", 64u64)
-    let num_experts = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_count", 0u64)
-    let top_k_exp = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_used_count", 0u64)
-    let moe_inter = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_feed_forward_length", 0u64)
-    let shared_inter = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_shared_feed_forward_length", 0u64)
-
-    if meta.depth == 0u64 || meta.vocab == 0u64 || meta.kv_heads == 0u64 || meta.heads == 0u64 ||
-       meta.head_dim != 256u64 || layout.conv_kernel != 4u64 || full_int == 0u64 ||
-       rotary_dim == 0u64 || rotary_dim > meta.head_dim || (rotary_dim & 1u64) != 0u64 {
-        emit_error(json_mode, 4u8, "unsupported qwen35 geometry (requires head_dim=256, conv_kernel=4, full_attention_interval>0, valid even rotary_dim)")
-        return 4u8
-    }
-
-    let need_tok = !tokenizer_path.is_empty() || !prompt_text.is_empty() || chat_mode
-    let tok_opt: Option<marrow_tokenizer.Tokenizer> = if !tokenizer_path.is_empty() {
-        let tb = std.sys.Fs.read(tokenizer_path.clone()) catch {
-            err => { emit_error(json_mode, 5u8, "failed reading tokenizer ${tokenizer_path}: ${std.text.show(err)}"); return 5u8 }
-        }
-        let t = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch {
-            err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
-        }
-        .Some(move t)
-    } else if need_tok {
-        let gt = marrow_io.read_gguf_tokenizer_full(hdr.view_of()) catch {
-            err => { emit_error(json_mode, 6u8, "failed reading embedded GGUF tokenizer: ${std.text.show(err)}"); return 6u8 }
-        }
-        if gt.tokens.is_empty() {
-            emit_error(json_mode, 2u8, "GGUF has no embedded vocab; pass --tokenizer or --tokens")
-            return 2u8
-        }
-        let t = marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
-            gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
-            gt.tokenizer_kind(hdr.view_of()), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
-        )
-        .Some(move t)
-    } else {
-        .None
-    }
-
+    let is_mrw = marrow_io.is_mrw1_magic(magic.view_of())
+    let model_fmt = if is_mrw { "mrw1" } else { "gguf" }
+    let arch = ""
+    let num_experts: u64 = 0u64
+    let vocab_sz: u64 = 0u64
+    let eos_tok_id: i64 = 0i64
+    let tok_opt: Option<marrow_tokenizer.Tokenizer> = .None
     let prompt_ids = Vec.new<i32>()
-    if !chat_mode {
-        if !tokens_raw.is_empty() {
-            let .Some(parsed) = parse_csv_i32(tokens_raw.clone()) else {
-                emit_error(json_mode, 2u8, "invalid --tokens list: ${tokens_raw}")
-                return 2u8
-            }
-            prompt_ids = move parsed
-        } else if !prompt_text.is_empty() {
-            if tok_opt is .Some(tok) {
-                let encoded_i32 = if no_think || !system_text.is_empty() {
-                    hybrid_build_qwen35_turn_ids(tok, system_text.clone(), prompt_text.clone(), no_think, true, meta.vocab >= 248070u64)
-                } else {
-                    hybrid_encode_ids(tok, prompt_text.clone())
-                }
-                if encoded_i32.is_empty() {
-                    emit_error(json_mode, 2u8, "prompt tokenized to empty sequence")
-                    return 2u8
-                }
-                prompt_ids = move encoded_i32
-            }
-        } else {
-            let .Some(parsed) = parse_csv_i32("760,6511,314,9338,369") else {
-                emit_error(json_mode, 2u8, "internal default prompt parse error")
-                return 2u8
-            }
-            prompt_ids = move parsed
-        }
-        for i in 0u64..prompt_ids.len() {
-            let tid = prompt_ids[i]
-            if tid < 0i32 || tid.to_u64() >= meta.vocab {
-                emit_error(json_mode, 2u8, "prompt token id ${tid} out of vocab range [0, ${meta.vocab})")
-                return 2u8
-            }
-        }
-        if prompt_ids.len() + max_new + mtp_draft_k + 1u64 > max_time {
-            emit_error(json_mode, 2u8, "prompt + max_tokens + mtp_draft_k exceeds max_time (${max_time})")
-            return 2u8
-        }
-    }
-
-    let dense_hidden = if meta.hidden > 0u64 { meta.hidden } else if shared_inter > 0u64 { shared_inter } else if moe_inter > 0u64 { moe_inter } else { meta.dim }
-    let tie_emb: i32 = if meta.tied_lm_head { 1i32 } else { 0i32 }
-    let shape: [i32] = [
-        max_time.to_i32(), meta.dim.to_i32(), dense_hidden.to_i32(), meta.depth.to_i32(), meta.vocab.to_i32(),
-        meta.heads.to_i32(), meta.kv_heads.to_i32(), meta.head_dim.to_i32(), rotary_dim.to_i32(),
-        layout.num_k_heads.to_i32(), layout.num_v_heads.to_i32(), layout.key_head_dim.to_i32(),
-        layout.val_head_dim.to_i32(), layout.conv_kernel.to_i32(), tie_emb,
-        num_experts.to_i32(), top_k_exp.to_i32(), moe_inter.to_i32(), shared_inter.to_i32(),
-    ]
-    let is_lin = Vec.with_capacity<i32>(meta.depth)
-    for l in 0u64..meta.depth {
-        is_lin.push(if ((l + 1u64) % full_int) != 0u64 { 1i32 } else { 0i32 })
-    }
-
-    let tl0 = std.perf.now_ns()
-    if !json_mode && !bench_mode {
-        std.sys.Stdio.write_err_bytes("loading ${meta.arch} (${ux_format_gb(fsize)})...") catch { _ => {} }
-    }
     let handle: u64 = 0u64
-    let crc = RunGpuSys.hybrid_create(mut handle, shape, shape.len(), is_lin.view_of(), is_lin.len(), meta.rms_eps, meta.rope_theta)
-    if crc != 0i32 {
-        emit_error(json_mode, 5u8, "hybrid_create failed (${crc}): ${hybrid_last_error_str()}")
-        return 5u8
-    }
-
-    let has_q35_layout = layout.group_ratio() > 0u64
-    let it = gguf.TensorIter.new(info)
     let n_ggml: u64 = 0u64
     let n_f32: u64 = 0u64
-    loop {
-        let .Some(t_info) = it.next(hdr.view_of()) else { break }
-        let .Some(gname) = t_info.name.to_str(hdr.view_of()) else { continue }
-        let hf_name = marrow_io.gguf_to_hf_name_for_arch(meta.arch, gname)
-        if hf_name == "" { continue }
-        let .Some(span) = gguf.tensor_data_span(info, t_info) else { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "bad tensor span"); return 6u8 }
-        let raw = Vec.with_capacity<u8>(span.len)
-        for _k in 0u64..span.len { raw.push(0u8) }
-        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
+    let load_ms: f64 = 0.0f64
+
+    if is_mrw {
+        let mh_bytes = Vec.with_capacity<u8>(marrow_io.MRW1_HEADER_BYTES)
+        for _mi in 0u64..marrow_io.MRW1_HEADER_BYTES { mh_bytes.push(0u8) }
+        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut mh_bytes, marrow_io.MRW1_HEADER_BYTES) != 0i32 {
+            emit_error(json_mode, 4u8, "failed reading MRW1 header")
+            return 4u8
+        }
+        let mrw_hdr = marrow_io.decode_mrw_header(mh_bytes.view_of()) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 header error: ${err}"); return 4u8 }
+        }
+        let mbytes = Vec.with_capacity<u8>(mrw_hdr.meta_len)
+        for _mi in 0u64..mrw_hdr.meta_len { mbytes.push(0u8) }
+        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), mrw_hdr.meta_offset, mut mbytes, mrw_hdr.meta_len) != 0i32 {
+            emit_error(json_mode, 4u8, "failed reading MRW1 metadata")
+            return 4u8
+        }
+        let mmeta = mrw_parse_meta(mbytes.view_of()) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 metadata error: ${err}"); return 4u8 }
+        }
+        arch = mmeta.arch.clone()
+        vocab_sz = mmeta.vocab
+        eos_tok_id = mmeta.eos_token_id.to_i64()
+        num_experts = if mmeta.shape.len() > 15u64 && mmeta.shape[15u64] > 0i32 { mmeta.shape[15u64].to_u64() } else { 0u64 }
+        let need_tok = !tokenizer_path.is_empty() || !prompt_text.is_empty() || chat_mode
+        if !tokenizer_path.is_empty() {
+            let tb = std.sys.Fs.read(tokenizer_path.clone()) catch {
+                err => { emit_error(json_mode, 5u8, "failed reading tokenizer ${tokenizer_path}: ${std.text.show(err)}"); return 5u8 }
+            }
+            let t = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch {
+                err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
+            }
+            tok_opt = .Some(move t)
+        } else if need_tok && mrw_hdr.tok_len > 0u64 {
+            let tbytes = Vec.with_capacity<u8>(mrw_hdr.tok_len)
+            for _mi in 0u64..mrw_hdr.tok_len { tbytes.push(0u8) }
+            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), mrw_hdr.tok_offset, mut tbytes, mrw_hdr.tok_len) != 0i32 {
+                emit_error(json_mode, 6u8, "failed reading MRW1 embedded tokenizer")
+                return 6u8
+            }
+            let mt = marrow_io.decode_mrw_tokenizer(tbytes.view_of()) catch {
+                err => { emit_error(json_mode, 6u8, "MRW1 tokenizer decode error: ${err}"); return 6u8 }
+            }
+            let t = marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+                mt.tokens.view_of(), mt.merges.view_of(), mt.scores.view_of(),
+                mt.kind, mt.bos_token_id.to_i64(), mt.eos_token_id.to_i64(), mt.token_types.view_of(),
+            )
+            tok_opt = .Some(move t)
+        } else if need_tok {
+            emit_error(json_mode, 2u8, "MRW1 file has no embedded tokenizer; pass --tokenizer or --tokens")
+            return 2u8
+        }
+        if !chat_mode {
+            if !tokens_raw.is_empty() {
+                let .Some(parsed) = parse_csv_i32(tokens_raw.clone()) else {
+                    emit_error(json_mode, 2u8, "invalid --tokens list: ${tokens_raw}")
+                    return 2u8
+                }
+                prompt_ids = move parsed
+            } else if !prompt_text.is_empty() {
+                if tok_opt is .Some(tok) {
+                    let encoded_i32 = if no_think || !system_text.is_empty() {
+                        hybrid_build_qwen35_turn_ids(tok, system_text.clone(), prompt_text.clone(), no_think, true, vocab_sz >= 248070u64)
+                    } else {
+                        hybrid_encode_ids(tok, prompt_text.clone())
+                    }
+                    if encoded_i32.is_empty() {
+                        emit_error(json_mode, 2u8, "prompt tokenized to empty sequence")
+                        return 2u8
+                    }
+                    prompt_ids = move encoded_i32
+                }
+            } else {
+                let .Some(parsed) = parse_csv_i32("760,6511,314,9338,369") else {
+                    emit_error(json_mode, 2u8, "internal default prompt parse error")
+                    return 2u8
+                }
+                prompt_ids = move parsed
+            }
+            for i in 0u64..prompt_ids.len() {
+                let tid = prompt_ids[i]
+                if tid < 0i32 || tid.to_u64() >= vocab_sz {
+                    emit_error(json_mode, 2u8, "prompt token id ${tid} out of vocab range [0, ${vocab_sz})")
+                    return 2u8
+                }
+            }
+            if prompt_ids.len() + max_new + mtp_draft_k + 1u64 > max_time {
+                emit_error(json_mode, 2u8, "prompt + max_tokens + mtp_draft_k exceeds max_time (${max_time})")
+                return 2u8
+            }
+        }
+        let mshape = mmeta.shape
+        if !mshape.is_empty() { mshape[0u64] = max_time.to_i32() }
+        let tl0 = std.perf.now_ns()
+        if !json_mode && !bench_mode {
+            std.sys.Stdio.write_err_bytes("loading ${arch} .marrow (${ux_format_gb(fsize)})...") catch { _ => {} }
+        }
+        let crc = RunGpuSys.hybrid_create(mut handle, mshape.view_of(), mshape.len(), mmeta.is_lin.view_of(), mmeta.is_lin.len(), mmeta.rms_eps, mmeta.rope_theta)
+        if crc != 0i32 {
+            emit_error(json_mode, 5u8, "hybrid_create failed (${crc}): ${hybrid_last_error_str()}")
+            return 5u8
+        }
+        let lrc = RunGpuSys.hybrid_load_mrw(handle, pb.view_of(), pb.len(), mrw_hdr.toc_offset, mrw_hdr.toc_len, mrw_hdr.n_tensors, mut n_ggml, mut n_f32)
+        if lrc != 0i32 {
             RunGpuSys.hybrid_close(handle)
-            emit_error(json_mode, 6u8, "failed reading tensor ${hf_name}")
-            return 6u8
+            emit_error(json_mode, 7u8, "hybrid_load_mrw failed (${lrc}): ${hybrid_last_error_str()}")
+            return 7u8
         }
-        let cols: u64 = if t_info.n_dims >= 1u32 { t_info.dims[0u64] } else { 1u64 }
-        let rows: u64 = 1u64
-        for di in 1u32..t_info.n_dims { rows = rows * t_info.dims[di.to_u64()] }
-        let numel = rows * cols
-        let gtype: u32 = t_info.elem_type
-        let (blk_e, blk_b) = marrow_io.ggml_type_geometry(gtype) catch {
-            err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "ggml geometry error: ${err}"); return 6u8 }
+        let tl1 = std.perf.now_ns()
+        load_ms = (tl1 - tl0).to_f64() / 1.0e6f64
+        if !json_mode && !bench_mode {
+            let ls = ""; std.text.push_f64(mut ls, load_ms / 1000.0f64, 2u8)
+            std.sys.Stdio.eprintln(" done in ${ls}s (${n_ggml}q/${n_f32}f)")
         }
-        let nb = std.bytes.of_str(hf_name)
-        if is_moe_expert_tensor(hf_name) {
-            let rc = RunGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), gtype.to_i32(), raw.view_of(), raw.len(), rows.to_i32(), cols.to_i32())
-            if rc != 0i32 {
+    } else {
+        let hdr_cap: u64 = if fsize < 16777216u64 { fsize } else { 16777216u64 }
+        let max_hdr_cap: u64 = if fsize < 67108864u64 { fsize } else { 67108864u64 }
+        let hdr = Vec.new<u8>()
+        let info = gguf.inspect(hdr.view_of(), fsize)
+        loop {
+            hdr = Vec.with_capacity<u8>(hdr_cap)
+            for _i in 0u64..hdr_cap { hdr.push(0u8) }
+            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut hdr, hdr_cap) != 0i32 {
+                emit_error(json_mode, 4u8, "failed reading GGUF header")
+                return 4u8
+            }
+            info = gguf.inspect(hdr.view_of(), fsize)
+            if info.is_ok() { break }
+            if hdr_cap >= max_hdr_cap {
+                emit_error(json_mode, 4u8, "invalid or oversized GGUF header")
+                return 4u8
+            }
+            let next_cap = hdr_cap * 2u64
+            hdr_cap = if next_cap < max_hdr_cap { next_cap } else { max_hdr_cap }
+        }
+
+        let meta = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize) catch {
+            err => { emit_error(json_mode, 4u8, "gguf metadata error: ${err}"); return 4u8 }
+        }
+        if meta.arch != "qwen35" && meta.arch != "qwen35moe" {
+            emit_error(json_mode, 4u8, "unsupported hybrid architecture '${meta.arch}' (supports 'qwen35', 'qwen35moe')")
+            return 4u8
+        }
+        let layout = marrow_io.read_qwen35_head_layout(hdr.view_of(), meta.arch) catch {
+            err => { emit_error(json_mode, 4u8, "qwen35 layout error: ${err}"); return 4u8 }
+        }
+        let full_int = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.full_attention_interval", 4u64)
+        let rotary_dim = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.rope.dimension_count", 64u64)
+        num_experts = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_count", 0u64)
+        let top_k_exp = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_used_count", 0u64)
+        let moe_inter = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_feed_forward_length", 0u64)
+        let shared_inter = read_gguf_kv_u64(hdr.view_of(), "${meta.arch}.expert_shared_feed_forward_length", 0u64)
+        arch = meta.arch.clone()
+        vocab_sz = meta.vocab
+        eos_tok_id = meta.eos_token_id
+
+        if meta.depth == 0u64 || meta.vocab == 0u64 || meta.kv_heads == 0u64 || meta.heads == 0u64 ||
+           meta.head_dim != 256u64 || layout.conv_kernel != 4u64 || full_int == 0u64 ||
+           rotary_dim == 0u64 || rotary_dim > meta.head_dim || (rotary_dim & 1u64) != 0u64 {
+            emit_error(json_mode, 4u8, "unsupported qwen35 geometry (requires head_dim=256, conv_kernel=4, full_attention_interval>0, valid even rotary_dim)")
+            return 4u8
+        }
+
+        let need_tok = !tokenizer_path.is_empty() || !prompt_text.is_empty() || chat_mode
+        if !tokenizer_path.is_empty() {
+            let tb = std.sys.Fs.read(tokenizer_path.clone()) catch {
+                err => { emit_error(json_mode, 5u8, "failed reading tokenizer ${tokenizer_path}: ${std.text.show(err)}"); return 5u8 }
+            }
+            let t = marrow_tokenizer.Tokenizer.from_json_bytes(tb.view_of()) catch {
+                err => { emit_error(json_mode, 6u8, "failed parsing tokenizer: ${std.text.show(err)}"); return 6u8 }
+            }
+            tok_opt = .Some(move t)
+        } else if need_tok {
+            let gt = marrow_io.read_gguf_tokenizer_full(hdr.view_of()) catch {
+                err => { emit_error(json_mode, 6u8, "failed reading embedded GGUF tokenizer: ${std.text.show(err)}"); return 6u8 }
+            }
+            if gt.tokens.is_empty() {
+                emit_error(json_mode, 2u8, "GGUF has no embedded vocab; pass --tokenizer or --tokens")
+                return 2u8
+            }
+            let t = marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+                gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
+                gt.tokenizer_kind(hdr.view_of()), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+            )
+            tok_opt = .Some(move t)
+        }
+
+        if !chat_mode {
+            if !tokens_raw.is_empty() {
+                let .Some(parsed) = parse_csv_i32(tokens_raw.clone()) else {
+                    emit_error(json_mode, 2u8, "invalid --tokens list: ${tokens_raw}")
+                    return 2u8
+                }
+                prompt_ids = move parsed
+            } else if !prompt_text.is_empty() {
+                if tok_opt is .Some(tok) {
+                    let encoded_i32 = if no_think || !system_text.is_empty() {
+                        hybrid_build_qwen35_turn_ids(tok, system_text.clone(), prompt_text.clone(), no_think, true, meta.vocab >= 248070u64)
+                    } else {
+                        hybrid_encode_ids(tok, prompt_text.clone())
+                    }
+                    if encoded_i32.is_empty() {
+                        emit_error(json_mode, 2u8, "prompt tokenized to empty sequence")
+                        return 2u8
+                    }
+                    prompt_ids = move encoded_i32
+                }
+            } else {
+                let .Some(parsed) = parse_csv_i32("760,6511,314,9338,369") else {
+                    emit_error(json_mode, 2u8, "internal default prompt parse error")
+                    return 2u8
+                }
+                prompt_ids = move parsed
+            }
+            for i in 0u64..prompt_ids.len() {
+                let tid = prompt_ids[i]
+                if tid < 0i32 || tid.to_u64() >= meta.vocab {
+                    emit_error(json_mode, 2u8, "prompt token id ${tid} out of vocab range [0, ${meta.vocab})")
+                    return 2u8
+                }
+            }
+            if prompt_ids.len() + max_new + mtp_draft_k + 1u64 > max_time {
+                emit_error(json_mode, 2u8, "prompt + max_tokens + mtp_draft_k exceeds max_time (${max_time})")
+                return 2u8
+            }
+        }
+
+        let dense_hidden = if meta.hidden > 0u64 { meta.hidden } else if shared_inter > 0u64 { shared_inter } else if moe_inter > 0u64 { moe_inter } else { meta.dim }
+        let tie_emb: i32 = if meta.tied_lm_head { 1i32 } else { 0i32 }
+        let shape: [i32] = [
+            max_time.to_i32(), meta.dim.to_i32(), dense_hidden.to_i32(), meta.depth.to_i32(), meta.vocab.to_i32(),
+            meta.heads.to_i32(), meta.kv_heads.to_i32(), meta.head_dim.to_i32(), rotary_dim.to_i32(),
+            layout.num_k_heads.to_i32(), layout.num_v_heads.to_i32(), layout.key_head_dim.to_i32(),
+            layout.val_head_dim.to_i32(), layout.conv_kernel.to_i32(), tie_emb,
+            num_experts.to_i32(), top_k_exp.to_i32(), moe_inter.to_i32(), shared_inter.to_i32(),
+        ]
+        let is_lin = Vec.with_capacity<i32>(meta.depth)
+        for l in 0u64..meta.depth {
+            is_lin.push(if ((l + 1u64) % full_int) != 0u64 { 1i32 } else { 0i32 })
+        }
+
+        let tl0 = std.perf.now_ns()
+        if !json_mode && !bench_mode {
+            std.sys.Stdio.write_err_bytes("loading ${meta.arch} (${ux_format_gb(fsize)})...") catch { _ => {} }
+        }
+        let crc = RunGpuSys.hybrid_create(mut handle, shape, shape.len(), is_lin.view_of(), is_lin.len(), meta.rms_eps, meta.rope_theta)
+        if crc != 0i32 {
+            emit_error(json_mode, 5u8, "hybrid_create failed (${crc}): ${hybrid_last_error_str()}")
+            return 5u8
+        }
+
+        let has_q35_layout = layout.group_ratio() > 0u64
+        let it = gguf.TensorIter.new(info)
+        loop {
+            let .Some(t_info) = it.next(hdr.view_of()) else { break }
+            let .Some(gname) = t_info.name.to_str(hdr.view_of()) else { continue }
+            let hf_name = marrow_io.gguf_to_hf_name_for_arch(meta.arch, gname)
+            if hf_name == "" { continue }
+            let .Some(span) = gguf.tensor_data_span(info, t_info) else { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "bad tensor span"); return 6u8 }
+            let raw = Vec.with_capacity<u8>(span.len)
+            for _k in 0u64..span.len { raw.push(0u8) }
+            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
                 RunGpuSys.hybrid_close(handle)
-                emit_error(json_mode, 7u8, "load_tensor expert ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
-                return 7u8
+                emit_error(json_mode, 6u8, "failed reading tensor ${hf_name}")
+                return 6u8
             }
-            n_ggml += 1u64
-            continue
-        }
-        let is_2d = t_info.n_dims == 2u32
-        let is_conv = hybrid_ends_with(hf_name, ".linear_attn.conv1d.weight")
-        let is_direct_emb = hf_name == "model.language_model.embed_tokens.weight" && (gtype == 12u32 || gtype == 8u32)
-        let can_ggml = is_2d && !is_conv
-            && (gtype == 8u32 || gtype == 12u32 || gtype == 13u32 || gtype == 14u32)
-            && (marrow_io.is_supported_q35_ggml_name(hf_name, meta.tied_lm_head, has_q35_layout) || is_direct_emb)
-            && (cols % blk_e) == 0u64
-        if can_ggml {
-            let row_bytes = (cols / blk_e) * blk_b
-            let handled = marrow_io.unpermute_qwen35_v_heads_ggml(hf_name, mut raw, rows, row_bytes, layout) catch {
-                err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "unpermute ggml error: ${err}"); return 6u8 }
+            let cols: u64 = if t_info.n_dims >= 1u32 { t_info.dims[0u64] } else { 1u64 }
+            let rows: u64 = 1u64
+            for di in 1u32..t_info.n_dims { rows = rows * t_info.dims[di.to_u64()] }
+            let numel = rows * cols
+            let gtype: u32 = t_info.elem_type
+            let (blk_e, blk_b) = marrow_io.ggml_type_geometry(gtype) catch {
+                err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "ggml geometry error: ${err}"); return 6u8 }
             }
-            if handled {
+            let nb = std.bytes.of_str(hf_name)
+            if is_moe_expert_tensor(hf_name) {
                 let rc = RunGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), gtype.to_i32(), raw.view_of(), raw.len(), rows.to_i32(), cols.to_i32())
                 if rc != 0i32 {
                     RunGpuSys.hybrid_close(handle)
-                    emit_error(json_mode, 7u8, "load_tensor ggml ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
+                    emit_error(json_mode, 7u8, "load_tensor expert ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
                     return 7u8
                 }
                 n_ggml += 1u64
                 continue
             }
+            let is_2d = t_info.n_dims == 2u32
+            let is_conv = hybrid_ends_with(hf_name, ".linear_attn.conv1d.weight")
+            let is_direct_emb = hf_name == "model.language_model.embed_tokens.weight" && (gtype == 12u32 || gtype == 8u32)
+            let can_ggml = is_2d && !is_conv
+                && (gtype == 8u32 || gtype == 12u32 || gtype == 13u32 || gtype == 14u32)
+                && (marrow_io.is_supported_q35_ggml_name(hf_name, meta.tied_lm_head, has_q35_layout) || is_direct_emb)
+                && (cols % blk_e) == 0u64
+            if can_ggml {
+                let row_bytes = (cols / blk_e) * blk_b
+                let handled = marrow_io.unpermute_qwen35_v_heads_ggml(hf_name, mut raw, rows, row_bytes, layout) catch {
+                    err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "unpermute ggml error: ${err}"); return 6u8 }
+                }
+                if handled {
+                    let rc = RunGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), gtype.to_i32(), raw.view_of(), raw.len(), rows.to_i32(), cols.to_i32())
+                    if rc != 0i32 {
+                        RunGpuSys.hybrid_close(handle)
+                        emit_error(json_mode, 7u8, "load_tensor ggml ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
+                        return 7u8
+                    }
+                    n_ggml += 1u64
+                    continue
+                }
+            }
+            let vals = marrow_io.decode_gguf_raw_to_f32(raw.view_of(), gtype, numel) catch {
+                err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "dequant error ${hf_name}: ${err}"); return 6u8 }
+            }
+            marrow_io.transform_qwen35_gguf_f32(meta.arch, hf_name, mut vals) catch {
+                err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "transform error ${hf_name}: ${err}"); return 6u8 }
+            }
+            marrow_io.unpermute_qwen35_v_heads_f32(hf_name, mut vals, rows, cols, layout) catch {
+                err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "unpermute f32 error ${hf_name}: ${err}"); return 6u8 }
+            }
+            let fbytes = marrow_io.f32_slice_to_le_bytes(vals.view_of())
+            let rc = RunGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), 0i32, fbytes.view_of(), fbytes.len(), rows.to_i32(), cols.to_i32())
+            if rc != 0i32 {
+                RunGpuSys.hybrid_close(handle)
+                emit_error(json_mode, 7u8, "load_tensor f32 ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
+                return 7u8
+            }
+            n_f32 += 1u64
         }
-        let vals = marrow_io.decode_gguf_raw_to_f32(raw.view_of(), gtype, numel) catch {
-            err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "dequant error ${hf_name}: ${err}"); return 6u8 }
-        }
-        marrow_io.transform_qwen35_gguf_f32(meta.arch, hf_name, mut vals) catch {
-            err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "transform error ${hf_name}: ${err}"); return 6u8 }
-        }
-        marrow_io.unpermute_qwen35_v_heads_f32(hf_name, mut vals, rows, cols, layout) catch {
-            err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "unpermute f32 error ${hf_name}: ${err}"); return 6u8 }
-        }
-        let fbytes = marrow_io.f32_slice_to_le_bytes(vals.view_of())
-        let rc = RunGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), 0i32, fbytes.view_of(), fbytes.len(), rows.to_i32(), cols.to_i32())
-        if rc != 0i32 {
+        if n_ggml + n_f32 == 0u64 {
             RunGpuSys.hybrid_close(handle)
-            emit_error(json_mode, 7u8, "load_tensor f32 ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
-            return 7u8
+            emit_error(json_mode, 6u8, "no compatible qwen35 tensors loaded from GGUF")
+            return 6u8
         }
-        n_f32 += 1u64
-    }
-    if n_ggml + n_f32 == 0u64 {
-        RunGpuSys.hybrid_close(handle)
-        emit_error(json_mode, 6u8, "no compatible qwen35 tensors loaded from GGUF")
-        return 6u8
-    }
-    let tl1 = std.perf.now_ns()
-    if !json_mode && !bench_mode {
-        let ls = ""; std.text.push_f64(mut ls, (tl1 - tl0).to_f64() / 1.0e9f64, 2u8)
-        std.sys.Stdio.eprintln(" done in ${ls}s (${n_ggml}q/${n_f32}f)")
+        let tl1 = std.perf.now_ns()
+        load_ms = (tl1 - tl0).to_f64() / 1.0e6f64
+        if !json_mode && !bench_mode {
+            let ls = ""; std.text.push_f64(mut ls, load_ms / 1000.0f64, 2u8)
+            std.sys.Stdio.eprintln(" done in ${ls}s (${n_ggml}q/${n_f32}f)")
+        }
     }
 
-    let logits = Vec.with_capacity<f32>(meta.vocab)
-    for _j in 0u64..meta.vocab { logits.push(0.0f32) }
+    let logits = Vec.with_capacity<f32>(vocab_sz)
+    for _j in 0u64..vocab_sz { logits.push(0.0f32) }
     let rng_state: u64 = if seed == 0u64 { 0xA5A5A5A55A5A5A5Au64 } else { seed }
 
     if chat_mode {
@@ -918,9 +1050,9 @@ fn run_hybrid_subcommand_mode(
             return 2u8
         }
         let rc = hybrid_run_chat_repl(
-            handle, tok, mut logits, meta.eos_token_id,
+            handle, tok, mut logits, eos_tok_id,
             max_new, max_time, system_text, mut no_think,
-            meta.vocab >= 248070u64,
+            vocab_sz >= 248070u64,
             temp, top_k, top_p, mut rng_state,
         )
         RunGpuSys.hybrid_close(handle)
@@ -957,7 +1089,7 @@ fn run_hybrid_subcommand_mode(
             hybrid_argmax_f32(logits.view_of())
         }
         out_ids.push(cur)
-        let hit_eos = stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt)
+        let hit_eos = stop_on_eos && hybrid_is_stop_token(cur, eos_tok_id, tok_opt)
         if !hit_eos {
             out_u32.push(cur.to_u32())
             if stream_text {
@@ -999,7 +1131,7 @@ fn run_hybrid_subcommand_mode(
                     if out_ids.len() >= max_new { break }
                     cur = verified_out[vi]
                     out_ids.push(cur)
-                    if stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt) {
+                    if stop_on_eos && hybrid_is_stop_token(cur, eos_tok_id, tok_opt) {
                         hit_eos = true
                         break
                     }
@@ -1024,7 +1156,7 @@ fn run_hybrid_subcommand_mode(
                 }
                 cur = nxt
                 out_ids.push(cur)
-                if stop_on_eos && hybrid_is_stop_token(cur, meta.eos_token_id, tok_opt) {
+                if stop_on_eos && hybrid_is_stop_token(cur, eos_tok_id, tok_opt) {
                     hit_eos = true
                 } else {
                     out_u32.push(cur.to_u32())
@@ -1118,7 +1250,7 @@ fn run_hybrid_subcommand_mode(
             std.sys.write_text(trace_path, hrec.to_perfetto_json()) catch { _ => {} }
         }
         if !view_path.is_empty() {
-            let vp = marrow_prof.SemanticProfile.new(model_path.clone(), meta.arch.clone(), "cuda")
+            let vp = marrow_prof.SemanticProfile.new(model_path.clone(), arch.clone(), "cuda")
             vp.weight_bytes = fsize
             vp.total_dur_us = pf_us + dec_us
             let den = if (pf_us + dec_us) > 0u64 { (pf_us + dec_us).to_f64() } else { 1.0f64 }
@@ -1141,6 +1273,7 @@ fn run_hybrid_subcommand_mode(
         ids_csv.push_str("${out_ids[i]}")
     }
     let ids_str = std.bytes.Bytes.into_str_lossy(move ids_csv)
+    let ld_s = ""; std.text.push_f64(mut ld_s, load_ms, 2u8)
     let pf_s = ""; std.text.push_f64(mut pf_s, pf_ms, 3u8)
     let dec_s = ""; std.text.push_f64(mut dec_s, dec_ms, 3u8)
     let tps_s = ""; std.text.push_f64(mut tps_s, dec_tps, 2u8)
@@ -1149,9 +1282,9 @@ fn run_hybrid_subcommand_mode(
         let pp_ms_s = ""; std.text.push_f64(mut pp_ms_s, pp512_ms, 3u8)
         let pp_tps_s = ""; std.text.push_f64(mut pp_tps_s, pp512_tps, 2u8)
         let out_b = std.bytes.Bytes.new()
-        out_b.push_str("{\"status\":\"ok\",\"arch\":")
-        json_string(mut out_b, meta.arch)
-        out_b.push_str(",\"num_experts\":${num_experts},\"ggml_tensors\":${n_ggml},\"f32_tensors\":${n_f32},\"kv_len\":${kv_len},\"prefill_ms\":${pf_s},\"decode_ms\":${dec_s},\"decode_tps\":${tps_s},\"tg128_tps\":${tg_s},\"pp512_ms\":${pp_ms_s},\"pp512_tps\":${pp_tps_s},\"mtp_weights_loaded\":${has_mtp},\"mtp_proposed\":${mtp_stats.proposed},\"mtp_accepted\":${mtp_stats.accepted},\"mtp_auto_disabled\":${mtp_stats.auto_disabled},\"text\":")
+        out_b.push_str("{\"status\":\"ok\",\"format\":\"${model_fmt}\",\"arch\":")
+        json_string(mut out_b, arch)
+        out_b.push_str(",\"num_experts\":${num_experts},\"ggml_tensors\":${n_ggml},\"f32_tensors\":${n_f32},\"load_ms\":${ld_s},\"kv_len\":${kv_len},\"prefill_ms\":${pf_s},\"decode_ms\":${dec_s},\"decode_tps\":${tps_s},\"tg128_tps\":${tg_s},\"pp512_ms\":${pp_ms_s},\"pp512_tps\":${pp_tps_s},\"mtp_weights_loaded\":${has_mtp},\"mtp_proposed\":${mtp_stats.proposed},\"mtp_accepted\":${mtp_stats.accepted},\"mtp_auto_disabled\":${mtp_stats.auto_disabled},\"text\":")
         json_string(mut out_b, decoded_text)
         out_b.push_str(",\"token_ids\":[${ids_str}]}\n")
         std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out_b)) catch { _ => {} }
@@ -1159,12 +1292,12 @@ fn run_hybrid_subcommand_mode(
         std.sys.Stdio.write_out("\n") catch { _ => {} }
         std.sys.Stdio.eprintln("[prefill ${pf_s}ms | decode ${tps_s} tok/s | ${out_ids.len()} toks | kv=${kv_len}]")
     } else {
-        std.sys.Stdio.write_out("HYBRID_LOADED arch=${meta.arch} num_experts=${num_experts} ggml=${n_ggml} f32=${n_f32}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("HYBRID_LOADED format=${model_fmt} arch=${arch} num_experts=${num_experts} ggml=${n_ggml} f32=${n_f32}\n") catch { _ => {} }
         if !decoded_text.is_empty() {
             std.sys.Stdio.write_out("TEXT=${decoded_text}\n") catch { _ => {} }
         }
         std.sys.Stdio.write_out("GEN_IDS=${ids_str}\n") catch { _ => {} }
-        std.sys.Stdio.write_out("HYBRID_PERF prefill_ms=${pf_s} decode_ms=${dec_s} decode_tps=${tps_s} kv_len=${kv_len} mtp_weights_loaded=${has_mtp} mtp_proposed=${mtp_stats.proposed} mtp_accepted=${mtp_stats.accepted}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("HYBRID_PERF load_ms=${ld_s} prefill_ms=${pf_s} decode_ms=${dec_s} decode_tps=${tps_s} kv_len=${kv_len} mtp_weights_loaded=${has_mtp} mtp_proposed=${mtp_stats.proposed} mtp_accepted=${mtp_stats.accepted}\n") catch { _ => {} }
         if ran_bench {
             let tg_s = ""; std.text.push_f64(mut tg_s, tg128_tps, 2u8)
             let pp_ms_s = ""; std.text.push_f64(mut pp_ms_s, pp512_ms, 3u8)
