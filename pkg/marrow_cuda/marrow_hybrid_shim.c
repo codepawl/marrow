@@ -11,6 +11,7 @@
 #define MH_FILE_SHARE_READ 0x00000001u
 #define MH_OPEN_EXISTING 3u
 #define MH_FILE_ATTRIBUTE_NORMAL 0x00000080u
+#define MH_FILE_FLAG_SEQUENTIAL_SCAN 0x08000000u
 #define MH_PAGE_READONLY 0x02u
 #define MH_FILE_MAP_READ 0x0004u
 #define MH_INVALID_HANDLE ((void*)(intptr_t)-1)
@@ -462,7 +463,7 @@ MH_API int32_t marrow_hybrid_init(void) {
     lr |= mp_cuModuleGetFunction(&k_conv1d, g_mod_hybrid, "h_causal_conv1d_silu_f32");
     lr |= mp_cuModuleGetFunction(&k_gdn_seq, g_mod_hybrid, "h_gated_delta_net_seq_f32");
     lr |= mp_cuModuleGetFunction(&k_gdn_seq_opt, g_mod_hybrid, "h_gated_delta_net_seq_kd128_opt");
-    lr |= mp_cuModuleGetFunction(&k_rms_gated, g_mod_hybrid, "h_rms_norm_gated_f32");
+    lr |= mp_cuModuleGetFunction(&k_rms_gated, g_mod_hybrid, "h_rms_norm_gated_permute_f32");
     lr |= mp_cuModuleGetFunction(&k_gemv_f32, g_mod_hybrid, "h_gemv_f32");
     lr |= mp_cuModuleGetFunction(&k_gemv_f16w, g_mod_hybrid, "h_gemv_f16w_f32");
     lr |= mp_cuModuleGetFunction(&k_embed_q4k, g_mod_hybrid, "h_embed_q4_k");
@@ -475,7 +476,7 @@ MH_API int32_t marrow_hybrid_init(void) {
     if (mp_cuModuleGetFunction(&k_rope_devpos, g_mod_hybrid, "h_partial_rope_devpos") != 0) k_rope_devpos = NULL;
     if (mp_cuModuleGetFunction(&k_kv_write_q8_devpos, g_mod_hybrid, "h_kv_write_q8_devpos") != 0) k_kv_write_q8_devpos = NULL;
     if (mp_cuModuleGetFunction(&k_kv_attn_q8_devpos, g_mod_hybrid, "h_kv_attn_gated_q8_vec256_devpos") != 0) k_kv_attn_q8_devpos = NULL;
-    if (lr != 0) { mh_cleanup_globals(); mh_err("missing one or more cubin kernel functions"); return -6; }
+    if (lr != 0) { mh_cleanup_globals(); mh_err("missing CUDA kernel functions, rebuild hybrid_ops with the matching runner"); return -6; }
     if (mp_ltCreate(&g_mh_lt) != 0) { mh_cleanup_globals(); mh_err("cublasLtCreate failed"); return -7; }
     g_mh_ready = 1;
     mh_err("");
@@ -522,6 +523,8 @@ typedef struct {
     MhHostMat exp_gate;
     MhHostMat exp_up;
     MhHostMat exp_down;
+    uint64_t prefetched[8];
+    size_t expert_stride;
     /* Linear DeltaNet */
     MhMat in_qkv;
     MhMat in_z;
@@ -576,6 +579,9 @@ typedef struct {
     MhCUstream stream;
     MhCUdeviceptr rope;
     MhMat embed;
+    const uint8_t* embed_source;
+    size_t embed_row_bytes;
+    uint8_t* embed_ready;
     MhMat final_norm;
     MhMat lm_head;
     /* MTP draft-head (optional) */
@@ -647,14 +653,13 @@ typedef struct {
     int32_t graph_decode_failed;
     MhCUdeviceptr graph_a16;
     MhCUdeviceptr graph_b16;
-    /* Optional zero-copy OS mmap for MRW1 (.marrow) packed models */
+    /* Shared file mapping for MRW1 and raw GGUF expert weights. */
+    McmPrefetch prefetch_experts;
     void* mmap_base;
     size_t mmap_len;
 #ifdef _WIN32
     void* mmap_file;
     void* mmap_mapping;
-#else
-    int mmap_fd;
 #endif
 } MhSession;
 
@@ -692,13 +697,16 @@ static void mh_free_host_mat(MhHostMat* m) {
 
 static void mh_close_mmap(MhSession* s) {
     if (!s) return;
+    free(s->embed_ready);
+    s->embed_ready = NULL;
+    s->embed_source = NULL;
+    s->embed_row_bytes = 0;
 #ifdef _WIN32
     if (s->mmap_base) { UnmapViewOfFile(s->mmap_base); s->mmap_base = NULL; }
     if (s->mmap_mapping) { CloseHandle(s->mmap_mapping); s->mmap_mapping = NULL; }
     if (s->mmap_file) { CloseHandle(s->mmap_file); s->mmap_file = NULL; }
 #else
     if (s->mmap_base && s->mmap_len > 0) { munmap(s->mmap_base, s->mmap_len); s->mmap_base = NULL; }
-    if (s->mmap_fd > 0) { close(s->mmap_fd); s->mmap_fd = 0; }
 #endif
     s->mmap_len = 0;
 }
@@ -743,6 +751,13 @@ static MhHostMat* mh_find_host_mat(MhSession* s, const char* name) {
     if (strcmp(suf, "mlp.experts.up_proj") == 0) return &l->exp_up;
     if (strcmp(suf, "mlp.experts.down_proj") == 0) return &l->exp_down;
     return NULL;
+}
+
+static int mh_expert_shape(const MhSession* s, const char* name, int rows, int cols) {
+    int down = strstr(name, ".mlp.experts.down_proj") != NULL;
+    int height = down ? s->hidden : s->moe_inter;
+    int width = down ? s->moe_inter : s->hidden;
+    return cols == width && rows == (int64_t)height * s->num_experts;
 }
 
 static MhMat* mh_find_mat(MhSession* s, const char* name) {
@@ -980,6 +995,24 @@ static int mh_linear(MhSession* s, const MhMat* w, int m, MhCUdeviceptr x, MhCUd
     return mh_lt_f16_gemm(s, m, n, k, s->d_a16, s->d_b16, y);
 }
 
+/* An untied MoE input table is only ever indexed by token ID. Keep
+   original device indices and upload each requested row at most once. */
+static int mh_ensure_embeddings(MhSession* s, const int32_t* ids, int count) {
+    if (!s->embed_source) return 0;
+    for (int i = 0; i < count; ++i) {
+        int id = ids[i];
+        if (id < 0 || id >= s->vocab) return -1;
+        if (s->embed_ready[id]) continue;
+        size_t pos = (size_t)id * s->embed_row_bytes;
+        if (mp_cuH2D(s->embed.ptr + pos, s->embed_source + pos, s->embed_row_bytes) != 0) {
+            mh_err("embedding row upload failed");
+            return -4;
+        }
+        s->embed_ready[id] = 1;
+    }
+    return 0;
+}
+
 static int mh_embed_tokens(MhSession* s, MhCUdeviceptr d_ids, int32_t m, MhCUdeviceptr d_out) {
     int32_t h = s->hidden;
     if (s->embed.ggml_type == 12) {
@@ -1016,6 +1049,7 @@ static int mh_forward_body(MhSession* s, const int32_t* ids, int32_t m) {
     int32_t kv_dim = s->n_kv_heads * s->head_dim;
 
     if (mp_cuH2D(s->d_ids, ids, (size_t)m * sizeof(int32_t)) != 0) { mh_err("ids H2D failed"); return -4; }
+    if (mh_ensure_embeddings(s, ids, m) != 0) return -4;
     if (mh_embed_tokens(s, s->d_ids, m, s->d_x) != 0) return -4;
 
     int32_t unit1 = 1;
@@ -1053,9 +1087,13 @@ static int mh_forward_body(MhSession* s, const int32_t* ids, int32_t m) {
                 if (mp_cuLaunch(k_gdn_seq, (unsigned int)s->lin_v_heads, 1, 1, bdim, 1, 1, smem, s->stream, gp, NULL) != 0) return -4;
             }
             unsigned int rg_bdim = (unsigned int)(((s->lin_vd + 31) / 32) * 32);
-            void* rgp[7] = { &s->d_y_tmp, &s->d_z, &l->ssm_norm.ptr, &s->d_y_tmp, &s->lin_v_heads, &s->lin_vd, &s->eps };
+            int32_t perm_k = (l->out_proj.ggml_type >= 8 && s->lin_k_heads > 0 &&
+                              s->lin_v_heads > s->lin_k_heads && (s->lin_v_heads % s->lin_k_heads) == 0)
+                             ? s->lin_k_heads : 0;
+            MhCUdeviceptr rms_out = (perm_k > 0) ? s->d_qkv : s->d_y_tmp;
+            void* rgp[8] = { &s->d_y_tmp, &s->d_z, &l->ssm_norm.ptr, &rms_out, &s->lin_v_heads, &s->lin_vd, &s->eps, &perm_k };
             if (mp_cuLaunch(k_rms_gated, (unsigned int)m, (unsigned int)s->lin_v_heads, 1, rg_bdim, 1, 1, 0, s->stream, rgp, NULL) != 0) return -4;
-            if (mh_linear(s, &l->out_proj, m, s->d_y_tmp, s->d_norm, 0) != 0) return -2;
+            if (mh_linear(s, &l->out_proj, m, rms_out, s->d_norm, 0) != 0) return -2;
         } else {
             if (!l->q_norm.ptr || !l->k_norm.ptr) { mh_err("missing attention q/k norm weight"); return -1; }
             int q8_ok = 0;
@@ -1121,7 +1159,7 @@ static int mh_forward_body(MhSession* s, const int32_t* ids, int32_t m) {
                 l->exp_up.ggml_type, l->exp_up.data,
                 l->exp_down.ggml_type, l->exp_down.data,
                 s->h_moe_tmp_g, s->h_moe_tmp_u, s->h_moe_tmp_d,
-                moe_slots
+                moe_slots, l->exp_gate.is_mmap ? s->prefetch_experts : NULL, l->prefetched, l->expert_stride
             );
             if (mrc != 0) { mh_err("CPU MoE route/eval failed"); return -5; }
             if (mp_cuH2D(s->d_y_tmp, s->h_moe_out, (size_t)m * (size_t)h * sizeof(float)) != 0) return -4;
@@ -1293,7 +1331,7 @@ MH_API int32_t marrow_hybrid_create(
         lin_kd <= 0 || lin_vd <= 0 || lin_vd > 1024 || conv_k != 4 ||
         !(rope_theta > 0.0f) || !(rms_eps >= 0.0f) ||
         (num_experts < 0) ||
-        (num_experts > 0 && (top_k <= 0 || top_k > num_experts || moe_inter <= 0 || shared_inter < 0))) {
+        (num_experts > 0 && (top_k <= 0 || top_k > num_experts || top_k > 64 || moe_inter <= 0 || shared_inter < 0))) {
         mh_err("unsupported or invalid hybrid model geometry");
         return -1;
     }
@@ -1454,6 +1492,10 @@ MH_API int32_t marrow_hybrid_load_tensor(
     /* Route 3D MoE expert tensors into host RAM (zero expert VRAM). */
     MhHostMat* hm = mh_find_host_mat(s, name);
     if (hm) {
+        if (!mh_expert_shape(s, name, rows, cols)) {
+            mh_err("expert dimensions disagree with model shape");
+            return -2;
+        }
         mh_free_host_mat(hm);
         hm->data = (uint8_t*)malloc((size_t)byte_len);
         if (!hm->data) { mh_err("host OOM for MoE expert tensor"); return -3; }
@@ -1493,6 +1535,203 @@ MH_API int32_t marrow_hybrid_load_tensor(
     return 0;
 }
 
+enum { MH_PREFETCH_OFF, MH_PREFETCH_GPU, MH_PREFETCH_AUTO, MH_PREFETCH_ROUTED, MH_PREFETCH_ALL };
+
+static int mh_mmap_prefetch_mode(void) {
+    const char* v = getenv("MARROW_MMAP_PREFETCH");
+    if (!v || !v[0]) return MH_PREFETCH_AUTO;
+    if (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false")) return MH_PREFETCH_OFF;
+    if (!strcmp(v, "gpu")) return MH_PREFETCH_GPU;
+    if (!strcmp(v, "all") || !strcmp(v, "1")) return MH_PREFETCH_ALL;
+    if (!strcmp(v, "routed")) return MH_PREFETCH_ROUTED;
+    return MH_PREFETCH_AUTO;
+}
+
+#ifdef _WIN32
+typedef struct {
+    void* VirtualAddress;
+    size_t NumberOfBytes;
+} MhMemoryRangeEntry;
+
+typedef struct {
+    uint32_t dwLength;
+    uint32_t dwMemoryLoad;
+    uint64_t ullTotalPhys;
+    uint64_t ullAvailPhys;
+    uint64_t ullTotalPageFile;
+    uint64_t ullAvailPageFile;
+    uint64_t ullTotalVirtual;
+    uint64_t ullAvailVirtual;
+    uint64_t ullAvailExtendedVirtual;
+} MhMemoryStatusEx;
+
+typedef int (__stdcall *mh_fn_PrefetchVirtualMemory_t)(void* proc, size_t count, MhMemoryRangeEntry* entries, uint32_t flags);
+typedef int (__stdcall *mh_fn_GlobalMemoryStatusEx_t)(MhMemoryStatusEx* status);
+
+static mh_fn_PrefetchVirtualMemory_t mh_get_prefetch_fn(void) {
+    static int resolved = 0;
+    static mh_fn_PrefetchVirtualMemory_t fn = NULL;
+    if (!resolved) {
+        resolved = 1;
+        void* k32 = (void*)LoadLibraryA("kernel32.dll");
+        if (k32) fn = (mh_fn_PrefetchVirtualMemory_t)mh_sym(k32, "PrefetchVirtualMemory");
+    }
+    return fn;
+}
+
+/* Submit only the selected experts as a single scatter read before dispatch. */
+static void mh_prefetch_selected(uint64_t* seen, const int* picked, int count,
+    const uint8_t* gate, size_t gate_bytes, const uint8_t* up, size_t up_bytes,
+    const uint8_t* down, size_t down_bytes) {
+    mh_fn_PrefetchVirtualMemory_t pvm = mh_get_prefetch_fn();
+    if (!pvm || count < 1 || count > 64) return;
+    MhMemoryRangeEntry ranges[3 * 64];
+    const uint8_t* data[] = {gate, up, down};
+    const size_t sizes[] = {gate_bytes, up_bytes, down_bytes};
+    int n = 0;
+    for (int k = 0; k < count; ++k) {
+        unsigned int e = (unsigned int)picked[k];
+        if (e < 512u) {
+            uint64_t bit = UINT64_C(1) << (e % 64u);
+            if (seen[e / 64u] & bit) continue;
+            seen[e / 64u] |= bit;
+        }
+        for (int mat = 0; mat < (up_bytes ? 3 : 1); ++mat) {
+            ranges[n].VirtualAddress = (void*)(data[mat] + (size_t)e * sizes[mat]);
+            ranges[n++].NumberOfBytes = sizes[mat];
+        }
+    }
+    if (n) (void)pvm((void*)(intptr_t)-1, (size_t)n, ranges, 0u);
+}
+
+static uint64_t mh_total_phys_ram_bytes(void) {
+    static int resolved = 0;
+    static mh_fn_GlobalMemoryStatusEx_t fn = NULL;
+    if (!resolved) {
+        resolved = 1;
+        void* k32 = (void*)LoadLibraryA("kernel32.dll");
+        if (k32) fn = (mh_fn_GlobalMemoryStatusEx_t)mh_sym(k32, "GlobalMemoryStatusEx");
+    }
+    if (!fn) return 0u;
+    MhMemoryStatusEx ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.dwLength = (uint32_t)sizeof(ms);
+    return fn(&ms) ? ms.ullTotalPhys : 0u;
+}
+
+static void mh_prefetch_mmap_range(const void* base, size_t len) {
+    if (!base || len == 0u) return;
+    mh_fn_PrefetchVirtualMemory_t pvm = mh_get_prefetch_fn();
+    if (!pvm) return;
+    const size_t chunk_max = 512u * 1024u * 1024u;
+    const uint8_t* ptr = (const uint8_t*)base;
+    size_t rem = len;
+    while (rem > 0u) {
+        size_t take = (rem < chunk_max) ? rem : chunk_max;
+        MhMemoryRangeEntry entry;
+        entry.VirtualAddress = (void*)ptr;
+        entry.NumberOfBytes = take;
+        (void)pvm((void*)(intptr_t)-1, 1u, &entry, 0u);
+        ptr += take;
+        rem -= take;
+    }
+}
+#else
+static uint64_t mh_total_phys_ram_bytes(void) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages <= 0 || psize <= 0) return 0u;
+    return (uint64_t)pages * (uint64_t)psize;
+}
+
+static void mh_prefetch_mmap_range(const void* base, size_t len) {
+    if (!base || len == 0u) return;
+    (void)madvise((void*)base, len, MADV_WILLNEED);
+}
+#endif
+
+/* A session owns one file mapping. The loader supplies validated tensor spans. */
+static int mh_map_model(MhSession* s, const uint8_t* path_ptr, uint64_t path_len) {
+    if (!s || !path_ptr || !path_len || path_len >= 2048 || memchr(path_ptr, 0, (size_t)path_len)) {
+        mh_err("invalid hybrid model path");
+        return -1;
+    }
+    char path[2048];
+    memcpy(path, path_ptr, (size_t)path_len);
+    path[path_len] = '\0';
+
+    void* base = NULL;
+    size_t fsize = 0;
+#ifdef _WIN32
+#ifdef MARROW_HYBRID_EMBEDDED
+    void* hfile = CreateFileA(path, MH_GENERIC_READ, MH_FILE_SHARE_READ, NULL, MH_OPEN_EXISTING, MH_FILE_ATTRIBUTE_NORMAL | MH_FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hfile == MH_INVALID_HANDLE) { mh_err("CreateFileA failed for hybrid model"); return -2; }
+    int64_t fsz_i64 = 0;
+    if (!GetFileSizeEx(hfile, &fsz_i64) || fsz_i64 < 72) {
+        CloseHandle(hfile); mh_err("invalid hybrid model file size"); return -2;
+    }
+    fsize = (size_t)fsz_i64;
+    void* hmap = CreateFileMappingA(hfile, NULL, MH_PAGE_READONLY, 0, 0, NULL);
+    if (!hmap) { CloseHandle(hfile); mh_err("CreateFileMappingA failed for hybrid model"); return -2; }
+    base = MapViewOfFile(hmap, MH_FILE_MAP_READ, 0, 0, 0);
+    if (!base) { CloseHandle(hmap); CloseHandle(hfile); mh_err("MapViewOfFile failed for hybrid model"); return -2; }
+    s->mmap_file = hfile;
+    s->mmap_mapping = hmap;
+#else
+    HANDLE hfile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hfile == INVALID_HANDLE_VALUE) { mh_err("CreateFileA failed for hybrid model"); return -2; }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(hfile, &li) || li.QuadPart < 72) {
+        CloseHandle(hfile); mh_err("invalid hybrid model file size"); return -2;
+    }
+    fsize = (size_t)li.QuadPart;
+    HANDLE hmap = CreateFileMappingA(hfile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hmap) { CloseHandle(hfile); mh_err("CreateFileMappingA failed for hybrid model"); return -2; }
+    base = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+    if (!base) { CloseHandle(hmap); CloseHandle(hfile); mh_err("MapViewOfFile failed for hybrid model"); return -2; }
+    s->mmap_file = (void*)hfile;
+    s->mmap_mapping = (void*)hmap;
+#endif
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { mh_err("open failed for hybrid model"); return -2; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 72) {
+        close(fd); mh_err("invalid hybrid model file size"); return -2;
+    }
+    fsize = (size_t)st.st_size;
+    base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) { mh_err("mmap failed for hybrid model"); return -2; }
+#endif
+    s->mmap_base = base;
+    s->mmap_len = fsize;
+
+#ifdef _WIN32
+    int mode = mh_mmap_prefetch_mode();
+    s->prefetch_experts = mode == MH_PREFETCH_AUTO || mode == MH_PREFETCH_ROUTED ? mh_prefetch_selected : NULL;
+#endif
+    return 0;
+}
+
+static int mh_bind_expert(MhSession* s, const char* name, int type, int rows, int cols,
+                          uint64_t offset, uint64_t len) {
+    MhHostMat* hm = mh_find_host_mat(s, name);
+    if (!hm || !mh_expert_shape(s, name, rows, cols) || !len || offset > s->mmap_len ||
+        len > s->mmap_len - offset || offset % 4u || marrow_cpu_mat_bytes_c(type, rows, cols) != len) {
+        mh_err("invalid mapped expert tensor");
+        return -4;
+    }
+    mh_free_host_mat(hm);
+    hm->data = (uint8_t*)s->mmap_base + offset;
+    hm->bytes = (size_t)len;
+    hm->ggml_type = type;
+    hm->rows = rows;
+    hm->cols = cols;
+    hm->is_mmap = 1;
+    return 0;
+}
+
 MH_API int32_t marrow_hybrid_load_mrw(
     uint64_t handle, const uint8_t* path_ptr, uint64_t path_len,
     uint64_t toc_offset, uint64_t toc_len, uint64_t n_tensors,
@@ -1505,73 +1744,35 @@ MH_API int32_t marrow_hybrid_load_mrw(
     MhSession* s = (MhSession*)(uintptr_t)handle;
     mh_close_mmap(s);
 
-    char path[2048];
-    memcpy(path, path_ptr, (size_t)path_len);
-    path[path_len] = '\0';
-
-    void* base = NULL;
-    size_t fsize = 0;
-#ifdef _WIN32
-#ifdef MARROW_HYBRID_EMBEDDED
-    void* hfile = CreateFileA(path, MH_GENERIC_READ, MH_FILE_SHARE_READ, NULL, MH_OPEN_EXISTING, MH_FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hfile == MH_INVALID_HANDLE) { mh_err("CreateFileA failed for .marrow"); return -2; }
-    int64_t fsz_i64 = 0;
-    if (!GetFileSizeEx(hfile, &fsz_i64) || fsz_i64 < 72) {
-        CloseHandle(hfile); mh_err("invalid .marrow file size"); return -2;
-    }
-    fsize = (size_t)fsz_i64;
-    void* hmap = CreateFileMappingA(hfile, NULL, MH_PAGE_READONLY, 0, 0, NULL);
-    if (!hmap) { CloseHandle(hfile); mh_err("CreateFileMappingA failed for .marrow"); return -2; }
-    base = MapViewOfFile(hmap, MH_FILE_MAP_READ, 0, 0, 0);
-    if (!base) { CloseHandle(hmap); CloseHandle(hfile); mh_err("MapViewOfFile failed for .marrow"); return -2; }
-    s->mmap_file = hfile;
-    s->mmap_mapping = hmap;
-#else
-    HANDLE hfile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hfile == INVALID_HANDLE_VALUE) { mh_err("CreateFileA failed for .marrow"); return -2; }
-    LARGE_INTEGER li;
-    if (!GetFileSizeEx(hfile, &li) || li.QuadPart < 72) {
-        CloseHandle(hfile); mh_err("invalid .marrow file size"); return -2;
-    }
-    fsize = (size_t)li.QuadPart;
-    HANDLE hmap = CreateFileMappingA(hfile, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (!hmap) { CloseHandle(hfile); mh_err("CreateFileMappingA failed for .marrow"); return -2; }
-    base = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
-    if (!base) { CloseHandle(hmap); CloseHandle(hfile); mh_err("MapViewOfFile failed for .marrow"); return -2; }
-    s->mmap_file = (void*)hfile;
-    s->mmap_mapping = (void*)hmap;
-#endif
-#else
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { mh_err("open failed for .marrow"); return -2; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 72) {
-        close(fd); mh_err("invalid .marrow file size"); return -2;
-    }
-    fsize = (size_t)st.st_size;
-    base = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) { close(fd); mh_err("mmap failed for .marrow"); return -2; }
-    s->mmap_fd = fd;
-#endif
-    s->mmap_base = base;
-    s->mmap_len = fsize;
-
-    const uint8_t* raw = (const uint8_t*)base;
-    if (toc_offset > fsize || toc_len > fsize - toc_offset) {
+    if (mh_map_model(s, path_ptr, path_len)) return -2;
+    const size_t fsize = s->mmap_len;
+    const uint8_t* raw = (const uint8_t*)s->mmap_base;
+    uint32_t version = fsize >= 72 ? mh_rd_u32(raw + 8) : 0;
+    int grouped = version == 2;
+    if ((version != 1 && !grouped) || (grouped && s->num_experts <= 0) ||
+        toc_offset > fsize || toc_len > fsize - toc_offset) {
         mh_close_mmap(s); mh_err("MRW1 TOC out of bounds"); return -3;
     }
+    int prefetch_on = mh_mmap_prefetch_mode();
     uint64_t pos = toc_offset;
     uint64_t toc_end = toc_offset + toc_len;
-    uint64_t n_ggml = 0;
-    uint64_t n_f32 = 0;
-    uint64_t n_host_moe = 0;
+    uint64_t gpu_min = UINT64_MAX, gpu_max = 0u, gpu_bytes = 0u;
+    uint64_t moe_min = UINT64_MAX, moe_max = 0u, moe_bytes = 0u;
+    int has_gpu = 0, has_moe = 0;
+    uint64_t embed_start = 0, embed_end = 0;
+    const char embed_key[] = "model.language_model.embed_tokens.weight";
+    uint64_t projections = 0, group_start = 0, next_slice = 0;
+
+    /* Pass 1: validate TOC entries and compute GPU/MoE byte spans for sequential prefetch. */
     for (uint64_t i = 0; i < n_tensors; ++i) {
         if (pos + 4u > toc_end) { mh_close_mmap(s); mh_err("truncated MRW1 TOC name_len"); return -3; }
         uint32_t name_len = mh_rd_u32(raw + pos); pos += 4u;
         if (name_len == 0u || name_len >= 512u || pos + name_len + 32u > toc_end) {
             mh_close_mmap(s); mh_err("invalid MRW1 TOC entry"); return -3;
         }
-        const uint8_t* name_ptr = raw + pos; pos += name_len;
+        int lazy_embed = grouped && !s->tie_emb && name_len == sizeof(embed_key) - 1 &&
+            memcmp(raw + pos, embed_key, name_len) == 0;
+        pos += name_len;
         int32_t ggml_type = mh_rd_i32(raw + pos); pos += 4u;
         int32_t rows = mh_rd_i32(raw + pos); pos += 4u;
         int32_t cols = mh_rd_i32(raw + pos); pos += 4u;
@@ -1591,20 +1792,104 @@ MH_API int32_t marrow_hybrid_load_mrw(
         else if (ggml_type == 14 && (cols % 256) == 0) expect_bytes = (uint64_t)rows * ((uint64_t)cols / 256u) * 210u;
         else { mh_close_mmap(s); mh_err("unsupported ggml_type in MRW1"); return -3; }
         if (data_len != expect_bytes) { mh_close_mmap(s); mh_err("MRW1 tensor byte_len mismatch"); return -3; }
+        uint64_t data_end = data_offset + data_len;
+        if (lazy_embed) {
+            if (rows != s->vocab || cols != s->hidden || embed_end || is_host_moe) {
+                mh_close_mmap(s); mh_err("invalid MRW1 input embedding"); return -3;
+            }
+            embed_start = data_offset;
+            embed_end = data_end;
+        }
+        if (grouped && is_host_moe) {
+            /* TOC lengths are logical bytes across every expert, but the
+               first three offsets reference adjacent slices of expert 0. */
+            uint64_t layer = projections / 3, part = projections % 3;
+            if (!part) group_start = next_slice = data_offset;
+            if (layer >= (uint64_t)s->layers || data_offset != next_slice ||
+                !data_len || data_len % s->num_experts) {
+                mh_close_mmap(s); mh_err("invalid MRW1 expert slice"); return -3;
+            }
+            char name[512];
+            memcpy(name, raw + pos - 32 - name_len, name_len);
+            name[name_len] = 0;
+            MhLayer* l = &s->layer_arr[layer];
+            MhHostMat* expected[] = {&l->exp_gate, &l->exp_up, &l->exp_down};
+            if (mh_find_host_mat(s, name) != expected[part]) {
+                mh_close_mmap(s); mh_err("invalid MRW1 expert order"); return -3;
+            }
+            next_slice += data_len / s->num_experts;
+            if (part == 2) {
+                uint64_t stride = next_slice - group_start;
+                if (stride > (fsize - group_start) / s->num_experts) {
+                    mh_close_mmap(s); mh_err("truncated MRW1 expert group"); return -3;
+                }
+                l->expert_stride = (size_t)stride;
+                data_end = group_start + stride * s->num_experts;
+            }
+            projections++;
+        }
+        if (is_host_moe) {
+            has_moe = 1;
+            if (data_offset < moe_min) moe_min = data_offset;
+            if (data_end > moe_max) moe_max = data_end;
+            moe_bytes += data_len;
+        } else {
+            has_gpu = 1;
+            if (data_offset < gpu_min) gpu_min = data_offset;
+            if (data_end > gpu_max) gpu_max = data_end;
+            gpu_bytes += data_len;
+        }
+    }
+
+    if (grouped && projections != (uint64_t)s->layers * 3u) {
+        mh_close_mmap(s); mh_err("missing MRW1 expert group"); return -3;
+    }
+    const uint64_t gap_allow = 64u * 1024u * 1024u;
+    if (prefetch_on && has_gpu && gpu_max > gpu_min && (gpu_max - gpu_min) <= gpu_bytes + gap_allow) {
+#if defined(_WIN32) && defined(MARROW_HYBRID_EMBEDDED)
+        double before = shim_host_now_ms();
+#endif
+        if (embed_end && embed_start >= gpu_min && embed_end <= gpu_max) {
+            mh_prefetch_mmap_range(raw + gpu_min, (size_t)(embed_start - gpu_min));
+            mh_prefetch_mmap_range(raw + embed_end, (size_t)(gpu_max - embed_end));
+            gpu_bytes -= embed_end - embed_start;
+        } else {
+            mh_prefetch_mmap_range(raw + gpu_min, (size_t)(gpu_max - gpu_min));
+        }
+#if defined(_WIN32) && defined(MARROW_HYBRID_EMBEDDED)
+        /* A contiguous read above 16 GiB/s is a cache hint. Avoid hundreds of
+           scatter requests on repeat launches. This only changes I/O hints. */
+        double elapsed = shim_host_now_ms() - before;
+        if (prefetch_on == MH_PREFETCH_AUTO && elapsed > 0.0 &&
+            (double)gpu_bytes > elapsed * (16.0 * 1024 * 1024 * 1024 / 1000.0)) {
+            s->prefetch_experts = NULL;
+        }
+#endif
+    }
+
+    /* Pass 2: upload GPU-resident tensors and bind host-resident MoE views directly to mmap. */
+    pos = toc_offset;
+    uint64_t n_ggml = 0;
+    uint64_t n_f32 = 0;
+    uint64_t n_host_moe = 0;
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        uint32_t name_len = mh_rd_u32(raw + pos); pos += 4u;
+        const uint8_t* name_ptr = raw + pos; pos += name_len;
+        int32_t ggml_type = mh_rd_i32(raw + pos); pos += 4u;
+        int32_t rows = mh_rd_i32(raw + pos); pos += 4u;
+        int32_t cols = mh_rd_i32(raw + pos); pos += 4u;
+        uint8_t is_host_moe = raw[pos]; pos += 4u;
+        uint64_t data_offset = mh_rd_u64(raw + pos); pos += 8u;
+        uint64_t data_len = mh_rd_u64(raw + pos); pos += 8u;
 
         char name[512];
         memcpy(name, name_ptr, name_len); name[name_len] = '\0';
         const uint8_t* tdata = raw + data_offset;
         if (is_host_moe) {
-            MhHostMat* hm = mh_find_host_mat(s, name);
-            if (!hm) { mh_close_mmap(s); mh_err("unknown host MoE tensor in MRW1"); return -4; }
-            mh_free_host_mat(hm);
-            hm->data = (uint8_t*)tdata;
-            hm->bytes = (size_t)data_len;
-            hm->ggml_type = ggml_type;
-            hm->rows = rows;
-            hm->cols = cols;
-            hm->is_mmap = 1;
+            if (mh_bind_expert(s, name, ggml_type, rows, cols, data_offset, data_len)) {
+                mh_close_mmap(s);
+                return -4;
+            }
             n_host_moe += 1u;
             n_ggml += 1u;
             continue;
@@ -1616,13 +1901,38 @@ MH_API int32_t marrow_hybrid_load_mrw(
         }
         mh_free_mat(m);
         if (mp_cuMemAlloc(&m->ptr, (size_t)data_len) != 0) { mh_close_mmap(s); mh_err("oom uploading MRW1 tensor"); return -5; }
-        if (mp_cuH2D(m->ptr, tdata, (size_t)data_len) != 0) { mh_free_mat(m); mh_close_mmap(s); mh_err("h2d failed for MRW1 tensor"); return -6; }
+        if (m == &s->embed && embed_end) {
+            s->embed_ready = (uint8_t*)calloc((size_t)s->vocab, 1);
+            if (!s->embed_ready) { mh_close_mmap(s); mh_err("oom tracking embeddings"); return -5; }
+            s->embed_source = tdata;
+            s->embed_row_bytes = (size_t)data_len / s->vocab;
+        } else if (mp_cuH2D(m->ptr, tdata, (size_t)data_len) != 0) {
+            mh_free_mat(m); mh_close_mmap(s); mh_err("h2d failed for MRW1 tensor"); return -6;
+        }
         m->ggml_type = ggml_type; m->rows = rows; m->cols = cols;
         if (ggml_type == 0) n_f32 += 1u;
         else n_ggml += 1u;
     }
     if (n_host_moe == 0u) {
         mh_close_mmap(s);
+    } else if (prefetch_on == MH_PREFETCH_ALL && has_moe && moe_max > moe_min) {
+        uint64_t ram = mh_total_phys_ram_bytes();
+        if (ram && moe_bytes <= (ram * 3u) / 4u) {
+            if ((moe_max - moe_min) <= moe_bytes + gap_allow) {
+                mh_prefetch_mmap_range(raw + moe_min, (size_t)(moe_max - moe_min));
+            } else {
+                for (int li = 0; li < s->layers; ++li) {
+                    MhLayer* l = &s->layer_arr[li];
+                    if (l->expert_stride) {
+                        mh_prefetch_mmap_range(l->exp_gate.data, l->expert_stride * s->num_experts);
+                        continue;
+                    }
+                    if (l->exp_gate.is_mmap && l->exp_gate.data) mh_prefetch_mmap_range(l->exp_gate.data, l->exp_gate.bytes);
+                    if (l->exp_up.is_mmap && l->exp_up.data) mh_prefetch_mmap_range(l->exp_up.data, l->exp_up.bytes);
+                    if (l->exp_down.is_mmap && l->exp_down.data) mh_prefetch_mmap_range(l->exp_down.data, l->exp_down.bytes);
+                }
+            }
+        }
     }
     if (out_ggml) *out_ggml = n_ggml;
     if (out_f32) *out_f32 = n_f32;
@@ -1695,9 +2005,13 @@ static int mh_forward_decode1_devpos_graph(MhSession* s) {
                 if (mp_cuLaunch(k_gdn_seq, (unsigned int)s->lin_v_heads, 1, 1, bdim, 1, 1, smem, s->stream, gp, NULL) != 0) return -4;
             }
             unsigned int rg_bdim = (unsigned int)(((s->lin_vd + 31) / 32) * 32);
-            void* rgp[7] = { &s->d_y_tmp, &s->d_z, &l->ssm_norm.ptr, &s->d_y_tmp, &s->lin_v_heads, &s->lin_vd, &s->eps };
+            int32_t perm_k = (l->out_proj.ggml_type >= 8 && s->lin_k_heads > 0 &&
+                              s->lin_v_heads > s->lin_k_heads && (s->lin_v_heads % s->lin_k_heads) == 0)
+                             ? s->lin_k_heads : 0;
+            MhCUdeviceptr rms_out = (perm_k > 0) ? s->d_qkv : s->d_y_tmp;
+            void* rgp[8] = { &s->d_y_tmp, &s->d_z, &l->ssm_norm.ptr, &rms_out, &s->lin_v_heads, &s->lin_vd, &s->eps, &perm_k };
             if (mp_cuLaunch(k_rms_gated, 1, (unsigned int)s->lin_v_heads, 1, rg_bdim, 1, 1, 0, s->stream, rgp, NULL) != 0) return -4;
-            if (mh_linear(s, &l->out_proj, 1, s->d_y_tmp, s->d_norm, 0) != 0) return -2;
+            if (mh_linear(s, &l->out_proj, 1, rms_out, s->d_norm, 0) != 0) return -2;
         } else {
             int q8_ok = 0;
             if ((h & 31) == 0 && (l->q_proj.ggml_type >= 8 || l->k_proj.ggml_type >= 8 || l->v_proj.ggml_type >= 8)) {
@@ -1868,6 +2182,7 @@ MH_API int32_t marrow_hybrid_draft_mtp(uint64_t handle, int32_t last_token, int3
     const MhMat* head = s->mtp_lm_head.ptr ? &s->mtp_lm_head : (s->tie_emb ? &s->embed : &s->lm_head);
     for (int32_t step = 0; step < k; ++step) {
         if (mp_cuH2D(s->d_mtp_tok, &cur_tok, sizeof(int32_t)) != 0) return -4;
+        if (mh_ensure_embeddings(s, &cur_tok, 1) != 0) return -4;
         if (mh_embed_tokens(s, s->d_mtp_tok, 1, s->d_mtp_emb) != 0) return -4;
         void* enp[7] = { &s->d_mtp_emb, &s->mtp_enorm.ptr, &s->d_mtp_en, &one, &h, &s->eps, &unit1 };
         void* hnp[7] = { &cur_h, &s->mtp_hnorm.ptr, &s->d_mtp_hn, &one, &h, &s->eps, &unit1 };

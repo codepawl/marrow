@@ -94,7 +94,7 @@ Verified on Windows RTX 3060 ([hybrid_backlog_pc.json](../results/hybrid_backlog
   - Vector-accum AVX2+FMA + `_mm_prefetch` + worker pool (`MCM_MAX_WORKERS=16`): `prefill_ms=334.809 ms`, `decode_tps=22.84 tok/s` (`20.4x` speedup), exact output `' Paris.\nThe capital of France is Paris.\nThe'` (`[11751,13,198,760,6511,314,9338,369,11751,13,198,760]`)
   - Live multi-turn `marrow_run chat qwen3.5-35b-a3b --no-think`: `done in 18.02s (342q/391f)`, Turn 1 `"Paris"` (`20.93 tok/s`), Turn 2 `"Seine"` (`25.28 tok/s`), `vram=7.57 GB free/12.00 GB`
 - Daily CLI UX (`marrow_run doctor`, `marrow_run models`, short-name resolution, `qwen35`/`qwen35moe` auto-routing, native Qwen3.5 special token IDs `248045`/`248046`/`248068`/`248069` with clean stop-marker holdback, global install via `scripts/install.ps1 -Global`, modular `skill/SKILL.md` + `skill/recipes/`).
-- All Wave E0-E5 gates (`6/6` PASS, `SKILL_COVERAGE: OK 20 symbols`, `GPU_E5_OK leak=0`), Demo WOW 1 (`status=ok`, `leak=0`), and all 4 workspace examples pass on Windows.
+- All Wave E0-E5 gates (`6/6` PASS, `SKILL_COVERAGE: OK 20 symbols`, `GPU_E5_OK leak=0`), the standalone zero-Python native training demo (`status=ok`, `leak=0`), and all 4 workspace examples pass on Windows.
 - Full workspace checks: `blood check --all-errors` PASS, `blood test` `198/198 PASS` (Win + Mac M5), release builds `marrow_run`, `marrow_serve`, `marrow_bench` (Win + Mac M5) and `marrow_mcp` (Win) PASS, `./marrow_run doctor --json`, `./marrow_run models --json`, `./marrow_run hybrid --help`, and `--version` PASS (Mac M5).
 
 ## Wave 1 to 4 and Swarm CUDA optimizations (`v0.3.7`)

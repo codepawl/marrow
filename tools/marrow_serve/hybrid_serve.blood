@@ -24,12 +24,6 @@ fn hybrid_srv_ends_with(s: str, suffix: str) -> bool {
     true
 }
 
-fn hybrid_srv_is_moe_expert(hf_name: str) -> bool {
-    hybrid_srv_ends_with(hf_name, ".mlp.experts.gate_proj")
-        || hybrid_srv_ends_with(hf_name, ".mlp.experts.up_proj")
-        || hybrid_srv_ends_with(hf_name, ".mlp.experts.down_proj")
-}
-
 fn hybrid_srv_kv_u64(hdr: [u8], key: str, default_val: u64) -> u64 {
     if gguf.find_kv(hdr, key) is .Some(entry) {
         if entry.as_u64(hdr) is .Some(v) { return v }
@@ -240,12 +234,6 @@ fn hybrid_srv_load_model(
             ServeGpuSys.hybrid_close(handle)
             return .Err("bad tensor span for ${hf_name}")
         }
-        let raw = Vec.with_capacity<u8>(span.len)
-        for _k in 0u64..span.len { raw.push(0u8) }
-        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
-            ServeGpuSys.hybrid_close(handle)
-            return .Err("failed reading tensor ${hf_name}")
-        }
         let cols: u64 = if t_info.n_dims >= 1u32 { t_info.dims[0u64] } else { 1u64 }
         let rows: u64 = 1u64
         for di in 1u32..t_info.n_dims { rows = rows * t_info.dims[di.to_u64()] }
@@ -255,11 +243,16 @@ fn hybrid_srv_load_model(
             err => { ServeGpuSys.hybrid_close(handle); return .Err("ggml geometry error: ${err}") }
         }
         let nb = std.bytes.of_str(hf_name)
-        if hybrid_srv_is_moe_expert(hf_name) {
-            let rc = ServeGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), gtype.to_i32(), raw.view_of(), raw.len(), rows.to_i32(), cols.to_i32())
+        if marrow_io.is_moe_expert_tensor(hf_name) {
+            let rc = ServeGpuSys.hybrid_map_expert(handle, pb.view_of(), pb.len(), nb.view_of(), nb.len(), gtype.to_i32(), span.offset, span.len, rows.to_i32(), cols.to_i32())
             if rc != 0i32 { ServeGpuSys.hybrid_close(handle); return .Err("load_tensor ${hf_name} failed (${rc}): ${hybrid_srv_last_error()}") }
             n_loaded += 1u64
             continue
+        }
+        let raw = Vec.filled<u8>(span.len, 0u8)
+        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
+            ServeGpuSys.hybrid_close(handle)
+            return .Err("failed reading tensor ${hf_name}")
         }
         let is_2d = t_info.n_dims == 2u32
         let is_conv = hybrid_srv_ends_with(hf_name, ".linear_attn.conv1d.weight")

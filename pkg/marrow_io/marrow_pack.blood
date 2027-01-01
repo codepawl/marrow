@@ -3,6 +3,9 @@ namespace marrow_io
 
 pub const MRW1_HEADER_BYTES: u64 = 72u64
 pub const MRW1_VERSION: u32 = 1u32
+// Version 2 keeps the MRW1 envelope. Each host layer stores gate, up and down
+// for expert zero, then the same three slices for expert one, and so on.
+pub const MRW1_EXPERT_VERSION: u32 = 2u32
 pub const MRW1_ALIGN_BYTES: u64 = 4096u64
 
 pub fn align_up_4096(n: u64) -> u64 {
@@ -156,7 +159,7 @@ pub fn decode_mrw_header(bytes: [u8]) -> MrwHeader fails { marrow_core.MarrowErr
         fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 header magic or truncated file" }
     }
     let version = std.bytes.load_u32_le(bytes, 8u64)
-    if version != MRW1_VERSION {
+    if version != MRW1_VERSION && version != MRW1_EXPERT_VERSION {
         fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 version ${version}" }
     }
     MrwHeader {
@@ -259,6 +262,9 @@ pub fn decode_mrw_tokenizer(buf: [u8]) -> MrwTokenizerBlob fails { marrow_core.M
     let bos_id = std.bytes.load_u32_le(buf, off); off += 4u64
     let eos_id = std.bytes.load_u32_le(buf, off); off += 4u64
     let n_tok = std.bytes.load_u32_le(buf, off).to_u64(); off += 4u64
+    if n_tok > (buf.len() - off) / 12u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 token count" }
+    }
     let tokens = Vec.with_capacity<str>(n_tok)
     let scores = Vec.with_capacity<f32>(n_tok)
     let token_types = Vec.with_capacity<u32>(n_tok)
@@ -277,9 +283,15 @@ pub fn decode_mrw_tokenizer(buf: [u8]) -> MrwTokenizerBlob fails { marrow_core.M
         fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 merge count" }
     }
     let n_m = std.bytes.load_u32_le(buf, off).to_u64(); off += 4u64
+    if n_m > (buf.len() - off) / 4u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 merge count" }
+    }
     let merges = Vec.with_capacity<str>(n_m)
     for _i in 0u64..n_m {
         merges.push(mrw_read_str(buf, mut off)?)
+    }
+    if off != buf.len() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "extra MRW1 tokenizer bytes" }
     }
     MrwTokenizerBlob {
         kind: move kind,
@@ -290,4 +302,131 @@ pub fn decode_mrw_tokenizer(buf: [u8]) -> MrwTokenizerBlob fails { marrow_core.M
         token_types: move token_types,
         merges: move merges,
     }
+}
+
+/// Validate lengths before allocating buffers. MRW1 writes contiguous sections
+/// followed by aligned payloads. The tokenizer may be absent.
+pub fn validate_mrw_header(h: view MrwHeader, size: u64) fails { marrow_core.MarrowError } {
+    if (h.version != MRW1_VERSION && h.version != MRW1_EXPERT_VERSION)
+        || h.flags != 0u32 || h.meta_offset != MRW1_HEADER_BYTES || h.meta_len == 0u64
+        || h.meta_len > 1048576u64 || h.tok_len > 268435456u64 || h.toc_len > 67108864u64
+        || h.tok_offset != h.meta_offset + h.meta_len || h.toc_offset != h.tok_offset + h.tok_len
+        || h.toc_offset + h.toc_len > size || h.n_tensors == 0u64 || h.n_tensors > h.toc_len / 37u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 section bounds or tensor count" }
+    }
+}
+
+@derive(Copy)
+pub struct MrwStorage {
+    pub gpu_bytes: u64
+    pub host_bytes: u64
+    pub host_count: u64
+    pub f16_count: u64
+}
+
+pub fn is_moe_expert_tensor(name: str) -> bool {
+    str_ends_with(name, ".mlp.experts.gate_proj") || str_ends_with(name, ".mlp.experts.up_proj")
+        || str_ends_with(name, ".mlp.experts.down_proj")
+}
+
+/// Validate the index without reading tensor payloads or initializing CUDA.
+pub fn inspect_mrw_toc(h: view MrwHeader, toc: [u8], size: u64, shape: [i32]) -> MrwStorage fails { marrow_core.MarrowError } {
+    validate_mrw_header(h, size)?
+    if toc.len() != h.toc_len || shape.len() != 19u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 index" }
+    }
+    let stats = MrwStorage { gpu_bytes: 0u64, host_bytes: 0u64, host_count: 0u64, f16_count: 0u64 }
+    let pos = 0u64
+    let lower = align_up_4096(h.toc_offset + h.toc_len)
+    let grouped = h.version == MRW1_EXPERT_VERSION
+    let group_start = 0u64
+    let names = Map.new<str, u32>()
+    for _i in 0u64..h.n_tensors {
+        if pos + 4u64 > toc.len() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 name length" }
+        }
+        let n = std.bytes.load_u32_le(toc, pos).to_u64()
+        pos += 4u64
+        if n == 0u64 || n >= 512u64 || pos + n + 32u64 > toc.len() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 tensor name or missing fields" }
+        }
+        let name = std.text.from_utf8_slice(toc[pos..pos + n]) catch {
+            _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 tensor name encoding" }
+        }
+        for j in pos..pos + n {
+            if toc[j] == 0u8 { fail marrow_core.MarrowError.InvalidArchive { detail: "NUL in MRW1 tensor name" } }
+        }
+        if names.lookup(name.clone()).is_some() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate or invalid MRW1 tensor name" }
+        }
+        let expert = is_moe_expert_tensor(name)
+        let down = expert && str_ends_with(name, ".mlp.experts.down_proj")
+        if grouped && expert {
+            let layer = stats.host_count / 3u64
+            let part = stats.host_count % 3u64
+            let proj = if part == 0u64 { "gate" } else if part == 1u64 { "up" } else { "down" }
+            if name != "model.language_model.layers.${layer}.mlp.experts.${proj}_proj" {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 expert order" }
+            }
+        }
+        names.insert(name, 1u32)
+        pos += n
+        let ty = std.bytes.load_u32_le(toc, pos)
+        let rows = std.bytes.load_u32_le(toc, pos + 4u64).to_u64()
+        let cols = std.bytes.load_u32_le(toc, pos + 8u64).to_u64()
+        let host = std.bytes.load_u32_le(toc, pos + 12u64)
+        let start = std.bytes.load_u64_le(toc, pos + 16u64)
+        let len = std.bytes.load_u64_le(toc, pos + 24u64)
+        pos += 32u64
+        let inside = grouped && expert && stats.host_count % 3u64 != 0u64
+        if (inside && start != lower) || (!inside && (start < lower || start % MRW1_ALIGN_BYTES != 0u64))
+            || start > size || len > size - start || (grouped && !expert && stats.host_count > 0u64)
+            || rows == 0u64 || cols == 0u64 || rows > 2147483647u64 || cols > 2147483647u64
+            || host > 1u32 || (host == 1u32) != expert {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 payload bounds, dimensions or host flag" }
+        }
+        if ty != 0u32 && ty != 1u32 && ty != 8u32 && ty != 12u32 && ty != 13u32 && ty != 14u32 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 tensor type" }
+        }
+        let (block, bytes_per_block) = ggml_type_geometry(ty)?
+        if cols % block != 0u64 || len != rows * (cols / block) * bytes_per_block {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 tensor byte length mismatch" }
+        }
+        lower = start + len
+        if expert {
+            let height = if down { shape[1u64] } else { shape[17u64] }
+            let width = if down { shape[17u64] } else { shape[1u64] }
+            if rows != height.to_u64() * shape[15u64].to_u64() || cols != width.to_u64() {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 expert dimensions disagree with model shape" }
+            }
+            if grouped {
+                // Offsets point at the first expert. Lengths count all experts.
+                let count = shape[15u64].to_u64()
+                if count == 0u64 || len % count != 0u64 {
+                    fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 expert count" }
+                }
+                if !inside { group_start = start }
+                lower = start + len / count
+                if stats.host_count % 3u64 == 2u64 {
+                    let stride = lower - group_start
+                    if stride > (size - group_start) / count {
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "truncated MRW1 expert group" }
+                    }
+                    lower = group_start + stride * count
+                }
+            }
+            stats.host_count += 1u64
+            stats.host_bytes += len
+        } else {
+            stats.gpu_bytes += len
+            if ty == 1u32 { stats.f16_count += 1u64 }
+        }
+    }
+    if grouped && (stats.host_count == 0u64 || stats.host_count != 3u64 * shape[3u64].to_u64()) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "missing MRW1 expert group" }
+    }
+    if pos != toc.len() || stats.gpu_bytes == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "inconsistent MRW1 tensor index" }
+    }
+    stats
 }

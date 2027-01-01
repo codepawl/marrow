@@ -422,12 +422,12 @@ extern "C" __global__ void h_gated_delta_net_seq_f32(
     }
 }
 
-extern "C" __global__ void h_rms_norm_gated_f32(
+extern "C" __global__ void h_rms_norm_gated_permute_f32(
     const float* x,
     const float* __restrict__ z,
     const float* __restrict__ w,
     float* out,
-    int32_t num_v_heads, int32_t head_v_dim, float eps
+    int32_t num_v_heads, int32_t head_v_dim, float eps, int32_t perm_k_heads
 ) {
     __shared__ float s_sum[32];
     const int row = (int)blockIdx.x;
@@ -445,8 +445,14 @@ extern "C" __global__ void h_rms_norm_gated_f32(
     for (int k = 0; k < n_warps && k < 32; ++k) tot += s_sum[k];
     const float inv = rsqrtf(tot / (float)head_v_dim + eps);
     if (j < head_v_dim) {
+        int dst_hv = hv;
+        if (perm_k_heads > 0 && num_v_heads > perm_k_heads && (num_v_heads % perm_k_heads) == 0) {
+            const int ratio = num_v_heads / perm_k_heads;
+            dst_hv = (hv % ratio) * perm_k_heads + (hv / ratio);
+        }
+        const size_t dst_base = ((size_t)row * (size_t)num_v_heads + (size_t)dst_hv) * (size_t)head_v_dim;
         const float g = z[base + j];
-        out[base + j] = val * inv * w[j] * (g / (1.0f + __expf(-g)));
+        out[dst_base + j] = val * inv * w[j] * (g / (1.0f + __expf(-g)));
     }
 }
 

@@ -165,6 +165,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     else:
         data = json.loads(proc.stdout)
         print(f"model: {args.model}")
+        if data.get("format") == "mrw1":
+            print(f"MRW1 {data['arch']} | {data['layers']} layers | {data['n_tensors']} tensors")
+            print(f"GPU weights: {data['gpu_weight_bytes']} B | host weights: {data['host_weight_bytes']} B")
+            return 0
         print(f"weights: {data['weights']} | nodes: {data['nodes']}")
         for input_index, item in enumerate(data["inputs"]):
             print(f"  input[{input_index}] {item['name']}: {item['dtype']} {item['shape']}")

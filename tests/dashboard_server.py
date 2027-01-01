@@ -129,9 +129,11 @@ def check_live(project, port):
     assert [p["step"] for p in points] == [6, 7]
     assert points[-1]["gradients"] == 45
     with log.open("ab") as stream:
-        stream.write(b'\ninvalid\n{"step":"7"}\n{"step":7,"loss":NaN,"tok_s":1e500}\n')
+        stream.write(b'\ninvalid\n{"step":"7"}\n{"step":7,"loss":NaN,"tok_s":1e500,"lr":'
+                     + str(10**400).encode() + b'}\n')
     points = call(port, route)["points"]
     assert [p["step"] for p in points] == [6, 7, 8] and "loss" not in points[-1]
+    assert "lr" not in points[-1] and "tok_s" not in points[-1]
     assert call(port, route + "/metrics.jsonl") == log.read_bytes()
     log.write_bytes(initial)
     assert call(port, route)["points"] == [row["latest"]]

@@ -1,0 +1,182 @@
+/// Shared offline MRW1 validation for inspection, discovery, fit and hybrid execution.
+namespace marrow_run
+
+struct MrwMeta {
+    pub arch: str
+    pub shape: Vec<i32>
+    pub is_lin: Vec<i32>
+    pub rms_eps: f32
+    pub rope_theta: f32
+    pub eos_token_id: u32
+    pub bos_token_id: u32
+    pub vocab: u64
+    pub n_tensors: u64
+    pub n_host_moe: u64
+}
+
+fn mrw_parse_meta(bytes: [u8]) -> MrwMeta fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 meta JSON" }
+    }
+    let root = doc.root()
+    let .Some(fmt) = root.get("format") else { fail marrow_core.MarrowError.InvalidArchive { detail: "missing MRW1 format" } }
+    if (fmt.as_str() ?? "") != "mrw1" { fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 metadata format" } }
+    let .Some(an) = root.get("arch") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing arch" } }
+    let .Some(arch) = an.as_str() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 arch must be string" } }
+    let shape = Vec.new<i32>()
+    let .Some(shn) = root.get("shape") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing shape" } }
+    if shn.len() != 19u64 || (arch != "qwen35" && arch != "qwen35moe") {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 architecture or shape" }
+    }
+    for i in 0u64..shn.len() {
+        let .Some(el) = shn.at(i) else { break }
+        let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 shape element must be int" } }
+        if v < 0i64 || v > 1048576i64 || (i < 14u64 && v == 0i64) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 dimension" }
+        }
+        shape.push(v.to_i32())
+    }
+    if shape.len() != 19u64 || shape[3u64] > 4096i32 || shape[5u64] % shape[6u64] != 0i32
+        || shape[7u64] != 256i32 || shape[8u64] > shape[7u64] || shape[8u64] % 2i32 != 0i32
+        || shape[10u64] % shape[9u64] != 0i32 || shape[12u64] > 1024i32 || shape[13u64] != 4i32
+        || shape[14u64] > 1i32 || (arch == "qwen35moe") != (shape[15u64] > 0i32)
+        || (shape[15u64] > 0i32 && (shape[16u64] == 0i32 || shape[16u64] > 64i32 || shape[16u64] > shape[15u64] || shape[17u64] == 0i32)) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 geometry" }
+    }
+    let is_lin = Vec.new<i32>()
+    let .Some(ln) = root.get("is_lin") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing is_lin" } }
+    for i in 0u64..ln.len() {
+        let .Some(el) = ln.at(i) else { break }
+        let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 is_lin element must be int" } }
+        if v != 0i64 && v != 1i64 { fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 layer type" } }
+        is_lin.push(v.to_i32())
+    }
+    let rms_eps = if root.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-6f64).to_f32() } else { 1.0e-6f32 }
+    let rope_theta = if root.get("rope_theta") is .Some(n) { (n.as_f64() ?? 10000000.0f64).to_f32() } else { 10000000.0f32 }
+    let eos_id = if root.get("eos_token_id") is .Some(n) { (n.as_i64() ?? 0i64).to_u32() } else { 0u32 }
+    let bos_id = if root.get("bos_token_id") is .Some(n) { (n.as_i64() ?? 0i64).to_u32() } else { 0u32 }
+    let vocab = if root.get("vocab") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let n_tensors = if root.get("n_tensors") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let n_host_moe = if root.get("n_host_moe") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    if is_lin.len() != shape[3u64].to_u64() || vocab != shape[4u64].to_u64() || n_host_moe > n_tensors
+        || rms_eps.is_nan() || rms_eps.is_infinite() || rms_eps < 0.0f32
+        || rope_theta.is_nan() || rope_theta.is_infinite() || rope_theta <= 0.0f32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "inconsistent MRW1 metadata" }
+    }
+    MrwMeta {
+        arch: arch.clone(),
+        shape: move shape,
+        is_lin: move is_lin,
+        rms_eps: rms_eps,
+        rope_theta: rope_theta,
+        eos_token_id: eos_id,
+        bos_token_id: bos_id,
+        vocab: vocab,
+        n_tensors: n_tensors,
+        n_host_moe: n_host_moe,
+    }
+}
+
+fn mrw_read_span(path: [u8], offset: u64, count: u64) -> Vec<u8> needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    let bytes = Vec.filled<u8>(count, 0u8)
+    if DiskFsSys.pread_bytes(path, path.len(), offset, mut bytes, count) != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "cannot read MRW1 section" }
+    }
+    bytes
+}
+
+fn mrw_index(path: [u8], size: u64) -> (marrow_io.MrwHeader, MrwMeta, marrow_io.MrwStorage) needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    let head = mrw_read_span(path, 0u64, marrow_io.MRW1_HEADER_BYTES)?
+    let h = marrow_io.decode_mrw_header(head.view_of())?
+    marrow_io.validate_mrw_header(h, size)?
+    let bytes = mrw_read_span(path, h.meta_offset, h.meta_len)?
+    let meta = mrw_parse_meta(bytes.view_of())?
+    let toc = mrw_read_span(path, h.toc_offset, h.toc_len)?
+    let stats = marrow_io.inspect_mrw_toc(h, toc.view_of(), size, meta.shape.view_of())?
+    if meta.n_tensors != h.n_tensors || meta.n_host_moe != stats.host_count {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "inconsistent MRW1 counts" }
+    }
+    (move h, move meta, stats)
+}
+
+fn inspect_mrw(path: str, json: bool) -> u8 needs { DiskFsSys, std.sys.Stdio } {
+    let pb = std.bytes.of_str(path)
+    let size = DiskFsSys.file_size(pb.view_of(), pb.len())
+    let (h, m, st) = mrw_index(pb.view_of(), size) catch {
+        err => { emit_error(json, 4u8, "MRW1 index error: ${err}"); return 4u8 }
+    }
+    let tok = h.tok_len > 0u64
+    let depth = m.shape[3u64]
+    if json {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"mrw1\",\"version\":${h.version},\"arch\":\"${m.arch}\",\"layers\":${depth},\"vocab\":${m.vocab},\"has_tokenizer\":${tok},\"n_tensors\":${m.n_tensors},\"n_host_moe\":${m.n_host_moe},\"f16_tensors\":${st.f16_count},\"gpu_weight_bytes\":${st.gpu_bytes},\"host_weight_bytes\":${st.host_bytes},\"file_bytes\":${size}}\n") catch { _ => return 5u8 }
+    } else {
+        std.sys.Stdio.write_out("MRW1 ${m.arch}, ${depth} layers, ${m.n_tensors} tensors, embedded tokenizer=${tok}\nGPU weights ${st.gpu_bytes} B, mapped host weights ${st.host_bytes} B\n") catch { _ => return 5u8 }
+    }
+    0u8
+}
+
+fn run_mrw_inspect(args: [str]) -> u8 needs { DiskFsSys, std.sys.Stdio } {
+    let json = wants_json_output(args)
+    let i = 2u64
+    while i < args.len() {
+        if args[i] == "--json" { json = true }
+        else if args[i] == "--format" && i + 1u64 < args.len() && (args[i + 1u64] == "text" || args[i + 1u64] == "json") {
+            i += 1u64
+            json = args[i] == "json"
+        } else {
+            emit_error(json, 2u8, "usage: marrow_run inspect MODEL.marrow [--json]")
+            return 2u8
+        }
+        i += 1u64
+    }
+    let path = match resolve_model_arg(args[1u64].clone()) {
+        .Ok(p) => p
+        .Err(msg) => { emit_error(json, 3u8, msg); return 3u8 }
+    }
+    inspect_mrw(path, json)
+}
+
+/// Session estimate for the hybrid CUDA engine. Only full attention layers
+/// reserve Q8_0 KV. Mapped expert weights stay on the host.
+fn mrw_fit(meta: view MrwMeta, weights: u64, free: u64, target: u64) -> marrow_io.FitRecommendation {
+    let s = meta.shape.view_of()
+    let h = s[1u64].to_u64()
+    let ff = s[2u64].to_u64()
+    let q = s[5u64].to_u64() * s[7u64].to_u64()
+    let kv = s[6u64].to_u64() * s[7u64].to_u64()
+    let vh = s[10u64].to_u64()
+    let kd = s[11u64].to_u64()
+    let val = vh * s[12u64].to_u64()
+    let conv = 2u64 * s[9u64].to_u64() * kd + val
+    let linear = 0u64
+    for i in 0u64..meta.is_lin.len() {
+        if meta.is_lin[i] == 1i32 { linear += 1u64 }
+    }
+    let full = meta.is_lin.len() - linear
+    let kv_step = full * 2u64 * (kv / 32u64) * 34u64
+    let tmp = if h > val { h } else { val }
+    let shared = s[18u64].to_u64()
+    let scratch_step = 4u64 * (1u64 + s[8u64].to_u64() + 2u64 * h + 2u64 * conv + val
+        + 2u64 * vh + tmp + 6u64 * q + 3u64 * kv + 2u64 * ff + s[15u64].to_u64() + 2u64 * shared + 1u64)
+    let max_k = 2u64 * h
+    let widths = [ff, val, q, shared]
+    for i in 0u64..widths.len() { if widths[i] > max_k { max_k = widths[i] } }
+    let state = linear * (conv * 3u64 + val * kd)
+    let fixed = 16777216u64 + 4u64 * (state + meta.vocab + 7u64 * h + 259u64)
+        + 8u64 * ((max_k + 31u64) / 32u64) * 48u64
+    let budget = (free / 100u64) * 85u64
+    let seq = target
+    while seq > 256u64 && weights + fixed + seq * (scratch_step + kv_step) > budget {
+        seq /= 2u64
+        if seq < 256u64 { seq = 256u64 }
+    }
+    let cache = seq * kv_step
+    let scratch = fixed + seq * scratch_step
+    let total = weights + cache + scratch
+    marrow_io.FitRecommendation {
+        fits: total <= budget, weight_mode: 1u8, kv_dtype: 2u8, max_seq: seq, budget_bytes: budget,
+        report: marrow_io.FitMemoryReport {
+            weight_bytes: weights, kv_bytes: cache, scratch_bytes: scratch, total_bytes: total,
+        },
+    }
+}

@@ -19,7 +19,7 @@ BIN = Path(os.environ.get("MARROW_BIN_DIR", ROOT / "build")).resolve()
 REGISTRY = Path(os.environ.get("MARROW_HOME", Path.home() / ".marrow")) / "models"
 TOOLS = {"hub": "hub", "serve": "serve", "mcp": "mcp", "bench": "bench"}
 NATIVE = {"doctor", "chat", "generate", "train", "inspect", "export", "eval", "fit", "perplexity",
-          "quantize", "hybrid", "finetune", "merge-lora", "ls", "models"}
+          "quantize", "pack", "hybrid", "finetune", "merge-lora", "ls", "models"}
 COMMANDS = NATIVE | set(TOOLS) | {"dashboard", "new", "templates", "register", "registry", "resume", "benchmark", "pull"}
 HELP = """marrow   |   Build, train and run models
 usage: marrow COMMAND [options]
@@ -40,7 +40,7 @@ usage: marrow COMMAND [options]
 
   Local models
     register NAME PATH   registry   models   fit   chat   perplexity
-    pull   hub   quantize   finetune   merge-lora   eval   hybrid
+    pull   hub   pack   quantize   finetune   merge-lora   eval   hybrid
 
   Tools
     doctor   serve   bench   mcp   --version
@@ -72,9 +72,9 @@ def register(argv):
     path = opt.path.expanduser().resolve()
     if not opt.name.isascii() or not opt.name.replace("-", "").replace("_", "").isalnum():
         parser.error("Use letters, digits, - or _ for aliases.")
-    if not ((path.is_file() and path.suffix.lower() == ".gguf") or
+    if not ((path.is_file() and path.suffix.lower() in (".gguf", ".marrow")) or
             (path / "meta.json").is_file() or (path / "config.json").is_file()):
-        parser.error("Choose a checkpoint directory, a model folder or a GGUF file.")
+        parser.error("Choose a checkpoint directory, a model folder, a GGUF file or a .marrow file.")
     REGISTRY.mkdir(parents=True, exist_ok=True)
     with (REGISTRY / (opt.name + ".json")).open("x", encoding="utf8") as f:
         json.dump(str(path), f)

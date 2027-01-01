@@ -86,7 +86,7 @@ def check(binary: Path) -> None:
     doc_res = replies[-5]["result"]
     assert not doc_res["isError"]
     doc_json = json.loads(doc_res["content"][0]["text"])
-    assert doc_json["status"] == "ok" and doc_json["pure_core_packages"] == 7 and doc_json["core_unsafe"] == 0 and "cuda_sm" in doc_json, doc_json
+    assert doc_json["status"] == "ok" and doc_json["pure_core_packages"] == 11 and doc_json["core_unsafe"] == 0 and "cuda_sm" in doc_json, doc_json
     mod_res = replies[-4]["result"]
     assert not mod_res["isError"]
     mod_json = json.loads(mod_res["content"][0]["text"])

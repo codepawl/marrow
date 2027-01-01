@@ -302,4 +302,6 @@ fn detect_chat_format(model_type: str, template_hint: str) -> ChatFormat
 //   marrow_run models [--json]                  // alias: ls
 //   marrow_run chat <name|path> [--system <text>] [--no-think] [--temp F] [--top-k K] [--top-p P] [--seed N]
 //   marrow_run generate <name|path> [--prompt <text>] [--no-think] [--max-tokens N] [--temp F] [--json]
-//   marrow_run hybrid <name|model.gguf> [--chat] [--prompt <text> | --tokens 760,6511,...] [--tokenizer <tokenizer.json>] [--max-tokens N] [--max-seq T] [--ignore-eos] [--mtp-draft-k K] [--bench] [--json] [--format text|json]
+//   marrow_run pack <name|model.gguf> -o model.marrow [--json]
+//   marrow_run inspect model.marrow [--json]
+//   marrow_run hybrid <name|model.gguf|model.marrow> [--chat] [--prompt <text> | --tokens 760,6511,...] [--tokenizer <tokenizer.json>] [--max-tokens N] [--max-seq T] [--ignore-eos] [--mtp-draft-k K] [--bench] [--json] [--format text|json]

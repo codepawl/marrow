@@ -42,6 +42,68 @@ uv run --no-project python tools/marrow_cli.py doctor --json
 
 The command prints one JSON object with `blood_bin`, `cuda_gpu`, `metal_gpu`, `marrow_run_ready`, `recommended_backend`, `core_caps`, and `core_unsafe`.
 
+## Pack and inspect Qwen3.5 models
+
+Use a Qwen3.5 or Qwen3.5-MoE GGUF file. Packing and inspection run on CPU.
+Hybrid inference needs CUDA. A complete pack can replace a previous MRW1
+file at the same path. The writer uses an exclusive sibling `.tmp` file and
+renames it after the index and payloads are complete. If a process is killed,
+check for an active pack job before removing a leftover temporary file.
+Keep the GGUF until you have compared outputs.
+
+```sh
+marrow_run pack model.gguf -o model.marrow --json
+marrow_run inspect model.marrow --json
+marrow_run fit model.marrow --max-seq 768 --vram-mb 8192 --json
+marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 12 --json
+```
+
+Inspection reads the header, metadata and tensor index. It reports the embedded
+tokenizer flag, GPU weight bytes and mapped host weight bytes. It does not read
+every tensor payload. The fit estimate includes session buffers and the Q8_0
+cache for full attention layers. Actual usage also depends on temporary buffers,
+the CUDA context and other processes.
+
+For noninteractive hybrid runs, `load_ms` measures session creation and weight
+loading. `first_token_ms` starts at hybrid command entry and ends at selection
+of the first token, or is null for zero requested tokens. `generation_ms` runs
+from the same start through the last generated token. It excludes benchmark
+loops, teardown and JSON serialization. These intervals overlap. Use
+`tests/benchmark_marrow_startup.py` for process wall time including teardown.
+
+Both formats map Qwen3.5 MoE expert weights from the model file. Keep that
+file unchanged while the process is using it. MRW1 also groups GPU weights
+into a contiguous range. Rebuild the hybrid CUDA module and the runner
+together when upgrading from a checkout with the previous kernel signature.
+
+On Windows, the default asks the OS to read the selected experts in batches.
+A fast GPU weight prefetch above 16 GiB/s is treated as a cache hit and skips
+the extra requests. This is a heuristic. Set `MARROW_MMAP_PREFETCH` to
+`routed` to force selected reads, `gpu` for only the contiguous GPU range,
+`off` to disable hints, or `all` to request a bulk read when RAM permits.
+On Linux the default hints the contiguous GPU range and faults in experts
+as needed.
+
+Run the offline pack tests anywhere. Add `--gpu` to check CUDA output under
+each prefetch setting. The paired benchmark below needs Windows and enough
+space for one additional model copy in `--fresh-dir`. Both formats run
+from that directory, even if the source files live on another drive.
+Each trial writes a fresh file with unbuffered I/O, starts a new process,
+then opens that file again in a second process. File preparation runs
+outside the timer. This leaves system and device caches intact.
+
+On Windows, add `--volume-io` to record the drive's read and write counters
+around each process. Compare first reads with immediate reruns and check for
+background disk activity. These counters cover the whole volume.
+Use `phase_sum_ms` for load plus prefill plus decode, `generation_ms` for
+command entry through the final token and `wall_ms` for launch through exit.
+The median of a sum can differ from the sum of individual medians.
+
+```sh
+uv run --no-project python tests/marrow_pack_regression.py build/marrow_run.exe
+uv run --no-project python tests/benchmark_marrow_startup.py build/marrow_run.exe model.marrow --baseline model.gguf --fresh-dir . --volume-io --repeats 3 --output startup.json
+```
+
 ## Inspect and run `.pt2` models without Python
 
 `marrow_run` executes exported `.pt2` models on CPU with zero Python runtime. It supports fast metadata-only inspection, runtime discovery, and structured JSON output.

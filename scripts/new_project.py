@@ -43,7 +43,7 @@ def scaffold(target: Path, example: str) -> None:
         'Workspace { members: ["app", "pkg/*"] }\n', encoding="utf-8"
     )
     (target / ".gitignore").write_text(
-        ".blood/\nbuild/\n" + ("data/\n" if example == "digits" else ""),
+        ".blood/\nbuild/\nruns/\n*.safetensors\n*.gguf\n*.marrow\n*.marrow.tmp\n*.mckpt\n*.log\n" + ("data/\n" if example == "digits" else ""),
         encoding="utf-8",
     )
 

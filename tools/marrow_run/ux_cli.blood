@@ -83,6 +83,11 @@ fn peek_gguf_arch(model_path: str) -> str needs { DiskFsSys } {
 }
 
 fn model_arch(path: str) -> str needs { std.sys.Fs, DiskFsSys } {
+    if ends_with_ci(path.clone(), ".marrow") {
+        let pb = std.bytes.of_str(path)
+        let (_h, m, _st) = mrw_index(pb.view_of(), DiskFsSys.file_size(pb.view_of(), pb.len())) catch { _ => return "" }
+        return m.arch
+    }
     if ends_with_ci(path.clone(), ".gguf") { return peek_gguf_arch(path) }
     let bytes = std.sys.Fs.read("${path}/config.json") catch { _ => return "" }
     let doc = std.json.Doc.parse_bytes(bytes.view_of()) catch { _ => return "" }
@@ -128,7 +133,7 @@ fn run_models_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, D
             out.push_str(",\"architecture\":")
             json_string(mut out, arch.clone())
             out.push_str(",\"generation\":")
-            json_string(mut out, generation_route(arch, models[i].fmt == "gguf"))
+            json_string(mut out, generation_route(arch, models[i].fmt == "gguf" || models[i].fmt == "mrw1"))
             out.push_str("}")
         }
         out.push_str("]}\n")
@@ -149,7 +154,7 @@ fn run_models_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, D
     for i in 0u64..models.len() {
         let m = models[i].clone()
         let arch = model_arch(m.path.clone())
-        let route = generation_route(arch.clone(), m.fmt == "gguf")
+        let route = generation_route(arch.clone(), m.fmt == "gguf" || m.fmt == "mrw1")
         std.sys.Stdio.write_out("${ux_pad_right(m.name, name_w)}${ux_pad_right(m.fmt, 8u64)}${ux_pad_right(ux_format_gb(m.bytes), 10u64)}${arch} / ${route} / ${m.path}\n") catch { _ => {} }
     }
     0u8
@@ -176,7 +181,7 @@ fn run_doctor_subcommand(args: [str]) -> u8 needs { std.sys.Stdio, RunGpuSys, Di
     let models = scan_local_models()
     let rec = if hc { "cuda" } else if hm { "metal" } else if ha { "accelerate" } else { "cpu" }
     if json_mode {
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"version\":\"0.3.8\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${gpu_sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b},\"cached_models\":${models.len()},\"pure_core_packages\":7,\"core_caps\":\"[]\",\"core_unsafe\":0}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"version\":\"0.3.8\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${gpu_sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b},\"cached_models\":${models.len()},\"pure_core_packages\":11,\"core_caps\":\"[]\",\"core_unsafe\":0}\n") catch { _ => {} }
         return 0u8
     }
     std.sys.Stdio.write_out("marrow_run 0.3.8 doctor\n") catch { _ => {} }
@@ -188,6 +193,6 @@ fn run_doctor_subcommand(args: [str]) -> u8 needs { std.sys.Stdio, RunGpuSys, Di
         std.sys.Stdio.write_out("  gpu vram:      ${ux_format_gb(free_b)} free / ${ux_format_gb(total_b)} total\n") catch { _ => {} }
     }
     std.sys.Stdio.write_out("  cached models: ${models.len()} (run `marrow_run models` to list)\n") catch { _ => {} }
-    std.sys.Stdio.write_out("  sandbox:       7 pure core packages (caps: [], 0 unsafe)\n") catch { _ => {} }
+    std.sys.Stdio.write_out("  sandbox:       11 pure core packages (caps: [], 0 unsafe)\n") catch { _ => {} }
     0u8
 }

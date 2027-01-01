@@ -33,6 +33,9 @@ def test(args, work):
 
     call("new", project, cwd=work)
     call("new", project, cwd=work, success=False)
+    ignored = (project / ".gitignore").read_text(encoding="utf8").splitlines()
+    assert {"runs/", "*.gguf", "*.marrow", "*.marrow.tmp", "*.log"} <= set(ignored)
+    assert ".marrow" in call("pack", "--help")
     assert "hybrid25" in call("templates", machine=True)
     assert "marrow_hub" in call("hub", "--version")
     assert "train" in call("trian", success=False)

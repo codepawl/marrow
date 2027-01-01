@@ -6,11 +6,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from marrow_run_log import RunLog
 from marrow_tracking import METRICS, PACKAGES, Tracking, isolate_sdk_home, offline_env, sdk_command
 
 
@@ -86,6 +88,24 @@ def readback(project):
     assert any(runs.glob("run-*/tracking.json"))
 
 
+def verify_forward(project):
+    folder = project / "runs" / "run-history"
+    folder.mkdir(parents=True)
+    run = RunLog(folder, dict(arch="tiny", trackers=["tensorboard"]), {},
+                 SimpleNamespace(steps=2, name=None))
+    run.path.write_bytes(b'{"step":0,"loss":1}\n{\nnull\n\xff\n'
+                         + json.dumps({"step": 1, "loss": 10**400}).encode() + b"\n"
+                         + json.dumps({"step": 10**100, "loss": 0.1}).encode() + b"\n"
+                         + b'{"step":1,"loss":0.5}\n{"step":2')
+    with run:
+        run.completed = True
+    assert run.tracking.sent == 7, "count bad records and ignore the partial tail"
+    status = json.loads((folder / "tracking.json").read_bytes())
+    assert status["logged"] == 2 and status["dropped"] == 5, status
+    assert json.loads((folder / "run.json").read_bytes())["status"] == "completed"
+    print("PASS two valid metrics after five bad rows, incomplete tail ignored")
+
+
 def verify_failure(project):
     folder = project / "runs" / "check"
     folder.mkdir(parents=True)
@@ -143,6 +163,7 @@ if __name__ == "__main__":
         readback(args.readback)
     else:
         with tempfile.TemporaryDirectory(prefix="marrow tracking ") as temp:
+            verify_forward(Path(temp) / "forward")
             verify_failure(Path(temp) / "failed")
             project = args.project.resolve() if args.project else Path(temp) / "new project"
             if args.runner:

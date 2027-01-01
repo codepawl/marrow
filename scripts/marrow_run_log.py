@@ -69,8 +69,13 @@ class RunLog:
                     for line in stream:
                         if not line.endswith(b"\n"):
                             break
-                        self.tracking.log(json.loads(line))
                         offset += len(line)
+                        try:
+                            row = json.loads(line)
+                        except (ValueError, RecursionError):
+                            row = None
+                        # Count rejected rows in the final dropped total and keep tailing.
+                        self.tracking.log(row)
             except FileNotFoundError:
                 pass
             if final:

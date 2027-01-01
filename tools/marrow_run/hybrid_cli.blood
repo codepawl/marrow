@@ -26,12 +26,6 @@ fn hybrid_ends_with(s: str, suffix: str) -> bool {
     true
 }
 
-fn is_moe_expert_tensor(hf_name: str) -> bool {
-    hybrid_ends_with(hf_name, ".mlp.experts.gate_proj")
-        || hybrid_ends_with(hf_name, ".mlp.experts.up_proj")
-        || hybrid_ends_with(hf_name, ".mlp.experts.down_proj")
-}
-
 fn hybrid_argmax_f32(xs: [f32]) -> i32 {
     if xs.is_empty() { return 0i32 }
     let best_idx: u64 = 0u64
@@ -250,7 +244,7 @@ fn read_gguf_kv_u64(hdr: [u8], key: str, default_val: u64) -> u64 {
 }
 
 fn hybrid_help_text() -> str {
-    "usage: marrow_run hybrid <name|model.gguf> [--chat] [--prompt <text> | --tokens 760,6511,...] [--system <text>] [--no-think] [--temp F] [--top-k K] [--top-p P] [--seed N] [--tokenizer <tokenizer.json>] [--max-tokens N] [--max-seq T] [--ignore-eos] [--mtp-draft-k K] [--bench] [--json] [--format text|json]\n"
+    command_usage("hybrid")
 }
 
 fn format_qwen35_first_turn(system_text: str, user_text: str, no_think: bool) -> str {
@@ -475,7 +469,9 @@ fn run_hybrid_subcommand_mode(
     pre_resolved_path: str,
     args: [str],
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys } {
+    let started = std.perf.now_ns()
     let model_path = pre_resolved_path.clone()
+    let saw_model = false
     let tokens_raw = ""
     let prompt_text = ""
     let system_text = ""
@@ -646,13 +642,17 @@ fn run_hybrid_subcommand_mode(
             idx += 2u64
         } else if arg == "--model" {
             if idx + 1u64 >= args.len() { emit_error(json_mode, 2u8, "missing value for --model"); return 2u8 }
+            if saw_model { emit_error(json_mode, 2u8, "multiple hybrid models supplied"); return 2u8 }
+            saw_model = true
             model_path = args[idx + 1u64].clone()
             idx += 2u64
         } else if !arg.starts_with("-") {
-            if deterministic {
-        temp = 0.0f32
-    }
-    if model_path.is_empty() { model_path = arg }
+            if saw_model {
+                emit_error(json_mode, 2u8, "unexpected extra model argument")
+                return 2u8
+            }
+            saw_model = true
+            if model_path.is_empty() { model_path = arg }
             idx += 1u64
         } else {
             emit_error(json_mode, 2u8, "unknown hybrid argument: ${arg}")
@@ -664,6 +664,14 @@ fn run_hybrid_subcommand_mode(
     }
     if model_path.is_empty() {
         emit_error(json_mode, 2u8, hybrid_help_text())
+        return 2u8
+    }
+    if max_time == 0u64 || max_time > 2147483647u64 || max_new > max_time || mtp_draft_k > max_time {
+        emit_error(json_mode, 2u8, "invalid hybrid sequence or token budget")
+        return 2u8
+    }
+    if !tokens_raw.is_empty() && (!prompt_text.is_empty() || chat_mode) {
+        emit_error(json_mode, 2u8, "--tokens requires non-chat mode without --prompt")
         return 2u8
     }
     let resolved = match resolve_model_arg(model_path.clone()) {
@@ -689,6 +697,10 @@ fn run_hybrid_subcommand_mode(
         return 4u8
     }
     let is_mrw = marrow_io.is_mrw1_magic(magic.view_of())
+    if !is_mrw && ends_with_ci(model_path.clone(), ".marrow") {
+        emit_error(json_mode, 4u8, "invalid MRW1 file magic")
+        return 4u8
+    }
     let model_fmt = if is_mrw { "mrw1" } else { "gguf" }
     let arch = ""
     let num_experts: u64 = 0u64
@@ -702,23 +714,8 @@ fn run_hybrid_subcommand_mode(
     let load_ms: f64 = 0.0f64
 
     if is_mrw {
-        let mh_bytes = Vec.with_capacity<u8>(marrow_io.MRW1_HEADER_BYTES)
-        for _mi in 0u64..marrow_io.MRW1_HEADER_BYTES { mh_bytes.push(0u8) }
-        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut mh_bytes, marrow_io.MRW1_HEADER_BYTES) != 0i32 {
-            emit_error(json_mode, 4u8, "failed reading MRW1 header")
-            return 4u8
-        }
-        let mrw_hdr = marrow_io.decode_mrw_header(mh_bytes.view_of()) catch {
-            err => { emit_error(json_mode, 4u8, "MRW1 header error: ${err}"); return 4u8 }
-        }
-        let mbytes = Vec.with_capacity<u8>(mrw_hdr.meta_len)
-        for _mi in 0u64..mrw_hdr.meta_len { mbytes.push(0u8) }
-        if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), mrw_hdr.meta_offset, mut mbytes, mrw_hdr.meta_len) != 0i32 {
-            emit_error(json_mode, 4u8, "failed reading MRW1 metadata")
-            return 4u8
-        }
-        let mmeta = mrw_parse_meta(mbytes.view_of()) catch {
-            err => { emit_error(json_mode, 4u8, "MRW1 metadata error: ${err}"); return 4u8 }
+        let (mrw_hdr, mmeta, _storage) = mrw_index(pb.view_of(), fsize) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 index error: ${err}"); return 4u8 }
         }
         arch = mmeta.arch.clone()
         vocab_sz = mmeta.vocab
@@ -734,11 +731,8 @@ fn run_hybrid_subcommand_mode(
             }
             tok_opt = .Some(move t)
         } else if need_tok && mrw_hdr.tok_len > 0u64 {
-            let tbytes = Vec.with_capacity<u8>(mrw_hdr.tok_len)
-            for _mi in 0u64..mrw_hdr.tok_len { tbytes.push(0u8) }
-            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), mrw_hdr.tok_offset, mut tbytes, mrw_hdr.tok_len) != 0i32 {
-                emit_error(json_mode, 6u8, "failed reading MRW1 embedded tokenizer")
-                return 6u8
+            let tbytes = mrw_read_span(pb.view_of(), mrw_hdr.tok_offset, mrw_hdr.tok_len) catch {
+                err => { emit_error(json_mode, 6u8, "MRW1 tokenizer read error: ${err}"); return 6u8 }
             }
             let mt = marrow_io.decode_mrw_tokenizer(tbytes.view_of()) catch {
                 err => { emit_error(json_mode, 6u8, "MRW1 tokenizer decode error: ${err}"); return 6u8 }
@@ -820,8 +814,7 @@ fn run_hybrid_subcommand_mode(
         let hdr = Vec.new<u8>()
         let info = gguf.inspect(hdr.view_of(), fsize)
         loop {
-            hdr = Vec.with_capacity<u8>(hdr_cap)
-            for _i in 0u64..hdr_cap { hdr.push(0u8) }
+            hdr = Vec.filled<u8>(hdr_cap, 0u8)
             if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut hdr, hdr_cap) != 0i32 {
                 emit_error(json_mode, 4u8, "failed reading GGUF header")
                 return 4u8
@@ -959,13 +952,6 @@ fn run_hybrid_subcommand_mode(
             let hf_name = marrow_io.gguf_to_hf_name_for_arch(meta.arch, gname)
             if hf_name == "" { continue }
             let .Some(span) = gguf.tensor_data_span(info, t_info) else { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "bad tensor span"); return 6u8 }
-            let raw = Vec.with_capacity<u8>(span.len)
-            for _k in 0u64..span.len { raw.push(0u8) }
-            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
-                RunGpuSys.hybrid_close(handle)
-                emit_error(json_mode, 6u8, "failed reading tensor ${hf_name}")
-                return 6u8
-            }
             let cols: u64 = if t_info.n_dims >= 1u32 { t_info.dims[0u64] } else { 1u64 }
             let rows: u64 = 1u64
             for di in 1u32..t_info.n_dims { rows = rows * t_info.dims[di.to_u64()] }
@@ -975,8 +961,8 @@ fn run_hybrid_subcommand_mode(
                 err => { RunGpuSys.hybrid_close(handle); emit_error(json_mode, 6u8, "ggml geometry error: ${err}"); return 6u8 }
             }
             let nb = std.bytes.of_str(hf_name)
-            if is_moe_expert_tensor(hf_name) {
-                let rc = RunGpuSys.hybrid_load_tensor(handle, nb.view_of(), nb.len(), gtype.to_i32(), raw.view_of(), raw.len(), rows.to_i32(), cols.to_i32())
+            if marrow_io.is_moe_expert_tensor(hf_name) {
+                let rc = RunGpuSys.hybrid_map_expert(handle, pb.view_of(), pb.len(), nb.view_of(), nb.len(), gtype.to_i32(), span.offset, span.len, rows.to_i32(), cols.to_i32())
                 if rc != 0i32 {
                     RunGpuSys.hybrid_close(handle)
                     emit_error(json_mode, 7u8, "load_tensor expert ${hf_name} failed (${rc}): ${hybrid_last_error_str()}")
@@ -984,6 +970,12 @@ fn run_hybrid_subcommand_mode(
                 }
                 n_ggml += 1u64
                 continue
+            }
+            let raw = Vec.filled<u8>(span.len, 0u8)
+            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), span.offset, mut raw, span.len) != 0i32 {
+                RunGpuSys.hybrid_close(handle)
+                emit_error(json_mode, 6u8, "failed reading tensor ${hf_name}")
+                return 6u8
             }
             let is_2d = t_info.n_dims == 2u32
             let is_conv = hybrid_ends_with(hf_name, ".linear_attn.conv1d.weight")
@@ -1081,6 +1073,7 @@ fn run_hybrid_subcommand_mode(
     let out_ids = Vec.with_capacity<i32>(max_new)
     let out_u32 = Vec.with_capacity<u32>(max_new)
     let td0 = std.perf.now_ns()
+    let first_token_ms = "null"
     let stop_on_eos = !bench_mode && !ignore_eos
     if max_new > 0u64 {
         let cur = if temp > 0.0f32 {
@@ -1089,6 +1082,8 @@ fn run_hybrid_subcommand_mode(
             hybrid_argmax_f32(logits.view_of())
         }
         out_ids.push(cur)
+        first_token_ms = ""
+        std.text.push_f64(mut first_token_ms, (std.perf.now_ns() - started).to_f64() / 1.0e6f64, 3u8)
         let hit_eos = stop_on_eos && hybrid_is_stop_token(cur, eos_tok_id, tok_opt)
         if !hit_eos {
             out_u32.push(cur.to_u32())
@@ -1256,8 +1251,8 @@ fn run_hybrid_subcommand_mode(
             let den = if (pf_us + dec_us) > 0u64 { (pf_us + dec_us).to_f64() } else { 1.0f64 }
             vp.blocks.push(marrow_prof.SemanticBlock { name: "prefill", kind: "Hybrid-DeltaNet", count: prompt_ids.len(), params: 0u64, memory_bytes: fsize, dur_us: pf_us, pct_time: pf_us.to_f64() * 100.0f64 / den })
             vp.blocks.push(marrow_prof.SemanticBlock { name: "decode", kind: "Hybrid-Decode", count: out_ids.len(), params: 0u64, memory_bytes: 0u64, dur_us: dec_us, pct_time: dec_us.to_f64() * 100.0f64 / den })
-            vp.ops.push(marrow_prof.SemanticOp { block_name: "prefill", op_name: "hybrid_prefill", shape: "seq=${prompt_ids.len()}", dtype: "gguf", dur_us: pf_us, bottleneck: pf_us > dec_us })
-            vp.ops.push(marrow_prof.SemanticOp { block_name: "decode", op_name: "hybrid_decode", shape: "tokens=${out_ids.len()}", dtype: "gguf", dur_us: dec_us, bottleneck: dec_us >= pf_us })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "prefill", op_name: "hybrid_prefill", shape: "seq=${prompt_ids.len()}", dtype: model_fmt.clone(), dur_us: pf_us, bottleneck: pf_us > dec_us })
+            vp.ops.push(marrow_prof.SemanticOp { block_name: "decode", op_name: "hybrid_decode", shape: "tokens=${out_ids.len()}", dtype: model_fmt.clone(), dur_us: dec_us, bottleneck: dec_us >= pf_us })
             std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
         }
     }
@@ -1273,6 +1268,8 @@ fn run_hybrid_subcommand_mode(
         ids_csv.push_str("${out_ids[i]}")
     }
     let ids_str = std.bytes.Bytes.into_str_lossy(move ids_csv)
+    let generation_ms = ""
+    std.text.push_f64(mut generation_ms, (td1 - started).to_f64() / 1.0e6f64, 3u8)
     let ld_s = ""; std.text.push_f64(mut ld_s, load_ms, 2u8)
     let pf_s = ""; std.text.push_f64(mut pf_s, pf_ms, 3u8)
     let dec_s = ""; std.text.push_f64(mut dec_s, dec_ms, 3u8)
@@ -1284,7 +1281,7 @@ fn run_hybrid_subcommand_mode(
         let out_b = std.bytes.Bytes.new()
         out_b.push_str("{\"status\":\"ok\",\"format\":\"${model_fmt}\",\"arch\":")
         json_string(mut out_b, arch)
-        out_b.push_str(",\"num_experts\":${num_experts},\"ggml_tensors\":${n_ggml},\"f32_tensors\":${n_f32},\"load_ms\":${ld_s},\"kv_len\":${kv_len},\"prefill_ms\":${pf_s},\"decode_ms\":${dec_s},\"decode_tps\":${tps_s},\"tg128_tps\":${tg_s},\"pp512_ms\":${pp_ms_s},\"pp512_tps\":${pp_tps_s},\"mtp_weights_loaded\":${has_mtp},\"mtp_proposed\":${mtp_stats.proposed},\"mtp_accepted\":${mtp_stats.accepted},\"mtp_auto_disabled\":${mtp_stats.auto_disabled},\"text\":")
+        out_b.push_str(",\"num_experts\":${num_experts},\"ggml_tensors\":${n_ggml},\"f32_tensors\":${n_f32},\"load_ms\":${ld_s},\"first_token_ms\":${first_token_ms},\"generation_ms\":${generation_ms},\"kv_len\":${kv_len},\"prefill_ms\":${pf_s},\"decode_ms\":${dec_s},\"decode_tps\":${tps_s},\"tg128_tps\":${tg_s},\"pp512_ms\":${pp_ms_s},\"pp512_tps\":${pp_tps_s},\"mtp_weights_loaded\":${has_mtp},\"mtp_proposed\":${mtp_stats.proposed},\"mtp_accepted\":${mtp_stats.accepted},\"mtp_auto_disabled\":${mtp_stats.auto_disabled},\"text\":")
         json_string(mut out_b, decoded_text)
         out_b.push_str(",\"token_ids\":[${ids_str}]}\n")
         std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out_b)) catch { _ => {} }
@@ -1297,7 +1294,7 @@ fn run_hybrid_subcommand_mode(
             std.sys.Stdio.write_out("TEXT=${decoded_text}\n") catch { _ => {} }
         }
         std.sys.Stdio.write_out("GEN_IDS=${ids_str}\n") catch { _ => {} }
-        std.sys.Stdio.write_out("HYBRID_PERF load_ms=${ld_s} prefill_ms=${pf_s} decode_ms=${dec_s} decode_tps=${tps_s} kv_len=${kv_len} mtp_weights_loaded=${has_mtp} mtp_proposed=${mtp_stats.proposed} mtp_accepted=${mtp_stats.accepted}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("HYBRID_PERF load_ms=${ld_s} first_token_ms=${first_token_ms} generation_ms=${generation_ms} prefill_ms=${pf_s} decode_ms=${dec_s} decode_tps=${tps_s} kv_len=${kv_len} mtp_weights_loaded=${has_mtp} mtp_proposed=${mtp_stats.proposed} mtp_accepted=${mtp_stats.accepted}\n") catch { _ => {} }
         if ran_bench {
             let tg_s = ""; std.text.push_f64(mut tg_s, tg128_tps, 2u8)
             let pp_ms_s = ""; std.text.push_f64(mut pp_ms_s, pp512_ms, 3u8)

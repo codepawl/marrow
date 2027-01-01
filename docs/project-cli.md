@@ -65,6 +65,21 @@ For Hybrid training on macOS use `--device cpu`. For NVIDIA training use `--devi
 
 Each run stores training state in `state.mckpt` and prepares a model directory containing `config.json`, `tokenizer.json` and `model.safetensors`. Keep all three for inference. The CPU FP32 decoder uses SSD in layers 1, 3, 5 and 7. Keep the architecture set to `marrow_ssd`. With raw prompts the decoder adds BOS if absent. Keep the prompt and output within 128 positions. The project supports CPU generation for Hybrid. Explicit CUDA generation and chat return an error for this model.
 
+## Use a packed Qwen3.5 model
+
+With a local Qwen3.5 or Qwen3.5-MoE GGUF, pack and inspect on CPU before running on CUDA. Registering a file saves its path without duplicating the weights.
+
+```sh
+marrow pack model.gguf -o model.marrow --json
+marrow register local-qwen model.marrow
+marrow inspect "@local-qwen" --json
+marrow fit "@local-qwen" --max-seq 768 --json
+marrow generate "@local-qwen" --prompt "The capital of France is" --max-tokens 12 --deterministic --json
+marrow chat "@local-qwen" --no-think
+```
+
+In hybrid chat, use `/stats` for timing and memory, `/clear` to reset state and `/exit` to stop. Use `generate --json` for a machine-readable response. See [pack validation and startup measurements](agent-quickstart.md#pack-and-inspect-qwen35-models) for cache settings and timing definitions.
+
 ## Compare two checkpoints
 
 After a successful train, register the directory printed by the trainer. Replace `runs/run-abc` below with that directory. Registration saves an absolute path under `~/.marrow/models` or `$MARROW_HOME/models`. Moving that directory breaks the alias.

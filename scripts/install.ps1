@@ -63,7 +63,9 @@ foreach ($Name in $Targets.Keys) {
 }
 
 Write-Host "==> Building the marrow project command..."
-& uv run --no-project python "$PSScriptRoot/build_cli.py" $Build --with-hybrid
+$CliArgs = @($Build, "--with-hybrid")
+if (-not $Global) { $CliArgs += "--portable" }
+& uv run --no-project python "$PSScriptRoot/build_cli.py" @CliArgs
 if ($LASTEXITCODE -ne 0) { throw "Could not build marrow.exe. Check uv and Clang." }
 $Files += (Join-Path $Build "marrow.exe")
 $Files += (Join-Path $Build "marrow_hybrid25.exe")

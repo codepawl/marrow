@@ -648,7 +648,7 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
         }
     }
     if model_path.is_empty() {
-        emit_error(json_mode, 2u8, "usage: marrow_run fit <model.gguf|hf_dir> [--vram-mb N] [--max-seq N] [--json]")
+        emit_error(json_mode, 2u8, "usage: marrow_run fit <model.gguf|model.marrow|hf_dir> [--vram-mb N] [--max-seq N] [--json]")
         return 2u8
     }
     let fit_resolved = match resolve_inference_source(model_path.clone()) {
@@ -663,6 +663,22 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
     let arch = ""
     let weights = 0u64
     let scratch = 0u64
+    let is_mrw = ends_with_ci(model_path.clone(), ".marrow")
+    if is_mrw {
+        let pb = std.bytes.of_str(model_path)
+        let (_h, m, st) = mrw_index(pb.view_of(), DiskFsSys.file_size(pb.view_of(), pb.len())) catch {
+            err => { emit_error(json_mode, 6u8, "MRW1 index error: ${err}"); return 6u8 }
+        }
+        if target_seq > 1048576u64 {
+            emit_error(json_mode, 2u8, "MRW1 fit supports up to 1048576 tokens")
+            return 2u8
+        }
+        arch = m.arch.clone()
+        weights = st.gpu_bytes
+        let (free_b, total_b) = fit_budget(vram_mb)
+        let rec = mrw_fit(m, weights, free_b, target_seq)
+        return display_fit(model_path, arch, "hybrid", "mrw1", rec, free_b, total_b, view_path, json_mode)
+    }
     let fshape: marrow_io.FitShape = if is_gguf {
         // An explicit memory budget simulates this build's CUDA layout
         // offline. Only a live fit should initialize the installed kernels.
@@ -704,6 +720,14 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
     if !is_gguf && arch == "marrow_ssd" {
         return ssd_fit(fshape, target_seq, json_mode)
     }
+    let (free_b, total_b) = fit_budget(vram_mb)
+    let rec = marrow_io.recommend_fit_with_storage(fshape, free_b, target_seq, weights, scratch)
+    let route = generation_route(arch.clone(), is_gguf)
+    let layout = if weights > 0u64 { "packed_gguf" } else { "dense_estimate" }
+    display_fit(model_path, arch, route, layout, rec, free_b, total_b, view_path, json_mode)
+}
+
+fn fit_budget(vram_mb: u64) -> (u64, u64) needs { RunGpuSys } {
     let free_b: u64 = 0u64
     let total_b: u64 = 0u64
     if vram_mb > 0u64 {
@@ -717,9 +741,13 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
             total_b = free_b
         }
     }
-    let rec = marrow_io.recommend_fit_with_storage(fshape, free_b, target_seq, weights, scratch)
-    let route = generation_route(arch.clone(), is_gguf)
-    let layout = if weights > 0u64 { "packed_gguf" } else { "dense_estimate" }
+    (free_b, total_b)
+}
+
+fn display_fit(model_path: str, arch: str, route: str, layout: str, rec: marrow_io.FitRecommendation,
+    free_b: u64, total_b: u64, view_path: str, json_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mode = if layout == "mrw1" { "native" } else { weight_mode_name(rec.weight_mode) }
+    let kv_name = if layout == "mrw1" { "q8_0" } else { kv_dtype_name(rec.kv_dtype) }
     let arch_out = std.bytes.Bytes.new()
     json_string(mut arch_out, arch.clone())
     let arch_json = std.bytes.Bytes.into_str_lossy(move arch_out)
@@ -727,22 +755,22 @@ fn run_fit_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunG
         let vp = marrow_prof.SemanticProfile.new(model_path.clone(), arch.clone(), "fit")
         vp.weight_bytes = rec.report.weight_bytes
         vp.kv_bytes = rec.report.kv_bytes
-        vp.blocks.push(marrow_prof.SemanticBlock { name: "weights", kind: weight_mode_name(rec.weight_mode), count: 1u64, params: 0u64, memory_bytes: rec.report.weight_bytes, dur_us: 0u64, pct_time: 0.0f64 })
-        vp.blocks.push(marrow_prof.SemanticBlock { name: "kv_cache", kind: kv_dtype_name(rec.kv_dtype), count: rec.max_seq, params: 0u64, memory_bytes: rec.report.kv_bytes, dur_us: 0u64, pct_time: 0.0f64 })
-        vp.ops.push(marrow_prof.SemanticOp { block_name: "kv_cache", op_name: "kv_budget", shape: "max_seq=${rec.max_seq}", dtype: kv_dtype_name(rec.kv_dtype), dur_us: 0u64, bottleneck: !rec.fits })
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "weights", kind: mode.clone(), count: 1u64, params: 0u64, memory_bytes: rec.report.weight_bytes, dur_us: 0u64, pct_time: 0.0f64 })
+        vp.blocks.push(marrow_prof.SemanticBlock { name: "kv_cache", kind: kv_name.clone(), count: rec.max_seq, params: 0u64, memory_bytes: rec.report.kv_bytes, dur_us: 0u64, pct_time: 0.0f64 })
+        vp.ops.push(marrow_prof.SemanticOp { block_name: "kv_cache", op_name: "kv_budget", shape: "max_seq=${rec.max_seq}", dtype: kv_name.clone(), dur_us: 0u64, bottleneck: !rec.fits })
         if total_b >= free_b {
             vp.vram_samples.push(marrow_prof.VramCounterSample { ts_us: 0u64, allocated_bytes: total_b - free_b, reserved_bytes: total_b, peak_bytes: rec.report.total_bytes })
         }
         std.sys.write_text(view_path, marrow_prof.render_semantic_html(vp)) catch { _ => {} }
     }
     if json_mode {
-        std.sys.Stdio.write_out("{\"status\":\"ok\",\"architecture\":${arch_json},\"generation\":\"${route}\",\"weight_layout\":\"${layout}\",\"fits\":${rec.fits},\"weight_mode\":\"${weight_mode_name(rec.weight_mode)}\",\"kv_dtype\":\"${kv_dtype_name(rec.kv_dtype)}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"scratch_bytes\":${rec.report.scratch_bytes},\"total_bytes\":${rec.report.total_bytes},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b}}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"architecture\":${arch_json},\"generation\":\"${route}\",\"weight_layout\":\"${layout}\",\"fits\":${rec.fits},\"weight_mode\":\"${mode}\",\"kv_dtype\":\"${kv_name}\",\"max_seq\":${rec.max_seq},\"weight_bytes\":${rec.report.weight_bytes},\"kv_bytes\":${rec.report.kv_bytes},\"scratch_bytes\":${rec.report.scratch_bytes},\"total_bytes\":${rec.report.total_bytes},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${total_b}}\n") catch { _ => {} }
     } else {
         let wmb = rec.report.weight_bytes / (1024u64 * 1024u64)
         let kmb = rec.report.kv_bytes / (1024u64 * 1024u64)
         let tmb = rec.report.total_bytes / (1024u64 * 1024u64)
         let fmb = free_b / (1024u64 * 1024u64)
-        std.sys.Stdio.write_out("fit: arch=${arch} generation=${route} layout=${layout} mode=${weight_mode_name(rec.weight_mode)} kv=${kv_dtype_name(rec.kv_dtype)} max_seq=${rec.max_seq} (weights=${wmb}MB kv=${kmb}MB total=${tmb}MB free=${fmb}MB fits=${rec.fits})\n") catch { _ => {} }
+        std.sys.Stdio.write_out("fit: arch=${arch} generation=${route} layout=${layout} mode=${mode} kv=${kv_name} max_seq=${rec.max_seq} (weights=${wmb}MB kv=${kmb}MB total=${tmb}MB free=${fmb}MB fits=${rec.fits})\n") catch { _ => {} }
     }
     0u8
 }
@@ -1557,7 +1585,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             no_think = true
             idx += 1u64
         } else if arg == "--help" || arg == "-h" {
-            let input = if subcmd == "chat" { "chat <model.gguf|hf_dir>" } else { "generate <model.gguf|hf_dir> --prompt TEXT" }
+            let input = if subcmd == "chat" { "chat <model.gguf|model.marrow|hf_dir>" } else { "generate <model.gguf|model.marrow|hf_dir> --prompt TEXT" }
             std.sys.Stdio.write_out("usage: marrow_run $input [--tokenizer PATH] [--chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain] [--max-tokens N] [--max-seq N] [--quant auto|f32|f16|i8|i4] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--repeat-penalty R] [--presence-penalty F] [--frequency-penalty F] [--stop STR]... [--seed N] [--stream] [--device auto|cuda|metal|cpu] [--no-think] [--system TEXT] [--deterministic] [--kv-dtype f32|fp16|int8|q4_0] [--kv-quant-start N] [--repeat-last-n N] [--gpu-layers N|auto] [--speculative ngram] [--json-schema JSON|@FILE] [--grammar FILE] [--bench] [--json]\n") catch { _ => {} }
             if subcmd == "chat" { std.sys.Stdio.write_out("Read one turn per line from stdin. Use /reset or /quit. --json writes one response per line.\n") catch { _ => {} } }
             return 0u8
@@ -1575,7 +1603,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     }
 
     if model_path.is_empty() {
-        emit_error(json_mode, 2u8, "missing model path (.gguf or Hugging Face directory)")
+        emit_error(json_mode, 2u8, "missing model path (.gguf, .marrow or Hugging Face directory)")
         return 2u8
     }
     if chat_fmt_req != "auto" && marrow_tokenizer.parse_chat_format(chat_fmt_req.clone()) is .None {
@@ -1637,6 +1665,13 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         }
     }
     model_path = resolved_model
+    if ends_with_ci(model_path.clone(), ".marrow") {
+        if subcmd == "generate" && prompt_text.is_empty() {
+            emit_error(json_mode, 2u8, "generate requires --prompt <text>")
+            return 2u8
+        }
+        return run_hybrid_subcommand_mode(subcmd == "chat", model_path, args)
+    }
     let is_gguf = ends_with_ci(model_path.clone(), ".gguf")
     let garch = model_arch(model_path.clone())
     let route = generation_route(garch.clone(), is_gguf)

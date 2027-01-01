@@ -34,6 +34,8 @@ def check(build: Path, work: Path) -> None:
         assert tool in guide, tool
     for tool in ("marrow_run", "marrow_hub"):
         assert invoke(tool, "--version").strip() == f"{tool} {info['version']}"
+    assert "pack" in info["commands"] and ".marrow" in info["formats"]
+    assert ".marrow" in invoke("marrow_run", "hybrid", "--help")
     for command in info["commands"]:
         assert f"marrow_run {command} " in guide, command
     for command in ("generate", "perplexity"):
@@ -47,7 +49,8 @@ def check(build: Path, work: Path) -> None:
         invoke("marrow_bench", flag, expected=2)
     assert not list(work.iterdir()), "CLI help or bad flags created files"
 
-    assert run("doctor", "--json")["status"] == "ok"
+    doctor = run("doctor", "--json")
+    assert doctor["status"] == "ok" and doctor["pure_core_packages"] == 11, doctor
     train = ("train", "--demo", "--device", "cpu", "--steps", "1")
     assert run(*train, "--save-ckpt", "first-run", "--json")["step"] == 1
     info = run("inspect", "first-run", "--json")

@@ -25,10 +25,12 @@ extern service DiskFsSys {
     fn mkdir_all(@ptr path_ptr: [u8], path_len: u64) -> i32 = "marrow_fs_mkdir_all"
     fn scan_models(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_fs_scan_models"
     fn read_line(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_fs_read_line"
-    fn wopen(@ptr path_ptr: [u8], path_len: u64) -> u64 = "marrow_fs_wopen"
+    fn wopen(@ptr path_ptr: [u8], path_len: u64, @ptr input: [u8], input_len: u64) -> u64 = "marrow_fs_wopen"
     fn write(handle: u64, @ptr src: [u8], count: u64) -> i32 = "marrow_fs_write"
     fn wseek(handle: u64, offset: u64) -> i32 = "marrow_fs_wseek"
-    fn wclose(handle: u64) -> i32 = "marrow_fs_wclose"
+    fn copy_range(handle: u64, offset: u64, count: u64) -> i32 = "marrow_fs_copy_range"
+    fn copy_experts(handle: u64, count: u64, gate: u64, ng: u64, up: u64, nu: u64, down: u64, nd: u64) -> i32 = "marrow_fs_copy_experts"
+    fn wclose(handle: u64, publish: i32) -> i32 = "marrow_fs_wclose"
 }
 
 extern service RunGpuSys {
@@ -105,6 +107,7 @@ extern service RunGpuSys {
     fn disk_cache_hits() -> u64 = "marrow_run_disk_cache_hits"
     fn hybrid_last_error(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_run_hybrid_last_error"
     fn hybrid_create(mut out_handle: u64, @ptr shape: [i32], shape_len: u64, @ptr is_lin: [i32], lin_len: u64, eps: f32, theta: f32) -> i32 = "marrow_run_hybrid_create"
+    fn hybrid_map_expert(handle: u64, @ptr path: [u8], path_len: u64, @ptr name: [u8], name_len: u64, ggml_type: i32, offset: u64, byte_len: u64, rows: i32, cols: i32) -> i32 = "marrow_run_hybrid_map_expert"
     fn hybrid_load_tensor(handle: u64, @ptr name: [u8], name_len: u64, ggml_type: i32, @ptr data: [u8], byte_len: u64, rows: i32, cols: i32) -> i32 = "marrow_run_hybrid_load_tensor"
     fn hybrid_load_mrw(handle: u64, @ptr path_ptr: [u8], path_len: u64, toc_offset: u64, toc_len: u64, n_tensors: u64, mut out_ggml: u64, mut out_f32: u64) -> i32 = "marrow_run_hybrid_load_mrw"
     fn hybrid_prefill(handle: u64, @ptr ids: [i32], count: i32, @ptr mut out_logits: [f32]) -> i32 = "marrow_run_hybrid_prefill"
@@ -396,7 +399,7 @@ fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool) -> str {
     if has_accel { devs.push_str(",\"accelerate\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
-    "{\"tool\":\"marrow_run\",\"version\":\"0.3.8\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
+    "{\"tool\":\"marrow_run\",\"version\":\"0.3.8\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".marrow\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"pack\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
 }
 
 fn emit_error(json_mode: bool, code: u8, msg: str) needs { std.sys.Stdio } {
@@ -786,6 +789,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
     }
     if args.len() >= 2u64 {
+        if args[0u64] == "inspect" && ends_with_ci(args[1u64].clone(), ".marrow") {
+            return provide { DiskFsSys } { run_mrw_inspect(args.view_of()) }
+        }
         if run_checkpoint_command(args[0u64].clone(), args.view_of()) is .Some(status) { return status }
     }
     if args[0u64] == "inspect" || args[0u64] == "export" {
@@ -985,6 +991,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
         if inspect && run_options {
             emit_error(json_mode, 2u8, "--inspect expects only a model path")
+            return 2u8
+        }
+        if ends_with_ci(model_path.clone(), ".marrow") {
+            if inspect && view_path.is_empty() {
+                return provide { DiskFsSys } { inspect_mrw(model_path, true) }
+            }
+            emit_error_with_fix(json_mode, 2u8, "MRW1 needs a hybrid command", "Use marrow_run inspect MODEL.marrow or marrow_run hybrid MODEL.marrow --prompt TEXT")
             return 2u8
         }
         if ends_with_ci(model_path.clone(), ".gguf") {

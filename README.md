@@ -34,6 +34,8 @@ The runner, Hub, HTTP server, MCP server and CPU benchmark run without Python. W
 
 The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.8) are also available without the CUDA modules or project files.
 
+The eleven core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`, `marrow_distributions`, `marrow_test`, `marrow_cblas`) are pure Blood with `caps: []` and zero `unsafe` blocks. CUDA, Metal, CBLAS FFI, and host OS shims live in separate opt-in packages outside the core workspace.
+
 ## Quickstart
 
 1. Check which devices the runner sees.
@@ -70,7 +72,7 @@ Pick the recipe for my task and verify a small example before scaling up.
 <details>
 <summary>Seven MCP tools (marrow_info, marrow_doctor, marrow_models, marrow_fit, marrow_inspect, marrow_generate, marrow_quantize) and a Qwen3 quantization example</summary>
 
-`marrow_mcp` exposes seven tools: `marrow_info`, `marrow_doctor`, `marrow_models`, `marrow_fit` (with `q4_0` KV estimates), `marrow_inspect`, `marrow_generate`, and `marrow_quantize`. The chart below captures the v0.3.6 five-tool baseline quantization run.
+`marrow_mcp` exposes seven tools: `marrow_info`, `marrow_doctor`, `marrow_models`, `marrow_fit` (with `q4_0` KV estimates), `marrow_inspect`, `marrow_generate`, and `marrow_quantize`. The chart below shows a v0.3.6 five-tool baseline quantization run.
 
 ![A single marrow_quantize call converted 197 Qwen3-0.6B tensors to INT4. The file shrank from 1.50 GB to 995 MB.](assets/mcp-tools.svg)
 
@@ -102,7 +104,7 @@ Each median covers eight passes after three warmups. Timing starts after tokeniz
 
 </details>
 
-At 512 input tokens, both PyTorch variants returned the first token sooner. [Compare prefill and decode](docs/benchmarks.md#default-clocks) or [see the 900 MHz control](docs/benchmarks.md#fixed-clock-at-900-mhz). The [v0.3.5 CUDA run](results/t4-035.json) used an earlier release and separate CUDA kernels.
+At 512 input tokens, both PyTorch variants returned the first token sooner. [Compare prefill and decode](docs/benchmarks.md#default-clocks) or [see the 900 MHz control](docs/benchmarks.md#fixed-clock-at-900-mhz). An earlier [v0.3.5 CUDA run](results/t4-035.json) used separate CUDA kernels.
 
 ### Apple M5
 
@@ -169,31 +171,39 @@ The [RTX 3060 runs](results/audit-pc.json) showed over 10% variation in at least
 
 ### RTX 3060 CUDA Graph, ONNX, and serving
 
-On RTX 3060 (`sm_86`), `OnnxDeviceSession` with CUDA Graph replay (`v0.3.8`) cut `resnet18_224_f32.onnx` from `182.859 ms` to **1.876 ms** (`min 1.744 ms`, **97.5x** faster, `max_abs=3.725e-09`) and `bge_small_en_v1_5_f32.onnx` from `221.429 ms` to **4.338 ms** (`min 3.909 ms`, **51.0x** vs eager, **1,699x** vs Wave 1 `7,371.7 ms`, `max_abs=2.086e-07`), both at `cos=1.00000000` vs CPU. `.pt2` CUDA Graph replay (`cuda_graph=true`, `cos=1.0000000`) ran at **4.402 ms** median (`3.889 ms` min) on `bge_small`, **7.428 ms** median (`6.998 ms` min) on `llama_85m`, and **1.691 ms** median (`1.668 ms` min) on `resnet18`.
+Measurements below ran on an RTX 3060 12 GB (`sm_86`):
 
-In `marrow_serve`, symmetric paged `q4_0` KV (`--kv-dtype q4_0`) cut `Qwen3-4B-Instruct-2507-Q4_K_M` VRAM at `4608x16` from `8,998 MiB` (`int8`) to **6,887 MiB** (**-2,111 MiB**, **-23.5%**), lifted 4K paged prefill to **1,663.2 tok/s** (`+8.0%` over `int8` `1,540.1 tok/s`, **6.22x** vs Wave 2 `15.330 s`, `cos(fp16, q4_0)=1.000000`), and batched `M=2..32` `dp4a` tiling reached **221.0 tok/s** at `C=32` (`512x32 q4_0`), while warm prefix-cached `C=16` hit **202.53 tok/s** (`nsys` step median `75.99 ms`). On unreleased `main` (Blood `0.0.30`), `marrow_cuda_kv_batch_create` auto-budgets KV pages to free VRAM (`4608x32 int8` clamped `9,216 -> 6,002` pages inside 12 GB, 3.6K prefill **1,749.6 tok/s**, zero WDDM paging).
+- **ONNX CUDA Graph replay (`F32`, `cos=1.00000000` vs CPU):** `OnnxDeviceSession` cut `resnet18_224_f32.onnx` from `182.859 ms` to **1.876 ms** (`97.5x` vs eager) and `bge_small_en_v1_5_f32.onnx` from `221.429 ms` to **4.338 ms** (`51.0x` vs eager).
+- **`.pt2` graph replay (`cos=1.0000000`):** `bge_small` **4.402 ms** median, `llama_85m` **7.428 ms**, and `resnet18` **1.691 ms**.
+- **Paged `q4_0` KV serving (`Qwen3-4B-Instruct-2507 Q4_K_M`):** cut VRAM at `4608x16` from `8,998 MiB` (`int8`) to **6,887 MiB** (`-23.5%`, `cos(fp16, q4_0)=1.000000`), reached **1,663.2 tok/s** 4K prefill and **221.0 tok/s** at `C=32` (`512x32`), and auto-budgeted KV pages against free VRAM (`4608x32 int8` clamps `9,216` to `6,002` pages inside 12 GB, 3.6K prefill **1,749.6 tok/s**).
+- **Serving features:** streaming GBNF grammar masking, multi-LoRA hot-swap (`--lora name=dir`, up to 8 adapters), `marrow_dlpack`, and native `Qwen3.5` / `Qwen3.5-MoE` hybrid DeltaNet HTTP+SSE (`Qwen3.5-9B Q4_K_M` reached **49.49 to 49.66 tok/s** `tg128` and **1,150.75 tok/s** `pp512`).
 
-`marrow_serve` now supports live streaming GBNF grammar masking, multi-LoRA PEFT hot-swap (`--lora name=dir`, up to 8 adapters), and native `Qwen3.5`/`Qwen3.5-MoE` hybrid DeltaNet GGUF serving (`qwen35`/`qwen35moe` on `/v1/chat/completions`, `/v1/completions`, and `/v1/messages`, sync and SSE). `marrow_run hybrid` on `Qwen3.5-9B-Q4_K_M` sustained **49.49 to 49.66 tok/s** (`tg128`) and **1,150.75 tok/s** (`pp512`), and release bundles now include and verify `marrow_dlpack`.
+![Paged q4_0 and INT8 KV serving on RTX 3060 with Qwen3-4B Q4_K_M. Paged q4_0 cut VRAM at 4608x16 from 8,998 to 6,887 MiB (-23.5%), reached 1,663.2 tok/s 4K prefill and 221.0 tok/s at C=32, and auto-budgeted 4608x32 int8 from 9,216 to 6,002 pages inside 12 GB.](assets/rtx3060-serve-4k.svg)
 
-![marrow serving on RTX 3060 with Qwen3-4B Q4_K_M, paged q4_0 and INT8 KV cache. Paged q4_0 cut KV VRAM by 2,111 MiB (-23.5%, 6,887 vs 8,998 MiB int8 at 4608x16), raised 4K paged prefill to 1,663.2 tok/s (+8.0% over int8, 6.22x vs Wave 2), hit 221.0 tok/s at C=32 with M=2..32 dp4a tiling, and auto-budgeted 4608x32 int8 from 9,216 down to 6,002 pages with zero WDDM paging.](assets/rtx3060-serve-4k.svg)
-
-![marrow CUDA Graph and ONNX on RTX 3060. ONNX persistent GPU session with CUDA Graph replay cut resnet18.onnx from 182.9 ms to 1.876 ms (97.5x) and bge_small.onnx from 221.4 ms to 4.338 ms (51.0x vs eager, 1,699x vs Wave 1), both cos=1.00000000. .pt2 CUDA Graph replay ran at 4.402 ms median for bge_small, 7.428 ms for llama_85m, and 1.691 ms for resnet18, while Hybrid Qwen3.5-9B Q4_K_M hit 49.66 tok/s tg128 and 1,150.8 tok/s pp512 with native HTTP+SSE serving.](assets/rtx3060-graph-speedups.svg)
+![ONNX and .pt2 CUDA Graph replay on RTX 3060. resnet18.onnx dropped from 182.9 ms to 1.876 ms (97.5x vs eager) and bge_small.onnx from 221.4 ms to 4.338 ms (51.0x vs eager), both cos=1.00000000. .pt2 replay ran at 4.402 ms (bge_small), 7.428 ms (llama_85m), and 1.691 ms (resnet18). Hybrid Qwen3.5-9B Q4_K_M reached 49.66 tok/s tg128 and 1,150.8 tok/s pp512.](assets/rtx3060-graph-speedups.svg)
 
 ### Native .marrow pack (MRW1) and pure Blood CPU SIMD
 
-`marrow_run pack` converts GGUF models into the native `MRW1` `.marrow` format. It pre-bakes hot weights to `FP16`, embeds the tokenizer, and aligns tensors to 4096-byte OS `mmap` pages so hybrid MoE runs map host weights directly without copying.
+`marrow_run pack` converts Qwen3.5 and Qwen3.5-MoE GGUF files to MRW1. It embeds the tokenizer, groups GPU weights on 4096-byte boundaries and keeps quantized output projections packed. Both loaders map host experts directly from disk. On Windows, the router can prefetch the experts selected for each token.
 
 ```sh
 marrow_run pack model.gguf -o model.marrow
-marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 16
+marrow_run inspect model.marrow --json
+marrow_run hybrid model.marrow --prompt "The capital of France is" --max-tokens 12
 ```
 
-Measured on RTX 3060 12 GB ([`results/marrow_pack_qwen35_pc.json`](results/marrow_pack_qwen35_pc.json)):
+[Qwen3.5-35B-A3B Q4_K_M on RTX 3060 12 GB](results/marrow_startup_qwen35_pc.json). Each trial ran five prompt tokens and generated 12 identical token IDs. Times are medians of three trials per format on the same NVMe drive using the same Windows build. [Reproduce the comparison](docs/agent-quickstart.md#pack-and-inspect-qwen35-models).
 
-| Model | Warm load (.gguf to .marrow) | Cold load | Parity | Disk size |
-| --- | ---: | ---: | --- | ---: |
-| `Qwen3.5-9B-Q4_K_M` | `5.53 s` to `2.45 s` (`2.25x`) | n/a | `16/16` exact tokens | `5.68 GB` to `6.21 GB` (`+534 MB`, 72 `FP16` baked) |
-| `Qwen3.5-35B-A3B-Q4_K_M` (256 experts, `4.43 GB` VRAM used / `7.57 GB` free) | `114.6 s` to `0.99 s` (`116x`) | `189.0 s` to `18.6 s` (`10.1x`) | `12/12` exact tokens | `22.02 GB` to `22.26 GB` |
+| Run | Precision | GGUF load | MRW1 load | GGUF launch to exit | MRW1 launch to exit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Fresh copy | Q4_K_M | 2.25 s | 1.27 s | 4.56 s | **3.62 s** |
+| Immediate rerun | Q4_K_M | 1.65 s | 0.94 s | 3.14 s | **2.41 s** |
+
+Each trial used an unbuffered file copy followed by a second process opening the same file. File preparation and model packing were outside the timer. No OS or drive cache flush was performed. The 35B pack adds 3.1 MB to the 22.02 GB source. [Packing Qwen3.5-9B Q4_K_M](results/marrow_pack_qwen35_9b_pc.json) took 4.54 s versus 10.25 s previously, with three trials per build and a 5.69 GB output instead of 6.21 GB.
+
+On a [WD10EZEX SATA hard drive](results/marrow_startup_qwen35_hdd.json), the median time from command entry through token 12 was **83.74 s for GGUF** and **74.55 s for MRW1**. The same build ran three alternating pairs on fresh copies, with identical output IDs. Both formats won at least one pair. The JSON includes drive-wide read counters and separate warm reruns.
+
+The [original pack results](results/marrow_pack_qwen35_pc.json) measured **116x for warm loading alone** on 35B (114.60 s to 0.99 s). Adding load, prefill and decode gives 116.68 s to 2.01 s warm and 189.87 s to 170.00 s cold, with one run per case. The cold MRW1 run spent 88.16 s in prefill and 63.20 s in decode as it accessed mapped weights. Those sums exclude process overhead. On 9B the median load across all three original samples was 6.13 s for GGUF and 9.01 s for MRW1. The previously quoted 5.53 s and 2.45 s were the fastest samples.
 
 In pure Blood `f32x8` CPU SIMD (`caps: []`, `0 unsafe`, Windows 1T, `512x512` F32, [`results/cpu_simd_unary_pc.json`](results/cpu_simd_unary_pc.json)), `marrow` hits **2.66x** vs PyTorch 1T on RMSNorm (`44.95` vs `119.70 us`), **2.33x** on GELU tanh (`239.40` vs `558.50 us`), and **1.62x** on Tanh (`169.20` vs `273.50 us`).
 
@@ -222,7 +232,7 @@ $env:Path = "$PWD\build;$env:Path"
 
 On NVIDIA machines, you can skip CUDA compilation with `-CpuOnly` on Windows or `MARROW_CPU_ONLY=1 ./scripts/install.sh` on Linux. The PATH change lasts for this shell. Keep the checkout for the Python project launcher.
 
-The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `479` passing tests. Check for `failed=0` and `refused=0`.
+The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `480` passing tests. Check for `failed=0` and `refused=0`.
 
 ### Train a text model
 

@@ -9,11 +9,11 @@ license: MIT
 ## Choose the installation
 
 1. Locate the bundle or checkout containing this file. Put its `build` directory first on PATH. Check `marrow_run --version` and confirm the location with `Get-Command marrow_run` or `command -v marrow_run`.
-2. If a tool is missing, [install the full bundle](../docs/getting-started.md#run-a-prebuilt-executable). It includes the project launcher, Hybrid trainer, native tools and GPU support. The separate executables omit CUDA modules and project files.
+2. If a tool is missing, [install the full bundle](../docs/getting-started.md#run-a-prebuilt-executable). It includes `marrow`, the Hybrid trainer, native tools and GPU support. The separate executables omit CUDA modules and project files.
 3. Run `marrow_run --info` and `marrow_run doctor --json`. Check formats, commands, backend and free memory. Use `marrow_run COMMAND --help` for installed flags.
 4. For a Blood package or custom kernel change, [build from source](../docs/getting-started.md#build-from-source). For an existing release, use its binaries directly.
 
-Use native commands outside a project. Inside a directory containing `marrow.json`, use `marrow` to apply the recipe and track runs. The project launcher uses Python 3.10+. The five native tools run independently. Check exit status and JSON error fields before using output. Run [MCP discovery](../docs/agent-quickstart.md#connect-an-mcp-client) for live schemas.
+Use native commands outside a project. Inside a directory containing `marrow.json`, use `marrow` to apply the recipe and track runs. It needs Python 3.10+. The five native tools run independently. Check exit status and JSON error fields before using output. Run [MCP discovery](../docs/agent-quickstart.md#connect-an-mcp-client) for live schemas.
 
 ## Verify the setup without weights
 
@@ -53,7 +53,8 @@ Replace uppercase placeholders with local paths or values. Check exit status bef
 | --- | --- |
 | Discover weights and estimate memory | `marrow_run models --json`, then `marrow_run fit MODEL --view fit.html --json` |
 | Generate or chat | `marrow_run generate MODEL --prompt "Hello" --max-tokens 32 --trace trace.json --view report.html --json` or `marrow_run chat MODEL` |
-| Run Qwen3.5 GGUF on CUDA | `marrow_run hybrid MODEL --prompt "Hello" --trace trace.json --view report.html --bench --json` |
+| Pack Qwen3.5 GGUF and inspect the result | `marrow_run pack MODEL.gguf -o model.marrow --json` then `marrow_run inspect model.marrow --json` |
+| Run Qwen3.5 GGUF or .marrow on CUDA | `marrow_run hybrid MODEL --prompt "Hello" --trace trace.json --view report.html --bench --json` |
 | Train and export | `marrow_run train --data train.jsonl --steps 20 --trace trace.json --save-ckpt run --json`, then `marrow_run export run --out weights.safetensors --json` |
 | Fine-tune | `marrow_run finetune HF_DIR --data sft.jsonl --out adapter --qlora --pack --bf16 --trace trace.json` |
 | Evaluate, then merge | `marrow_run eval HF_DIR --data val.jsonl --adapter adapter --json`, then `marrow_run merge-lora HF_DIR --adapter adapter --out merged` |
@@ -67,7 +68,7 @@ Replace uppercase placeholders with local paths or values. Check exit status bef
 
 ## Editing the workspace
 
-Keep the 8 highlighted pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) along with `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood` at `caps: []` with zero unsafe code (`blood test --frozen` runs 477/477 passing tests). Keep FFI in opt-in backend packages (`marrow_cblas_sys`, `marrow_cuda`, `marrow_metal`, `marrow_cuda_nn`, `marrow_metal_nn`). Use `marrow_hub` for downloads, `marrow_serve` for networking and `marrow_mcp` for local stdio. Check each package manifest before adding a capability.
+Keep the 8 highlighted pure core packages (`marrow_core`, `marrow_autograd`, `marrow_nn`, `marrow_optim`, `marrow_io`, `marrow_tokenizer`, `marrow_grammar`, `marrow_prof`) along with `marrow_distributions`, `marrow_test`, and `marrow_cblas` in `workspace.blood` at `caps: []` with zero unsafe code. Keep FFI in opt-in backend packages (`marrow_cblas_sys`, `marrow_cuda`, `marrow_metal`, `marrow_cuda_nn`, `marrow_metal_nn`). Use `marrow_hub` for downloads, `marrow_serve` for networking and `marrow_mcp` for local stdio. Check each package manifest before adding a capability.
 
 ```sh
 blood check --frozen --all-errors

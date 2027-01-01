@@ -4,6 +4,7 @@ import os
 import queue
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,16 @@ PACKAGES = {
 }
 METRICS = ("loss", "tok_s", "lr", "grad_norm", "skipped", "vram_bytes", "elapsed_ms", "gradients")
 PARAMS = ("run", "arch", "device", "seq_len", "batch", "start_step", "steps", "parent", "label")
+
+
+def valid_step(value):
+    # Trackers and the browser display a one-based, exactly representable step.
+    return type(value) is int and 0 <= value < (1 << 53) - 1
+
+
+def valid_metric(value):
+    # JSON integers can exceed the range accepted by float() and math.isfinite().
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
 def save_status(folder, status, filename="tracking.json"):
@@ -107,6 +118,8 @@ class Tracking:
         if not self.targets:
             return
         self.sent += 1
+        if not isinstance(row, dict):
+            return
         if self.process is not None and not self.done.is_set():
             try:
                 self.rows.put_nowait({k: row[k] for k in ("step", *METRICS) if k in row})

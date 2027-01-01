@@ -126,7 +126,7 @@ static int ms_is_hex40(const char* s) {
 static void ms_derive_short_name(const char* path, int is_dir, char* out, size_t cap) {
     /* If path contains models--Org--Name/snapshots/, prefer Name */
     const char* mpos = strstr(path, "models--");
-    if (mpos) {
+    if (mpos && !ms_ends_with_ci(path, ".marrow")) {
         const char* sep = strstr(mpos + 8, "--");
         if (sep) {
             const char* name_start = sep + 2;
@@ -191,7 +191,7 @@ static void ms_emit(MsScanBuf* sb, const char* fmt_kind, uint64_t bytes, const c
     ms_derive_short_name(path, is_dir, short_name, sizeof(short_name));
     char line[2048];
     int n = snprintf(line, sizeof(line), "%s\t%s\t%llu\t%s\n", short_name, fmt_kind, (unsigned long long)bytes, path);
-    if (n <= 0) return;
+    if (n <= 0 || (size_t)n >= sizeof(line)) return;
     if (sb->pos + (uint64_t)n < sb->cap) {
         memcpy(sb->dst + sb->pos, line, (size_t)n);
         sb->pos += (uint64_t)n;
@@ -283,6 +283,9 @@ static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth
         snprintf(child, sizeof(child), "%s\\%s", dir, name);
         if (fd.dwFileAttributes & MS_FILE_ATTR_DIR) {
             if (depth < max_depth) ms_scan_dir(sb, child, depth + 1, max_depth);
+        } else if (ms_ends_with_ci(name, ".marrow")) {
+            uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+            if (sz >= 4096u) ms_emit(sb, "mrw1", sz, child, 0);
         } else if (ms_ends_with_ci(name, ".gguf") && !ms_starts_with_ci(name, "mmproj-") && !ms_contains_ci(name, "-mmproj")) {
             uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
             if (sz > 1048576u) ms_emit(sb, "gguf", sz, child, 0);
@@ -304,6 +307,8 @@ static void ms_scan_dir(MsScanBuf* sb, const char* dir, int depth, int max_depth
         if (stat(child, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
             if (depth < max_depth) ms_scan_dir(sb, child, depth + 1, max_depth);
+        } else if (S_ISREG(st.st_mode) && ms_ends_with_ci(name, ".marrow")) {
+            if (st.st_size >= 4096) ms_emit(sb, "mrw1", (uint64_t)st.st_size, child, 0);
         } else if (S_ISREG(st.st_mode) && ms_ends_with_ci(name, ".gguf") && !ms_starts_with_ci(name, "mmproj-") && !ms_contains_ci(name, "-mmproj")) {
             if ((uint64_t)st.st_size > 1048576u) ms_emit(sb, "gguf", (uint64_t)st.st_size, child, 0);
         }

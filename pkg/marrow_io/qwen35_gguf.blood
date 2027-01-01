@@ -193,7 +193,7 @@ pub fn is_supported_q35_ggml_name(hf_name: str, tie_word_embeddings: bool, has_q
         || hf_name == "mtp.lm_head.weight"
         || str_ends_with(hf_name, ".linear_attn.in_proj_qkv.weight")
         || str_ends_with(hf_name, ".linear_attn.in_proj_z.weight")
-        || (!has_q35_layout && str_ends_with(hf_name, ".linear_attn.out_proj.weight"))
+        || str_ends_with(hf_name, ".linear_attn.out_proj.weight")
 }
 
 /// Converts Qwen3.5 GGUF F32 tensors back to native hybrid conventions:
@@ -268,7 +268,8 @@ fn unpermute_blocks_f32(mut data: [f32], base_off: u64, block_elems: u64, layout
 }
 
 /// Un-permutes whole-row raw GGML quantized bytes for Qwen3.5 `in_proj_z` and `in_proj_qkv`
-/// without dequantizing. Returns `true` when handled, or `false` when column-wise fallback is required (`out_proj`).
+/// without dequantizing. Leaves quantized `out_proj` in native GGUF column order because
+/// `h_rms_norm_gated_permute_f32` permutes the small activation vector directly on GPU.
 pub fn unpermute_qwen35_v_heads_ggml(
     hf_name: str,
     mut raw_bytes: [u8],
@@ -297,7 +298,7 @@ pub fn unpermute_qwen35_v_heads_ggml(
         return true
     }
     if str_ends_with(hf_name, ".linear_attn.out_proj.weight") {
-        return false
+        return true
     }
     true
 }

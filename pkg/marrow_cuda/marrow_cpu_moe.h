@@ -1105,6 +1105,10 @@ static inline int32_t mcm_pool_run_job(McmMoeJob* job) {
 }
 #endif
 
+typedef void (*McmPrefetch)(uint64_t* seen, const int* picked, int count,
+    const uint8_t* gate, size_t gate_bytes, const uint8_t* up, size_t up_bytes,
+    const uint8_t* down, size_t down_bytes);
+
 static inline int32_t marrow_cpu_moe_route_and_eval_mt_c(
     int m, int hidden, int num_experts, int top_k, int moe_inter,
     const float* logits, const float* x_in, float* y_out,
@@ -1112,15 +1116,21 @@ static inline int32_t marrow_cpu_moe_route_and_eval_mt_c(
     int32_t up_type, const uint8_t* up_data,
     int32_t down_type, const uint8_t* down_data,
     float* tmp_g, float* tmp_u, float* tmp_down,
-    int num_slots
+    int num_slots, McmPrefetch prefetch, uint64_t* seen, size_t expert_stride
 ) {
     if (!logits || !x_in || !y_out || !gate_data || !up_data || !down_data || !tmp_g || !tmp_u || !tmp_down) return -1;
-    if (m <= 0 || hidden <= 0 || num_experts <= 0 || top_k <= 0 || top_k > num_experts || moe_inter <= 0) return -1;
+    if (m <= 0 || hidden <= 0 || num_experts <= 0 || top_k <= 0 || top_k > num_experts || top_k > 64 || moe_inter <= 0) return -1;
     if (num_slots < 1) num_slots = 1;
     size_t gate_exp_bytes = marrow_cpu_mat_bytes_c(gate_type, moe_inter, hidden);
     size_t up_exp_bytes = marrow_cpu_mat_bytes_c(up_type, moe_inter, hidden);
     size_t down_exp_bytes = marrow_cpu_mat_bytes_c(down_type, hidden, moe_inter);
     if (!gate_exp_bytes || !up_exp_bytes || !down_exp_bytes) return -2;
+    /* For interleaved weights the three bases address expert zero and
+       every projection advances by the same whole-record stride. */
+    if (expert_stride) {
+        if (expert_stride != gate_exp_bytes + up_exp_bytes + down_exp_bytes) return -2;
+        gate_exp_bytes = up_exp_bytes = down_exp_bytes = expert_stride;
+    }
 
     memset(y_out, 0, (size_t)m * (size_t)hidden * sizeof(float));
     for (int t = 0; t < m; ++t) {
@@ -1129,29 +1139,41 @@ static inline int32_t marrow_cpu_moe_route_and_eval_mt_c(
         float* row_y = y_out + (size_t)t * (size_t)hidden;
         float max_l = row_l[0];
         for (int e = 1; e < num_experts; ++e) if (row_l[e] > max_l) max_l = row_l[e];
+        /* Reuse each softmax numerator for all picks, preserving ties and rounding. */
+        float cache[512];
+        float* scores = num_experts <= 512 ? cache : (float*)malloc((size_t)num_experts * sizeof(float));
+        if (!scores) return -2;
         float sum_e = 0.0f;
-        for (int e = 0; e < num_experts; ++e) sum_e += expf(row_l[e] - max_l);
-        float inv_e = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        for (int e = 0; e < num_experts; ++e) {
+            scores[e] = expf(row_l[e] - max_l);
+            sum_e += scores[e];
+        }
+        if (!(sum_e > 0.0f)) {
+            if (scores != cache) free(scores);
+            return -2;
+        }
+        float inv_e = 1.0f / sum_e;
+        for (int e = 0; e < num_experts; ++e) scores[e] *= inv_e;
 
         int picked[64];
         float weights[64];
-        int k_eff = top_k < 64 ? top_k : 64;
+        int k_eff = top_k;
         float w_sum = 0.0f;
         for (int ki = 0; ki < k_eff; ++ki) {
             int best_e = -1;
             float best_p = -1.0f;
             for (int e = 0; e < num_experts; ++e) {
-                int used = 0;
-                for (int prev = 0; prev < ki; ++prev) if (picked[prev] == e) { used = 1; break; }
-                if (used) continue;
-                float p = expf(row_l[e] - max_l) * inv_e;
+                float p = scores[e];
                 if (p > best_p) { best_p = p; best_e = e; }
             }
-            if (best_e < 0) break;
+            scores[best_e] = -1.0f;
             picked[ki] = best_e;
             weights[ki] = best_p;
             w_sum += best_p;
         }
+        if (scores != cache) free(scores);
+        if (prefetch) prefetch(seen, picked, k_eff, gate_data, gate_exp_bytes,
+                               up_data, expert_stride ? 0 : up_exp_bytes, down_data, expert_stride ? 0 : down_exp_bytes);
         float w_norm = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
         if (num_slots >= k_eff && k_eff > 1) {
 #if !defined(MARROW_CPU_MOE_NO_THREADS)
@@ -1212,7 +1234,7 @@ static inline int32_t marrow_cpu_moe_route_and_eval_c(
         m, hidden, num_experts, top_k, moe_inter,
         logits, x_in, y_out,
         gate_type, gate_data, up_type, up_data, down_type, down_data,
-        tmp_g, tmp_u, tmp_down, 1
+        tmp_g, tmp_u, tmp_down, 1, NULL, NULL, 0
     );
 }
 

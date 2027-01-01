@@ -9,7 +9,7 @@ fn help_text() -> str {
     out.push("  doctor       Check devices and memory\n")
     out.push("  models       List cached models (alias: ls)\n")
     out.push("  train        Train from JSONL or try --demo\n")
-    out.push("  inspect      Read checkpoint metadata\n")
+    out.push("  inspect      Read checkpoint or .marrow metadata\n")
     out.push("  generate     Continue a prompt from a model or byte checkpoint\n")
     out.push("  chat         Start an interactive conversation\n")
     out.push("\n")
@@ -75,7 +75,7 @@ fn command_usage(cmd: str) -> str {
         out.push("usage: marrow_run generate MODEL --prompt TEXT [options]\n")
         out.push("  marrow_run generate ./run --prompt \"Once upon a time\" --max-tokens 32\n")
         out.push("\n")
-        out.push("MODEL can be a local model name, GGUF, HF folder or byte LM checkpoint.\n")
+        out.push("MODEL can be a name, GGUF, .marrow file, HF folder or byte LM checkpoint.\n")
         out.push("  --device auto|cpu|cuda|metal    --max-tokens N    --deterministic\n")
         out.push("  --chat-format raw|plain         --temp 0          --json\n")
         out.push("Byte checkpoints use greedy CPU inference. MarrowSSD uses CPU or auto.\n")
@@ -96,8 +96,8 @@ fn command_usage(cmd: str) -> str {
         return out
     }
     if cmd == "inspect" {
-        out.push("usage: marrow_run inspect DIR [--json]\n")
-        out.push("Read metadata from a training checkpoint. For a graph use:\n")
+        out.push("usage: marrow_run inspect DIR|MODEL.marrow [--json]\n")
+        out.push("Read a training checkpoint or MRW1 index. For a graph use:\n")
         out.push("  marrow_run model.onnx --inspect\n")
         return out
     }
@@ -114,8 +114,8 @@ fn command_usage(cmd: str) -> str {
         return out
     }
     if cmd == "hybrid" {
-        out.push("usage: marrow_run hybrid MODEL.gguf [options]\n")
-        out.push("Run Qwen3.5 / Qwen3.5-MoE hybrid DeltaNet GGUF models on GPU.\n")
+        out.push("usage: marrow_run hybrid MODEL.gguf|MODEL.marrow [options]\n")
+        out.push("Run Qwen3.5 / Qwen3.5-MoE hybrid DeltaNet models on CUDA.\n")
         out.push("  --prompt TEXT | -p TEXT   --system TEXT   --tokens CSV   --chat\n")
         out.push("  --max-tokens N | -n N     --max-seq N     --no-think     --ignore-eos\n")
         out.push("  --temp F | --temperature F   --top-k K    --top-p P      --seed N\n")
@@ -172,8 +172,8 @@ fn command_usage(cmd: str) -> str {
         return out
     }
     if cmd == "pack" {
-        out.push("usage: marrow_run pack <input.gguf|model> -o <output.marrow> [--json]\n")
-        out.push("Pre-bake Qwen3.5 transforms, FP16 projections, tokenizer, and 4096B page alignment.\n")
+        out.push("usage: marrow_run pack <input.gguf|model> -o <output.marrow> [--planar] [--json]\n")
+        out.push("Pack Qwen3.5 GGUF with aligned tensors and the source tokenizer if available.\nMoE packs group weights by expert. Use --planar for version 1 readers.\n")
         return out
     }
     if cmd == "chat" {

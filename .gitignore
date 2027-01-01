@@ -22,3 +22,17 @@ __pycache__/
 *.lock
 !package.lock
 .marrow_cache/
+
+# Local model weights, checkpoints and incomplete packs
+*.gguf
+*.marrow
+*.marrow.tmp
+*.safetensors
+*.mckpt
+
+# Training output, local diagnostics and release bundles
+runs/
+*.log
+.pytest_cache/
+.ruff_cache/
+/dist/

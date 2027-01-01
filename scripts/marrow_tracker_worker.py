@@ -1,7 +1,6 @@
 """Local-only writers for explicit Marrow tracking targets."""
 import contextlib
 import json
-import math
 import os
 import sqlite3
 import sys
@@ -9,7 +8,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from marrow_tracking import METRICS, isolate_sdk_home, save_status
+from marrow_tracking import METRICS, isolate_sdk_home, save_status, valid_metric, valid_step
 
 
 @contextlib.contextmanager
@@ -93,10 +92,10 @@ ADAPTERS = {"tensorboard": tensorboard, "mlflow": mlflow, "wandb": weights_and_b
 def prepare(rows):
     for row in rows:
         step = row.get("step")
-        if type(step) is not int or step < 0:
+        if not valid_step(step):
             continue
         values = {"train/" + key: float(row[key]) for key in METRICS
-                  if isinstance(row.get(key), (int, float)) and math.isfinite(row[key])}
+                  if valid_metric(row.get(key)) or (key == "skipped" and isinstance(row.get(key), bool))}
         if values:
             yield step + 1, time.time(), values
 

@@ -64,6 +64,7 @@ extern service ServeGpuSys {
     fn kv_batch_set_slot_lora(pool_handle: u64, slot: u64, adapter_id: i32) -> i32 = "marrow_run_kv_batch_set_slot_lora"
     fn hybrid_last_error(@ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_run_hybrid_last_error"
     fn hybrid_create(mut out_handle: u64, @ptr shape: [i32], shape_len: u64, @ptr layer_is_linear: [i32], linear_len: u64, rms_eps: f32, rope_theta: f32) -> i32 = "marrow_run_hybrid_create"
+    fn hybrid_map_expert(handle: u64, @ptr path: [u8], path_len: u64, @ptr name: [u8], name_len: u64, ggml_type: i32, offset: u64, byte_len: u64, rows: i32, cols: i32) -> i32 = "marrow_run_hybrid_map_expert"
     fn hybrid_load_tensor(handle: u64, @ptr name_ptr: [u8], name_len: u64, ggml_type: i32, @ptr data: [u8], byte_len: u64, rows: i32, cols: i32) -> i32 = "marrow_run_hybrid_load_tensor"
     fn hybrid_prefill(handle: u64, @ptr ids: [i32], count: i32, @ptr mut out_logits: [f32]) -> i32 = "marrow_run_hybrid_prefill"
     fn hybrid_decode_greedy(handle: u64, token_id: i32, mut out_next: i32) -> i32 = "marrow_run_hybrid_decode_greedy"

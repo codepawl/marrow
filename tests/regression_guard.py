@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,8 @@ CORE_PACKAGES = [
     "marrow_optim",
     "marrow_io",
     "marrow_tokenizer",
+    "marrow_grammar",
+    "marrow_cblas",
     "marrow_prof",
     "marrow_test",
 ]
@@ -346,7 +349,59 @@ def check_docs_and_benchmark_consistency() -> list[str]:
             decode_par = q_data.get("decode_parity", {})
             if float(decode_par.get("i8_cos_vs_f32", 0.0)) < 0.999 or float(decode_par.get("i4_cos_vs_f32", 0.0)) < 0.98:
                 errs.append(f"results/{quant_receipt} quantized cosine similarity below gate")
+    for name in ("marrow_startup_qwen35_pc.json", "marrow_startup_qwen35_hdd.json"):
+        startup = REPO_ROOT / "results" / name
+        if startup.is_file():
+            report = json.loads(startup.read_text(encoding="utf-8"))
+            errors = check_startup_results(report, readme_text, hdd=name.endswith("_hdd.json"))
+            errs.extend(f"{name}: {error}" for error in errors)
+        else:
+            errs.append(f"missing {name}")
     return errs
+
+
+def check_startup_results(report: dict, readme: str, hdd: bool = False) -> list[str]:
+    """Verify paired samples and use the matching timer for each README comparison."""
+    errors = []
+    rows = report["runs"]
+    n = report["repeats"]
+    if not report["same_runner"] or n != 3 or len(rows) != 4 * n:
+        return ["MRW1 comparison needs three complete paired trials with one runner"]
+    expected = rows[0]["token_ids"]
+    if len(expected) != report["max_tokens"] or any(
+        r["token_ids"] != expected or not r["exact_match"] for r in rows
+    ):
+        errors.append("MRW1 benchmark token IDs disagree")
+    fields = ("load_ms", "wall_ms", "prefill_ms", "decode_ms", "first_token_ms", "generation_ms")
+    quoted = ("load_ms", "wall_ms")
+    if hdd:
+        fields += ("phase_sum_ms",)
+        quoted = ("generation_ms",)
+        for row in rows:
+            total = round(sum(row[k] for k in ("load_ms", "prefill_ms", "decode_ms")), 3)
+            if total != row["phase_sum_ms"] or not 0 < total <= row["generation_ms"] <= row["wall_ms"]:
+                return ["Invalid HDD phase sum or final token time"]
+            if row["phase"] == "first" and row["volume_io"]["read_bytes"] <= 0:
+                return ["Missing disk reads for a fresh HDD copy"]
+    for phase, label in (("first", "Fresh copy"), ("repeat", "Immediate rerun")):
+        values = []
+        for field in fields:
+            for case, fmt in (("baseline", "gguf"), ("candidate", "mrw1")):
+                samples = [r for r in rows if r["phase"] == phase and r["case"] == case and r["format"] == fmt]
+                if sorted(r["pair"] for r in samples) != list(range(n)):
+                    return [f"Incomplete MRW1 benchmark group {phase} {case}"]
+                measured = round(statistics.median(r[field] for r in samples), 3)
+                if measured != report["median_ms"][f"{case}_{phase}"][field]:
+                    errors.append(f"Stale MRW1 median for {phase} {case} {field}")
+                if field in quoted:
+                    values.append(f"{measured / 1000:.2f} s")
+        if hdd and phase == "repeat":
+            continue
+        marker = "results/marrow_startup_qwen35_hdd.json" if hdd else f"| {label} |"
+        line = next((r for r in readme.splitlines() if marker in r), "")
+        if re.findall(r"\d+\.\d+ s", line) != values:
+            errors.append(f"README.md {label} timings disagree with the paired MRW1 samples")
+    return errors
 
 
 def check_recipe_signatures() -> list[str]:

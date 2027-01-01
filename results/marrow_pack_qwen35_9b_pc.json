@@ -1,0 +1,36 @@
+{
+  "model": "Qwen3.5-9B-Q4_K_M",
+  "platform": "Windows 11, i7-14700KF, 64 GB, Samsung 980 PRO NVMe output",
+  "method": "Same cached GGUF, three successive pack calls per build, uncontrolled OS cache. Timings exclude inference.",
+  "input_bytes": 5680522464,
+  "original": {
+    "output_bytes": 6214242304,
+    "f16_converted": 72,
+    "pack_ms": [
+      10831.2,
+      10249.3,
+      9876.5
+    ],
+    "median_pack_ms": 10249.3,
+    "wall_seconds": [
+      10.885,
+      10.274,
+      9.898
+    ]
+  },
+  "updated": {
+    "output_bytes": 5685760000,
+    "f16_converted": 48,
+    "pack_ms": [
+      4541.3,
+      3661.2,
+      5693.8
+    ],
+    "median_pack_ms": 4541.3,
+    "wall_seconds": [
+      4.587,
+      3.687,
+      5.927
+    ]
+  }
+}

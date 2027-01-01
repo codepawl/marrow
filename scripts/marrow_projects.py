@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -102,7 +101,7 @@ def create(args, root):
     else:
         rows = (json.dumps({"text": s}) + "\n" for s in SAMPLE)
         (target / "train.jsonl").write_text("".join(rows), encoding="utf8")
-    (target / ".gitignore").write_text("runs/\n*.bin\n*.safetensors\n", encoding="utf8")
+    (target / ".gitignore").write_text("runs/\n*.bin\n*.safetensors\n*.gguf\n*.marrow\n*.marrow.tmp\n*.mckpt\n*.log\n", encoding="utf8")
     write_json(target / CONFIG, config)
     if ui.TTY:
         ui.created(target, arch)

@@ -11,6 +11,8 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
 
+from marrow_tracking import valid_metric, valid_step
+
 RUN_ID = re.compile(r"run-[A-Za-z0-9_-]{1,128}")
 MAX_LINE = 64 * 1024
 FIELDS = ("loss", "lr", "tok_s", "vram_bytes", "grad_norm", "gradients", "elapsed_ms")
@@ -66,9 +68,9 @@ def metadata(path):
 def metric(raw):
     data = obj(raw)
     step = data.get("step")
-    if type(step) is not int or not 0 <= step < (1 << 53) - 1:
+    if not valid_step(step):
         return None
-    row = {k: data[k] for k in FIELDS if type(data.get(k)) in (int, float)}
+    row = {k: data[k] for k in FIELDS if valid_metric(data.get(k))}
     row["step"] = step + 1
     if isinstance(data.get("skipped"), bool):
         row["skipped"] = data["skipped"]

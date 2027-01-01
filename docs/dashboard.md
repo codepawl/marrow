@@ -54,6 +54,8 @@ uv run --no-project --with mlflow==3.19.0 mlflow ui --backend-store-uri sqlite:/
 
 SDK imports and the first MLflow database migration can take longer than a short training run. The checkpoint becomes available before the worker finishes flushing. Wait for the training command to exit to verify the export. If the worker fails or falls behind its 4,096-row queue, check `runs/<run>/tracking.json` and the original `runs/<run>.jsonl`. A tracking error does not invalidate a completed checkpoint.
 
+The tracking worker waits for a complete JSONL line before exporting a step. It counts malformed records as dropped and continues with later steps. Invalid numbers are skipped. The original log stays intact, including a partial final line after an interruption.
+
 ## Native commands
 
 For a separate stream from `marrow_run train` or `marrow_run finetune`, pass `--live-telemetry FILE` with a new filename. The trainer flushes each row and keeps completed rows on interruption. The existing `--telemetry FILE` publishes the finished log atomically. Use different filenames if you request both. The dashboard discovers project runs under `runs/`. A standalone log elsewhere is independent of the project.

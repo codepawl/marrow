@@ -115,38 +115,7 @@ int32_t marrow_fs_pread_f32(const uint8_t* path_ptr, uint64_t path_len, uint64_t
     return got == (size_t)numel ? 0 : -3;
 }
 
-uint64_t marrow_fs_wopen(const uint8_t* path_ptr, uint64_t path_len) {
-    char buf[2048];
-    if (path_len == 0 || path_len >= sizeof(buf)) return 0;
-    memcpy(buf, path_ptr, (size_t)path_len);
-    buf[path_len] = '\0';
-    FILE* f = fopen(buf, "wb");
-    return (uint64_t)(uintptr_t)f;
-}
-
-int32_t marrow_fs_write(uint64_t handle, const uint8_t* src, uint64_t count) {
-    if (!handle) return -1;
-    if (count == 0) return 0;
-    FILE* f = (FILE*)(uintptr_t)handle;
-    size_t put = fwrite(src, 1, (size_t)count, f);
-    return put == (size_t)count ? 0 : -2;
-}
-
-int32_t marrow_fs_wseek(uint64_t handle, uint64_t offset) {
-    if (!handle) return -1;
-    FILE* f = (FILE*)(uintptr_t)handle;
-#ifdef _WIN32
-    return _fseeki64(f, (int64_t)offset, SEEK_SET) == 0 ? 0 : -2;
-#else
-    return fseeko(f, (off_t)offset, SEEK_SET) == 0 ? 0 : -2;
-#endif
-}
-
-int32_t marrow_fs_wclose(uint64_t handle) {
-    if (!handle) return -1;
-    FILE* f = (FILE*)(uintptr_t)handle;
-    return fclose(f) == 0 ? 0 : -2;
-}
+#include "pack_writer.h"
 
 /* --- Unified marrow_run GPU/Accelerate dispatch (CUDA on Windows/Linux) --- */
 
@@ -532,6 +501,25 @@ MARROW_API int32_t marrow_run_hybrid_load_tensor(
     int32_t ggml_type, const uint8_t* data, uint64_t byte_len, int32_t rows, int32_t cols
 ) {
     return marrow_hybrid_load_tensor(handle, name_ptr, name_len, ggml_type, data, byte_len, rows, cols);
+}
+MARROW_API int32_t marrow_run_hybrid_map_expert(
+    uint64_t handle, const uint8_t* path, uint64_t path_len, const uint8_t* name, uint64_t name_len,
+    int32_t type, uint64_t offset, uint64_t len, int32_t rows, int32_t cols
+) {
+    MhSession* s = (MhSession*)(uintptr_t)handle;
+    char key[512];
+    if (!s || !name || !name_len || name_len >= sizeof(key) || memchr(name, 0, (size_t)name_len)) return -1;
+    if (!s->mmap_base && mh_map_model(s, path, path_len)) return -2;
+    memcpy(key, name, (size_t)name_len);
+    key[name_len] = 0;
+    int rc = mh_bind_expert(s, key, type, rows, cols, offset, len);
+    if (!rc && mh_mmap_prefetch_mode() == MH_PREFETCH_ALL) {
+        uint64_t ram = mh_total_phys_ram_bytes();
+        if (ram && s->mmap_len <= (ram * 3u) / 4u) {
+            mh_prefetch_mmap_range((uint8_t*)s->mmap_base + offset, (size_t)len);
+        }
+    }
+    return rc;
 }
 MARROW_API int32_t marrow_run_hybrid_load_mrw(
     uint64_t handle, const uint8_t* path_ptr, uint64_t path_len,

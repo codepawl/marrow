@@ -107,7 +107,7 @@ def help_screen(project, trained):
     ])
     print(f"\n  {style('More commands', '1')}")
     for line in ("new   train   resume   inspect   generate", "benchmark   export   register   registry",
-                 "pull   hub   chat   fit   eval   perplexity", "quantize   finetune   merge-lora   hybrid",
+                 "pull   hub   chat   fit   eval   perplexity", "quantize   pack   finetune   merge-lora   hybrid",
                  "serve   bench   mcp"):
         print(textwrap.fill(line, width=width() - 1, initial_indent="    ", subsequent_indent="    "))
     print(f"\n  {style('Run marrow COMMAND --help for options.', '2')}\n")
