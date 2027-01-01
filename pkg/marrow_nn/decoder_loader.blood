@@ -342,6 +342,11 @@ fn upload_gguf_raw_slot(
     let raw = if storage.is_empty() { source } else { storage.view_of() }
     if allow_quant && ti.n_dims == 2u32 {
         if ti.elem_type == marrow_io.GGML_TYPE_Q4_K {
+            let rc = GgufBlockUpload.try_upload(g.session, slot, ti.elem_type.to_i32(), raw, ti.dims[1u64], ti.dims[0u64])
+            if rc == 0i32 { return () }
+            if rc != -2i32 {
+                fail marrow_core.MarrowError.Io { detail: "GGUF block upload failed at slot ${slot} with code ${rc}" }
+            }
             let q4 = marrow_io.gguf_q4_k_to_quant_i4(raw, ti.dims[1u64], ti.dims[0u64])?
             g.set_weight_i4(slot, q4.packed.view_of(), q4.scales.view_of(), q4.zeros.view_of(), q4.rows, q4.cols, q4.group_size)?
             return ()

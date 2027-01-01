@@ -5684,6 +5684,23 @@ __device__ __forceinline__ void marrow_get_scale_min_k4(int j, const uint8_t* q,
     }
 }
 
+__device__ __forceinline__ void marrow_get_scale_min_k4_u32(
+    int j, uint32_t s0, uint32_t s1, uint32_t s2, uint8_t& d, uint8_t& m
+) {
+    if (j < 4) {
+        const int sh = j << 3;
+        d = (uint8_t)((s0 >> sh) & 63u);
+        m = (uint8_t)((s1 >> sh) & 63u);
+    } else {
+        const int sh = (j - 4) << 3;
+        const uint32_t b_hi = (s2 >> sh) & 0xFFu;
+        const uint32_t b_d = (s0 >> sh) & 0xFFu;
+        const uint32_t b_m = (s1 >> sh) & 0xFFu;
+        d = (uint8_t)((b_hi & 0x0Fu) | ((b_d >> 6) << 4));
+        m = (uint8_t)((b_hi >> 4) | ((b_m >> 6) << 4));
+    }
+}
+
 // Keep GGUF scales per block. Decode multiplies by the original floating
 // activations, while prefill expands one matrix at a time for cuBLAS.
 __device__ __forceinline__ float packed_gguf_value(const uint8_t* raw, uint64_t i, int type) {
@@ -5699,6 +5716,17 @@ __device__ __forceinline__ float packed_gguf_value(const uint8_t* raw, uint64_t 
         return marrow_f16_ptr_to_f32(block) * (lo + 16 * hi - 16);
     }
     int j = i & 255;
+    if (type == 12) { // Q4_K
+        const uint8_t* block = raw + (i >> 8) * 144;
+        int g = j >> 6;
+        int is_hi = (j >> 5) & 1;
+        uint8_t scale, minimum;
+        marrow_get_scale_min_k4(g * 2 + is_hi, block + 4, scale, minimum);
+        uint8_t qb = block[16 + g * 32 + lane];
+        int q = is_hi ? (qb >> 4) : (qb & 15);
+        return marrow_f16_ptr_to_f32(block) * (float)scale * (float)q
+            - marrow_f16_ptr_to_f32(block + 2) * (float)minimum;
+    }
     if (type == 13) { // Q5_K
         const uint8_t* block = raw + (i >> 8) * 176;
         int group = j >> 5;
@@ -6266,8 +6294,9 @@ t_gemv_q8_0_dp4a_splitk_f32(
     }
 }
 
-// Fast native GGML dequant-to-FP16 kernels for prefill Tensor Core GEMMs (m > 1).
-extern "C" __global__ void t_deq_q4_k_to_f16(
+// Fast native GGML dequant-to-FP16 kernels with contiguous 512B uint4 warp stores.
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_deq_q4_k_to_f16(
     const uint8_t* __restrict__ w, __half* __restrict__ dst, int32_t rows, int32_t cols
 ) {
     const uint64_t num_blocks = (uint64_t)(cols >> 8);
@@ -6275,29 +6304,38 @@ extern "C" __global__ void t_deq_q4_k_to_f16(
     const uint64_t block_index = ((uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x) >> 5;
     if (block_index >= total_blocks) return;
     const int lane = (int)(threadIdx.x & 31u);
+    const int sb = lane >> 2;
+    const int g = sb >> 1;
+    const int is_hi = sb & 1;
+    const int j8 = (lane & 3) << 3;
     const uint8_t* blk = w + (size_t)block_index * 144u;
     const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
     __half2_raw dm_raw;
     dm_raw.x = (unsigned short)(hdr.x & 0xFFFFu);
     dm_raw.y = (unsigned short)(hdr.x >> 16);
     const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));
-    const uint8_t* scales = reinterpret_cast<const uint8_t*>(&hdr) + 4;
-    const uint8_t* quants = blk + 16;
-    __half* out_blk = dst + (size_t)block_index * 256u;
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        uint8_t s1 = 0, m1 = 0, s2 = 0, m2 = 0;
-        marrow_get_scale_min_k4(g * 2, scales, s1, m1);
-        marrow_get_scale_min_k4(g * 2 + 1, scales, s2, m2);
-        const float d1 = dm.x * (float)s1, mn1 = dm.y * (float)m1;
-        const float d2 = dm.x * (float)s2, mn2 = dm.y * (float)m2;
-        const uint8_t qb = __ldg(quants + g * 32 + lane);
-        out_blk[g * 64 + lane] = __float2half_rn(fmaf(d1, (float)(qb & 0x0Fu), -mn1));
-        out_blk[g * 64 + 32 + lane] = __float2half_rn(fmaf(d2, (float)(qb >> 4), -mn2));
-    }
+    uint8_t sc = 0, mn = 0;
+    marrow_get_scale_min_k4_u32(sb, hdr.y, hdr.z, hdr.w, sc, mn);
+    const float d = dm.x * (float)sc;
+    const float neg_m = -dm.y * (float)mn;
+    const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(blk + 16 + g * 32 + j8));
+    const uint32_t sh = is_hi ? 4u : 0u;
+    const uint32_t w0 = (q8.x >> sh) & 0x0F0F0F0Fu;
+    const uint32_t w1 = (q8.y >> sh) & 0x0F0F0F0Fu;
+    __half2 h0 = __floats2half2_rn(fmaf(d, (float)(w0 & 0xFFu), neg_m), fmaf(d, (float)((w0 >> 8) & 0xFFu), neg_m));
+    __half2 h1 = __floats2half2_rn(fmaf(d, (float)((w0 >> 16) & 0xFFu), neg_m), fmaf(d, (float)(w0 >> 24), neg_m));
+    __half2 h2 = __floats2half2_rn(fmaf(d, (float)(w1 & 0xFFu), neg_m), fmaf(d, (float)((w1 >> 8) & 0xFFu), neg_m));
+    __half2 h3 = __floats2half2_rn(fmaf(d, (float)((w1 >> 16) & 0xFFu), neg_m), fmaf(d, (float)(w1 >> 24), neg_m));
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&h1);
+    out_v.z = *reinterpret_cast<const uint32_t*>(&h2);
+    out_v.w = *reinterpret_cast<const uint32_t*>(&h3);
+    reinterpret_cast<uint4*>(dst + (size_t)block_index * 256u)[lane] = out_v;
 }
 
-extern "C" __global__ void t_deq_q5_k_to_f16(
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_deq_q5_k_to_f16(
     const uint8_t* __restrict__ w, __half* __restrict__ dst, int32_t rows, int32_t cols
 ) {
     const uint64_t num_blocks = (uint64_t)(cols >> 8);
@@ -6305,32 +6343,39 @@ extern "C" __global__ void t_deq_q5_k_to_f16(
     const uint64_t block_index = ((uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x) >> 5;
     if (block_index >= total_blocks) return;
     const int lane = (int)(threadIdx.x & 31u);
+    const int sb = lane >> 2;
+    const int g = sb >> 1;
+    const int is_hi = sb & 1;
+    const int j8 = (lane & 3) << 3;
     const uint8_t* blk = w + (size_t)block_index * 176u;
     const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
     __half2_raw dm_raw;
     dm_raw.x = (unsigned short)(hdr.x & 0xFFFFu);
     dm_raw.y = (unsigned short)(hdr.x >> 16);
     const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));
-    const uint8_t* scales = reinterpret_cast<const uint8_t*>(&hdr) + 4;
-    const uint8_t qh = __ldg(blk + 16 + lane);
-    const uint8_t* quants = blk + 48;
-    __half* out_blk = dst + (size_t)block_index * 256u;
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        uint8_t s1 = 0, m1 = 0, s2 = 0, m2 = 0;
-        marrow_get_scale_min_k4(g * 2, scales, s1, m1);
-        marrow_get_scale_min_k4(g * 2 + 1, scales, s2, m2);
-        const float d1 = dm.x * (float)s1, mn1 = dm.y * (float)m1;
-        const float d2 = dm.x * (float)s2, mn2 = dm.y * (float)m2;
-        const uint8_t qb = __ldg(quants + g * 32 + lane);
-        const int v1 = (int)(qb & 0x0Fu) | (((qh >> (g * 2)) & 1u) << 4);
-        const int v2 = (int)(qb >> 4) | (((qh >> (g * 2 + 1)) & 1u) << 4);
-        out_blk[g * 64 + lane] = __float2half_rn(fmaf(d1, (float)v1, -mn1));
-        out_blk[g * 64 + 32 + lane] = __float2half_rn(fmaf(d2, (float)v2, -mn2));
-    }
+    uint8_t sc = 0, mn = 0;
+    marrow_get_scale_min_k4_u32(sb, hdr.y, hdr.z, hdr.w, sc, mn);
+    const float d = dm.x * (float)sc;
+    const float neg_m = -dm.y * (float)mn;
+    const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(blk + 48 + g * 32 + j8));
+    const uint2 h8 = __ldg(reinterpret_cast<const uint2*>(blk + 16 + j8));
+    const uint32_t sh = is_hi ? 4u : 0u;
+    const uint32_t w0 = ((q8.x >> sh) & 0x0F0F0F0Fu) | (((h8.x >> sb) & 0x01010101u) << 4);
+    const uint32_t w1 = ((q8.y >> sh) & 0x0F0F0F0Fu) | (((h8.y >> sb) & 0x01010101u) << 4);
+    __half2 h0 = __floats2half2_rn(fmaf(d, (float)(w0 & 0xFFu), neg_m), fmaf(d, (float)((w0 >> 8) & 0xFFu), neg_m));
+    __half2 h1 = __floats2half2_rn(fmaf(d, (float)((w0 >> 16) & 0xFFu), neg_m), fmaf(d, (float)(w0 >> 24), neg_m));
+    __half2 h2 = __floats2half2_rn(fmaf(d, (float)(w1 & 0xFFu), neg_m), fmaf(d, (float)((w1 >> 8) & 0xFFu), neg_m));
+    __half2 h3 = __floats2half2_rn(fmaf(d, (float)((w1 >> 16) & 0xFFu), neg_m), fmaf(d, (float)(w1 >> 24), neg_m));
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&h1);
+    out_v.z = *reinterpret_cast<const uint32_t*>(&h2);
+    out_v.w = *reinterpret_cast<const uint32_t*>(&h3);
+    reinterpret_cast<uint4*>(dst + (size_t)block_index * 256u)[lane] = out_v;
 }
 
-extern "C" __global__ void t_deq_q6_k_to_f16(
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_deq_q6_k_to_f16(
     const uint8_t* __restrict__ w, __half* __restrict__ dst, int32_t rows, int32_t cols
 ) {
     const uint64_t num_blocks = (uint64_t)(cols >> 8);
@@ -6338,29 +6383,38 @@ extern "C" __global__ void t_deq_q6_k_to_f16(
     const uint64_t block_index = ((uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x) >> 5;
     if (block_index >= total_blocks) return;
     const int lane = (int)(threadIdx.x & 31u);
-    const int is_off = lane >> 4;
+    const int h = lane >> 4;
+    const int chunk = (lane >> 2) & 3;
+    const int j8 = (lane & 3) << 3;
+    const int is_off = j8 >> 4;
     const uint8_t* blk = w + (size_t)block_index * 210u;
-    const uint8_t* ql = blk;
-    const uint8_t* qh = blk + 128;
+    const uint8_t* qlp = blk + h * 64 + (chunk & 1) * 32 + j8;
+    const uint8_t* qhp = blk + 128 + h * 32 + j8;
     const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
     const float d = marrow_f16_ptr_to_f32(blk + 208);
-    __half* out_blk = dst + (size_t)block_index * 256u;
-    #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const uint8_t ql0 = __ldg(ql + h * 64 + lane);
-        const uint8_t ql1 = __ldg(ql + h * 64 + lane + 32);
-        const uint8_t qh0 = __ldg(qh + h * 32 + lane);
-        const int q1 = (int)((ql0 & 0x0Fu) | ((qh0 & 3u) << 4)) - 32;
-        const int q2 = (int)((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32;
-        const int q3 = (int)((ql0 >> 4) | (((qh0 >> 4) & 3u) << 4)) - 32;
-        const int q4 = (int)((ql1 >> 4) | (((qh0 >> 6) & 3u) << 4)) - 32;
-        const int ob = h * 128;
-        const int sb = h * 8 + is_off;
-        out_blk[ob + lane] = __float2half_rn(d * (float)__ldg(scales + sb + 0) * (float)q1);
-        out_blk[ob + lane + 32] = __float2half_rn(d * (float)__ldg(scales + sb + 2) * (float)q2);
-        out_blk[ob + lane + 64] = __float2half_rn(d * (float)__ldg(scales + sb + 4) * (float)q3);
-        out_blk[ob + lane + 96] = __float2half_rn(d * (float)__ldg(scales + sb + 6) * (float)q4);
-    }
+    const float ds = d * (float)__ldg(scales + h * 8 + is_off + chunk * 2);
+    const uint32_t ql_lo = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qlp + 0)) |
+                           ((uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qlp + 2)) << 16);
+    const uint32_t ql_hi = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qlp + 4)) |
+                           ((uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qlp + 6)) << 16);
+    const uint32_t qh_lo = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qhp + 0)) |
+                           ((uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qhp + 2)) << 16);
+    const uint32_t qh_hi = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qhp + 4)) |
+                           ((uint32_t)__ldg(reinterpret_cast<const uint16_t*>(qhp + 6)) << 16);
+    const uint32_t ql_sh = (uint32_t)((chunk >> 1) << 2);
+    const uint32_t qh_sh = (uint32_t)(chunk << 1);
+    const uint32_t u_lo = ((ql_lo >> ql_sh) & 0x0F0F0F0Fu) | (((qh_lo >> qh_sh) & 0x03030303u) << 4);
+    const uint32_t u_hi = ((ql_hi >> ql_sh) & 0x0F0F0F0Fu) | (((qh_hi >> qh_sh) & 0x03030303u) << 4);
+    __half2 h0 = __floats2half2_rn(ds * (float)((int)(u_lo & 0xFFu) - 32), ds * (float)((int)((u_lo >> 8) & 0xFFu) - 32));
+    __half2 h1 = __floats2half2_rn(ds * (float)((int)((u_lo >> 16) & 0xFFu) - 32), ds * (float)((int)(u_lo >> 24) - 32));
+    __half2 h2 = __floats2half2_rn(ds * (float)((int)(u_hi & 0xFFu) - 32), ds * (float)((int)((u_hi >> 8) & 0xFFu) - 32));
+    __half2 h3 = __floats2half2_rn(ds * (float)((int)((u_hi >> 16) & 0xFFu) - 32), ds * (float)((int)(u_hi >> 24) - 32));
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&h1);
+    out_v.z = *reinterpret_cast<const uint32_t*>(&h2);
+    out_v.w = *reinterpret_cast<const uint32_t*>(&h3);
+    reinterpret_cast<uint4*>(dst + (size_t)block_index * 256u)[lane] = out_v;
 }
 
 extern "C" __global__ void t_deq_q8_0_to_f16(
@@ -6506,6 +6560,82 @@ t_gemm_q4_k_dp4a_f32(
             uint8_t sc0, m0, sc1, m1;
             marrow_get_scale_min_k4(sb0, hb + 4, sc0, m0);
             marrow_get_scale_min_k4(sb1, hb + 4, sc1, m1);
+            const float fsc0 = dm.x * (float)sc0;
+            const float fsc1 = dm.x * (float)sc1;
+            const float fm0 = -dm.y * (float)m0;
+            const float fm1 = -dm.y * (float)m1;
+            const int q0x = (int)(qv.x & 0x0F0F0F0Fu), q0y = (int)(qv.y & 0x0F0F0F0Fu);
+            const int q0z = (int)(qv.z & 0x0F0F0F0Fu), q0w = (int)(qv.w & 0x0F0F0F0Fu);
+            const int q1x = (int)((qv.x >> 4) & 0x0F0F0F0Fu), q1y = (int)((qv.y >> 4) & 0x0F0F0F0Fu);
+            const int q1z = (int)((qv.z >> 4) & 0x0F0F0F0Fu), q1w = (int)((qv.w >> 4) & 0x0F0F0F0Fu);
+            const size_t x_blk = (size_t)blk_idx * 8u;
+            for (int t = 0; t < m_tile; ++t) {
+                const MarrowBlockQ8_1* bx0 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb0;
+                const MarrowBlockQ8_1* bx1 = xq + (size_t)(m_base + t) * xq_stride + x_blk + sb1;
+                const int4 x_lo = __ldg(reinterpret_cast<const int4*>(bx0->qs + half * 4));
+                const int4 x_hi = __ldg(reinterpret_cast<const int4*>(bx1->qs + half * 4));
+                int s0 = 0, s1 = 0;
+                s0 = __dp4a(q0x, x_lo.x, s0); s0 = __dp4a(q0y, x_lo.y, s0);
+                s0 = __dp4a(q0z, x_lo.z, s0); s0 = __dp4a(q0w, x_lo.w, s0);
+                s1 = __dp4a(q1x, x_hi.x, s1); s1 = __dp4a(q1y, x_hi.y, s1);
+                s1 = __dp4a(q1z, x_hi.z, s1); s1 = __dp4a(q1w, x_hi.w, s1);
+                acc[t] = fmaf(fsc0 * __ldg(&bx0->d), (float)s0, fmaf(fsc1 * __ldg(&bx1->d), (float)s1, acc[t]));
+                if (half == 0) {
+                    acc[t] = fmaf(fm0, __ldg(&bx0->s), fmaf(fm1, __ldg(&bx1->s), acc[t]));
+                }
+            }
+        }
+    }
+    for (int t = 0; t < m_tile; ++t) {
+        const float sum = marrow_warp_sum_f32(acc[t]);
+        if (lane == 0) smem[warp][t] = sum;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < m_tile) {
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_gemm_q4_k_dp4a_m16_f32(
+    const uint8_t* __restrict__ w,
+    const MarrowBlockQ8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int32_t m, int32_t rows, int32_t cols
+) {
+    __shared__ float smem[4][16];
+    const int row = (int)blockIdx.x;
+    const int m_base = (int)blockIdx.y * 16;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 16) ? 16 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int blk_off = lane >> 3;
+    const int lane_in_blk = lane & 7;
+    const int chunk = lane_in_blk >> 1;
+    const int half = lane_in_blk & 1;
+    const int sb0 = chunk * 2;
+    const int sb1 = sb0 + 1;
+    const int num_blocks = cols >> 8;
+    const size_t xq_stride = (size_t)(cols >> 5);
+    const size_t row_bytes = (size_t)num_blocks * 144u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (int b = warp * 4; b < num_blocks; b += 16) {
+        const int blk_idx = b + blk_off;
+        if (blk_idx < num_blocks) {
+            const uint8_t* blk = w_row + (size_t)blk_idx * 144u;
+            const uint4 hdr = __ldcs(reinterpret_cast<const uint4*>(blk));
+            const uint4 qv = __ldcs(reinterpret_cast<const uint4*>(blk + 16 + chunk * 32 + half * 16));
+            __half2_raw dm_raw;
+            dm_raw.x = (unsigned short)(hdr.x & 0xFFFFu);
+            dm_raw.y = (unsigned short)(hdr.x >> 16);
+            const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&dm_raw));
+            uint8_t sc0, m0, sc1, m1;
+            marrow_get_scale_min_k4_u32(sb0, hdr.y, hdr.z, hdr.w, sc0, m0);
+            marrow_get_scale_min_k4_u32(sb1, hdr.y, hdr.z, hdr.w, sc1, m1);
             const float fsc0 = dm.x * (float)sc0;
             const float fsc1 = dm.x * (float)sc1;
             const float fm0 = -dm.y * (float)m0;
@@ -6743,6 +6873,94 @@ t_gemm_q6_k_dp4a_f32(
     const int ones = 0x01010101;
 
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int b = warp * 4; b < num_blocks; b += 16) {
+        const int blk_idx = b + blk_off;
+        if (blk_idx < num_blocks) {
+            const uint8_t* blk = w_row + (size_t)blk_idx * 210u;
+            const uint8_t* ql_base = blk + half * 64 + l0;
+            const uint8_t* qh_base = blk + 128 + half * 32 + l0;
+            const int8_t* sc_base = reinterpret_cast<const int8_t*>(blk + 192 + half * 8);
+            const float d = marrow_f16_ptr_to_f32(blk + 208);
+
+            const uint32_t ql0_lo = (uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 0)) | ((uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 2)) << 16);
+            const uint32_t ql0_hi = (uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 4)) | ((uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 6)) << 16);
+            const uint32_t ql1_lo = (uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 32)) | ((uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 34)) << 16);
+            const uint32_t ql1_hi = (uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 36)) | ((uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(ql_base + 38)) << 16);
+            const uint32_t qh_lo = (uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(qh_base + 0)) | ((uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(qh_base + 2)) << 16);
+            const uint32_t qh_hi = (uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(qh_base + 4)) | ((uint32_t)__ldcs(reinterpret_cast<const uint16_t*>(qh_base + 6)) << 16);
+
+            const int u0a = (int)((ql0_lo & 0x0F0F0F0Fu) | ((qh_lo & 0x03030303u) << 4));
+            const int u0b = (int)((ql0_hi & 0x0F0F0F0Fu) | ((qh_hi & 0x03030303u) << 4));
+            const int u1a = (int)((ql1_lo & 0x0F0F0F0Fu) | (((qh_lo >> 2) & 0x03030303u) << 4));
+            const int u1b = (int)((ql1_hi & 0x0F0F0F0Fu) | (((qh_hi >> 2) & 0x03030303u) << 4));
+            const int u2a = (int)(((ql0_lo >> 4) & 0x0F0F0F0Fu) | (((qh_lo >> 4) & 0x03030303u) << 4));
+            const int u2b = (int)(((ql0_hi >> 4) & 0x0F0F0F0Fu) | (((qh_hi >> 4) & 0x03030303u) << 4));
+            const int u3a = (int)(((ql1_lo >> 4) & 0x0F0F0F0Fu) | (((qh_lo >> 6) & 0x03030303u) << 4));
+            const int u3b = (int)(((ql1_hi >> 4) & 0x0F0F0F0Fu) | (((qh_hi >> 6) & 0x03030303u) << 4));
+
+            const float wsc0 = d * (float)__ldg(sc_base + is + 0);
+            const float wsc1 = d * (float)__ldg(sc_base + is + 2);
+            const float wsc2 = d * (float)__ldg(sc_base + is + 4);
+            const float wsc3 = d * (float)__ldg(sc_base + is + 6);
+            const size_t x_blk = (size_t)blk_idx * 8u + (size_t)half * 4u;
+            for (int t = 0; t < m_tile; ++t) {
+                const MarrowBlockQ8_1* bx0 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 0;
+                const MarrowBlockQ8_1* bx1 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 1;
+                const MarrowBlockQ8_1* bx2 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 2;
+                const MarrowBlockQ8_1* bx3 = xq + (size_t)(m_base + t) * xq_stride + x_blk + 3;
+                const int2 x0 = __ldg(reinterpret_cast<const int2*>(bx0->qs + sub * 2));
+                const int2 x1 = __ldg(reinterpret_cast<const int2*>(bx1->qs + sub * 2));
+                const int2 x2 = __ldg(reinterpret_cast<const int2*>(bx2->qs + sub * 2));
+                const int2 x3 = __ldg(reinterpret_cast<const int2*>(bx3->qs + sub * 2));
+                int s0 = __dp4a(u0a, x0.x, __dp4a(u0b, x0.y, 0)) - 32 * __dp4a(ones, x0.x, __dp4a(ones, x0.y, 0));
+                int s1 = __dp4a(u1a, x1.x, __dp4a(u1b, x1.y, 0)) - 32 * __dp4a(ones, x1.x, __dp4a(ones, x1.y, 0));
+                int s2 = __dp4a(u2a, x2.x, __dp4a(u2b, x2.y, 0)) - 32 * __dp4a(ones, x2.x, __dp4a(ones, x2.y, 0));
+                int s3 = __dp4a(u3a, x3.x, __dp4a(u3b, x3.y, 0)) - 32 * __dp4a(ones, x3.x, __dp4a(ones, x3.y, 0));
+                acc[t] = fmaf(wsc0 * __ldg(&bx0->d), (float)s0,
+                         fmaf(wsc1 * __ldg(&bx1->d), (float)s1,
+                         fmaf(wsc2 * __ldg(&bx2->d), (float)s2,
+                         fmaf(wsc3 * __ldg(&bx3->d), (float)s3, acc[t]))));
+            }
+        }
+    }
+    for (int t = 0; t < m_tile; ++t) {
+        const float sum = marrow_warp_sum_f32(acc[t]);
+        if (lane == 0) smem[warp][t] = sum;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < m_tile) {
+        y[(size_t)(m_base + lane) * (size_t)rows + (size_t)row] = smem[0][lane] + smem[1][lane] + smem[2][lane] + smem[3][lane];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+t_gemm_q6_k_dp4a_m16_f32(
+    const uint8_t* __restrict__ w,
+    const MarrowBlockQ8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int32_t m, int32_t rows, int32_t cols
+) {
+    __shared__ float smem[4][16];
+    const int row = (int)blockIdx.x;
+    const int m_base = (int)blockIdx.y * 16;
+    const int m_rem = m - m_base;
+    const int m_tile = (m_rem > 16) ? 16 : m_rem;
+    if (row >= rows || m <= 0 || m_tile <= 0) return;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31u);
+    const int blk_off = lane >> 3;
+    const int lane_in_blk = lane & 7;
+    const int half = lane_in_blk >> 2;
+    const int sub = lane_in_blk & 3;
+    const int l0 = sub * 8;
+    const int is = l0 >> 4;
+    const int num_blocks = cols >> 8;
+    const size_t xq_stride = (size_t)(cols >> 5);
+    const size_t row_bytes = (size_t)num_blocks * 210u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+    const int ones = 0x01010101;
+
+    float acc[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     for (int b = warp * 4; b < num_blocks; b += 16) {
         const int blk_idx = b + blk_off;
         if (blk_idx < num_blocks) {

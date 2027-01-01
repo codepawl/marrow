@@ -165,9 +165,11 @@ typedef struct {
     CUfunction fn_gemv_iq4_xs;
     CUfunction fn_swiglu_vec4;
     CUfunction fn_gemm_q4_k_dp4a;
+    CUfunction fn_gemm_q4_k_dp4a_m16;
     CUfunction fn_gemm_q4_k_swiglu_dp4a;
     CUfunction fn_gemm_q5_k_dp4a;
     CUfunction fn_gemm_q6_k_dp4a;
+    CUfunction fn_gemm_q6_k_dp4a_m16;
     CUfunction fn_gemm_q8_0_dp4a;
     CUfunction fn_gguf_gemv;
     CUfunction fn_gguf_qkv;
@@ -193,9 +195,11 @@ static void kv_ensure_ggml_fns(void) {
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q6_k_dp4a, g_train.mod, "t_gemv_q6_k_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q6_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q8_0_dp4a, g_train.mod, "t_gemv_q8_0_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q8_0_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_dp4a, g_train.mod, "t_gemm_q4_k_dp4a_f32") != 0) g_decode.fn_gemm_q4_k_dp4a = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_dp4a_m16, g_train.mod, "t_gemm_q4_k_dp4a_m16_f32") != 0) g_decode.fn_gemm_q4_k_dp4a_m16 = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_swiglu_dp4a, g_train.mod, "t_gemm_q4_k_swiglu_dp4a_f32") != 0) g_decode.fn_gemm_q4_k_swiglu_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q5_k_dp4a, g_train.mod, "t_gemm_q5_k_dp4a_f32") != 0) g_decode.fn_gemm_q5_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q6_k_dp4a, g_train.mod, "t_gemm_q6_k_dp4a_f32") != 0) g_decode.fn_gemm_q6_k_dp4a = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_gemm_q6_k_dp4a_m16, g_train.mod, "t_gemm_q6_k_dp4a_m16_f32") != 0) g_decode.fn_gemm_q6_k_dp4a_m16 = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q8_0_dp4a, g_train.mod, "t_gemm_q8_0_dp4a_f32") != 0) g_decode.fn_gemm_q8_0_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_deq_q4_k_f16, g_train.mod, "t_deq_q4_k_to_f16") != 0) g_decode.fn_deq_q4_k_f16 = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_deq_q5_k_f16, g_train.mod, "t_deq_q5_k_to_f16") != 0) g_decode.fn_deq_q5_k_f16 = NULL;
@@ -386,6 +390,12 @@ static int kv_matmul_fp16(TrGemmCacheEntry* e, CUdeviceptr weight, CUdeviceptr x
     return rc == 0;
 }
 
+static inline int32_t kv_ggml_use_dp4a(uint64_t seq_q, uint64_t n, uint64_t k) {
+    if (seq_q <= 16u) return 1;
+    if (seq_q <= 32u && (n * k) > (64ull * 1024ull * 1024ull)) return 1;
+    return 0;
+}
+
 static int32_t kv_linear_dispatch_s(
     CudaKvSession* s,
     const CudaKvWeight* w,
@@ -539,7 +549,7 @@ static int32_t kv_linear_dispatch_s(
                     return 0;
                 }
             }
-            if (seq_q >= 2u && seq_q <= 32u && s && g_decode.fn_quantize_q8_1) {
+            if (seq_q >= 2u && kv_ggml_use_dp4a(seq_q, n, k) && s && g_decode.fn_quantize_q8_1) {
                 CUfunction gemm_fn = (w->kind == 4) ? g_decode.fn_gemm_q4_k_dp4a
                                    : (w->kind == 5) ? g_decode.fn_gemm_q5_k_dp4a
                                    : (w->kind == 6) ? g_decode.fn_gemm_q6_k_dp4a
@@ -565,6 +575,13 @@ static int32_t kv_linear_dispatch_s(
                     uint64_t out_ptr = add_to_out ? (uint64_t)s->d_row_tmp : d_y;
                     int32_t m32 = (int32_t)seq_q, n32 = (int32_t)n, k32 = (int32_t)k;
                     unsigned int grid_y = (unsigned int)((seq_q + 7u) / 8u);
+                    if (seq_q >= 9u && w->kind == 4 && g_decode.fn_gemm_q4_k_dp4a_m16) {
+                        gemm_fn = g_decode.fn_gemm_q4_k_dp4a_m16;
+                        grid_y = (unsigned int)((seq_q + 15u) / 16u);
+                    } else if (seq_q >= 9u && w->kind == 6 && g_decode.fn_gemm_q6_k_dp4a_m16) {
+                        gemm_fn = g_decode.fn_gemm_q6_k_dp4a_m16;
+                        grid_y = (unsigned int)((seq_q + 15u) / 16u);
+                    }
                     void* gp[6] = { &w_ptr, &q8_ptr, &out_ptr, &m32, &n32, &k32 };
                     if (p_cuLaunchKernel(gemm_fn, (unsigned int)n32, grid_y, 1, 128, 1, 1, 0, st, gp, NULL) != 0) return -28;
                     if (add_to_out) {
@@ -954,7 +971,7 @@ static int32_t kv_swiglu_fused_dispatch(
             return 0;
         }
     }
-    if (s->ffn_act == 0 && seq_q >= 2u && seq_q <= 32u && wg->kind == 4 && wu->kind == 4 && ((dim & 255u) == 0u) && s && g_decode.fn_quantize_q8_1 && g_decode.fn_gemm_q4_k_swiglu_dp4a) {
+    if (s->ffn_act == 0 && seq_q >= 2u && seq_q <= 8u && wg->kind == 4 && wu->kind == 4 && ((dim & 255u) == 0u) && s && g_decode.fn_quantize_q8_1 && g_decode.fn_gemm_q4_k_swiglu_dp4a) {
         int32_t n_q8 = (int32_t)(seq_q * (dim >> 5));
         size_t q8_need = (size_t)n_q8 * 48u;
         if (kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, q8_need) == 0) {
@@ -1290,12 +1307,12 @@ static int32_t kv_store_ggml(
     if (packed) {
         if (s->mode != 1 || (index && !kv_is_proj_weight(s, index))) return -2;
         kv_ensure_ggml_fns();
-        if (index > 0u && g_decode.fn_quantize_q8_1) {
+        if ((index > 0u || g_decode.fn_gguf_embed != NULL) && g_decode.fn_quantize_q8_1) {
             if (ggml_type == 12 && g_decode.fn_gemv_q4_k_dp4a && g_decode.fn_gemm_q4_k_dp4a && g_decode.fn_deq_q4_k_f16) use_dp4a = 1;
             else if (ggml_type == 13 && g_decode.fn_gemv_q5_k_dp4a && g_decode.fn_gemm_q5_k_dp4a && g_decode.fn_deq_q5_k_f16) use_dp4a = 1;
             else if (ggml_type == 14 && g_decode.fn_gemv_q6_k_dp4a && g_decode.fn_gemm_q6_k_dp4a && g_decode.fn_deq_q6_k_f16) use_dp4a = 1;
             else if (ggml_type == 8 && g_decode.fn_gemv_q8_0_dp4a && g_decode.fn_gemm_q8_0_dp4a && g_decode.fn_deq_q8_0_f16) use_dp4a = 1;
-            else if (ggml_type == 23 && g_decode.fn_gemv_iq4_xs && g_decode.fn_deq_iq4_xs_f16) use_dp4a = 1;
+            else if (index > 0u && ggml_type == 23 && g_decode.fn_gemv_iq4_xs && g_decode.fn_deq_iq4_xs_f16) use_dp4a = 1;
         }
         if (!use_dp4a) {
             if (ggml_type == 12 || ggml_type == 23) return -2;
@@ -1733,7 +1750,7 @@ MARROW_API int32_t marrow_cuda_kv_truncate(uint64_t handle, uint64_t new_pos) {
 static void kv_launch_emb_buffers(CudaKvSession* s, uint64_t tokens, uint64_t out, uint64_t n_ids, CUstream st) {
     const CudaKvWeight* emb = &s->weights[0];
     uint64_t total = n_ids * s->dim;
-    if (emb->kind == 8) {
+    if (emb->kind >= 4 && emb->kind <= 8 && g_decode.fn_gguf_embed) {
         uint64_t raw = emb->d_q;
         int32_t type = emb->ggml_type;
         void* ep[] = { &raw, &tokens, &out, &n_ids, &s->dim, &type, &s->tied_lm_head };

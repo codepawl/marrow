@@ -327,15 +327,26 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     uint64_t rstd_rows = max_batch * ((s->heads > 1u) ? s->heads : 1u);
     uint64_t dp4a_m = (max_batch <= 32u) ? max_batch : 32u;
+    uint64_t row_m = (max_batch <= 16u) ? max_batch : 16u;
     uint64_t max_k = s->dim;
     if (s->hidden > max_k) max_k = s->hidden;
     if (qd > max_k) max_k = qd;
-    uint64_t max_n = s->dim;
-    if (s->hidden > max_n) max_n = s->hidden;
-    if (qd > max_n) max_n = qd;
-    if (s->vocab > max_n) max_n = s->vocab;
+    uint64_t max_layer_n = s->dim;
+    if (s->hidden > max_layer_n) max_layer_n = s->hidden;
+    if (qd > max_layer_n) max_layer_n = qd;
     uint64_t need_q8 = (max_k >= 32u) ? (dp4a_m * (max_k >> 5) * 48u) : 0u;
-    uint64_t need_row = (max_n > 0u) ? (dp4a_m * max_n * sizeof(float)) : 0u;
+    uint64_t need_row = (max_layer_n > 0u) ? (row_m * max_layer_n * sizeof(float)) : 0u;
+    uint64_t need_a16 = 0u;
+    uint64_t need_b16 = 0u;
+    if (max_batch > 16u) {
+        need_a16 = max_batch * max_k * 2u;
+        uint64_t max_layer_nb = qd * s->dim;
+        if (s->hidden * s->dim > max_layer_nb) max_layer_nb = s->hidden * s->dim;
+        if (s->dim * s->hidden > max_layer_nb) max_layer_nb = s->dim * s->hidden;
+        if (s->kv_dim * s->dim > max_layer_nb) max_layer_nb = s->kv_dim * s->dim;
+        if (s->dim * qd > max_layer_nb) max_layer_nb = s->dim * qd;
+        need_b16 = max_layer_nb * 2u;
+    }
 
     if (total_pages == 0u) {
         uint64_t want_pages = max_batch * max_blocks;
@@ -359,6 +370,8 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
             max_batch * sizeof(uint32_t);
         if (need_q8 > (uint64_t)s->q8_1_bytes) fixed_bytes += need_q8;
         if (need_row > (uint64_t)s->row_tmp_bytes) fixed_bytes += need_row;
+        if (need_a16 > (uint64_t)s->a16_bytes) fixed_bytes += need_a16;
+        if (need_b16 > (uint64_t)s->b16_bytes) fixed_bytes += need_b16;
         size_t free_b = 0u, total_b = 0u;
         if (per_page_bytes > 0u && p_cuMemGetInfo_v2 && p_cuMemGetInfo_v2(&free_b, &total_b) == 0) {
             size_t headroom = free_b / 10u;
@@ -440,6 +453,12 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     }
     if (need_row > 0u) {
         rc |= kv_ensure_tmp_s(&s->d_row_tmp, &s->row_tmp_bytes, (size_t)need_row);
+    }
+    if (need_a16 > 0u) {
+        rc |= kv_ensure_tmp_s(&s->d_a16, &s->a16_bytes, (size_t)need_a16);
+    }
+    if (need_b16 > 0u) {
+        rc |= kv_ensure_tmp_s(&s->d_b16, &s->b16_bytes, (size_t)need_b16);
     }
     if (p_cuMemHostAlloc) {
         void* pt = NULL;
@@ -548,7 +567,7 @@ static int32_t kv_paged_residual_proj(
  * that weight kind k1 consumes for (seq_q, k_dim). Supports kinds 1..7 and 9. */
 static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, uint64_t k_dim) {
     if (k0 >= 4 && k0 <= 7 && k1 >= 4 && k1 <= 7) {
-        if (seq_q <= 32u) return 1;
+        if (seq_q <= 16u) return 1;
         return (k_dim >= 16u);
     }
     int32_t p0 = 0;
@@ -556,7 +575,7 @@ static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, ui
     else if (k0 == 2) p0 = ((seq_q >= 2u && seq_q <= 32u && (k_dim & 31u) == 0u && g_train.fn_gemm_q8_w8a16 != NULL) ||
                             (seq_q >= 4u && k_dim >= 16u && (k_dim & 3u) == 0u && g_train.fn_deq_q8_f16_v4 != NULL));
     else if (k0 == 3) p0 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 7u) == 0u && g_train.fn_deq_q4_f16_v8 != NULL);
-    else if (k0 >= 4 && k0 <= 7) p0 = (seq_q >= 33u && k_dim >= 16u);
+    else if (k0 >= 4 && k0 <= 7) p0 = (seq_q >= 17u && k_dim >= 16u);
     else if (k0 == 9) p0 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 255u) == 0u);
     if (!p0) return 0;
     int32_t p1 = 0;
@@ -564,7 +583,7 @@ static int32_t kv_paged_can_reuse_act(int32_t k0, int32_t k1, uint64_t seq_q, ui
     else if (k1 == 2) p1 = ((seq_q >= 2u && seq_q <= 32u && (k_dim & 31u) == 0u && g_train.fn_gemm_q8_w8a16 != NULL) ||
                             (seq_q >= 4u && k_dim >= 16u && (k_dim & 3u) == 0u && g_train.fn_deq_q8_f16_v4 != NULL));
     else if (k1 == 3) p1 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 7u) == 0u && g_train.fn_deq_q4_f16_v8 != NULL);
-    else if (k1 >= 4 && k1 <= 7) p1 = (seq_q >= 33u && k_dim >= 16u);
+    else if (k1 >= 4 && k1 <= 7) p1 = (seq_q >= 17u && k_dim >= 16u);
     else if (k1 == 9) p1 = (seq_q >= 2u && k_dim >= 16u && (k_dim & 255u) == 0u);
     return p1;
 }
@@ -766,7 +785,7 @@ static int32_t kv_paged_launch_forward_ex(
                 void* sp[6] = { &pg, &pu, &q8_ptr, &p->d_gate, &h32, &d32 };
                 p_cuLaunchKernel(g_decode.fn_gemv_q4_k_swiglu_dp4a, (unsigned int)h32, 1, 1, 128, 1, 1, 0, st, sp, NULL);
                 fused_sw = 1;
-            } else if (batch_n >= 2u && batch_n <= 32u && g_decode.fn_quantize_q8_1 && g_decode.fn_gemm_q4_k_swiglu_dp4a &&
+            } else if (batch_n >= 2u && batch_n <= 8u && g_decode.fn_quantize_q8_1 && g_decode.fn_gemm_q4_k_swiglu_dp4a &&
                        kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, q8_need) == 0) {
                 uint64_t q8_ptr = (uint64_t)s->d_q8_1;
                 void* qp[3] = { &p->d_h, &q8_ptr, &n_q8 };
