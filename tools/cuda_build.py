@@ -103,6 +103,15 @@ def build_cubin(source: Path, output: Path, arch: str, check_spills: bool = Fals
             else:
                 print(f"[SPILL] {output.name}: 0 register spills")
         target.replace(output)
+    # Keep top-level runtime cubin copies in sync with freshly built fatbins.
+    if output.parent.name == "cuda" and output.suffix == ".fatbin":
+        with output.open("rb") as fh:
+            magic = fh.read(4)
+        if magic != b"\x50\xed\x55\xba":
+            raise RuntimeError(f"Invalid fatbin magic in {output}: {magic.hex()}")
+        runtime_copy = output.parent.parent / f"marrow_cuda_{output.stem}.cubin"
+        shutil.copy2(output, runtime_copy)
+        print(f"Synced {runtime_copy.name} from {output.name}")
     print(f"Built {output.name} ({arch})")
 
 

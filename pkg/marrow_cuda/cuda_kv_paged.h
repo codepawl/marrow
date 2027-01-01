@@ -298,7 +298,6 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     if (!g_train.fn_e4_kv_paged_sdpa_f32 && (!g_train.fn_kv_paged_rope_append || !g_train.fn_kv_paged_gqa_sdpa)) return -1;
     if (max_batch == 0u || max_batch > CUDA_KV_MAX_BATCH || max_seq == 0u || max_seq > 32768u) return -2;
     uint64_t max_blocks = (max_seq + CUDA_KV_PAGE_TOKENS - 1u) / CUDA_KV_PAGE_TOKENS;
-    if (total_pages == 0u) total_pages = max_batch * max_blocks;
     int32_t idx = -1;
     for (int32_t i = 0; i < CUDA_KV_MAX_PAGED_POOLS; ++i) {
         if (!g_pages.paged[i].active) { idx = i; break; }
@@ -312,7 +311,6 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     p->max_batch = max_batch;
     p->max_seq = max_seq;
     p->max_blocks_per_seq = max_blocks;
-    p->total_pages = total_pages;
     p->depth = s->depth;
     p->kv_heads = s->kv_heads;
     p->head_dim = s->head_dim;
@@ -325,6 +323,71 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     else if ((s->kv_dtype == 2 || s->kv_dtype == 3) && g_train.fn_e4_kv_paged_rope_q && g_train.fn_e4_kv_paged_rope_i8 && g_train.fn_e4_kv_paged_sdpa_i8) eff_dt = 2;
     else if (s->kv_dtype == 3 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) eff_dt = 1;
     p->kv_dtype = eff_dt;
+
+    uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
+    uint64_t rstd_rows = max_batch * ((s->heads > 1u) ? s->heads : 1u);
+    uint64_t dp4a_m = (max_batch <= 32u) ? max_batch : 32u;
+    uint64_t max_k = s->dim;
+    if (s->hidden > max_k) max_k = s->hidden;
+    if (qd > max_k) max_k = qd;
+    uint64_t max_n = s->dim;
+    if (s->hidden > max_n) max_n = s->hidden;
+    if (qd > max_n) max_n = qd;
+    if (s->vocab > max_n) max_n = s->vocab;
+    uint64_t need_q8 = (max_k >= 32u) ? (dp4a_m * (max_k >> 5) * 48u) : 0u;
+    uint64_t need_row = (max_n > 0u) ? (dp4a_m * max_n * sizeof(float)) : 0u;
+
+    if (total_pages == 0u) {
+        uint64_t want_pages = max_batch * max_blocks;
+        total_pages = want_pages;
+        uint64_t per_page_bytes = s->depth * (2u * kv_paged_page_bytes(p) + 2u * kv_paged_scale_page_bytes(p));
+        uint64_t fixed_bytes =
+            max_batch * max_blocks * sizeof(int32_t) +
+            max_batch * sizeof(uint32_t) +
+            max_batch * sizeof(uint32_t) +
+            max_batch * s->dim * sizeof(float) +
+            max_batch * s->dim * sizeof(float) +
+            rstd_rows * sizeof(float) +
+            max_batch * qd * sizeof(float) +
+            max_batch * s->kv_dim * sizeof(float) +
+            max_batch * s->kv_dim * sizeof(float) +
+            max_batch * qd * sizeof(float) +
+            max_batch * qd * sizeof(float) +
+            max_batch * s->hidden * sizeof(float) +
+            max_batch * s->hidden * sizeof(float) +
+            max_batch * s->vocab * sizeof(float) +
+            max_batch * sizeof(uint32_t);
+        if (need_q8 > (uint64_t)s->q8_1_bytes) fixed_bytes += need_q8;
+        if (need_row > (uint64_t)s->row_tmp_bytes) fixed_bytes += need_row;
+        size_t free_b = 0u, total_b = 0u;
+        if (per_page_bytes > 0u && p_cuMemGetInfo_v2 && p_cuMemGetInfo_v2(&free_b, &total_b) == 0) {
+            size_t headroom = free_b / 10u;
+            size_t min_headroom = 256u * 1024u * 1024u;
+            if (total_b >= 1024u * 1024u * 1024u && headroom < min_headroom) headroom = min_headroom;
+            if ((uint64_t)free_b <= fixed_bytes + (uint64_t)headroom) {
+                p->active = 0;
+                return -5;
+            }
+            uint64_t fit_pages = ((uint64_t)free_b - fixed_bytes - (uint64_t)headroom) / per_page_bytes;
+            if (fit_pages < 16u) {
+                p->active = 0;
+                return -5;
+            }
+            if (fit_pages < want_pages) {
+                total_pages = fit_pages;
+                fprintf(
+                    stderr,
+                    "marrow_cuda: auto-budgeted paged KV pages %llu -> %llu (free %llu MiB, headroom %llu MiB, fixed %llu MiB)\n",
+                    (unsigned long long)want_pages,
+                    (unsigned long long)fit_pages,
+                    (unsigned long long)(free_b >> 20),
+                    (unsigned long long)(headroom >> 20),
+                    (unsigned long long)(fixed_bytes >> 20)
+                );
+            }
+        }
+    }
+    p->total_pages = total_pages;
 
     int32_t has_scales = (eff_dt == 2 || eff_dt == 3);
     p->k_pool = (uint64_t*)calloc((size_t)s->depth, sizeof(uint64_t));
@@ -356,13 +419,11 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
             rc |= marrow_cuda_train_alloc(layer_scale_bytes, &p->v_scale_pool[l]);
         }
     }
-    uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
     rc |= marrow_cuda_train_alloc(max_batch * max_blocks * sizeof(int32_t), &p->d_block_table);
     rc |= marrow_cuda_train_alloc(max_batch * sizeof(uint32_t), &p->d_slot_pos);
     rc |= marrow_cuda_train_alloc(max_batch * sizeof(uint32_t), &p->d_tokens);
     rc |= marrow_cuda_train_alloc(max_batch * s->dim * sizeof(float), &p->d_x);
     rc |= marrow_cuda_train_alloc(max_batch * s->dim * sizeof(float), &p->d_h);
-    uint64_t rstd_rows = max_batch * ((s->heads > 1u) ? s->heads : 1u);
     rc |= marrow_cuda_train_alloc(rstd_rows * sizeof(float), &p->d_rstd);
     rc |= marrow_cuda_train_alloc(max_batch * qd * sizeof(float), &p->d_q_in);
     rc |= marrow_cuda_train_alloc(max_batch * s->kv_dim * sizeof(float), &p->d_k_in);
@@ -374,19 +435,11 @@ MARROW_API int32_t marrow_cuda_kv_batch_create(
     rc |= marrow_cuda_train_alloc(max_batch * s->vocab * sizeof(float), &p->d_logits);
     rc |= marrow_cuda_train_alloc(max_batch * sizeof(uint32_t), &p->d_out_tokens);
     /* Pre-allocate dp4a scratch buffers for max_batch so paged CUDA Graph capture never reallocates. */
-    uint64_t dp4a_m = (max_batch <= 32u) ? max_batch : 32u;
-    uint64_t max_k = s->dim;
-    if (s->hidden > max_k) max_k = s->hidden;
-    if (qd > max_k) max_k = qd;
-    uint64_t max_n = s->dim;
-    if (s->hidden > max_n) max_n = s->hidden;
-    if (qd > max_n) max_n = qd;
-    if (s->vocab > max_n) max_n = s->vocab;
-    if (max_k >= 32u) {
-        rc |= kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, (size_t)(dp4a_m * (max_k >> 5) * 48u));
+    if (need_q8 > 0u) {
+        rc |= kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, (size_t)need_q8);
     }
-    if (max_n > 0u) {
-        rc |= kv_ensure_tmp_s(&s->d_row_tmp, &s->row_tmp_bytes, (size_t)(dp4a_m * max_n * sizeof(float)));
+    if (need_row > 0u) {
+        rc |= kv_ensure_tmp_s(&s->d_row_tmp, &s->row_tmp_bytes, (size_t)need_row);
     }
     if (p_cuMemHostAlloc) {
         void* pt = NULL;
