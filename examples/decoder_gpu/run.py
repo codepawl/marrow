@@ -79,7 +79,7 @@ def prepare(ws, verify):
     app.mkdir()
     (app / "package.blood").write_text(f"""Package {{
     name: "decoder_gpu"
-    version: "0.3.7"
+    version: "0.3.8"
     entry: "decoder_gpu.main"
     caps: [.Stdio, .Env]
     deps: [

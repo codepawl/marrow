@@ -22,17 +22,17 @@
 
 ## Install
 
-Download the **[v0.3.7 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.7)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required.
+Download the **[v0.3.8 bundle](https://github.com/codepawl/marrow/releases/tag/v0.3.8)** for your machine. Extract it and add the included `build` directory to your PATH. No compiler required.
 
 | Platform | Full download | Setup and checksum |
 | --- | --- | --- |
-| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.7/marrow-0.3.7-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
-| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.7/marrow-0.3.7-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
-| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.7/marrow-0.3.7-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| Windows x64 | [ZIP](https://github.com/codepawl/marrow/releases/download/v0.3.8/marrow-0.3.8-windows-x86_64.zip) | [PowerShell](docs/getting-started.md#windows-x64-powershell) |
+| Linux x64 | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.8/marrow-0.3.8-linux-x86_64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
+| macOS Apple Silicon | [tar.gz](https://github.com/codepawl/marrow/releases/download/v0.3.8/marrow-0.3.8-macos-arm64.tar.gz) | [Bash](docs/getting-started.md#macos-arm64-and-linux-x64-bash) |
 
 The runner, Hub, HTTP server, MCP server and CPU benchmark run without Python. Windows and Linux bundles include CUDA kernels. For NVIDIA acceleration, install a compatible driver and cuBLASLt. The macOS build includes Metal support.
 
-The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.7) are also available without the CUDA modules or project files.
+The optional `marrow` project command and dashboard use Python 3.10+. Keep the extracted folder together. [Individual tools](https://github.com/codepawl/marrow/releases/tag/v0.3.8) are also available without the CUDA modules or project files.
 
 ## Quickstart
 

@@ -4,6 +4,8 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+## [0.3.8] - 2027-01-01
+
 ### Performance and CUDA
 
 - Added `OnnxDeviceSession` (`pkg/marrow_io/onnx_session.blood`, `caps: []`, `0 unsafe`) and CUDA Graph replay in `marrow_run` for static ONNX graphs (`resnet18_224_f32.onnx` `182.859 -> 1.876 ms`, `97.5x` faster, `bge_small_en_v1_5_f32.onnx` `221.429 -> 4.338 ms`, `51.0x` faster, both `cos=1.00000000` on RTX 3060).

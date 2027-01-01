@@ -4,6 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "marrow-ml"
-version = "0.3.7"
+version = "0.3.8"
 description = "Thin Python wrapper for the marrow pure-Blood ML runtime"
 requires-python = ">=3.10"

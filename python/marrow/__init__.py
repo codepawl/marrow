@@ -8,7 +8,7 @@ import os
 import subprocess
 from pathlib import Path
 
-__version__ = "0.3.7"
+__version__ = "0.3.8"
 
 _DLPACK_NAME = b"dltensor"
 _DLPACK_USED_NAME = b"used_dltensor"

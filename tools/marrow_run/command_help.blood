@@ -2,7 +2,7 @@ namespace marrow_run
 
 fn help_text() -> str {
     let out = ""
-    out.push("marrow_run 0.3.7   Train and run models\n")
+    out.push("marrow_run 0.3.8   Train and run models\n")
     out.push("usage: marrow_run COMMAND [options]\n")
     out.push("\n")
     out.push("Get started\n")

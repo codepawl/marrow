@@ -1,7 +1,7 @@
 /// Separate OpenAI-compatible HTTP/SSE server binary keeping `.Net` out of `marrow_run`.
 Package {
     name: "marrow_serve_bin"
-    version: "0.3.7"
+    version: "0.3.8"
     entry: "marrow_serve_bin.main"
     caps: [.Net, .Stdio, .Fs, .Env, .Scheduler]
     ffi: Ffi {
