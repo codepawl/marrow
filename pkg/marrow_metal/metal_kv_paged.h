@@ -1483,7 +1483,7 @@ int32_t marrow_metal_kv_batch_decode_step(
         [e endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        if (cb.status != MTLCommandBufferStatusCompleted) return -51;
         memcpy(logits_out, [mt_buf(p->d_logits) contents], (size_t)(batch_n * s->vocab * sizeof(float)));
         for (uint64_t b = 0u; b < batch_n; ++b) p->h_slot_pos[slots[b]] += 1u;
         return 0;
@@ -1537,7 +1537,7 @@ int32_t marrow_metal_kv_forward_hidden(
         [e endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        if (cb.status != MTLCommandBufferStatusCompleted) return -51;
         memcpy(hidden_out, [mt_buf(p->d_h) contents], (size_t)(s->dim * sizeof(float)));
         double norm_sq = 0.0;
         for (uint64_t i = 0u; i < s->dim; ++i) norm_sq += (double)hidden_out[i] * (double)hidden_out[i];
@@ -1683,7 +1683,7 @@ int32_t marrow_metal_kv_e4_forward_raw_hidden(
                 [e endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+                if (cb.status != MTLCommandBufferStatusCompleted) return -51;
                 memcpy(hidden_out + done * s->dim, [mt_buf(p->c_x) contents], (size_t)(c * s->dim * sizeof(float)));
                 p->h_slot_pos[0] = (uint32_t)(pos0 + c);
                 s->pos = (uint64_t)p->h_slot_pos[0];
@@ -1709,7 +1709,7 @@ int32_t marrow_metal_kv_e4_forward_raw_hidden(
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+            if (cb.status != MTLCommandBufferStatusCompleted) return -51;
             memcpy(hidden_out + t * s->dim, [mt_buf(p->d_x) contents], (size_t)(s->dim * sizeof(float)));
             p->h_slot_pos[0] = pos + 1u;
             s->pos = (uint64_t)p->h_slot_pos[0];
@@ -1776,7 +1776,7 @@ int32_t marrow_metal_kv_batch_step_no_logits(
         [e endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        if (cb.status != MTLCommandBufferStatusCompleted) return -51;
         for (uint64_t b = 0u; b < batch_n; ++b) p->h_slot_pos[slots[b]] += 1u;
         return 0;
     }
@@ -1951,16 +1951,37 @@ static void mp_encode_chunk_body(
             int32_t is_local = (s->swa_pattern == 0u) || ((l % s->swa_pattern) != (s->swa_pattern - 1u));
             if (is_local) eff_win = s->sliding_window;
         }
-        struct { uint64_t sq, p0, h, kvh, hd, win; float sc, cap; uint32_t dt, pad; } sp = {
-            c, pos0, s->heads, s->kv_heads, s->head_dim, eff_win, scale, s->attn_logit_softcap, (uint32_t)p->kv_dtype, 0u
-        };
-        [e setComputePipelineState:g_mp_sdpa_chunk];
-        [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
-        [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
-        [e setBuffer:bks offset:0 atIndex:3]; [e setBuffer:bvs offset:0 atIndex:4];
-        [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
-        [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:6]; [e setBytes:&sp length:sizeof(sp) atIndex:7];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        // Use the runner's tiled attention without copying or flattening the page pool.
+        id<MTLComputePipelineState> flash = nil;
+        if (c >= 16u && p->kv_dtype == 1 && s->head_dim == 128u &&
+            !eff_win && s->attn_logit_softcap <= 0.f && METAL_KV_PAGE_TOKENS == 16u) {
+            flash = g_mt_kv_fa128_paged_f16;
+        }
+        if (flash) {
+            struct { uint64_t h, kvh, sq, hd, p0, max_seq; float sc; } sp = {
+                s->heads, s->kv_heads, c, s->head_dim, pos0, p->max_seq, scale
+            };
+            [e setComputePipelineState:flash];
+            [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
+            [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
+            [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:3];
+            [e setBytes:&sp length:sizeof(sp) atIndex:4];
+            [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((c + 31u) / 32u), (NSUInteger)s->heads, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            struct { uint64_t sq, p0, h, kvh, hd, win; float sc, cap; uint32_t dt, pad; } sp = {
+                c, pos0, s->heads, s->kv_heads, s->head_dim, eff_win, scale, s->attn_logit_softcap, (uint32_t)p->kv_dtype, 0u
+            };
+            [e setComputePipelineState:g_mp_sdpa_chunk];
+            [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
+            [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
+            [e setBuffer:bks offset:0 atIndex:3]; [e setBuffer:bvs offset:0 atIndex:4];
+            [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
+            [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:6]; [e setBytes:&sp length:sizeof(sp) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
 
         if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
             mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x_f16, p->c_q_in, p->d_dummy, c, s->dim, qd, 0, 0);
@@ -2083,7 +2104,7 @@ int32_t marrow_metal_kv_batch_prefill_slot(
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+            if (cb.status != MTLCommandBufferStatusCompleted) return -51;
             p->h_slot_pos[slot] += (uint32_t)c;
             off += c;
             if (off == seq_q) {
