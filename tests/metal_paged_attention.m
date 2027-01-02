@@ -84,6 +84,82 @@ static int check_tile(unsigned count, unsigned prefix, unsigned groups) {
     return 0;
 }
 
+// Each new tile raises the running maximum, so previous partial sums must
+// be rescaled. Vary the slope by row to catch incorrect SIMD lane mapping.
+static int check_rescale(unsigned width, bool half, id<MTLComputePipelineState> pipeline) {
+    const unsigned n = 128, heads = 8, kv = 4;
+    AttentionShape shape = {heads, kv, n, width, 0, n, 1.f / sqrtf(width)};
+    size_t bytes = n * heads * width * sizeof(float);
+    size_t cache = n * kv * width * (half ? sizeof(__fp16) : sizeof(float));
+    id<MTLBuffer> query = poisoned_buffer(bytes), key = poisoned_buffer(cache);
+    id<MTLBuffer> value = poisoned_buffer(cache), out = poisoned_buffer(bytes);
+    if (!pipeline) return 1;
+    memset(query.contents, 0, bytes);
+    memset(key.contents, 0, cache);
+    for (unsigned h = 0; h < heads; ++h)
+        for (unsigned t = 0; t < n; ++t) {
+            unsigned row = width == 256 ? t * heads + h : h * n + t;
+            ((float *)query.contents)[row * width] = (t % 8 + 1) * 0.25f;
+        }
+    for (unsigned h = 0; h < kv; ++h)
+        for (unsigned t = 0; t < n; ++t) {
+            unsigned base = (h * n + t) * width;
+            if (half) ((__fp16 *)key.contents)[base] = t * 0.125f;
+            else ((float *)key.contents)[base] = t * 0.125f;
+            for (unsigned d = 0; d < width; ++d) {
+                float v = sample_value();
+                if (half) ((__fp16 *)value.contents)[base + d] = v;
+                else ((float *)value.contents)[base + d] = v;
+            }
+        }
+    unsigned tile = width == 256 ? 16 : 32;
+    NSData *first = nil;
+    for (int run = 0; run < 8; ++run) {
+        id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pipeline];
+        [e setBuffer:query offset:0 atIndex:0];
+        [e setBuffer:key offset:0 atIndex:1];
+        [e setBuffer:value offset:0 atIndex:2];
+        [e setBuffer:out offset:0 atIndex:3];
+        [e setBytes:&shape length:sizeof(shape) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(n / tile, heads, 1)
+           threadsPerThreadgroup:MTLSizeMake(tile * 4, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+        if (!first) first = [NSData dataWithBytes:out.contents length:bytes];
+        else if (memcmp(first.bytes, out.contents, bytes)) {
+            fprintf(stderr, "Unstable attention width=%u half=%d run=%d\n", width, half, run);
+            return 1;
+        }
+    }
+    // Scalar causal softmax, with the row maximum subtracted before exp.
+    for (unsigned t = 0; t < n; ++t) {
+        double weights[128], sum = 0;
+        for (unsigned j = 0; j <= t; ++j) {
+            weights[j] = exp(((double)j - t) * 0.125 * (t % 8 + 1) * 0.25 * shape.scale);
+            sum += weights[j];
+        }
+        for (unsigned h = 0; h < heads; ++h)
+            for (unsigned d = 0; d < width; ++d) {
+                double ref = 0;
+                for (unsigned j = 0; j <= t; ++j) {
+                    unsigned idx = ((h / 2) * n + j) * width + d;
+                    ref += weights[j] * (half ? ((__fp16 *)value.contents)[idx] : ((float *)value.contents)[idx]);
+                }
+                float actual = ((float *)out.contents)[(t * heads + h) * width + d];
+                if (!isfinite(actual) || fabs(actual - ref / sum) > 5e-4) {
+                    fprintf(stderr, "Attention width=%u half=%d row=%u col=%u expected=%g got=%g\n",
+                            width, half, t, d, ref / sum, actual);
+                    return 1;
+                }
+            }
+    }
+    return 0;
+}
+
 static int check_failures(void) {
     NSError *oom = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                       code:MTLCommandBufferErrorOutOfMemory userInfo:nil];
@@ -153,6 +229,15 @@ int main(void) {
             if (check_growth(dtype)) return 1;
         }
         puts("PASS Metal KV pool growth, preservation, limits and page reuse");
+        if (check_rescale(128, true, g_mt_kv_fa128_f16)) return 1;
+        if (check_rescale(128, false, g_mt_kv_fa128)) return 1;
+        if (check_rescale(64, true, g_mt_kv_fa64_f16)) return 1;
+        if (check_rescale(64, false, g_mt_kv_fa64)) return 1;
+        if (check_rescale(32, true, g_mt_kv_fa32_f16)) return 1;
+        if (check_rescale(32, false, g_mt_kv_fa32)) return 1;
+        if (check_rescale(256, true, g_mt_kv_fa256_f16)) return 1;
+        if (check_rescale(256, false, g_mt_kv_fa256)) return 1;
+        puts("PASS repeatability and scalar attention reference");
         const unsigned cases[][3] = {
             {16, 0, 1}, {31, 15, 2}, {32, 16, 4}, {33, 31, 8},
             {127, 129, 2}, {128, 512, 4}, {17, 1023, 4},
