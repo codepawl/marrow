@@ -9,6 +9,9 @@ from torch.nn import functional as F
 from safetensors import safe_open
 
 
+FP16_OPTIONS = {"emulate_precision_casts": True}
+
+
 def weights(path, cfg):
     with safe_open(str(path / "model.safetensors"), framework="pt", device="cpu") as source:
         def get(name):
@@ -48,14 +51,15 @@ def layer_final(source):
     return source.get_tensor("model.norm.weight").to(dtype=torch.float16, device="cuda")
 
 
+def rms_norm(x, weight, eps):
+    z = x.float()
+    return (z * torch.rsqrt(z.square().mean(dim=-1, keepdim=True) + eps)).half() * weight
+
+
 def decoder(cfg, peer):
     nq, nk = cfg["num_attention_heads"], cfg["num_key_value_heads"]
     dh = cfg["head_dim"]
     eps = cfg["rms_norm_eps"]
-
-    def norm(x, weight):
-        z = x.float()
-        return (z * torch.rsqrt(z.square().mean(dim=-1, keepdim=True) + eps)).half() * weight
 
     def rotate(x, cs, sn):
         a, b = x.chunk(2, dim=-1)
@@ -64,11 +68,11 @@ def decoder(cfg, peer):
     def block(x, cs, sn, pos, mask, keys, values, weights):
         ln, qkv, out, post, gu, down, qn, kn = weights
         n = x.shape[0]
-        q, k, v = F.linear(norm(x, ln), qkv).split([nq * dh, nk * dh, nk * dh], dim=-1)
+        q, k, v = F.linear(rms_norm(x, ln, eps), qkv).split([nq * dh, nk * dh, nk * dh], dim=-1)
         q = q.view(n, nq, dh)
         k = k.view(n, nk, dh)
         if qn is not None:
-            q, k = norm(q, qn), norm(k, kn)
+            q, k = rms_norm(q, qn, eps), rms_norm(k, kn, eps)
         q = rotate(q, cs, sn).transpose(0, 1).unsqueeze(0)
         k = rotate(k, cs, sn).transpose(0, 1).unsqueeze(0)
         v = v.view(n, nk, dh).transpose(0, 1).unsqueeze(0)
@@ -91,15 +95,20 @@ def decoder(cfg, peer):
             if n == 1:
                 a = a.reshape(1, nq, 1, dh)
         h = x + F.linear(a.squeeze(0).transpose(0, 1).reshape(n, nq * dh), out)
-        gate, up = F.linear(norm(h, post), gu).chunk(2, dim=-1)
+        gate, up = F.linear(rms_norm(h, post, eps), gu).chunk(2, dim=-1)
         return h + F.linear(F.silu(gate) * up, down)
 
     def greedy(x, ln, head):
-        return F.linear(norm(x[-1:], ln), head).argmax(dim=-1)
+        return F.linear(rms_norm(x[-1:], ln, eps), head).argmax(dim=-1)
 
-    def compile_fn(fn):
-        return torch.compile(fn, backend="inductor", dynamic=False, fullgraph=True)
-    return compile_fn(block), compile_fn(greedy)
+    return compile_fp16(block), compile_fp16(greedy)
+
+
+def compile_fp16(fn):
+    # Inductor can fuse away FP16 rounding between normalization and scaling.
+    # Preserve the same cast boundaries for every shape and both attention paths.
+    return torch.compile(fn, backend="inductor", dynamic=False, fullgraph=True,
+                         options=FP16_OPTIONS)
 
 
 def capture(fn, pool):
@@ -181,7 +190,7 @@ def prepare(model, cases, ctx, peer):
                 backend="inductor", attention=peer, graphs=stats, fullgraph=True, cuda_graph_replay=True,
                 compile_capture_s=perf_counter()-start, dtype="float16", device="cuda",
                 weight_bytes=sum(t.nbytes for t in tensors), kv_bytes=caches.nbytes,
-                context=ctx, decode_attended_limits=limits,
+                context=ctx, decode_attended_limits=limits, **FP16_OPTIONS,
                 peak_bytes=torch.cuda.max_memory_allocated())
 
     @torch.inference_mode()

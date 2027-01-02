@@ -210,6 +210,7 @@ When using separate engine harnesses, report the timing boundary for each engine
 Run both peers on one otherwise idle GPU. Use a release build of `marrow_run` and its matching cubin from the checked out commit. Use the files from [Qwen3-0.6B revision c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca). The examples assume CUDA PyTorch, safetensors and tokenizers 0.22.2. The compiled peers require TorchInductor and CUDA Graph support. Each invocation needs a fresh output path.
 
 ```sh
+uv run --no-project --with torch --with safetensors --with tokenizers==0.22.2 python tests/cuda_qwen_precision.py
 for peer in gqa sdpa
 do
   uv run --no-project --with torch --with safetensors --with tokenizers==0.22.2 python tools/bench_cuda_prefill.py \
@@ -220,6 +221,8 @@ done
 uv run --no-project --with tokenizers==0.22.2 python tools/check_cuda_prefill.py \
   --model models/Qwen3-0.6B --gqa results/prefill-gqa.json --sdpa results/prefill-sdpa.json
 ```
+
+Both compiled peers use `emulate_precision_casts=True` for every shape. This preserves FP16 rounding between RMS normalization and scaling when Inductor fuses operations. The CUDA test uses exact sums of squares to isolate rounding at both normalization widths. The option can change kernel fusion and latency. Report default Inductor timings separately.
 
 Both runtimes tie identical output and embedding weights, leaving 596,049,920 parameters. They use FP16 projections and a 471,597,056-byte FP16 KV cache. Torch stores all weights in FP16 (1,192,099,840 bytes). Marrow keeps 65,536 normalization scales in FP32 (1,192,230,912 bytes total). These sizes exclude temporary buffers and runtime overhead.
 
