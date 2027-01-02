@@ -22,6 +22,7 @@ pub enum ChatFormat {
     Phi3
     Mistral
     Llama2
+    MuseGlimmer
     Plain
 }
 
@@ -74,6 +75,7 @@ pub fn parse_chat_format(name: str) -> Option<ChatFormat> {
     if low == "phi3" || low == "phi-3" { return .Some(ChatFormat.Phi3) }
     if low == "mistral" || low == "mistral3" { return .Some(ChatFormat.Mistral) }
     if low == "llama2" { return .Some(ChatFormat.Llama2) }
+    if low == "muse-glimmer" || low == "muse_glimmer" || low == "glimmer" { return .Some(ChatFormat.MuseGlimmer) }
     if low == "plain" || low == "raw" { return .Some(ChatFormat.Plain) }
     .None
 }
@@ -82,6 +84,7 @@ pub fn parse_chat_format(name: str) -> Option<ChatFormat> {
 pub fn detect_chat_format(model_type: str, template_hint: str) -> ChatFormat {
     let low = to_lower_ascii(model_type)
     if str_contains(template_hint, "<|start_header_id|>") { return ChatFormat.Llama3 }
+    if str_contains(template_hint, "<|start|>assistant") || str_contains(template_hint, "Reasoning strength:") { return ChatFormat.MuseGlimmer }
     if str_contains(template_hint, "<|im_start|>") { return ChatFormat.ChatML }
     if str_contains(template_hint, "<start_of_turn>") { return ChatFormat.Gemma }
     if str_contains(template_hint, "<|user|>") && str_contains(template_hint, "<|end|>") { return ChatFormat.Phi3 }
@@ -94,6 +97,7 @@ pub fn detect_chat_format(model_type: str, template_hint: str) -> ChatFormat {
     if str_starts_with_ascii(low, "phi3") || str_starts_with_ascii(low, "phi-3") { return ChatFormat.Phi3 }
     if str_starts_with_ascii(low, "mistral") { return ChatFormat.Mistral }
     if str_starts_with_ascii(low, "llama2") { return ChatFormat.Llama2 }
+    if str_starts_with_ascii(low, "muse-glimmer") || str_starts_with_ascii(low, "muse_glimmer") || str_starts_with_ascii(low, "glimmer") { return ChatFormat.MuseGlimmer }
     if str_starts_with_ascii(low, "llama") { return ChatFormat.Llama3 }
     ChatFormat.ChatML
 }
@@ -303,6 +307,9 @@ pub fn format_chat(format: ChatFormat, messages: [ChatMessage], add_generation_p
                 out.push_str(" ")
             }
         }
+        ChatFormat.MuseGlimmer => {
+            format_chat_glimmer_into(mut out, messages, "xhigh", add_generation_prompt)
+        }
         ChatFormat.Plain => {
             for idx in 0u64..messages.len() {
                 let message = messages[idx]
@@ -316,6 +323,71 @@ pub fn format_chat(format: ChatFormat, messages: [ChatMessage], add_generation_p
             }
         }
     }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn glimmer_reasoning_strength(effort: str) -> str {
+    let low = to_lower_ascii(effort)
+    if low == "low" { return "8" }
+    if low == "medium" { return "32" }
+    if low == "high" { return "256" }
+    "512"
+}
+
+fn format_chat_glimmer_into(
+    mut out: std.bytes.Bytes,
+    messages: [ChatMessage],
+    reasoning_effort: str,
+    add_generation_prompt: bool,
+) {
+    let sys_text = ""
+    let rest_start: u64 = 0u64
+    if !messages.is_empty() && messages[0u64].role == ChatRole.System {
+        sys_text = messages[0u64].content.clone()
+        rest_start = 1u64
+    }
+    let strength = glimmer_reasoning_strength(reasoning_effort)
+    out.push_str("<|start|>system<|message|>")
+    if !sys_text.is_empty() {
+        out.push_str(sys_text)
+        out.push_str("\n\n")
+    }
+    out.push_str("Reasoning strength: ")
+    out.push_str(strength)
+    out.push_str(".<|eot|>")
+    for idx in rest_start..messages.len() {
+        let message = messages[idx]
+        match message.role {
+            ChatRole.System => {
+                out.push_str("<|start|>system<|message|>")
+                out.push_str(message.content)
+                out.push_str("<|eot|>")
+            }
+            ChatRole.User => {
+                out.push_str("<|start|>user<|message|>")
+                out.push_str(message.content)
+                out.push_str("<|eot|>")
+            }
+            ChatRole.Assistant => {
+                out.push_str("<|start|>assistant to=user<|message|>")
+                out.push_str(message.content)
+                out.push_str("<|eot|>")
+            }
+        }
+    }
+    if add_generation_prompt {
+        out.push_str("<|start|>assistant")
+    }
+}
+
+/// Formats Muse Glimmer 1.5 chat messages with explicit `reasoning_effort` (`low|medium|high|xhigh`).
+pub fn format_chat_glimmer(
+    messages: [ChatMessage],
+    reasoning_effort: str,
+    add_generation_prompt: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    format_chat_glimmer_into(mut out, messages, reasoning_effort, add_generation_prompt)
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -356,6 +428,17 @@ test "chat_template_extended" {
         ChatMessage { role: ChatRole.User, content: "Yo" },
     ], true)
     assert(str_contains(plain, "assistant: "))
+
+    assert(detect_chat_format("muse-glimmer", "") == ChatFormat.MuseGlimmer)
+    assert(detect_chat_format("custom", "<|start|>assistant") == ChatFormat.MuseGlimmer)
+    let .Some(mgf) = parse_chat_format("muse-glimmer") else { assert(false); return }
+    assert(mgf == ChatFormat.MuseGlimmer)
+    let mg = format_chat_glimmer([
+        ChatMessage { role: ChatRole.System, content: "Be concise." },
+        ChatMessage { role: ChatRole.User, content: "2+2?" },
+    ], "low", true)
+    assert(str_contains(mg, "<|start|>system<|message|>Be concise.\n\nReasoning strength: 8.<|eot|>"))
+    assert(str_contains(mg, "<|start|>user<|message|>2+2?<|eot|><|start|>assistant"))
 }
 
 /// Extended chat message carrying optional tool-response correlation ID.

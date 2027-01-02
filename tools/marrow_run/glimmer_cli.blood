@@ -1,0 +1,698 @@
+/// Native `marrow_run glimmer <model.gguf|model.marrow>` CLI for Muse Glimmer 1.5 30B on Apple Silicon Metal.
+/// Zero-copy multi-span mmap, AOT .metallib, exact op-for-op parity (`--act-quant none --kv-dtype fp16`),
+/// and Meta QAT mode (`--act-quant int8 --kv-dtype hybrid_q4`).
+namespace marrow_run
+
+fn glimmer_err_str(handle: u64) -> str needs { RunGpuSys } {
+    let cap: u64 = 512u64
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let raw_len: u64 = 0u64
+    let _rc = RunGpuSys.glimmer_last_error(handle, mut buf, cap, mut raw_len)
+    let safe_len = if raw_len < cap { raw_len } else { cap }
+    let out = std.bytes.Bytes.with_capacity(safe_len)
+    for i in 0u64..safe_len { out.push_byte(buf[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn parse_u32_csv(spec: str) -> Vec<u32> fails { marrow_core.MarrowError } {
+    let out = Vec.new<u32>()
+    let sb = std.bytes.of_str(spec)
+    let i: u64 = 0u64
+    while i < sb.len() {
+        while i < sb.len() && (sb[i] == 44u8 || sb[i] == 32u8 || sb[i] == 9u8) { i += 1u64 }
+        if i >= sb.len() { break }
+        let acc: u64 = 0u64
+        let digits: u64 = 0u64
+        while i < sb.len() && sb[i] >= 48u8 && sb[i] <= 57u8 {
+            acc = acc * 10u64 + (sb[i] - 48u8).to_u64()
+            if acc > 4294967295u64 {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "token id overflow in --tokens" }
+            }
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "invalid token id in --tokens" }
+        }
+        out.push(acc.to_u32())
+    }
+    out
+}
+
+fn glimmer_is_mrw_file(pb: [u8], fsize: u64) -> bool needs { DiskFsSys } {
+    if fsize < marrow_io.MRW1_HEADER_BYTES { return false }
+    let magic = Vec.filled<u8>(8u64, 0u8)
+    if DiskFsSys.pread_bytes(pb, pb.len(), 0u64, mut magic, 8u64) != 0i32 { return false }
+    marrow_io.is_mrw1_magic(magic.view_of())
+}
+
+fn parse_glimmer_mrw_meta(bytes: [u8]) -> (marrow_io.GlimmerConfig, u64) fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 v3 glimmer meta JSON" }
+    }
+    let root = doc.root()
+    let arch = if root.get("arch") is .Some(a) { a.as_str() ?? "" } else { "" }
+    if arch != "muse-glimmer" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected muse-glimmer MRW1 v3 meta, got '${arch}'" }
+    }
+    let .Some(shn) = root.get("shape") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 v3 meta missing shape" }
+    }
+    if shn.len() < 10u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 v3 meta shape too short" }
+    }
+    let sv = Vec.new<u64>()
+    for i in 0u64..10u64 {
+        let .Some(el) = shn.at(i) else { break }
+        sv.push(el.as_u64() ?? 0u64)
+    }
+    let is_swa = Vec.new<u8>()
+    if root.get("layer_is_swa") is .Some(ln) {
+        for i in 0u64..ln.len() {
+            if ln.at(i) is .Some(el) {
+                is_swa.push(if (el.as_u64() ?? 0u64) != 0u64 { 1u8 } else { 0u8 })
+            }
+        }
+    } else {
+        is_swa = marrow_io.default_glimmer_swa_pattern(sv[3u64])
+    }
+    let rms_eps = if root.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-5f64).to_f32() } else { 1.0e-5f32 }
+    let post_eps = if root.get("post_norm_eps") is .Some(n) { (n.as_f64() ?? 1.0e-8f64).to_f32() } else { 1.0e-8f32 }
+    let theta = if root.get("rope_theta") is .Some(n) { (n.as_f64() ?? 500000.0f64).to_f32() } else { 500000.0f32 }
+    let logit_scale = if root.get("logit_scale") is .Some(n) { (n.as_f64() ?? 1.0f64).to_f32() } else { 1.0f32 }
+    let softcap = if root.get("final_logit_softcap") is .Some(n) { (n.as_f64() ?? 0.0f64).to_f32() } else { 0.0f32 }
+    let bos_id = if root.get("bos_token_id") is .Some(n) { (n.as_u64() ?? 200000u64).to_u32() } else { 200000u32 }
+    let eos_id = if root.get("eos_token_id") is .Some(n) { (n.as_u64() ?? 200001u64).to_u32() } else { 200001u32 }
+    let eot_id = if root.get("eot_token_id") is .Some(n) { (n.as_u64() ?? eos_id.to_u64()).to_u32() } else { eos_id }
+    let n_tensors = if root.get("n_tensors") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let cfg = marrow_io.GlimmerConfig {
+        n_layers: sv[3u64],
+        context_length: sv[0u64],
+        vocab_size: sv[4u64],
+        hidden_size: sv[1u64],
+        ff_dim: sv[2u64],
+        n_heads: sv[5u64],
+        n_kv_heads: sv[6u64],
+        head_dim: sv[7u64],
+        rms_norm_eps: rms_eps,
+        post_norm_eps: post_eps,
+        sliding_window: sv[9u64],
+        layer_is_swa: move is_swa,
+        rope_theta: theta,
+        rope_dim: sv[8u64],
+        final_logit_softcap: softcap,
+        logit_scale: logit_scale,
+        bos_token_id: bos_id,
+        eos_token_id: eos_id,
+        eot_token_id: eot_id,
+        add_bos: false,
+    }
+    marrow_io.validate_glimmer_config(cfg)?
+    (move cfg, n_tensors)
+}
+
+fn glimmer_json_f64(mut out: std.bytes.Bytes, v: f64, digits: u8) {
+    let s = ""
+    std.text.push_f64(mut s, v, digits)
+    out.push_str(s)
+}
+
+fn run_glimmer_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, RunGpuSys, DiskFsSys } {
+    let model_path = ""
+    let prompt_text = ""
+    let tokens_csv = ""
+    let max_tokens: u64 = 64u64
+    let ctx_size: u64 = 4096u64
+    let prefill_chunk: u64 = 256u64
+    let act_quant_mode = "none"
+    let kv_dtype_mode = "hybrid_q4"
+    let draft_path = ""
+    let exact_lm_head = false
+    let bench_mode = false
+    let json_mode = wants_json_output(args)
+
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx].clone()
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("usage: marrow_run glimmer <model.gguf|model.marrow> [--draft dflash.marrow] [--tokens id,id,...] [--prompt text] [--max-tokens N] [--ctx-size N] [--prefill-chunk N] [--act-quant none|int8] [--kv-dtype fp16|hybrid_q4] [--exact-lm-head] [--bench] [--json]\n") catch { _ => {} }
+            return 0u8
+        } else if a == "--json" { json_mode = true; idx += 1u64 }
+        else if a == "--bench" { bench_mode = true; idx += 1u64 }
+        else if a == "--exact-lm-head" { exact_lm_head = true; idx += 1u64 }
+        else if a == "--draft" && idx + 1u64 < args.len() { draft_path = args[idx + 1u64].clone(); idx += 2u64 }
+        else if a == "--tokens" && idx + 1u64 < args.len() { tokens_csv = args[idx + 1u64].clone(); idx += 2u64 }
+        else if a == "--prompt" && idx + 1u64 < args.len() { prompt_text = args[idx + 1u64].clone(); idx += 2u64 }
+        else if a == "--max-tokens" && idx + 1u64 < args.len() {
+            let v = parse_u64_strict(args[idx + 1u64].clone())
+            if v is .Some(n) { max_tokens = n } else { emit_error(json_mode, 2u8, "invalid --max-tokens"); return 2u8 }
+            idx += 2u64
+        } else if a == "--ctx-size" && idx + 1u64 < args.len() {
+            let v = parse_u64_strict(args[idx + 1u64].clone())
+            if v is .Some(n) && n > 0u64 { ctx_size = n } else { emit_error(json_mode, 2u8, "invalid --ctx-size"); return 2u8 }
+            idx += 2u64
+        } else if a == "--prefill-chunk" && idx + 1u64 < args.len() {
+            let v = parse_u64_strict(args[idx + 1u64].clone())
+            if v is .Some(n) && n > 0u64 && n <= 512u64 { prefill_chunk = n } else { emit_error(json_mode, 2u8, "invalid --prefill-chunk (1..512)"); return 2u8 }
+            idx += 2u64
+        } else if a == "--act-quant" && idx + 1u64 < args.len() {
+            act_quant_mode = args[idx + 1u64].clone()
+            if act_quant_mode != "none" && act_quant_mode != "int8" { emit_error(json_mode, 2u8, "invalid --act-quant (none|int8)"); return 2u8 }
+            idx += 2u64
+        } else if a == "--kv-dtype" && idx + 1u64 < args.len() {
+            kv_dtype_mode = args[idx + 1u64].clone()
+            if kv_dtype_mode != "fp16" && kv_dtype_mode != "hybrid_q4" { emit_error(json_mode, 2u8, "invalid --kv-dtype (fp16|hybrid_q4)"); return 2u8 }
+            idx += 2u64
+        } else if !a.starts_with("-") {
+            if model_path.is_empty() { model_path = a }
+            else { emit_error(json_mode, 2u8, "unexpected argument: ${a}"); return 2u8 }
+            idx += 1u64
+        } else {
+            emit_error(json_mode, 2u8, "unknown glimmer argument: ${a}")
+            return 2u8
+        }
+    }
+    if model_path.is_empty() {
+        emit_error(json_mode, 2u8, "missing model path for marrow_run glimmer")
+        return 2u8
+    }
+
+    let t_start = std.perf.now_ns()
+    let pb = std.bytes.of_str(model_path)
+    let fsize = DiskFsSys.file_size(pb.view_of(), pb.len())
+    if fsize < 1024u64 {
+        emit_error(json_mode, 3u8, "model file not found or empty: ${model_path}")
+        return 3u8
+    }
+    let is_mrw = glimmer_is_mrw_file(pb.view_of(), fsize)
+    let act_q: i32 = if act_quant_mode == "int8" { 1i32 } else { 0i32 }
+    let kv_dt: i32 = if kv_dtype_mode == "hybrid_q4" { 1i32 } else { 0i32 }
+
+    let handle: u64 = 0u64
+    let cfg_vocab: u64 = 0u64
+    let cfg_layers: u64 = 0u64
+    let cfg_eos: u32 = 200001u32
+    let cfg_eot: u32 = 200001u32
+    let tied_head = false
+    let bound_count: u64 = 0u64
+    let mrw_tok_opt: Option<marrow_io.MrwTokenizerBlob> = .None
+    let gguf_tok_opt: Option<marrow_io.GgufTokenizerData> = .None
+    let gguf_tok_kind = "gpt2"
+
+    if is_mrw {
+        let head = mrw_read_span(pb.view_of(), 0u64, marrow_io.MRW1_HEADER_BYTES) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 header error: ${err}"); return 4u8 }
+        }
+        let h = marrow_io.decode_mrw_header(head.view_of()) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 decode error: ${err}"); return 4u8 }
+        }
+        marrow_io.validate_mrw_header(h, fsize) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 validate error: ${err}"); return 4u8 }
+        }
+        let mbytes = mrw_read_span(pb.view_of(), h.meta_offset, h.meta_len) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 meta read error: ${err}"); return 4u8 }
+        }
+        let (cfg, _nt) = parse_glimmer_mrw_meta(mbytes.view_of()) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 glimmer meta error: ${err}"); return 4u8 }
+        }
+        let toc = mrw_read_span(pb.view_of(), h.toc_offset, h.toc_len) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 toc read error: ${err}"); return 4u8 }
+        }
+        let shape = marrow_io.glimmer_config_to_mrw_shape(cfg)
+        let _st = marrow_io.inspect_mrw_toc(h, toc.view_of(), fsize, shape.view_of()) catch {
+            err => { emit_error(json_mode, 4u8, "MRW1 toc validate error: ${err}"); return 4u8 }
+        }
+        cfg_vocab = cfg.vocab_size
+        cfg_layers = cfg.n_layers
+        cfg_eos = cfg.eos_token_id
+        cfg_eot = cfg.eot_token_id
+        // Determine if output.weight is present in TOC.
+        let has_output = false
+        let scan_p: u64 = 0u64
+        for _i in 0u64..h.n_tensors {
+            let nl = std.bytes.load_u32_le(toc.view_of(), scan_p).to_u64()
+            let tname = std.text.from_utf8_slice(toc[scan_p + 4u64..scan_p + 4u64 + nl]) catch { _ => "" }
+            if tname == "output.weight" { has_output = true }
+            scan_p += 4u64 + nl + 32u64
+        }
+        tied_head = !has_output
+        let u_cfg: [u32] = [
+            cfg.n_layers.to_u32(), cfg.hidden_size.to_u32(), cfg.ff_dim.to_u32(),
+            cfg.n_heads.to_u32(), cfg.n_kv_heads.to_u32(), cfg.head_dim.to_u32(),
+            cfg.rope_dim.to_u32(), cfg.vocab_size.to_u32(), cfg.sliding_window.to_u32(),
+            ctx_size.to_u32(), prefill_chunk.to_u32(), if tied_head { 1u32 } else { 0u32 },
+        ]
+        let f_cfg: [f32] = [cfg.rms_norm_eps, cfg.post_norm_eps, cfg.rope_theta, cfg.logit_scale, cfg.final_logit_softcap]
+        let data_start = marrow_io.align_up_16384(h.toc_offset + h.toc_len)
+        let rc = RunGpuSys.glimmer_create(
+            pb.view_of(), pb.len(), data_start, fsize,
+            u_cfg, 12u64, f_cfg, 5u64, cfg.layer_is_swa.view_of(), cfg.layer_is_swa.len(),
+            act_q, kv_dt, mut handle,
+        )
+        if rc != 0i32 || handle == 0u64 {
+            emit_error(json_mode, 5u8, "glimmer_create failed: rc=${rc}")
+            return 5u8
+        }
+        let p: u64 = 0u64
+        for _i in 0u64..h.n_tensors {
+            let nl = std.bytes.load_u32_le(toc.view_of(), p).to_u64()
+            let tname = std.text.from_utf8_slice(toc[p + 4u64..p + 4u64 + nl]) catch { _ => "" }
+            p += 4u64 + nl
+            let ty = std.bytes.load_u32_le(toc.view_of(), p)
+            let rows = std.bytes.load_u32_le(toc.view_of(), p + 4u64).to_u64()
+            let cols = std.bytes.load_u32_le(toc.view_of(), p + 8u64).to_u64()
+            let start = std.bytes.load_u64_le(toc.view_of(), p + 16u64)
+            let len = std.bytes.load_u64_le(toc.view_of(), p + 24u64)
+            p += 32u64
+            let slot = marrow_io.glimmer_weight_slot(tname, cfg_layers)
+            if slot >= 0i64 {
+                let brc = RunGpuSys.glimmer_bind_weight(handle, slot.to_u64(), ty, start, len, rows, cols)
+                if brc != 0i32 {
+                    let msg = glimmer_err_str(handle)
+                    RunGpuSys.glimmer_close(handle)
+                    emit_error(json_mode, 5u8, "bind ${tname} failed: ${brc} (${msg})")
+                    return 5u8
+                }
+                bound_count += 1u64
+            }
+        }
+        if h.tok_len > 0u64 && !prompt_text.is_empty() {
+            let tb = mrw_read_span(pb.view_of(), h.tok_offset, h.tok_len) catch { _ => Vec.new<u8>() }
+            if !tb.is_empty() {
+                mrw_tok_opt = try { .Some(marrow_io.decode_mrw_tokenizer(tb.view_of())?) } catch { _ => .None }
+            }
+        }
+    } else {
+        // GGUF zero-copy mmap path.
+        let hdr_cap: u64 = if fsize < 16777216u64 { fsize } else { 16777216u64 }
+        let max_hdr_cap: u64 = if fsize < 67108864u64 { fsize } else { 67108864u64 }
+        let hdr = Vec.new<u8>()
+        let info = gguf.inspect(hdr.view_of(), fsize)
+        loop {
+            hdr = Vec.filled<u8>(hdr_cap, 0u8)
+            if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut hdr, hdr_cap) != 0i32 {
+                emit_error(json_mode, 4u8, "failed reading GGUF header")
+                return 4u8
+            }
+            info = gguf.inspect(hdr.view_of(), fsize)
+            if info.is_ok() { break }
+            if hdr_cap >= max_hdr_cap {
+                emit_error(json_mode, 4u8, "invalid or oversized GGUF header")
+                return 4u8
+            }
+            let next_cap = hdr_cap * 2u64
+            hdr_cap = if next_cap < max_hdr_cap { next_cap } else { max_hdr_cap }
+        }
+        let cfg = marrow_io.parse_glimmer_config_with_size(hdr.view_of(), fsize) catch {
+            err => { emit_error(json_mode, 4u8, "glimmer config error: ${err}"); return 4u8 }
+        }
+        cfg_vocab = cfg.vocab_size
+        cfg_layers = cfg.n_layers
+        cfg_eos = cfg.eos_token_id
+        cfg_eot = cfg.eot_token_id
+        tied_head = gguf.find_tensor(hdr.view_of(), info, "output.weight").is_none()
+        let u_cfg: [u32] = [
+            cfg.n_layers.to_u32(), cfg.hidden_size.to_u32(), cfg.ff_dim.to_u32(),
+            cfg.n_heads.to_u32(), cfg.n_kv_heads.to_u32(), cfg.head_dim.to_u32(),
+            cfg.rope_dim.to_u32(), cfg.vocab_size.to_u32(), cfg.sliding_window.to_u32(),
+            ctx_size.to_u32(), prefill_chunk.to_u32(), if tied_head { 1u32 } else { 0u32 },
+        ]
+        let f_cfg: [f32] = [cfg.rms_norm_eps, cfg.post_norm_eps, cfg.rope_theta, cfg.logit_scale, cfg.final_logit_softcap]
+        let rc = RunGpuSys.glimmer_create(
+            pb.view_of(), pb.len(), info.data_offset, fsize,
+            u_cfg, 12u64, f_cfg, 5u64, cfg.layer_is_swa.view_of(), cfg.layer_is_swa.len(),
+            act_q, kv_dt, mut handle,
+        )
+        if rc != 0i32 || handle == 0u64 {
+            emit_error(json_mode, 5u8, "glimmer_create failed: rc=${rc}")
+            return 5u8
+        }
+        let it = gguf.TensorIter.new(info)
+        loop {
+            let .Some(t_info) = it.next(hdr.view_of()) else { break }
+            let .Some(gname) = t_info.name.to_str(hdr.view_of()) else { continue }
+            let slot = marrow_io.glimmer_weight_slot(gname, cfg_layers)
+            if slot < 0i64 { continue }
+            let .Some(span) = gguf.tensor_data_span(info, t_info) else {
+                RunGpuSys.glimmer_close(handle)
+                emit_error(json_mode, 5u8, "bad GGUF span for ${gname}")
+                return 5u8
+            }
+            let cols = t_info.dims[0u64]
+            let rows: u64 = 1u64
+            for di in 1u32..t_info.n_dims { rows *= t_info.dims[di.to_u64()] }
+            let brc = RunGpuSys.glimmer_bind_weight(handle, slot.to_u64(), t_info.elem_type, span.offset, span.len, rows, cols)
+            if brc != 0i32 {
+                let msg = glimmer_err_str(handle)
+                RunGpuSys.glimmer_close(handle)
+                emit_error(json_mode, 5u8, "bind ${gname} failed: ${brc} (${msg})")
+                return 5u8
+            }
+            bound_count += 1u64
+        }
+        if !prompt_text.is_empty() && tokens_csv.is_empty() {
+            gguf_tok_opt = try {
+                let gtv = marrow_io.read_gguf_tokenizer_full(hdr.view_of())?
+                gguf_tok_kind = gtv.tokenizer_kind(hdr.view_of())
+                .Some(move gtv)
+            } catch { _ => .None }
+        }
+    }
+
+    if exact_lm_head {
+        let _eh = RunGpuSys.glimmer_set_exact_head(handle, 1i32)
+    }
+
+    let frc = RunGpuSys.glimmer_finalize(handle)
+    if frc != 0i32 {
+        let msg = glimmer_err_str(handle)
+        RunGpuSys.glimmer_close(handle)
+        emit_error(json_mode, 5u8, "glimmer_finalize failed: ${frc} (${msg})")
+        return 5u8
+    }
+
+    // Optional DFlash-2 drafter (.marrow MRW1 v3) attached to target handle.
+    let df_handle: u64 = 0u64
+    if !draft_path.is_empty() {
+        let dpb = std.bytes.of_str(draft_path)
+        let df_size = DiskFsSys.file_size(dpb.view_of(), dpb.len())
+        if df_size < 1024u64 || !glimmer_is_mrw_file(dpb.view_of(), df_size) {
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 4u8, "DFlash-2 --draft requires a valid packed .marrow file: ${draft_path}")
+            return 4u8
+        }
+        let dhdr = mrw_read_span(dpb.view_of(), 0u64, marrow_io.MRW1_HEADER_BYTES) catch {
+            err => { RunGpuSys.glimmer_close(handle); emit_error(json_mode, 4u8, "dflash header error: ${err}"); return 4u8 }
+        }
+        let dh = marrow_io.decode_mrw_header(dhdr.view_of()) catch {
+            err => { RunGpuSys.glimmer_close(handle); emit_error(json_mode, 4u8, "dflash decode error: ${err}"); return 4u8 }
+        }
+        let dm = mrw_read_span(dpb.view_of(), dh.meta_offset, dh.meta_len) catch {
+            err => { RunGpuSys.glimmer_close(handle); emit_error(json_mode, 4u8, "dflash meta error: ${err}"); return 4u8 }
+        }
+        let ddoc = std.json.Doc.parse_bytes(dm.view_of()) catch {
+            _ => { RunGpuSys.glimmer_close(handle); emit_error(json_mode, 4u8, "invalid dflash meta JSON"); return 4u8 }
+        }
+        let dr = ddoc.root()
+        let d_arch = if dr.get("arch") is .Some(a) { a.as_str() ?? "" } else { "" }
+        if d_arch != "muse-glimmer-dflash" {
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 4u8, "expected muse-glimmer-dflash .marrow, got '${d_arch}'")
+            return 4u8
+        }
+        let .Some(dsh) = dr.get("shape") else {
+            RunGpuSys.glimmer_close(handle); emit_error(json_mode, 4u8, "dflash meta missing shape"); return 4u8
+        }
+        let dsv = Vec.new<u32>()
+        for i in 0u64..15u64 {
+            let v = if dsh.at(i) is .Some(el) { (el.as_u64() ?? 0u64).to_u32() } else { 0u32 }
+            dsv.push(v)
+        }
+        let d_eps = if dr.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-5f64).to_f32() } else { 1.0e-5f32 }
+        let d_theta = if dr.get("rope_theta") is .Some(n) { (n.as_f64() ?? 500000.0f64).to_f32() } else { 500000.0f32 }
+        let d_lscale = if dr.get("logit_scale") is .Some(n) { (n.as_f64() ?? 0.0f64).to_f32() } else { 0.0f32 }
+        let d_scap = if dr.get("final_logit_softcap") is .Some(n) { (n.as_f64() ?? 0.0f64).to_f32() } else { 0.0f32 }
+        let d_sac = if dr.get("softcap_after_correction") is .Some(b) { if b.as_bool() ?? false { 1u32 } else { 0u32 } } else { 0u32 }
+        let d_taps = Vec.new<u32>()
+        if dr.get("target_layers") is .Some(tl) {
+            for i in 0u64..tl.len() {
+                if tl.at(i) is .Some(el) { d_taps.push((el.as_u64() ?? 0u64).to_u32()) }
+            }
+        }
+        let du_cfg: [u32] = [
+            dsv[3u64], dsv[1u64], dsv[2u64], dsv[5u64], dsv[6u64], dsv[7u64], dsv[8u64],
+            dsv[0u64], dsv[10u64], dsv[11u64], dsv[12u64], dsv[13u64], dsv[9u64], dsv[14u64], d_sac,
+        ]
+        let df_cfg: [f32] = [d_eps, d_theta, d_lscale, d_scap]
+        let drc = RunGpuSys.glimmer_dflash_create(
+            handle, dpb.view_of(), dpb.len(), df_size,
+            du_cfg, 15u64, df_cfg, 4u64, d_taps.view_of(), d_taps.len(), mut df_handle,
+        )
+        if drc != 0i32 || df_handle == 0u64 {
+            let msg = glimmer_err_str(handle)
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 5u8, "glimmer_dflash_create failed: rc=${drc} (${msg})")
+            return 5u8
+        }
+        let dtoc = mrw_read_span(dpb.view_of(), dh.toc_offset, dh.toc_len) catch {
+            err => { RunGpuSys.glimmer_dflash_close(df_handle); RunGpuSys.glimmer_close(handle); emit_error(json_mode, 4u8, "dflash toc error: ${err}"); return 4u8 }
+        }
+        let dp: u64 = 0u64
+        for _i in 0u64..dh.n_tensors {
+            let nl = std.bytes.load_u32_le(dtoc.view_of(), dp).to_u64()
+            let tname = std.text.from_utf8_slice(dtoc[dp + 4u64..dp + 4u64 + nl]) catch { _ => "" }
+            dp += 4u64 + nl
+            let ty = std.bytes.load_u32_le(dtoc.view_of(), dp)
+            let rows = std.bytes.load_u32_le(dtoc.view_of(), dp + 4u64).to_u64()
+            let cols = std.bytes.load_u32_le(dtoc.view_of(), dp + 8u64).to_u64()
+            let start = std.bytes.load_u64_le(dtoc.view_of(), dp + 16u64)
+            let len = std.bytes.load_u64_le(dtoc.view_of(), dp + 24u64)
+            dp += 32u64
+            let dslot = marrow_io.glimmer_dflash_weight_slot(tname, dsv[3u64].to_u64())
+            if dslot >= 0i64 {
+                let brc = RunGpuSys.glimmer_dflash_bind_weight(df_handle, dslot.to_u64(), ty, start, len, rows, cols)
+                if brc != 0i32 {
+                    RunGpuSys.glimmer_dflash_close(df_handle); RunGpuSys.glimmer_close(handle)
+                    emit_error(json_mode, 5u8, "dflash bind ${tname} failed: ${brc}")
+                    return 5u8
+                }
+            }
+        }
+        let dfrc = RunGpuSys.glimmer_dflash_finalize(df_handle)
+        if dfrc != 0i32 {
+            let msg = glimmer_err_str(handle)
+            RunGpuSys.glimmer_dflash_close(df_handle); RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 5u8, "glimmer_dflash_finalize failed: ${dfrc} (${msg})")
+            return 5u8
+        }
+    }
+    let t_loaded = std.perf.now_ns()
+    let load_ms = (t_loaded - t_start).to_f64() / 1.0e6f64
+
+    let st_u = Vec.filled<u64>(6u64, 0u64)
+    let st_f = Vec.filled<f64>(3u64, 0.0f64)
+    let _src = RunGpuSys.glimmer_stats(handle, mut st_u, 6u64, mut st_f, 3u64)
+
+    // Resolve prompt token IDs.
+    let prompt_ids = Vec.new<u32>()
+    if !tokens_csv.is_empty() {
+        prompt_ids = parse_u32_csv(tokens_csv) catch {
+            err => { RunGpuSys.glimmer_close(handle); emit_error(json_mode, 2u8, "${err}"); return 2u8 }
+        }
+    } else if !prompt_text.is_empty() && mrw_tok_opt is .Some(tb) {
+        let tok_enc = marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+            tb.tokens.view_of(), tb.merges.view_of(), tb.scores.view_of(),
+            tb.kind, tb.bos_token_id.to_i64(), tb.eos_token_id.to_i64(), tb.token_types.view_of(),
+        )
+        let enc_ids = tok_enc.encode(prompt_text, false)
+        for i in 0u64..enc_ids.len() { prompt_ids.push(enc_ids[i]) }
+    } else if !prompt_text.is_empty() && gguf_tok_opt is .Some(gt) {
+        let tok_enc = marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+            gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
+            gguf_tok_kind, gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+        )
+        let enc_ids = tok_enc.encode(prompt_text, false)
+        for i in 0u64..enc_ids.len() { prompt_ids.push(enc_ids[i]) }
+    }
+    if prompt_ids.is_empty() {
+        if !prompt_text.is_empty() {
+            if df_handle != 0u64 { RunGpuSys.glimmer_dflash_close(df_handle) }
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 2u8, "failed to tokenize --prompt (tokenizer missing or produced no tokens)")
+            return 2u8
+        }
+        // Default BOS/prompt token for quick smoke/bench when neither --prompt nor --tokens was provided.
+        prompt_ids.push(200000u32)
+    }
+
+    if bench_mode {
+        // Synthetic pp512 + tg128 benchmark (matching llama.cpp / loopy standard).
+        let _r0 = RunGpuSys.glimmer_reset(handle)
+        let pp_len: u64 = if ctx_size >= 512u64 { 512u64 } else { ctx_size }
+        let pp_ids = Vec.with_capacity<u32>(pp_len)
+        for i in 0u64..pp_len { pp_ids.push((1000u64 + (i % 500u64)).to_u32()) }
+        let dummy_logits = Vec.filled<f32>(0u64, 0.0f32)
+        let first_tok: u32 = 0u32
+        let p0 = std.perf.now_ns()
+        let prc = RunGpuSys.glimmer_prefill(handle, pp_ids.view_of(), pp_len, mut dummy_logits, 0u64, mut first_tok)
+        let p1 = std.perf.now_ns()
+        if prc != 0i32 {
+            let msg = glimmer_err_str(handle)
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 6u8, "bench prefill failed: ${prc} (${msg})")
+            return 6u8
+        }
+        let tg_n: u64 = if max_tokens > 0u64 { max_tokens } else { 128u64 }
+        let out_toks = Vec.filled<u32>(tg_n, 0u32)
+        let d0 = std.perf.now_ns()
+        let drc = RunGpuSys.glimmer_decode_steps(handle, first_tok, tg_n, mut out_toks)
+        let d1 = std.perf.now_ns()
+        if drc != 0i32 {
+            let msg = glimmer_err_str(handle)
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 6u8, "bench decode failed: ${drc} (${msg})")
+            return 6u8
+        }
+        let pp_ms = (p1 - p0).to_f64() / 1.0e6f64
+        let tg_ms = (d1 - d0).to_f64() / 1.0e6f64
+        let pp_tps = pp_len.to_f64() / (pp_ms / 1000.0f64)
+        let tg_tps = tg_n.to_f64() / (tg_ms / 1000.0f64)
+        let eff_gbs = (st_u[0u64].to_f64() * tg_tps) / 1.0e9f64
+        let e2e_ms = (d1 - t_start).to_f64() / 1.0e6f64
+        RunGpuSys.glimmer_close(handle)
+        let ob = std.bytes.Bytes.new()
+        ob.push_str("{\"status\":\"ok\",\"format\":")
+        json_string(mut ob, if is_mrw { "mrw3" } else { "gguf" })
+        ob.push_str(",\"act_quant\":")
+        json_string(mut ob, act_quant_mode)
+        ob.push_str(",\"kv_dtype\":")
+        json_string(mut ob, kv_dtype_mode)
+        ob.push_str(",\"layers\":${cfg_layers},\"vocab\":${cfg_vocab},\"bound_weights\":${bound_count},\"tied_head\":${tied_head}")
+        ob.push_str(",\"load_ms\":"); glimmer_json_f64(mut ob, load_ms, 3u8)
+        ob.push_str(",\"mmap_ms\":"); glimmer_json_f64(mut ob, st_f[0u64], 3u8)
+        ob.push_str(",\"metallib_ms\":"); glimmer_json_f64(mut ob, st_f[1u64], 3u8)
+        ob.push_str(",\"pso_ms\":"); glimmer_json_f64(mut ob, st_f[2u64], 3u8)
+        ob.push_str(",\"pp_len\":${pp_len},\"pp_ms\":"); glimmer_json_f64(mut ob, pp_ms, 3u8)
+        ob.push_str(",\"pp_tps\":"); glimmer_json_f64(mut ob, pp_tps, 2u8)
+        ob.push_str(",\"tg_len\":${tg_n},\"tg_ms\":"); glimmer_json_f64(mut ob, tg_ms, 3u8)
+        ob.push_str(",\"tg_tps\":"); glimmer_json_f64(mut ob, tg_tps, 2u8)
+        ob.push_str(",\"eff_bw_gbs\":"); glimmer_json_f64(mut ob, eff_gbs, 2u8)
+        ob.push_str(",\"e2e_ms\":"); glimmer_json_f64(mut ob, e2e_ms, 3u8)
+        ob.push_str(",\"weight_bytes\":${st_u[0u64]},\"kv_bytes\":${st_u[1u64]},\"working_set_bytes\":${st_u[2u64]},\"allocated_bytes\":${st_u[3u64]},\"n_spans\":${st_u[5u64]},\"first_token\":${first_tok},\"token_ids\":[")
+        for i in 0u64..tg_n {
+            if i > 0u64 { ob.push_str(",") }
+            ob.push_str("${out_toks[i]}")
+        }
+        ob.push_str("]}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move ob)) catch { _ => {} }
+        return 0u8
+    }
+
+    // Standard greedy generation from prompt_ids (with optional DFlash-2 speculative decoding).
+    let _r0 = RunGpuSys.glimmer_reset(handle)
+    let gen_ids = Vec.new<u32>()
+    let pp_ms: f64 = 0.0f64
+    let tg_ms: f64 = 0.0f64
+    let df_u = Vec.filled<u64>(5u64, 0u64)
+    let df_f = Vec.filled<f64>(3u64, 0.0f64)
+    if df_handle != 0u64 {
+        let first_tok: u32 = 0u32
+        let p0 = std.perf.now_ns()
+        let prc = RunGpuSys.glimmer_dflash_prefill_inject(df_handle, prompt_ids.view_of(), prompt_ids.len(), mut first_tok)
+        let p1 = std.perf.now_ns()
+        if prc != 0i32 {
+            RunGpuSys.glimmer_dflash_close(df_handle); RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 6u8, "dflash prefill_inject failed: ${prc}")
+            return 6u8
+        }
+        pp_ms = (p1 - p0).to_f64() / 1.0e6f64
+        if max_tokens > 0u64 {
+            let out_buf = Vec.filled<u32>(max_tokens, 0u32)
+            let out_cnt: u64 = 0u64
+            let d0 = std.perf.now_ns()
+            let drc = RunGpuSys.glimmer_dflash_decode_steps(
+                df_handle, prompt_ids.view_of(), prompt_ids.len(),
+                first_tok, max_tokens, cfg_eos, cfg_eot,
+                mut out_buf, mut out_cnt, mut df_u, mut df_f,
+            )
+            let d1 = std.perf.now_ns()
+            if drc != 0i32 {
+                RunGpuSys.glimmer_dflash_close(df_handle); RunGpuSys.glimmer_close(handle)
+                emit_error(json_mode, 6u8, "dflash decode failed: ${drc}")
+                return 6u8
+            }
+            tg_ms = (d1 - d0).to_f64() / 1.0e6f64
+            for i in 0u64..out_cnt { gen_ids.push(out_buf[i]) }
+        }
+        RunGpuSys.glimmer_dflash_close(df_handle)
+    } else {
+        let dummy_logits = Vec.filled<f32>(0u64, 0.0f32)
+        let first_tok: u32 = 0u32
+        let p0 = std.perf.now_ns()
+        let prc = RunGpuSys.glimmer_prefill(handle, prompt_ids.view_of(), prompt_ids.len(), mut dummy_logits, 0u64, mut first_tok)
+        let p1 = std.perf.now_ns()
+        if prc != 0i32 {
+            let msg = glimmer_err_str(handle)
+            RunGpuSys.glimmer_close(handle)
+            emit_error(json_mode, 6u8, "prefill failed: ${prc} (${msg})")
+            return 6u8
+        }
+        pp_ms = (p1 - p0).to_f64() / 1.0e6f64
+        let d0 = std.perf.now_ns()
+        if max_tokens > 0u64 {
+            gen_ids.push(first_tok)
+            let cur = first_tok
+            for _step in 1u64..max_tokens {
+                if cur == cfg_eos || cur == cfg_eot { break }
+                let nxt: u32 = 0u32
+                let drc = RunGpuSys.glimmer_decode_greedy(handle, cur, mut nxt)
+                if drc != 0i32 {
+                    let msg = glimmer_err_str(handle)
+                    RunGpuSys.glimmer_close(handle)
+                    emit_error(json_mode, 6u8, "decode failed: ${drc} (${msg})")
+                    return 6u8
+                }
+                gen_ids.push(nxt)
+                cur = nxt
+            }
+        }
+        let d1 = std.perf.now_ns()
+        tg_ms = (d1 - d0).to_f64() / 1.0e6f64
+    }
+    let decode_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
+    let tg_tps = if tg_ms > 0.0f64 { decode_steps.to_f64() / (tg_ms / 1000.0f64) } else { 0.0f64 }
+    let e2e_ms = (std.perf.now_ns() - t_start).to_f64() / 1.0e6f64
+    RunGpuSys.glimmer_close(handle)
+
+    if json_mode {
+        let ob = std.bytes.Bytes.new()
+        ob.push_str("{\"status\":\"ok\",\"format\":")
+        json_string(mut ob, if is_mrw { "mrw3" } else { "gguf" })
+        ob.push_str(",\"act_quant\":")
+        json_string(mut ob, act_quant_mode)
+        ob.push_str(",\"kv_dtype\":")
+        json_string(mut ob, kv_dtype_mode)
+        ob.push_str(",\"dflash\":${if df_handle != 0u64 { "true" } else { "false" }}")
+        ob.push_str(",\"load_ms\":"); glimmer_json_f64(mut ob, load_ms, 3u8)
+        ob.push_str(",\"mmap_ms\":"); glimmer_json_f64(mut ob, st_f[0u64], 3u8)
+        ob.push_str(",\"metallib_ms\":"); glimmer_json_f64(mut ob, st_f[1u64], 3u8)
+        ob.push_str(",\"pso_ms\":"); glimmer_json_f64(mut ob, st_f[2u64], 3u8)
+        ob.push_str(",\"pp_len\":${prompt_ids.len()},\"pp_ms\":"); glimmer_json_f64(mut ob, pp_ms, 3u8)
+        ob.push_str(",\"tg_len\":${decode_steps},\"tg_ms\":"); glimmer_json_f64(mut ob, tg_ms, 3u8)
+        ob.push_str(",\"tg_tps\":"); glimmer_json_f64(mut ob, tg_tps, 2u8)
+        ob.push_str(",\"e2e_ms\":"); glimmer_json_f64(mut ob, e2e_ms, 3u8)
+        if df_handle != 0u64 {
+            let tps_step = if df_u[0u64] > 0u64 { decode_steps.to_f64() / df_u[0u64].to_f64() } else { 0.0f64 }
+            ob.push_str(",\"dflash_steps\":${df_u[0u64]},\"dflash_drafted\":${df_u[1u64]},\"dflash_accepted\":${df_u[2u64]},\"lookup_accepted\":${df_u[3u64]},\"dflash_kv_bytes\":${df_u[4u64]},\"tokens_per_step\":")
+            glimmer_json_f64(mut ob, tps_step, 2u8)
+            ob.push_str(",\"draft_ms\":"); glimmer_json_f64(mut ob, df_f[0u64], 2u8)
+            ob.push_str(",\"verify_ms\":"); glimmer_json_f64(mut ob, df_f[1u64], 2u8)
+            ob.push_str(",\"inject_ms\":"); glimmer_json_f64(mut ob, df_f[2u64], 2u8)
+        }
+        ob.push_str(",\"weight_bytes\":${st_u[0u64]},\"kv_bytes\":${st_u[1u64]},\"working_set_bytes\":${st_u[2u64]},\"allocated_bytes\":${st_u[3u64]},\"n_spans\":${st_u[5u64]},\"token_ids\":[")
+        for i in 0u64..gen_ids.len() {
+            if i > 0u64 { ob.push_str(",") }
+            ob.push_str("${gen_ids[i]}")
+        }
+        ob.push_str("]}\n")
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move ob)) catch { _ => {} }
+    } else {
+        let s = "loaded in "
+        std.text.push_f64(mut s, load_ms, 1u8)
+        s = "${s} ms (mmap "
+        std.text.push_f64(mut s, st_f[0u64], 2u8)
+        s = "${s} ms, metallib "
+        std.text.push_f64(mut s, st_f[1u64], 2u8)
+        s = "${s} ms, pso "
+        std.text.push_f64(mut s, st_f[2u64], 2u8)
+        s = "${s} ms) | decode "
+        std.text.push_f64(mut s, tg_tps, 2u8)
+        s = "${s} tok/s | tokens: "
+        for i in 0u64..gen_ids.len() {
+            if i > 0u64 { s = "${s}," }
+            s = "${s}${gen_ids[i]}"
+        }
+        std.sys.Stdio.write_out("${s}\n") catch { _ => {} }
+    }
+    0u8
+}

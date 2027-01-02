@@ -81,6 +81,12 @@ def prepare(folder, dist, target):
                 if stream.read(4) != bytes.fromhex("50ed55ba"):
                     raise ValueError(f"Expected a CUDA fat binary for {module}")
             shutil.copyfile(src, build / f"marrow_cuda_{module}.cubin")
+    else:
+        subprocess.run([sys.executable, ROOT / "tools/build_metal_glimmer.py"], check=True, cwd=ROOT)
+        mlib = ROOT / "build/marrow_metal_glimmer.metallib"
+        if not mlib.is_file():
+            raise ValueError(f"Missing Glimmer metallib: {mlib}")
+        shutil.copy2(mlib, build / "marrow_metal_glimmer.metallib")
 
 
 def verify(folder, version, target):
@@ -89,6 +95,9 @@ def verify(folder, version, target):
     build = folder / "build"
     if not (folder / "AGENTS.md").is_file() or not (build / ("marrow_hybrid25" + EXT)).is_file():
         raise ValueError("Missing agent instructions or hybrid trainer")
+    if target == "macos-arm64":
+        if not (build / "marrow_metal_glimmer.metallib").is_file():
+            raise ValueError("Missing marrow_metal_glimmer.metallib in macOS release bundle")
     dlpack_path = build / dlpack_lib_name(target)
     if not dlpack_path.is_file():
         raise ValueError(f"Missing DLPack shared library: {dlpack_path}")

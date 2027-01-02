@@ -124,6 +124,216 @@ done:
     return rc;
 }
 
+/* Streams a Q4_K tensor into planar MRW_TYPE_Q4_G256 (type 100, 136 B / 256 elems):
+ *   section 1: rows * nb * 128 B raw Q4_K qs nibbles (blk + 16..144)
+ *   section 2: rows * nb * 8 B float2(d_f32 * sc0, dmin_f32 * m0)
+ * Verifies every super-block has uniform sc[0..7] and uniform m[0..7] first;
+ * if any block is non-uniform, sets *out_converted = 0 without writing anything. */
+static float mrw_f16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (uint32_t)((h >> 10) & 31u);
+    uint32_t m = (uint32_t)(h & 1023u);
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) { bits = s; }
+        else {
+            e = 1u;
+            while ((m & 1024u) == 0u) { m <<= 1; e--; }
+            m &= 1023u;
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static uint16_t mrw_f32_to_f16_rne(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu);
+    uint32_t frac = bits & 0x7FFFFFu;
+    if (exp == 255) {
+        return frac ? (uint16_t)(sign | 0x7E00u | ((frac >> 13) & 0x01FFu)) : (uint16_t)(sign | 0x7C00u);
+    }
+    int32_t h_exp = exp - 127 + 15;
+    if (h_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (h_exp <= 0) {
+        if (h_exp < -10) return sign;
+        uint32_t mant = frac | 0x800000u;
+        uint32_t shift = (uint32_t)(14 - h_exp);
+        uint32_t half_lsb = 1u << (shift - 1u);
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t q = mant >> shift;
+        if (rem > half_lsb || (rem == half_lsb && (q & 1u))) q++;
+        return (uint16_t)(sign | q);
+    }
+    uint32_t q = frac >> 13;
+    uint32_t rem = frac & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) q++;
+    if (q == 0x400u) {
+        q = 0u;
+        h_exp++;
+        if (h_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)h_exp << 10) | q);
+}
+
+static void mrw_get_sc_min_k4(const uint8_t* sc, uint8_t* s_out, uint8_t* m_out) {
+    for (int j = 0; j < 4; ++j) {
+        s_out[j] = sc[j] & 63u;
+        m_out[j] = sc[j + 4] & 63u;
+    }
+    for (int j = 4; j < 8; ++j) {
+        s_out[j] = (uint8_t)((sc[j + 4] & 0xFu) | ((sc[j - 4] >> 6) << 4));
+        m_out[j] = (uint8_t)((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
+    }
+}
+
+int32_t marrow_fs_repack_q4k_to_g256(
+    uint64_t handle, uint64_t offset, uint64_t rows, uint64_t cols, uint32_t* out_converted
+) {
+    MrwWriter* w = (MrwWriter*)(uintptr_t)handle;
+    if (!w || !out_converted || (cols % 256u) != 0u || rows == 0u || cols == 0u) return -1;
+    *out_converted = 0u;
+    uint64_t nb = rows * (cols / 256u);
+    const size_t chunk_blk = 4096u;
+    uint8_t* inbuf = (uint8_t*)malloc(chunk_blk * 144u);
+    uint8_t* qbuf = (uint8_t*)malloc(chunk_blk * 128u);
+    float* scbuf = (float*)malloc(chunk_blk * 2u * sizeof(float));
+    if (!inbuf || !qbuf || !scbuf) { free(inbuf); free(qbuf); free(scbuf); return -2; }
+
+    /* Pass 1: verify uniformity across all super-blocks */
+    if (mrw_seek(w->input, offset)) { free(inbuf); free(qbuf); free(scbuf); return -3; }
+    for (uint64_t done = 0; done < nb; done += chunk_blk) {
+        size_t take = (nb - done < chunk_blk) ? (size_t)(nb - done) : chunk_blk;
+        if (fread(inbuf, 144u, take, w->input) != take) { free(inbuf); free(qbuf); free(scbuf); return -4; }
+        for (size_t i = 0; i < take; ++i) {
+            uint8_t s8[8], m8[8];
+            mrw_get_sc_min_k4(inbuf + i * 144u + 4u, s8, m8);
+            for (int j = 1; j < 8; ++j) {
+                if (s8[j] != s8[0] || m8[j] != m8[0]) {
+                    free(inbuf); free(qbuf); free(scbuf);
+                    *out_converted = 0u;
+                    return 0;
+                }
+            }
+        }
+    }
+
+    /* Pass 2: write planar qs (128 B/blk) */
+    if (mrw_seek(w->input, offset)) { free(inbuf); free(qbuf); free(scbuf); return -3; }
+    for (uint64_t done = 0; done < nb; done += chunk_blk) {
+        size_t take = (nb - done < chunk_blk) ? (size_t)(nb - done) : chunk_blk;
+        if (fread(inbuf, 144u, take, w->input) != take) { free(inbuf); free(qbuf); free(scbuf); return -4; }
+        for (size_t i = 0; i < take; ++i) {
+            memcpy(qbuf + i * 128u, inbuf + i * 144u + 16u, 128u);
+        }
+        if (fwrite(qbuf, 128u, take, w->output) != take) { free(inbuf); free(qbuf); free(scbuf); return -5; }
+    }
+
+    /* Pass 3: write planar float2(d*sc0, dmin*m0) (8 B/blk) */
+    if (mrw_seek(w->input, offset)) { free(inbuf); free(qbuf); free(scbuf); return -3; }
+    for (uint64_t done = 0; done < nb; done += chunk_blk) {
+        size_t take = (nb - done < chunk_blk) ? (size_t)(nb - done) : chunk_blk;
+        if (fread(inbuf, 144u, take, w->input) != take) { free(inbuf); free(qbuf); free(scbuf); return -4; }
+        for (size_t i = 0; i < take; ++i) {
+            const uint8_t* blk = inbuf + i * 144u;
+            uint16_t du, dmu;
+            memcpy(&du, blk, 2u);
+            memcpy(&dmu, blk + 2u, 2u);
+            uint8_t s8[8], m8[8];
+            mrw_get_sc_min_k4(blk + 4u, s8, m8);
+            scbuf[i * 2u]      = mrw_f16_to_f32(du) * (float)s8[0];
+            scbuf[i * 2u + 1u] = mrw_f16_to_f32(dmu) * (float)m8[0];
+        }
+        if (fwrite(scbuf, 8u, take, w->output) != take) { free(inbuf); free(qbuf); free(scbuf); return -5; }
+    }
+
+    free(inbuf);
+    free(qbuf);
+    free(scbuf);
+    *out_converted = 1u;
+    return 0;
+}
+
+/* Streams a Q4_K weight matrix into packed 1-bit sign matrix (MRW_TYPE_SIGN1B = 101):
+ * bit (k & 31) of word (k >> 5) is 1 iff dequant(w[row, k]) >= 0.0f. */
+int32_t marrow_fs_write_head1b_from_q4k(uint64_t handle, uint64_t offset, uint64_t rows, uint64_t cols) {
+    MrwWriter* w = (MrwWriter*)(uintptr_t)handle;
+    if (!w || (cols % 256u) != 0u || rows == 0u || cols == 0u) return -1;
+    uint64_t nb = rows * (cols / 256u);
+    const size_t chunk_blk = 4096u;
+    uint8_t* inbuf = (uint8_t*)malloc(chunk_blk * 144u);
+    uint32_t* outbuf = (uint32_t*)malloc(chunk_blk * 8u * sizeof(uint32_t));
+    if (!inbuf || !outbuf) { free(inbuf); free(outbuf); return -2; }
+    if (mrw_seek(w->input, offset)) { free(inbuf); free(outbuf); return -3; }
+    for (uint64_t done = 0; done < nb; done += chunk_blk) {
+        size_t take = (nb - done < chunk_blk) ? (size_t)(nb - done) : chunk_blk;
+        if (fread(inbuf, 144u, take, w->input) != take) { free(inbuf); free(outbuf); return -4; }
+        for (size_t i = 0; i < take; ++i) {
+            const uint8_t* blk = inbuf + i * 144u;
+            uint16_t du, dmu;
+            memcpy(&du, blk, 2u);
+            memcpy(&dmu, blk + 2u, 2u);
+            float d = mrw_f16_to_f32(du);
+            float dm = mrw_f16_to_f32(dmu);
+            uint8_t s8[8], m8[8];
+            mrw_get_sc_min_k4(blk + 4u, s8, m8);
+            const uint8_t* qs = blk + 16u;
+            for (int g = 0; g < 4; ++g) {
+                float d0 = d * (float)s8[g * 2];
+                float n0 = dm * (float)m8[g * 2];
+                float d1 = d * (float)s8[g * 2 + 1];
+                float n1 = dm * (float)m8[g * 2 + 1];
+                uint32_t w0 = 0u, w1 = 0u;
+                const uint8_t* qg = qs + g * 32;
+                for (int l = 0; l < 32; ++l) {
+                    uint8_t qb = qg[l];
+                    if (d0 * (float)(qb & 0xFu) - n0 >= 0.0f) w0 |= (1u << l);
+                    if (d1 * (float)(qb >> 4) - n1 >= 0.0f)   w1 |= (1u << l);
+                }
+                outbuf[i * 8u + (size_t)(g * 2)]     = w0;
+                outbuf[i * 8u + (size_t)(g * 2 + 1)] = w1;
+            }
+        }
+        if (fwrite(outbuf, 32u, take, w->output) != take) { free(inbuf); free(outbuf); return -5; }
+    }
+    free(inbuf);
+    free(outbuf);
+    return 0;
+}
+
+/* Streams BF16 (type 30) tensor to IEEE FP16 (type 1). */
+int32_t marrow_fs_repack_bf16_to_f16(uint64_t handle, uint64_t offset, uint64_t numel) {
+    MrwWriter* w = (MrwWriter*)(uintptr_t)handle;
+    if (!w) return -1;
+    const size_t chunk = 262144u;
+    uint16_t* inbuf = (uint16_t*)malloc(chunk * 2u);
+    uint16_t* outbuf = (uint16_t*)malloc(chunk * 2u);
+    if (!inbuf || !outbuf) { free(inbuf); free(outbuf); return -2; }
+    if (mrw_seek(w->input, offset)) { free(inbuf); free(outbuf); return -3; }
+    for (uint64_t done = 0; done < numel; done += chunk) {
+        size_t take = (numel - done < chunk) ? (size_t)(numel - done) : chunk;
+        if (fread(inbuf, 2u, take, w->input) != take) { free(inbuf); free(outbuf); return -4; }
+        for (size_t i = 0; i < take; ++i) {
+            uint32_t bits = ((uint32_t)inbuf[i]) << 16;
+            float f;
+            memcpy(&f, &bits, sizeof(f));
+            outbuf[i] = mrw_f32_to_f16_rne(f);
+        }
+        if (fwrite(outbuf, 2u, take, w->output) != take) { free(inbuf); free(outbuf); return -5; }
+    }
+    free(inbuf);
+    free(outbuf);
+    return 0;
+}
+
 int32_t marrow_fs_wclose(uint64_t handle, int32_t publish) {
     MrwWriter* w = (MrwWriter*)(uintptr_t)handle;
     if (!w) return -1;

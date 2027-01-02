@@ -30,6 +30,9 @@ extern service DiskFsSys {
     fn wseek(handle: u64, offset: u64) -> i32 = "marrow_fs_wseek"
     fn copy_range(handle: u64, offset: u64, count: u64) -> i32 = "marrow_fs_copy_range"
     fn copy_experts(handle: u64, count: u64, gate: u64, ng: u64, up: u64, nu: u64, down: u64, nd: u64) -> i32 = "marrow_fs_copy_experts"
+    fn repack_q4k_to_g256(handle: u64, offset: u64, rows: u64, cols: u64, mut out_converted: u32) -> i32 = "marrow_fs_repack_q4k_to_g256"
+    fn write_head1b_from_q4k(handle: u64, offset: u64, rows: u64, cols: u64) -> i32 = "marrow_fs_write_head1b_from_q4k"
+    fn repack_bf16_to_f16(handle: u64, offset: u64, numel: u64) -> i32 = "marrow_fs_repack_bf16_to_f16"
     fn wclose(handle: u64, publish: i32) -> i32 = "marrow_fs_wclose"
 }
 
@@ -125,6 +128,48 @@ extern service RunGpuSys {
     fn hybrid_verify_greedy(handle: u64, @ptr tokens: [i32], count: i32, mut out_accepted: i32, @ptr mut out_tokens: [i32]) -> i32 = "marrow_run_hybrid_verify_greedy"
     fn hybrid_rollback(handle: u64, new_kv_len: i32) -> i32 = "marrow_run_hybrid_rollback"
     fn hybrid_close(handle: u64) = "marrow_run_hybrid_close"
+    fn glimmer_create(
+        @ptr path_ptr: [u8], path_len: u64,
+        data_start: u64, file_size: u64,
+        @ptr u_cfg: [u32], u_cfg_len: u64,
+        @ptr f_cfg: [f32], f_cfg_len: u64,
+        @ptr is_swa: [u8], is_swa_len: u64,
+        act_quant: i32, kv_dtype: i32,
+        mut out_handle: u64,
+    ) -> i32 = "marrow_run_glimmer_create"
+    fn glimmer_bind_weight(
+        handle: u64, slot_idx: u64, ggml_type: u32,
+        abs_offset: u64, byte_len: u64, rows: u64, cols: u64,
+    ) -> i32 = "marrow_run_glimmer_bind_weight"
+    fn glimmer_finalize(handle: u64) -> i32 = "marrow_run_glimmer_finalize"
+    fn glimmer_prefill(handle: u64, @ptr tokens: [u32], count: u64, @ptr mut out_logits: [f32], logits_cap: u64, mut out_next: u32) -> i32 = "marrow_run_glimmer_prefill"
+    fn glimmer_decode_greedy(handle: u64, token_id: u32, mut out_next: u32) -> i32 = "marrow_run_glimmer_decode_greedy"
+    fn glimmer_decode_steps(handle: u64, first_token: u32, n_steps: u64, @ptr mut out_tokens: [u32]) -> i32 = "marrow_run_glimmer_decode_steps"
+    fn glimmer_reset(handle: u64) -> i32 = "marrow_run_glimmer_reset"
+    fn glimmer_truncate(handle: u64, new_pos: u64) -> i32 = "marrow_run_glimmer_truncate"
+    fn glimmer_stats(handle: u64, @ptr mut out_u64: [u64], u_cap: u64, @ptr mut out_f64: [f64], f_cap: u64) -> i32 = "marrow_run_glimmer_stats"
+    fn glimmer_last_error(handle: u64, @ptr mut dst: [u8], cap: u64, mut out_len: u64) -> i32 = "marrow_run_glimmer_last_error"
+    fn glimmer_set_exact_head(handle: u64, exact: i32) -> i32 = "marrow_run_glimmer_set_exact_head"
+    fn glimmer_verify_greedy(handle: u64, @ptr tokens: [u32], count: u64, @ptr mut out_tokens: [u32]) -> i32 = "marrow_run_glimmer_verify_greedy"
+    fn glimmer_dflash_create(
+        target_handle: u64, @ptr path_ptr: [u8], path_len: u64, file_size: u64,
+        @ptr u_cfg: [u32], u_cfg_len: u64, @ptr f_cfg: [f32], f_cfg_len: u64,
+        @ptr tap_layers: [u32], n_taps: u64, mut out_handle: u64,
+    ) -> i32 = "marrow_run_glimmer_dflash_create"
+    fn glimmer_dflash_bind_weight(
+        handle: u64, slot_idx: u64, ggml_type: u32,
+        abs_offset: u64, byte_len: u64, rows: u64, cols: u64,
+    ) -> i32 = "marrow_run_glimmer_dflash_bind_weight"
+    fn glimmer_dflash_finalize(handle: u64) -> i32 = "marrow_run_glimmer_dflash_finalize"
+    fn glimmer_dflash_prefill_inject(handle: u64, @ptr prompt_tokens: [u32], count: u64, mut out_first: u32) -> i32 = "marrow_run_glimmer_dflash_prefill_inject"
+    fn glimmer_dflash_decode_steps(
+        handle: u64, @ptr prompt_tokens: [u32], prompt_len: u64,
+        first_token: u32, max_tokens: u64, eos_token: u32, eot_token: u32,
+        @ptr mut out_tokens: [u32], mut out_count: u64,
+        @ptr mut out_stats_u64: [u64], @ptr mut out_stats_f64: [f64],
+    ) -> i32 = "marrow_run_glimmer_dflash_decode_steps"
+    fn glimmer_dflash_close(handle: u64) = "marrow_run_glimmer_dflash_close"
+    fn glimmer_close(handle: u64) = "marrow_run_glimmer_close"
 }
 
 layer DiskByteSource: marrow_io.ByteSource needs { DiskFsSys } {
@@ -406,7 +451,7 @@ fn runtime_info_json(has_cuda: bool, has_metal: bool, has_accel: bool, has_rocm:
     if has_rocm { devs.push_str(",\"rocm\"") }
     devs.push_str("]")
     let ds = std.bytes.Bytes.into_str_lossy(move devs)
-    "{\"tool\":\"marrow_run\",\"version\":\"0.3.11\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".marrow\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"pack\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
+    "{\"tool\":\"marrow_run\",\"version\":\"0.3.11\",\"backend\":\"auto\",\"devices\":${ds},\"core_caps\":[],\"core_unsafe\":0,\"formats\":[\".pt2\",\".onnx\",\".safetensors\",\".gguf\",\".marrow\",\".mckpt\",\".npy\"],\"commands\":[\"doctor\",\"models\",\"generate\",\"chat\",\"hybrid\",\"glimmer\",\"pack\",\"fit\",\"perplexity\",\"quantize\",\"finetune\",\"train\",\"merge-lora\",\"eval\",\"inspect\",\"export\"],\"flags\":[\"--device\",\"--threads\",\"--in\",\"--out\",\"--trace\",\"--view\",\"--warmup\",\"--iters\",\"--bench\",\"--inspect\",\"--info\",\"--format\",\"--json\"]}\n"
 }
 
 fn emit_error(json_mode: bool, code: u8, msg: str) needs { std.sys.Stdio } {
@@ -847,6 +892,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if args.len() > 0u64 && args[0u64] == "hybrid" {
         return provide { RunGpuSys, DiskFsSys } { run_hybrid_subcommand(args.view_of()) }
+    }
+    if args.len() > 0u64 && args[0u64] == "glimmer" {
+        return provide { RunGpuSys, DiskFsSys } { run_glimmer_subcommand(args.view_of()) }
     }
     if args.len() > 0u64 && args[0u64] == "pack" {
         return provide { DiskFsSys } { run_pack_subcommand(args.view_of()) }

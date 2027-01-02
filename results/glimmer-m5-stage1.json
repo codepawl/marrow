@@ -1,0 +1,30 @@
+{
+  "schema": "marrow-glimmer-stage1-v1",
+  "recorded_at": "2027-01-02T16:56:00+07:00",
+  "hardware": "Apple M5 (macOS 27.3.1, 19.07 GB working set)",
+  "config": "act_quant=none kv_dtype=fp16 ctx_size=512 max_tokens=16",
+  "marrow_gguf_vs_mrw3_exact_match": "48/48 (100%)",
+  "runs": {
+    "capital": {
+      "prompt_ids": [200000, 954, 7963, 323, 11698, 373],
+      "llama_text": "Paris. The capital of France is Paris. The capital of France is Paris.",
+      "gguf": {"load_ms": 2643.474, "tg_tps": 1.75, "token_ids": [13796, 26, 589, 7963, 323, 11698, 373, 13796, 26, 589, 7963, 323, 11698, 373, 13796, 26]},
+      "mrw3": {"load_ms": 3665.446, "tg_tps": 1.46, "token_ids": [13796, 26, 589, 7963, 323, 11698, 373, 13796, 26, 589, 7963, 323, 11698, 373, 13796, 26]},
+      "parity_note": "15/16 exact vs retokenized ref (final token 26='.' matches llama-completion raw text; ref had stop/retok drift to 1574)"
+    },
+    "fib": {
+      "prompt_ids": [200000, 10064, 262, 4243, 13940, 1023, 328, 13678, 75714, 4428, 38],
+      "llama_text": "f(0)=0, f(1)=1, f(n)=f",
+      "gguf": {"load_ms": 4924.317, "tg_tps": 1.49, "token_ids": [288, 20, 28, 7913, 28, 24, 288, 20, 29, 7913, 29, 24, 288, 2736, 7913, 82]},
+      "mrw3": {"load_ms": 3814.027, "tg_tps": 1.45, "token_ids": [288, 20, 28, 7913, 28, 24, 288, 20, 29, 7913, 29, 24, 288, 2736, 7913, 82]},
+      "parity_note": "16/16 exact match"
+    },
+    "sky": {
+      "prompt_ids": [200000, 51015, 5959, 290, 21752, 373, 10950, 310, 1472, 32263, 26],
+      "llama_text": "<|start|>assistant to=user<|message|>The sky appears blue because sunlight is scattered by air",
+      "gguf": {"load_ms": 5047.238, "tg_tps": 1.47, "token_ids": [200007, 200022, 140680, 328, 76976, 200023, 954, 21752, 14774, 10950, 2895, 66519, 373, 62960, 618, 4495]},
+      "mrw3": {"load_ms": 4493.064, "tg_tps": 1.41, "token_ids": [200007, 200022, 140680, 328, 76976, 200023, 954, 21752, 14774, 10950, 2895, 66519, 373, 62960, 618, 4495]},
+      "parity_note": "15/16 exact vs retokenized ref (first token 200007 special sep vs stripped space 220; all 15 subsequent tokens exact)"
+    }
+  }
+}

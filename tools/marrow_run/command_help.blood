@@ -114,6 +114,14 @@ fn command_usage(cmd: str) -> str {
         out.push("Check generation support separately from memory capacity.\n")
         return out
     }
+    if cmd == "glimmer" {
+        out.push("usage: marrow_run glimmer MODEL.gguf|MODEL.marrow [options]\n")
+        out.push("Run Muse Glimmer 1.5 30B natively on Apple Silicon Metal (zero-copy mmap).\n")
+        out.push("  --prompt TEXT   --tokens CSV   --max-tokens N   --ctx-size N\n")
+        out.push("  --prefill-chunk N   --act-quant none|int8   --kv-dtype fp16|hybrid_q4\n")
+        out.push("  --draft DFLASH.marrow   --exact-lm-head   --bench   --json\n")
+        return out
+    }
     if cmd == "hybrid" {
         out.push("usage: marrow_run hybrid MODEL.gguf|MODEL.marrow [options]\n")
         out.push("Run Qwen3.5 / Qwen3.5-MoE hybrid DeltaNet models on CUDA.\n")
@@ -218,7 +226,7 @@ fn unknown_command(args: [str]) -> bool needs { std.sys.Stdio, std.sys.Fs, Train
         let c = bytes[i]
         if c == 46u8 || c == 47u8 || c == 92u8 || c == 58u8 { return false }
     }
-    let names = ["train", "generate", "inspect", "export", "fit", "perplexity", "quantize", "finetune", "merge-lora", "eval", "doctor", "models", "chat", "ls", "hybrid", "pack"]
+    let names = ["train", "generate", "inspect", "export", "fit", "perplexity", "quantize", "finetune", "merge-lora", "eval", "doctor", "models", "chat", "ls", "hybrid", "glimmer", "pack"]
     let hint = "Run marrow_run --help to list commands."
     for i in 0u64..names.len() {
         if word == names[i] { return false }

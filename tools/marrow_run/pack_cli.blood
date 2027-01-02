@@ -113,6 +113,446 @@ fn mrw_write_layer(wh: u64, mut toc: Vec<u8>, sources: view Map<str, MrwProjecti
     next
 }
 
+fn mrw_build_glimmer_meta_json(cfg: view marrow_io.GlimmerConfig, n_tensors: u64, source_bytes: u64, g256_count: u64, has_head1b: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let shape = marrow_io.glimmer_config_to_mrw_shape(cfg)
+    out.push_str("{\"format\":\"mrw1\",\"version\":3,\"arch\":\"muse-glimmer\",\"shape\":[")
+    for i in 0u64..shape.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${shape[i]}")
+    }
+    out.push_str("],\"layer_is_swa\":[")
+    for i in 0u64..cfg.n_layers {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${cfg.layer_is_swa[i]}")
+    }
+    let eps_s = ""; std.text.push_f64_shortest(mut eps_s, cfg.rms_norm_eps.to_f64())
+    let peps_s = ""; std.text.push_f64_shortest(mut peps_s, cfg.post_norm_eps.to_f64())
+    let th_s = ""; std.text.push_f64_shortest(mut th_s, cfg.rope_theta.to_f64())
+    let ls_s = ""; std.text.push_f64_shortest(mut ls_s, cfg.logit_scale.to_f64())
+    let sc_s = ""; std.text.push_f64_shortest(mut sc_s, cfg.final_logit_softcap.to_f64())
+    let h1b_s = if has_head1b { "true" } else { "false" }
+    out.push_str("],\"rms_eps\":${eps_s},\"post_norm_eps\":${peps_s},\"rope_theta\":${th_s}")
+    out.push_str(",\"logit_scale\":${ls_s},\"final_logit_softcap\":${sc_s}")
+    out.push_str(",\"bos_token_id\":${cfg.bos_token_id},\"eos_token_id\":${cfg.eos_token_id},\"eot_token_id\":${cfg.eot_token_id}")
+    out.push_str(",\"vocab\":${cfg.vocab_size},\"n_tensors\":${n_tensors},\"n_host_moe\":0,\"source_bytes\":${source_bytes},\"g256_tensors\":${g256_count},\"has_head1b\":${h1b_s}}")
+    let raw_s = std.bytes.Bytes.into_str_lossy(move out)
+    let sb = std.bytes.of_str(raw_s)
+    let res = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { res.push(sb[i]) }
+    res
+}
+
+fn mrw_build_dflash_meta_json(cfg: view marrow_io.DFlash2Config, n_tensors: u64, source_bytes: u64, g256_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let shape = marrow_io.dflash2_config_to_mrw_shape(cfg)
+    out.push_str("{\"format\":\"mrw1\",\"version\":3,\"arch\":\"muse-glimmer-dflash\",\"shape\":[")
+    for i in 0u64..shape.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${shape[i]}")
+    }
+    out.push_str("],\"layer_is_swa\":[")
+    for i in 0u64..cfg.n_layers {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${cfg.layer_is_swa[i]}")
+    }
+    out.push_str("],\"target_layers\":[")
+    for i in 0u64..cfg.target_layers.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${cfg.target_layers[i]}")
+    }
+    let eps_s = ""; std.text.push_f64_shortest(mut eps_s, cfg.rms_norm_eps.to_f64())
+    let th_s = ""; std.text.push_f64_shortest(mut th_s, cfg.rope_theta.to_f64())
+    let ls_s = ""; std.text.push_f64_shortest(mut ls_s, cfg.logit_scale.to_f64())
+    let sc_s = ""; std.text.push_f64_shortest(mut sc_s, cfg.final_logit_softcap.to_f64())
+    let sac_s = if cfg.softcap_after_correction { "true" } else { "false" }
+    out.push_str("],\"rms_eps\":${eps_s},\"rope_theta\":${th_s}")
+    out.push_str(",\"logit_scale\":${ls_s},\"final_logit_softcap\":${sc_s},\"softcap_after_correction\":${sac_s}")
+    out.push_str(",\"block_size\":${cfg.block_size},\"conv_kernel\":${cfg.conv_kernel},\"conv_group_size\":${cfg.conv_group_size}")
+    out.push_str(",\"selector_rank\":${cfg.selector_rank},\"selector_top_k\":${cfg.selector_top_k},\"mask_token_id\":${cfg.mask_token_id}")
+    out.push_str(",\"vocab\":202048,\"n_tensors\":${n_tensors},\"n_host_moe\":0,\"source_bytes\":${source_bytes},\"g256_tensors\":${g256_count}}")
+    let raw_s = std.bytes.Bytes.into_str_lossy(move out)
+    let sb = std.bytes.of_str(raw_s)
+    let res = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { res.push(sb[i]) }
+    res
+}
+
+fn pack_glimmer_mrw3(
+    model_path: str,
+    out_path: str,
+    pb: [u8],
+    fsize: u64,
+    hdr: [u8],
+    info: gguf.Info,
+    json_mode: bool,
+    t0: u64,
+) -> u8 needs { DiskFsSys, std.sys.Stdio } {
+    let cfg = marrow_io.parse_glimmer_config_with_size(hdr, fsize) catch {
+        err => { emit_error(json_mode, 4u8, "glimmer config error: ${err}"); return 4u8 }
+    }
+    let tok_bytes = Vec.new<u8>()
+    let gt_opt: Option<marrow_io.GgufTokenizerData> = try {
+        let gtv = marrow_io.read_gguf_tokenizer_full(hdr)?
+        .Some(move gtv)
+    } catch { _ => .None }
+    if gt_opt is .Some(gt) {
+        if !gt.tokens.is_empty() {
+            let kind = gt.tokenizer_kind(hdr)
+            let blob = marrow_io.MrwTokenizerBlob {
+                kind: kind,
+                bos_token_id: gt.bos_token_id.to_u32(),
+                eos_token_id: gt.eos_token_id.to_u32(),
+                tokens: move gt.tokens,
+                scores: move gt.scores,
+                token_types: move gt.token_types,
+                merges: move gt.merges,
+            }
+            tok_bytes = marrow_io.encode_mrw_tokenizer(blob)
+        }
+    }
+    let n_tensors: u64 = 0u64
+    let toc_len: u64 = 0u64
+    let has_output_q4k = false
+    let scan_it = gguf.TensorIter.new(info)
+    loop {
+        let .Some(t_info) = scan_it.next(hdr) else { break }
+        let .Some(gname) = t_info.name.to_str(hdr) else { continue }
+        if marrow_io.glimmer_weight_slot(gname, cfg.n_layers) < 0i64 { continue }
+        n_tensors += 1u64
+        toc_len += std.bytes.of_str(gname).len() + 36u64
+        if gname == "output.weight" && t_info.elem_type == marrow_io.GGML_TYPE_Q4_K && t_info.n_dims == 2u32 && (t_info.dims[0u64] % 256u64) == 0u64 {
+            has_output_q4k = true
+        }
+    }
+    if n_tensors == 0u64 {
+        emit_error(json_mode, 6u8, "no compatible muse-glimmer tensors found in GGUF")
+        return 6u8
+    }
+    if has_output_q4k {
+        n_tensors += 1u64
+        toc_len += std.bytes.of_str("output.head1b").len() + 36u64
+    }
+    // Pre-build meta with placeholder counts (same byte length via fixed check: rewrite meta only if length matches or pad spaces inside JSON!).
+    // Write conservative meta JSON and update later via exact-length padding.
+    let meta_bytes = mrw_build_glimmer_meta_json(cfg, n_tensors, fsize, 99999u64, has_output_q4k)
+    let meta_off = marrow_io.MRW1_HEADER_BYTES
+    let tok_off = meta_off + meta_bytes.len()
+    let toc_off = tok_off + tok_bytes.len()
+    let payload_start = marrow_io.align_up_16384(toc_off + toc_len)
+
+    let ob = std.bytes.of_str(out_path)
+    let wh = DiskFsSys.wopen(ob.view_of(), ob.len(), pb, pb.len())
+    if wh == 0u64 {
+        emit_error(json_mode, 5u8, "cannot create pack at ${out_path}")
+        return 5u8
+    }
+    let mrw_hdr = marrow_io.MrwHeader {
+        version: marrow_io.MRW1_GLIMMER_VERSION,
+        flags: 0u32,
+        meta_offset: meta_off,
+        meta_len: meta_bytes.len(),
+        tok_offset: tok_off,
+        tok_len: tok_bytes.len(),
+        toc_offset: toc_off,
+        toc_len: toc_len,
+        n_tensors: n_tensors,
+    }
+    let hdr_bytes = marrow_io.encode_mrw_header(mrw_hdr)
+    if DiskFsSys.write(wh, hdr_bytes.view_of(), hdr_bytes.len()) != 0i32
+        || DiskFsSys.write(wh, meta_bytes.view_of(), meta_bytes.len()) != 0i32
+        || (tok_bytes.len() > 0u64 && DiskFsSys.write(wh, tok_bytes.view_of(), tok_bytes.len()) != 0i32)
+        || !mrw_write_zeros(wh, payload_start - toc_off) {
+        let _cr = DiskFsSys.wclose(wh, 0i32)
+        emit_error(json_mode, 5u8, "failed writing MRW1 v3 header/metadata")
+        return 5u8
+    }
+
+    let cur_off = payload_start
+    let toc_bytes = Vec.with_capacity<u8>(toc_len)
+    let g256_count: u64 = 0u64
+    let it = gguf.TensorIter.new(info)
+    loop {
+        let .Some(t_info) = it.next(hdr) else { break }
+        let .Some(gname) = t_info.name.to_str(hdr) else { continue }
+        if marrow_io.glimmer_weight_slot(gname, cfg.n_layers) < 0i64 { continue }
+        let .Some(span) = gguf.tensor_data_span(info, t_info) else {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 6u8, "bad tensor span for ${gname}")
+            return 6u8
+        }
+        let cols = t_info.dims[0u64]
+        let rows: u64 = 1u64
+        for di in 1u32..t_info.n_dims { rows *= t_info.dims[di.to_u64()] }
+
+        let out_ty: u32 = t_info.elem_type
+        let out_len: u64 = span.len
+        let converted: u32 = 0u32
+        if out_ty != 0u32 && out_ty != 1u32 && out_ty != 8u32 && out_ty != 12u32 && out_ty != 14u32 {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 6u8, "unsupported ggml_type ${out_ty} for muse-glimmer tensor ${gname}")
+            return 6u8
+        }
+        if t_info.elem_type == marrow_io.GGML_TYPE_Q4_K && t_info.n_dims == 2u32 && (cols % 256u64) == 0u64 {
+            let rrc = DiskFsSys.repack_q4k_to_g256(wh, span.offset, rows, cols, mut converted)
+            if rrc != 0i32 {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed repacking ${gname} to Q4_G256: rc=${rrc}")
+                return 5u8
+            }
+            if converted != 0u32 {
+                out_ty = marrow_io.MRW_TYPE_Q4_G256
+                out_len = rows * (cols / 256u64) * 136u64
+                g256_count += 1u64
+            }
+        }
+        if converted == 0u32 {
+            if DiskFsSys.copy_range(wh, span.offset, span.len) != 0i32 {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed copying tensor ${gname}")
+                return 5u8
+            }
+        }
+        let next_off = marrow_io.align_up_16384(cur_off + out_len)
+        if !mrw_write_zeros(wh, next_off - (cur_off + out_len)) {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 5u8, "failed writing 16KB alignment padding")
+            return 5u8
+        }
+        let entry = marrow_io.MrwTocEntry {
+            name: gname.clone(),
+            ggml_type: out_ty.to_i32(),
+            rows: rows.to_i32(),
+            cols: cols.to_i32(),
+            is_host_moe: 0u8,
+            data_offset: cur_off,
+            data_len: out_len,
+        }
+        marrow_io.encode_mrw_toc_entry(mut toc_bytes, entry)
+        cur_off = next_off
+
+        if has_output_q4k && gname == "output.weight" {
+            let h1b_len = rows * (cols / 256u64) * 32u64
+            if DiskFsSys.write_head1b_from_q4k(wh, span.offset, rows, cols) != 0i32 {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed writing output.head1b sign matrix")
+                return 5u8
+            }
+            let next_h = marrow_io.align_up_16384(cur_off + h1b_len)
+            if !mrw_write_zeros(wh, next_h - (cur_off + h1b_len)) {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed padding output.head1b")
+                return 5u8
+            }
+            marrow_io.encode_mrw_toc_entry(mut toc_bytes, marrow_io.MrwTocEntry {
+                name: "output.head1b",
+                ggml_type: marrow_io.MRW_TYPE_SIGN1B.to_i32(),
+                rows: rows.to_i32(),
+                cols: cols.to_i32(),
+                is_host_moe: 0u8,
+                data_offset: cur_off,
+                data_len: h1b_len,
+            })
+            cur_off = next_h
+        }
+    }
+    let final_meta = mrw_build_glimmer_meta_json(cfg, n_tensors, fsize, g256_count, has_output_q4k)
+    while final_meta.len() < meta_bytes.len() { final_meta.push(32u8) }
+    let shape = marrow_io.glimmer_config_to_mrw_shape(cfg)
+    let _sc = marrow_io.inspect_mrw_toc(mrw_hdr, toc_bytes.view_of(), cur_off, shape.view_of()) catch {
+        err => {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 6u8, "invalid MRW1 v3 index: ${err}")
+            return 6u8
+        }
+    }
+    let ready = final_meta.len() == meta_bytes.len()
+        && DiskFsSys.wseek(wh, meta_off) == 0i32
+        && DiskFsSys.write(wh, final_meta.view_of(), final_meta.len()) == 0i32
+        && DiskFsSys.wseek(wh, toc_off) == 0i32
+        && DiskFsSys.write(wh, toc_bytes.view_of(), toc_bytes.len()) == 0i32
+    let closed = DiskFsSys.wclose(wh, if ready { 1i32 } else { 0i32 })
+    if !ready || closed != 0i32 {
+        emit_error(json_mode, 5u8, "failed finalizing MRW1 v3 TOC")
+        return 5u8
+    }
+    let t1 = std.perf.now_ns()
+    let pack_ms = (t1 - t0).to_f64() / 1.0e6f64
+    let pack_s = ""; std.text.push_f64(mut pack_s, pack_ms, 1u8)
+    let _mp = model_path
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"mrw1\",\"version\":3,\"arch\":\"muse-glimmer\",\"align\":16384,\"input_bytes\":${fsize},\"output_bytes\":${cur_off},\"n_tensors\":${n_tensors},\"g256_tensors\":${g256_count},\"has_head1b\":${if has_output_q4k { "true" } else { "false" }},\"tok_bytes\":${tok_bytes.len()},\"pack_ms\":${pack_s}}\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("packed muse-glimmer MRW1 v3 (16KB aligned, g256=${g256_count}, head1b=${has_output_q4k}): ${fsize} -> ${cur_off} B (${n_tensors} tensors, tok=${tok_bytes.len()} B) in ${pack_s} ms\n") catch { _ => {} }
+    }
+    0u8
+}
+
+fn pack_dflash_mrw3(
+    model_path: str,
+    out_path: str,
+    pb: [u8],
+    fsize: u64,
+    hdr: [u8],
+    info: gguf.Info,
+    json_mode: bool,
+    t0: u64,
+) -> u8 needs { DiskFsSys, std.sys.Stdio } {
+    let cfg = marrow_io.parse_dflash2_config_with_size(hdr, fsize) catch {
+        err => { emit_error(json_mode, 4u8, "dflash config error: ${err}"); return 4u8 }
+    }
+    let n_tensors: u64 = 0u64
+    let toc_len: u64 = 0u64
+    let scan_it = gguf.TensorIter.new(info)
+    loop {
+        let .Some(t_info) = scan_it.next(hdr) else { break }
+        let .Some(gname) = t_info.name.to_str(hdr) else { continue }
+        if marrow_io.glimmer_dflash_weight_slot(gname, cfg.n_layers) < 0i64 { continue }
+        n_tensors += 1u64
+        toc_len += std.bytes.of_str(gname).len() + 36u64
+    }
+    if n_tensors == 0u64 {
+        emit_error(json_mode, 6u8, "no compatible dflash tensors found in GGUF")
+        return 6u8
+    }
+    let meta_bytes = mrw_build_dflash_meta_json(cfg, n_tensors, fsize, 99999u64)
+    let meta_off = marrow_io.MRW1_HEADER_BYTES
+    let tok_off = meta_off + meta_bytes.len()
+    let toc_off = tok_off
+    let payload_start = marrow_io.align_up_16384(toc_off + toc_len)
+
+    let ob = std.bytes.of_str(out_path)
+    let wh = DiskFsSys.wopen(ob.view_of(), ob.len(), pb, pb.len())
+    if wh == 0u64 {
+        emit_error(json_mode, 5u8, "cannot create pack at ${out_path}")
+        return 5u8
+    }
+    let mrw_hdr = marrow_io.MrwHeader {
+        version: marrow_io.MRW1_GLIMMER_VERSION,
+        flags: 0u32,
+        meta_offset: meta_off,
+        meta_len: meta_bytes.len(),
+        tok_offset: tok_off,
+        tok_len: 0u64,
+        toc_offset: toc_off,
+        toc_len: toc_len,
+        n_tensors: n_tensors,
+    }
+    let hdr_bytes = marrow_io.encode_mrw_header(mrw_hdr)
+    if DiskFsSys.write(wh, hdr_bytes.view_of(), hdr_bytes.len()) != 0i32
+        || DiskFsSys.write(wh, meta_bytes.view_of(), meta_bytes.len()) != 0i32
+        || !mrw_write_zeros(wh, payload_start - toc_off) {
+        let _cr = DiskFsSys.wclose(wh, 0i32)
+        emit_error(json_mode, 5u8, "failed writing dflash MRW1 v3 header")
+        return 5u8
+    }
+
+    let cur_off = payload_start
+    let toc_bytes = Vec.with_capacity<u8>(toc_len)
+    let g256_count: u64 = 0u64
+    let f16_count: u64 = 0u64
+    let it = gguf.TensorIter.new(info)
+    loop {
+        let .Some(t_info) = it.next(hdr) else { break }
+        let .Some(gname) = t_info.name.to_str(hdr) else { continue }
+        if marrow_io.glimmer_dflash_weight_slot(gname, cfg.n_layers) < 0i64 { continue }
+        let .Some(span) = gguf.tensor_data_span(info, t_info) else {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 6u8, "bad tensor span for ${gname}")
+            return 6u8
+        }
+        let cols = t_info.dims[0u64]
+        let rows: u64 = 1u64
+        for di in 1u32..t_info.n_dims { rows *= t_info.dims[di.to_u64()] }
+
+        let out_ty: u32 = t_info.elem_type
+        let out_len: u64 = span.len
+        let converted: u32 = 0u32
+        if out_ty != 0u32 && out_ty != 1u32 && out_ty != 8u32 && out_ty != 12u32 && out_ty != 14u32 && out_ty != 30u32 {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 6u8, "unsupported ggml_type ${out_ty} for dflash tensor ${gname}")
+            return 6u8
+        }
+        if t_info.elem_type == marrow_io.GGML_TYPE_Q4_K && t_info.n_dims == 2u32 && (cols % 256u64) == 0u64 {
+            let rrc = DiskFsSys.repack_q4k_to_g256(wh, span.offset, rows, cols, mut converted)
+            if rrc != 0i32 {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed repacking dflash ${gname}: rc=${rrc}")
+                return 5u8
+            }
+            if converted != 0u32 {
+                out_ty = marrow_io.MRW_TYPE_Q4_G256
+                out_len = rows * (cols / 256u64) * 136u64
+                g256_count += 1u64
+            }
+        } else if t_info.elem_type == 30u32 {
+            let rrc = DiskFsSys.repack_bf16_to_f16(wh, span.offset, rows * cols)
+            if rrc != 0i32 {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed repacking BF16 dflash ${gname}: rc=${rrc}")
+                return 5u8
+            }
+            out_ty = 1u32
+            out_len = rows * cols * 2u64
+            converted = 1u32
+            f16_count += 1u64
+        }
+        if converted == 0u32 {
+            if DiskFsSys.copy_range(wh, span.offset, span.len) != 0i32 {
+                let _cr = DiskFsSys.wclose(wh, 0i32)
+                emit_error(json_mode, 5u8, "failed copying dflash ${gname}")
+                return 5u8
+            }
+        }
+        let next_off = marrow_io.align_up_16384(cur_off + out_len)
+        if !mrw_write_zeros(wh, next_off - (cur_off + out_len)) {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 5u8, "failed padding dflash ${gname}")
+            return 5u8
+        }
+        marrow_io.encode_mrw_toc_entry(mut toc_bytes, marrow_io.MrwTocEntry {
+            name: gname,
+            ggml_type: out_ty.to_i32(),
+            rows: rows.to_i32(),
+            cols: cols.to_i32(),
+            is_host_moe: 0u8,
+            data_offset: cur_off,
+            data_len: out_len,
+        })
+        cur_off = next_off
+    }
+    let final_meta = mrw_build_dflash_meta_json(cfg, n_tensors, fsize, g256_count)
+    while final_meta.len() < meta_bytes.len() { final_meta.push(32u8) }
+    let shape = marrow_io.dflash2_config_to_mrw_shape(cfg)
+    let _sc = marrow_io.inspect_mrw_toc(mrw_hdr, toc_bytes.view_of(), cur_off, shape.view_of()) catch {
+        err => {
+            let _cr = DiskFsSys.wclose(wh, 0i32)
+            emit_error(json_mode, 6u8, "invalid dflash MRW1 v3 index: ${err}")
+            return 6u8
+        }
+    }
+    let ready = final_meta.len() == meta_bytes.len()
+        && DiskFsSys.wseek(wh, meta_off) == 0i32
+        && DiskFsSys.write(wh, final_meta.view_of(), final_meta.len()) == 0i32
+        && DiskFsSys.wseek(wh, toc_off) == 0i32
+        && DiskFsSys.write(wh, toc_bytes.view_of(), toc_bytes.len()) == 0i32
+    let closed = DiskFsSys.wclose(wh, if ready { 1i32 } else { 0i32 })
+    if !ready || closed != 0i32 {
+        emit_error(json_mode, 5u8, "failed finalizing dflash MRW1 v3 TOC")
+        return 5u8
+    }
+    let t1 = std.perf.now_ns()
+    let pack_ms = (t1 - t0).to_f64() / 1.0e6f64
+    let pack_s = ""; std.text.push_f64(mut pack_s, pack_ms, 1u8)
+    let _mp = model_path
+    if json_mode {
+        std.sys.Stdio.write_out("{\"status\":\"ok\",\"format\":\"mrw1\",\"version\":3,\"arch\":\"muse-glimmer-dflash\",\"align\":16384,\"input_bytes\":${fsize},\"output_bytes\":${cur_off},\"n_tensors\":${n_tensors},\"g256_tensors\":${g256_count},\"f16_converted\":${f16_count},\"pack_ms\":${pack_s}}\n") catch { _ => {} }
+    } else {
+        std.sys.Stdio.write_out("packed muse-glimmer-dflash MRW1 v3 (g256=${g256_count}, f16=${f16_count}): ${fsize} -> ${cur_off} B (${n_tensors} tensors) in ${pack_s} ms\n") catch { _ => {} }
+    }
+    0u8
+}
+
 fn run_pack_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys } {
     let model_path = ""
     let out_path = ""
@@ -192,6 +632,12 @@ fn run_pack_subcommand(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, Dis
     }
     let meta = marrow_io.read_gguf_metadata_with_size(hdr.view_of(), fsize) catch {
         err => { emit_error(json_mode, 4u8, "gguf metadata error: ${err}"); return 4u8 }
+    }
+    if meta.arch == "muse-glimmer" {
+        return pack_glimmer_mrw3(model_path, out_path, pb.view_of(), fsize, hdr.view_of(), info, json_mode, t0)
+    }
+    if meta.arch == "dflash" && marrow_io.is_dflash2_gguf_with_size(hdr.view_of(), fsize) {
+        return pack_dflash_mrw3(model_path, out_path, pb.view_of(), fsize, hdr.view_of(), info, json_mode, t0)
     }
     if meta.arch != "qwen35" && meta.arch != "qwen35moe" {
         emit_error(json_mode, 4u8, "pack currently supports 'qwen35' and 'qwen35moe' GGUF (got '${meta.arch}')")
