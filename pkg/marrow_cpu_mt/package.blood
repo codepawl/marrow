@@ -1,7 +1,7 @@
 /// Opt-in multithreaded pure-Blood CPU Backend (caps: [.Scheduler], zero unsafe).
 Package {
     name: "marrow_cpu_mt"
-    version: "0.3.10"
+    version: "0.3.11"
     caps: [.Scheduler]
     deps: [
         Dep { name: "marrow_core" }

@@ -4,6 +4,17 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+## [0.3.11] - 2027-01-02
+
+### Agent tools
+
+- [Agent skill](skill/SKILL.md) recipes now cover bundle upgrades, CPU weight memory, ONNX session reuse and streamed tool calls. The quickstart checks the packaged demo, CLI, Python and MCP versions.
+
+### Execution
+
+- Reset the decoder prefix when clearing a chat. Reuse aligned attention tiles on CUDA and Metal and load CUDA BF16 weights directly into half storage.
+- Add an opt-in Q4_0 matrix multiply in `marrow_cpu_mt`. Its Q8 activation rounding can change outputs. The FP32 activation path remains available.
+
 ### Inference and serving
 
 - Keep BF16 safetensors weights in BF16 for CPU generation with `--quant auto` or `--quant f16`. Both modes widen values during computation. The i8 and i4 paths also keep BF16 embeddings. Use `--quant f32` for fully expanded weights. [#22](https://github.com/codepawl/marrow/issues/22)

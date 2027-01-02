@@ -206,7 +206,7 @@ fn tool_marrow_info() -> str needs { McpGpuSys } {
     let free_b: u64 = 0u64
     let tot_b: u64 = 0u64
     let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
-    "{\"version\":\"0.3.10\",\"blood\":\"0.0.30\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
+    "{\"version\":\"0.3.11\",\"blood\":\"0.0.30\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"core_caps\":[],\"unsafe_count\":0}"
 }
 
 fn tool_marrow_doctor() -> str needs { McpGpuSys, McpDiskFs } {
@@ -219,7 +219,7 @@ fn tool_marrow_doctor() -> str needs { McpGpuSys, McpDiskFs } {
     let _ = McpGpuSys.gpu_mem_info(mut free_b, mut tot_b)
     let models = mcp_scan_local_models()
     let rec = if hc { "cuda" } else if hm { "metal" } else if ha { "accelerate" } else { "cpu" }
-    "{\"status\":\"ok\",\"version\":\"0.3.10\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"cached_models\":${models.len()},\"pure_core_packages\":11,\"core_caps\":\"[]\",\"core_unsafe\":0}"
+    "{\"status\":\"ok\",\"version\":\"0.3.11\",\"recommended_backend\":\"${rec}\",\"cuda\":${hc},\"metal\":${hm},\"accelerate\":${ha},\"cuda_sm\":${sm},\"free_vram_bytes\":${free_b},\"total_vram_bytes\":${tot_b},\"cached_models\":${models.len()},\"pure_core_packages\":11,\"core_caps\":\"[]\",\"core_unsafe\":0}"
 }
 
 fn tool_marrow_models() -> str needs { McpDiskFs } {
@@ -765,7 +765,7 @@ fn dispatch_mcp_line(mut cache: McpModelCache, line: str) needs { std.sys.Stdio,
     }
     if method == "initialize" {
         if id_raw.is_empty() { return () }
-        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow-mcp\",\"version\":\"0.3.10\"}}}\n") catch { _ => {} }
+        std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow-mcp\",\"version\":\"0.3.11\"}}}\n") catch { _ => {} }
     } else if method == "notifications/initialized" {
         return ()
     } else if method == "ping" {
