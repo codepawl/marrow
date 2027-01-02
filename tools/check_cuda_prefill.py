@@ -75,12 +75,51 @@ def compare(gqa, sdpa, cases, *, by_case=False):
     return dict(parity_pass=not any(failed.values()), failed_cases=failed, git=gqa["git"], gpu=gqa["gpu"], pairs_per_case=gqa["passes"], gqa=g, sdpa=s)
 
 
+def check_repeat(current, prior, report, *, by_case=False):
+    """A failed earlier warmup is evidence of drift even when this run passed."""
+    for name, now, old in zip(("gqa", "sdpa"), current, prior, strict=True):
+        for field in ("runner", "cubin", "gpu", "files", "model_sha256", "cases", "seed",
+                      "warmups", "passes", "context", "tokenizer"):
+            if now[field] != old[field]:
+                raise ValueError(f"Prior comparison changed {field}.")
+        for field in ("torch", "cuda", "gpu", "attention", "backend", "weight_bytes", "kv_bytes"):
+            if now["peer"][field] != old["peer"][field]:
+                raise ValueError(f"Prior Torch configuration changed {field}.")
+        key = "qwen_prefill_torch.py"
+        if now["sources"][key] != old["sources"][key]:
+            raise ValueError("Prior Torch implementation changed.")
+        cases = now["cases"]
+        earlier = old["batches"][0]
+        if earlier["tokens"] != 1:
+            raise ValueError("Expected the original one-token batch.")
+        count = bench.WARMUPS * len(cases)
+        # A strict run may have ended after warmup with no timed samples.
+        rows = earlier["rows"]
+        warming = len(rows) == count
+        bench.audit(rows, cases, 1, old["passes"], old["seed"], by_case=True, warmup_only=warming)
+        prior_ids = {r["id"]: [r[k]["token_ids"][0] for k in ("marrow", "torch")] for r in rows}
+        for row in now["batches"][0]["rows"][:count]:
+            case = row["id"]
+            ids = [row[k]["token_ids"][0] for k in ("marrow", "torch")]
+            if len(set(prior_ids[case] + ids)) == 1:
+                continue
+            if not by_case:
+                raise ValueError(f"Cross-session token discrepancy on {name} {case}.")
+            report["parity_pass"] = False
+            if case not in report["failed_cases"][name]:
+                report["failed_cases"][name].append(case)
+            report[name]["1"][case] = dict(parity_pass=False, prior_ids=prior_ids[case], current_ids=ids)
+    return report
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("gqa", "sdpa", "model"):
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--by-case", action="store_true",
                    help="Show failures alongside scoreable cases. The default requires full output parity.")
+    p.add_argument("--prior", nargs=2, type=Path, metavar=("GQA", "SDPA"),
+                   help="Check the same inputs against an earlier session, including rejected warmups.")
     args = p.parse_args()
     data = [json.loads(path.read_bytes()) for path in (args.gqa, args.sdpa)]
     if bench.digest(args.model / "model.safetensors") != bench.MODEL_SHA:
@@ -89,6 +128,9 @@ def main():
         if bench.digest(args.model / name) != data[0]["files"][name]:
             raise ValueError(f"Different model file {name}.")
     verified = compare(*data, bench.workloads(args.model), by_case=args.by_case)
+    if args.prior:
+        prior = [json.loads(path.read_bytes()) for path in args.prior]
+        check_repeat(data, prior, verified, by_case=args.by_case)
     print(json.dumps(verified, indent=2, allow_nan=False))
 
 

@@ -130,7 +130,7 @@ class Protocol(unittest.TestCase):
             for r in batch["rows"]:
                 r.update(marrow_wall_ms=25, torch_wall_ms=25)
         common = dict(complete=True, model_sha256=bench.MODEL_SHA, gpu="local", os="ls",
-                      files={}, sources={}, tokenizer="test", git="ref", runner="one", cubin="two",
+                      files={}, sources={"qwen_prefill_torch.py": "same"}, tokenizer="test", git="ref", runner="one", cubin="two",
                       metric="first", passes=24, seed=19, warmups=bench.WARMUPS, context=bench.CONTEXT,
                       cases=cases, batches=batches, summary={"1": self.score(self.rows),
                       "16": bench.audit(long_rows, cases[:1], 16, 24, 19)})
@@ -140,6 +140,20 @@ class Protocol(unittest.TestCase):
         g = dict(**common, peer=dict(**info, attention="gqa"))
         s = copy.deepcopy(dict(**common, peer=dict(**info, attention="sdpa")))
         self.assertEqual(check.compare(g, s, cases)["pairs_per_case"], 24)
+        prior = copy.deepcopy([g, s])
+        for old in prior:
+            old["batches"][0]["rows"] = old["batches"][0]["rows"][:8]
+            for r in old["batches"][0]["rows"]:
+                if r["id"] == "4":
+                    r["torch"]["token_ids"] = [8]
+        report = check.compare(g, s, cases)
+        with self.assertRaises(ValueError):
+            check.check_repeat([g, s], prior, report)
+        repeated = check.check_repeat([g, s], prior, report, by_case=True)
+        self.assertFalse(repeated["parity_pass"])
+        self.assertEqual(repeated["failed_cases"]["gqa"], ["4"])
+        self.assertNotIn("wins", repeated["gqa"]["1"]["4"])
+        self.assertEqual(repeated["sdpa"]["1"]["3"]["wins"], 24)
         for field, bad in (("complete", False), ("runner", "other"), ("batches", batches[:1])):
             with self.assertRaises(ValueError):
                 check.compare(g, {**s, field: bad}, cases)
