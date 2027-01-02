@@ -58,6 +58,7 @@ Replace uppercase placeholders with local paths or values. Check exit status bef
 | Generate or chat | `marrow_run generate MODEL --prompt "Hello" --max-tokens 32 --trace trace.json --view report.html --json` or `marrow_run chat MODEL` |
 | Pack Qwen3.5 GGUF and inspect the result | `marrow_run pack MODEL.gguf -o model.marrow --json` then `marrow_run inspect model.marrow --json` |
 | Run Qwen3.5 GGUF or .marrow on CUDA | `marrow_run hybrid MODEL --prompt "Hello" --trace trace.json --view report.html --bench --json` |
+| Run Muse Glimmer 1.5 on Apple Silicon Metal | `marrow_run glimmer MODEL --prompt "Hello" --max-tokens 64 --json` (optional `--draft DFLASH.marrow`) |
 | Train and export | `marrow_run train --data train.jsonl --steps 20 --trace trace.json --save-ckpt run --json`, then `marrow_run export run --out weights.safetensors --json` |
 | Fine-tune | `marrow_run finetune HF_DIR --data sft.jsonl --out adapter --qlora --pack --bf16 --trace trace.json` |
 | Evaluate, then merge | `marrow_run eval HF_DIR --data val.jsonl --adapter adapter --json`, then `marrow_run merge-lora HF_DIR --adapter adapter --out merged` |
