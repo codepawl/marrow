@@ -135,6 +135,17 @@ def fixtures():
             *prefix, h.make_node("Resize", [key, "", "scales"], ["y"], mode=mode)], [
                 raw("scales", [1, 1, 1.5, 1.4])]
 
+    # Exercise both sides of a dimension boundary. A blanket epsilon would
+    # incorrectly round up the scale one F32 step below the boundary.
+    grid = np.arange(10 * 15, dtype=np.float32).reshape(1, 1, 10, 15)
+    for label, target in (("below", 0), ("at", None), ("above", np.inf)):
+        scales = np.array([7 / 10, 19 / 15], dtype=np.float32)
+        if target is not None:
+            scales = np.nextafter(scales, np.float32(target))
+        yield f"5-resize-boundary-{label}", 17, {"x": grid}, [
+            h.make_node("Resize", ["x", "", "s"], ["y"], mode="linear")], [
+                raw("s", [1, 1, *scales])]
+
     for transform, nearest, width, out in (("asymmetric", "floor", 9, 3), ("asymmetric", "ceil", 9, 15),
                                            ("half_pixel", "round_prefer_floor", 18, 21)):
         line = np.arange(width, dtype=np.float32).reshape(1, 1, 1, width)
