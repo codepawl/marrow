@@ -1,7 +1,7 @@
 /// Zero-Python native MCP stdio server (`build/marrow_mcp.exe`): no `.Net`, no `.Process`, `0 unsafe`.
 Package {
     name: "marrow_mcp"
-    version: "0.3.11"
+    version: "0.3.12"
     entry: "marrow_mcp.main"
     caps: [.Stdio, .Fs, .Env, .Scheduler]
     ffi: Ffi {

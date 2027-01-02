@@ -1,6 +1,6 @@
 Package {
     name: "hybrid25"
-    version: "0.3.11"
+    version: "0.3.12"
     entry: "hybrid25.main"
     caps: [.Stdio, .Env, .Fs]
     deps: [
