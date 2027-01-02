@@ -1,0 +1,234 @@
+namespace marrow_io
+
+fn onnx_check_bytes(t: view OnnxTensor) fails { marrow_core.MarrowError } {
+    onnx_check_size(t.dims.view_of(), t.data.len())?
+    if t.elem_type != 0i64 && t.elem_type != 2i64 && t.elem_type != 3i64 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX quantized operator expects INT8 or UINT8" }
+    }
+    let lo = if t.elem_type == 2i64 { 0.0f32 } else { -128.0f32 }
+    let hi = if t.elem_type == 3i64 { 127.0f32 } else { 255.0f32 }
+    for i in 0u64..t.data.len() {
+        let v = t.data[i]
+        if !(v >= lo && v <= hi) || v.to_i32().to_f32() != v {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX quantized operator invalid byte" }
+        }
+    }
+}
+
+fn onnx_integer_zeros(
+    env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
+    node: view OnnxNode, index: u64, x: view OnnxTensor, count: u64,
+) -> Vec<i32> fails { marrow_core.MarrowError } {
+    if index >= node.inputs.len() || node.inputs[index].is_empty() { return [0i32] }
+    let .Some(z) = onnx_lookup(env, prog, inputs, node.inputs[index]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX quantized operator missing zero point" }
+    }
+    onnx_check_bytes(z)?
+    if z.elem_type != 0i64 && x.elem_type != 0i64 && z.elem_type != x.elem_type {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX quantized operator zero point dtype mismatch" }
+    }
+    if z.data.len() != 1u64 {
+        let valid = z.dims.len() == 1u64 && (index != 2u64 || x.dims.len() == 2u64)
+        if index == 2u64 && count > 0u64 && z.dims.len() == x.dims.len() && z.dims.len() >= 2u64 {
+            let last = z.dims.len() - 1u64
+            valid = z.dims[last] == 1u64
+            for i in 0u64..last { if z.dims[i] != x.dims[i] { valid = false } }
+        }
+        if !valid || count == 0u64 || z.data.len() != count {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX quantized operator zero point shape" }
+        }
+    }
+    let zeros = Vec.with_capacity<i32>(z.data.len())
+    for i in 0u64..z.data.len() { zeros.push(z.data[i].to_i32()) }
+    zeros
+}
+
+// QLinear operators use the same integer sums, then requantize once.
+struct OnnxIntegerOutput {
+    dtype: i64 = 6i64
+    zero: f32 = 0.0f32
+    gains: Vec<f32> = Vec.new<f32>()
+}
+
+fn onnx_integer_output(
+    env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
+    node: view OnnxNode, weights: u64,
+) -> OnnxIntegerOutput fails { marrow_core.MarrowError } {
+    let .Some(xs) = onnx_lookup(env, prog, inputs, node.inputs[1]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing input scale" }
+    }
+    let .Some(ws) = onnx_lookup(env, prog, inputs, node.inputs[4]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing weight scale" }
+    }
+    let .Some(ys) = onnx_lookup(env, prog, inputs, node.inputs[6]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing output scale" }
+    }
+    let .Some(yz) = onnx_lookup(env, prog, inputs, node.inputs[7]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing output zero point" }
+    }
+    onnx_check_bytes(yz)?
+    onnx_check_size(xs.dims.view_of(), xs.data.len())?
+    onnx_check_size(ws.dims.view_of(), ws.data.len())?
+    onnx_check_size(ys.dims.view_of(), ys.data.len())?
+    if xs.dims.len() > 1u64 || ys.dims.len() > 1u64 || yz.dims.len() > 1u64 ||
+       xs.data.len() != 1u64 || ys.data.len() != 1u64 || yz.data.len() != 1u64 ||
+       ws.dims.len() > 1u64 || ws.data.len() != weights || yz.elem_type == 0i64 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX QLinear requires scalar input and output quantization and matching weight scales" }
+    }
+    if !(xs.data[0] > 0.0f32 && ys.data[0] > 0.0f32) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX invalid quantization scale" }
+    }
+    let gains = Vec.with_capacity<f32>(weights)
+    for i in 0u64..weights {
+        let gain = xs.data[0] * ws.data[i] / ys.data[0]
+        if !(gain > 0.0f32 && std.f32.is_finite(gain)) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX invalid requantization gain" }
+        }
+        gains.push(gain)
+    }
+    OnnxIntegerOutput { dtype: yz.elem_type, zero: yz.data[0], gains: move gains }
+}
+
+fn onnx_integer_value(output: view OnnxIntegerOutput, sum: i64, channel: u64) -> f32 {
+    let value = sum.to_i32().to_f32()
+    if output.dtype == 6i64 { return value }
+    let gain = if output.gains.len() == 1u64 { output.gains[0] } else { output.gains[channel] }
+    onnx_round_byte(value * gain, 1.0f32, output.zero, output.dtype == 3i64)
+}
+
+fn onnx_integer_product(
+    env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
+    node: view OnnxNode, name: str,
+) -> OnnxTensor fails { marrow_core.MarrowError } {
+    let conv = node.op_type == "ConvInteger" || node.op_type == "QLinearConv"
+    let scaled = node.op_type == "QLinearConv" || node.op_type == "QLinearMatMul"
+    let limit = if !scaled { 4u64 } else if conv { 9u64 } else { 8u64 }
+    if node.inputs.len() > limit || node.outputs.len() != 1u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX quantized operator arity" }
+    }
+    let wi = if scaled { 3u64 } else { 1u64 }
+    let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing quantized input" }
+    }
+    let .Some(b) = onnx_lookup(env, prog, inputs, node.inputs[wi]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing quantized weight" }
+    }
+    onnx_check_bytes(a)?
+    onnx_check_bytes(b)?
+    if conv {
+        let (h, w) = onnx_spatial(node, a, .Some(b))?
+        let channels = b.dims[0]
+        let az = onnx_integer_zeros(env, prog, inputs, node, 2u64, a, 0u64)?
+        let bz = onnx_integer_zeros(env, prog, inputs, node, if scaled { 5u64 } else { 3u64 }, b, channels)?
+        let output = if scaled { onnx_integer_output(env, prog, inputs, node, bz.len())? } else { OnnxIntegerOutput {} }
+        let bias = Vec.new<i64>()
+        if node.inputs.len() == 9u64 && !node.inputs[8].is_empty() {
+            let .Some(bias_tensor) = onnx_lookup(env, prog, inputs, node.inputs[8]) else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX QLinearConv missing bias" }
+            }
+            if bias_tensor.dims.len() != 1u64 || bias_tensor.dims[0] != channels ||
+               (bias_tensor.elem_type != 0i64 && bias_tensor.elem_type != 6i64) {
+                fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX QLinearConv expects an INT32 bias vector" }
+            }
+            let .Some(values) = onnx_lookup_i64(env, prog, inputs, node.inputs[8])? else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX QLinearConv missing bias" }
+            }
+            if values.len() != channels { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX QLinearConv bias length" } }
+            bias = move values
+        }
+        return onnx_integer_conv(a, b, h, w, attr_i(node, "group", 1i64), az[0], bz.view_of(), bias.view_of(), output, name)?
+    }
+    // Encoder projections share one [K, N] weight across all batches.
+    if a.dims.is_empty() || b.dims.len() != 2u64 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX MatMulInteger requires [..., K] and [K, N]" }
+    }
+    let last = a.dims.len() - 1u64
+    let k = a.dims[last]
+    let n = b.dims[1]
+    let m = 1u64
+    for j in 0u64..last { m *= a.dims[j] }
+    if k != b.dims[0] || (m > 0u64 && n > 2147483647u64 / m) {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX MatMulInteger incompatible matrices or oversized result" }
+    }
+    let az = onnx_integer_zeros(env, prog, inputs, node, 2u64, a, if scaled { 0u64 } else { m })?
+    let bz = onnx_integer_zeros(env, prog, inputs, node, if scaled { 5u64 } else { 3u64 }, b, if scaled { 0u64 } else { n })?
+    let output = if scaled { onnx_integer_output(env, prog, inputs, node, 1u64)? } else { OnnxIntegerOutput {} }
+    let dims = onnx_shape_to_u64(a.dims.view_of())
+    dims[last] = n
+    let data = Vec.with_capacity<f32>(m * n)
+    if m * n != 0u64 {
+        let row = Vec.with_capacity<i64>(n)
+        for j in 0u64..n { row.push(0i64) }
+        for i in 0u64..m {
+            let a0 = if az.len() == 1u64 { az[0] } else { az[i] }
+            for p in 0u64..k {
+                let v = a.data[i * k + p].to_i32() - a0
+                for j in 0u64..n {
+                    let b0 = if bz.len() == 1u64 { bz[0] } else { bz[j] }
+                    row[j] += (v * (b.data[p * n + j].to_i32() - b0)).to_i64()
+                }
+            }
+            for j in 0u64..n {
+                data.push(onnx_integer_value(output, row[j], j))
+                row[j] = 0i64
+            }
+        }
+    }
+    OnnxTensor { name: name.clone(), dims: move dims, data: move data, elem_type: output.dtype }
+}
+
+// Evaluate the NCHW integer convolution on the host. Out-of-image taps
+// represent the input zero point, so their centered contribution is zero.
+fn onnx_integer_conv(
+    x: view OnnxTensor, weight: view OnnxTensor, h: OnnxWindow, w: OnnxWindow,
+    group: i64, x_zero: i32, w_zero: [i32], bias: [i64],
+    output: view OnnxIntegerOutput, name: str,
+) -> OnnxTensor fails { marrow_core.MarrowError } {
+    let batch = x.dims[0]
+    let cin = x.dims[1]
+    let cout = weight.dims[0]
+    let local = weight.dims[1]
+    let ih = x.dims[2]
+    let iw = x.dims[3]
+    if group <= 0i64 || cin == 0u64 || cout == 0u64 || cin % group.to_u64() != 0u64 ||
+       cout % group.to_u64() != 0u64 || cin / group.to_u64() != local {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX integer Conv group or channel count" }
+    }
+    let dims = [batch, cout, h.extent, w.extent]
+    let count = 1u64
+    for d in dims {
+        if d > 0u64 && count > 2147483647u64 / d {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX integer Conv oversized output" }
+        }
+        count *= d
+    }
+    let data = Vec.with_capacity<f32>(count)
+    for b in 0u64..batch {
+        for c in 0u64..cout {
+            let first = c / (cout / group.to_u64()) * local
+            let z = if w_zero.len() == 1u64 { w_zero[0] } else { w_zero[c] }
+            for oy in 0u64..h.extent {
+                for ox in 0u64..w.extent {
+                    let sum = if bias.is_empty() { 0i64 } else { bias[c] }
+                    for d in 0u64..local {
+                        let x0 = (b * cin + first + d) * ih
+                        let w0 = (c * local + d) * h.kernel
+                        for ky in 0u64..h.kernel {
+                            let y = oy.to_i64() * h.stride - h.before + ky.to_i64() * h.dilation
+                            if y < 0i64 || y.to_u64() >= ih { continue }
+                            for kx in 0u64..w.kernel {
+                                let col = ox.to_i64() * w.stride - w.before + kx.to_i64() * w.dilation
+                                if col < 0i64 || col.to_u64() >= iw { continue }
+                                let a = x.data[(x0 + y.to_u64()) * iw + col.to_u64()].to_i32() - x_zero
+                                let v = weight.data[(w0 + ky) * w.kernel + kx].to_i32() - z
+                                sum += (a * v).to_i64()
+                            }
+                        }
+                    }
+                    data.push(onnx_integer_value(output, sum, c))
+                }
+            }
+        }
+    }
+    OnnxTensor { name: name.clone(), dims: [batch, cout, h.extent, w.extent], data: move data, elem_type: output.dtype }
+}

@@ -172,8 +172,19 @@ After HTTP 200, handle a streaming `error` object before treating
 `[DONE]` as success. A disconnected stream may end without either event.
 During paged generation, Metal distinguishes context overflow (`-5`),
 unavailable KV pages (`-6`), command failure (`-51`), GPU memory exhaustion
-(`-52`) and prefill buffer allocation failure (`-53`). For memory pressure,
+(`-52`) and buffer allocation failure (`-53`). For memory pressure,
 reduce `--max-batch` or `--max-seq` and check other GPU workloads.
+
+Paged serving accepts up to 32 slots and 32,768 tokens per slot. A failed
+pool setup stops startup before the server listens. Metal starts its automatic
+pool with at most 8,192 tokens shared across slots and grows it as requests
+arrive. A healthy server can still run out of memory on longer requests.
+For a cold prefix test, start a new server for each sample. The following
+command checks text, token counts and cache usage across both binaries.
+
+```sh
+uv run --no-project python tests/metal_serve_prefill.py build/marrow_serve Qwen3-4B-Instruct-2507-Q4_K_M.gguf --baseline PREVIOUS_SERVER
+```
 
 For chat completions, supply a `tools` array and check for
 `finish_reason: "tool_calls"`. The server recognizes a single named JSON
@@ -186,17 +197,22 @@ before invoking a function in the client.
 
 The importer resolves node dependencies, including a Cast serialized after
 its consumers. It accepts BOOL and byte initializers. Byte tensors are
-decoded into the existing numeric representation. The importer supports
-scalar and per-axis 8-bit `DequantizeLinear`. Other quantized operators need
-separate support. Spatial Resize supports nearest and linear sampling
+decoded into the existing numeric representation. The host handles scalar
+and per-axis 8-bit `QuantizeLinear` and `DequantizeLinear`, dynamic UINT8
+quantization, `MatMulInteger` and `QLinearMatMul` with a rank-two weight,
+and 2D `ConvInteger` and `QLinearConv`. Selecting a GPU for the graph
+does not move the integer loops to the GPU. Spatial Resize supports nearest and linear sampling
 of NCHW images. On macOS, `--device accelerate` selects Accelerate for
 matrix operations. Compare the small graphs against ONNX Runtime with
 
 ```sh
 uv run --no-project --with numpy --with onnx --with onnxruntime python tests/onnx_vision_gate.py build/marrow_run cpu metal accelerate
+uv run --no-project --with numpy --with onnx --with onnxruntime python tests/onnx_issue17.py build/marrow_run cpu metal accelerate
 ```
 
-On Linux or Windows, `--device rocm` is experimental. It requires a visible
+## Experimental ROCm offload
+
+On Linux or Windows, `--device rocm` requires a visible
 HIP device and loadable HIP and rocBLAS libraries. The ONNX and `.pt2`
 runners keep tensors on the host and copy operands for FP32 matrix
 multiplication. Other operations run on the CPU. The runner rejects a
@@ -204,8 +220,32 @@ graph with no successful offload. Check `rocm_gemm_calls` in the JSON
 output. Automatic device selection and the CUDA hybrid model path are
 unchanged. Verification on AMD hardware is pending.
 
+For `generate` and `chat`, use a dense Hugging Face model directory with
+floating-point safetensors. The decoder expands weights to FP32 on the host.
+On first use it copies the seven projections per layer and the output head
+to the GPU. These copies persist across tokens and chat resets. Activations
+cross the bus for each matrix product. Embedding lookup, normalization,
+attention, KV storage and sampling stay on the CPU. Both RAM and VRAM must
+fit the respective copies and temporary buffers.
+
+```sh
+marrow_run doctor --json
+marrow_run generate MODEL --device rocm --prompt "Hello" --deterministic --max-seq 128 --max-tokens 6 --json
+```
+
+Check `rocm_gemm_calls` per response. The cumulative `rocm_weight_uploads`
+and `rocm_weight_bytes` count cached projections. The separate `weight_bytes`
+and `kv_bytes` count host tensors. This path accepts default options or
+`--quant f32 --kv-dtype f32`. It rejects packed weights, GGUF, `.marrow`,
+layer splitting and speculative decoding. Training and HTTP serving have
+no ROCm backend.
+
+Run the following checks on AMD hardware. Add `--model MODEL` to the
+generation test to compare an additional local dense model with the CPU.
+
 ```sh
 uv run --no-project --with numpy --with onnx python tests/rocm_gemm.py build/marrow_run --require-gpu
+uv run --no-project python tests/rocm_generate.py build/marrow_run --require-gpu
 ```
 
 For an exported linear layer, add `--with torch` before `python` and
@@ -218,8 +258,8 @@ cc -O2 -std=c11 tests/rocm_gemm_native.c -ldl -o build/rocm_gemm_native
 build/rocm_gemm_native
 ```
 
-Exit 77 means the native backend was unavailable. Only exit zero
-confirms that all 24 HIP and rocBLAS products passed.
+Exit 77 means the native backend was unavailable. Exit zero confirms
+24 general products and eight repeated projections with two uploads.
 
 ## Inspect and run `.pt2` models without Python
 

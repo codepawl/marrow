@@ -152,6 +152,12 @@ def check_pipeline(port: int) -> None:
 
 
 def run_suite(exe: Path, model: Path) -> None:
+    for flag, limit in [("--max-batch", 32), ("--max-seq", 32768)]:
+        result = subprocess.run([exe, model, flag, str(limit + 1)], cwd=exe.parent,
+                                text=True, capture_output=True, timeout=30)
+        assert result.returncode == 2 and f"{flag} <= {limit}" in result.stderr, result
+        assert "marrow_serve ready" not in result.stdout
+    print("PASS out-of-range paged pools fail before listening")
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]

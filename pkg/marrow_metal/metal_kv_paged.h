@@ -8,7 +8,7 @@
 #define METAL_KV_PAGE_TOKENS 16u
 #define METAL_KV_MAX_BATCH 32u
 #define METAL_KV_MAX_PAGED_POOLS 8
-#define METAL_KV_PREFILL_CHUNK 128u
+#define METAL_KV_PREFILL_CHUNK 512u
 
 static NSString *const kMarrowMetalPagedMsl = @R"MSL(
 #include <metal_stdlib>
@@ -893,6 +893,7 @@ typedef struct {
     uint64_t max_seq;
     uint64_t max_blocks_per_seq;
     uint64_t total_pages;
+    uint64_t resident_pages;
     uint64_t pages_used;
     uint64_t depth;
     uint64_t kv_heads;
@@ -954,8 +955,49 @@ static uint64_t mp_elem_bytes(int32_t dt) {
     return 4u;
 }
 
+/* Grow only between synchronous submissions, before changing any block table.
+   Replace one buffer at a time so the old and new pools never coexist in full.
+   On failure, larger buffers still contain their original page prefixes. */
+static int32_t mp_grow_buffer(uint64_t handle, uint64_t bytes) {
+    @autoreleasepool {
+        id<MTLBuffer> old = mt_buf(handle);
+        if (!old) return -53;
+        if (old.length >= bytes) return 0;
+        if (bytes > g_device.maxBufferLength) return -53;
+        id<MTLBuffer> buf = [g_device newBufferWithLength:(NSUInteger)bytes
+                                               options:MTLResourceStorageModeShared];
+        if (!buf) return -53;
+        memcpy(buf.contents, old.contents, old.length);
+        MtSlot *slot = &g_mt_slots[handle - 1u];
+        id previous = (__bridge_transfer id)slot->buf;
+        (void)previous;
+        slot->buf = (__bridge_retained void *)buf;
+        slot->bytes = bytes;
+        return 0;
+    }
+}
+
+static int32_t mp_reserve_pages(MetalKvPagedPool *p, uint64_t extra) {
+    if (p->pages_used > p->total_pages || extra > p->total_pages - p->pages_used) return -6;
+    uint64_t need = p->pages_used + extra;
+    if (need <= p->resident_pages) return 0;
+    uint64_t target = p->resident_pages * 2u;
+    if (target < need) target = need;
+    if (target > p->total_pages) target = p->total_pages;
+    uint64_t rows = target * p->kv_heads * METAL_KV_PAGE_TOKENS;
+    uint64_t bytes = rows * p->head_dim * mp_elem_bytes(p->kv_dtype);
+    for (uint64_t l = 0; l < p->depth; ++l) {
+        if (mp_grow_buffer(p->k_pool[l], bytes) || mp_grow_buffer(p->v_pool[l], bytes)) return -53;
+        if (p->kv_dtype == 2 &&
+            (mp_grow_buffer(p->k_scale_pool[l], rows * sizeof(float)) ||
+             mp_grow_buffer(p->v_scale_pool[l], rows * sizeof(float)))) return -53;
+    }
+    p->resident_pages = target;
+    return 0;
+}
+
 static int32_t mp_alloc_page(MetalKvPagedPool *p) {
-    for (uint64_t i = 0u; i < p->total_pages; ++i) {
+    for (uint64_t i = 0u; i < p->resident_pages; ++i) {
         if (p->h_page_refcount[i] == 0u) {
             p->h_page_refcount[i] = 1u;
             p->pages_used += 1u;
@@ -1071,7 +1113,8 @@ int32_t marrow_metal_kv_batch_create(
         if (!s || !s->finalized || !out_pool) return -1;
         if (max_batch == 0u || max_batch > METAL_KV_MAX_BATCH || max_seq == 0u || max_seq > 32768u) return -2;
         uint64_t max_blocks = (max_seq + METAL_KV_PAGE_TOKENS - 1u) / METAL_KV_PAGE_TOKENS;
-        if (total_pages == 0u) total_pages = max_batch * max_blocks;
+        const int automatic = total_pages == 0u;
+        if (automatic) total_pages = max_batch * max_blocks;
         int32_t idx = -1;
         for (int32_t i = 0; i < METAL_KV_MAX_PAGED_POOLS; ++i) {
             if (!g_mt_kv_paged[i].active) { idx = i; break; }
@@ -1088,6 +1131,10 @@ int32_t marrow_metal_kv_batch_create(
         p->max_seq = max_seq;
         p->max_blocks_per_seq = max_blocks;
         p->total_pages = total_pages;
+        /* Automatic pools start with up to 8192 tokens shared across slots.
+           Explicit budgets (including single-sequence raw pools) stay eager. */
+        const uint64_t initial = 8192u / METAL_KV_PAGE_TOKENS;
+        p->resident_pages = automatic && total_pages > initial ? initial : total_pages;
         p->depth = s->depth;
         p->kv_heads = s->kv_heads;
         p->head_dim = s->head_dim;
@@ -1110,9 +1157,9 @@ int32_t marrow_metal_kv_batch_create(
         }
         for (uint64_t i = 0u; i < max_batch * max_blocks; ++i) p->h_block_table[i] = -1;
 
-        uint64_t layer_elems = total_pages * s->kv_heads * METAL_KV_PAGE_TOKENS * s->head_dim;
+        uint64_t layer_elems = p->resident_pages * s->kv_heads * METAL_KV_PAGE_TOKENS * s->head_dim;
         uint64_t eb = mp_elem_bytes(p->kv_dtype);
-        uint64_t scale_elems = total_pages * s->kv_heads * METAL_KV_PAGE_TOKENS;
+        uint64_t scale_elems = p->resident_pages * s->kv_heads * METAL_KV_PAGE_TOKENS;
         uint64_t qd = (s->q_dim > 0u) ? s->q_dim : s->dim;
         int32_t rc = 0;
         for (uint64_t l = 0u; l < s->depth; ++l) {
@@ -1407,7 +1454,7 @@ static int32_t mp_encode_batch_body(
 }
 
 /* Pre-validate every slot and check page capacity before mutating h_block_table / h_page_refcount. */
-static int32_t mp_prevalidate_batch_pages(const MetalKvPagedPool *p, const uint64_t *slots, uint64_t batch_n) {
+static int32_t mp_prevalidate_batch_pages(MetalKvPagedPool *p, const uint64_t *slots, uint64_t batch_n) {
     uint64_t need_pages = 0u;
     int32_t cow_pages[METAL_KV_MAX_BATCH];
     uint64_t cow_count = 0u;
@@ -1442,9 +1489,7 @@ static int32_t mp_prevalidate_batch_pages(const MetalKvPagedPool *p, const uint6
             }
         }
     }
-    uint64_t free_pages = (p->total_pages >= p->pages_used) ? (p->total_pages - p->pages_used) : 0u;
-    if (need_pages > free_pages) return -6;
-    return 0;
+    return mp_reserve_pages(p, need_pages);
 }
 
 int32_t marrow_metal_kv_batch_decode_step(
@@ -1826,8 +1871,8 @@ int32_t marrow_metal_kv_batch_step_no_logits(
 
 static int32_t mp_ensure_chunk_bufs(MetalKvPagedPool *p, const MetalKvSession *s, uint64_t need_c) {
     if (p->chunk_cap >= need_c) return 0;
-    uint64_t cap = METAL_KV_PREFILL_CHUNK;
-    if (need_c > cap) cap = need_c;
+    uint64_t cap = 128u;
+    while (cap < need_c) cap *= 2u;
     if (p->c_tokens) { marrow_metal_train_free(p->c_tokens); p->c_tokens = 0u; }
     if (p->c_x) { marrow_metal_train_free(p->c_x); p->c_x = 0u; }
     if (p->c_x_f16) { marrow_metal_train_free(p->c_x_f16); p->c_x_f16 = 0u; }
@@ -1876,7 +1921,7 @@ static void mp_encode_chunk_linear(
                 [e setBuffer:mt_buf(d_x) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(d_x_f16) offset:0 atIndex:1];
                 [e setBytes:&xn length:sizeof(xn) atIndex:2];
-                [e dispatchThreads:MTLSizeMake((NSUInteger)xn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e dispatchThreads:MTLSizeMake((NSUInteger)((xn + 3u) >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             xf = d_x_f16;
         }
@@ -1940,7 +1985,7 @@ static void mp_encode_chunk_body(
             [e setBuffer:mt_buf(p->c_h) offset:0 atIndex:0];
             [e setBuffer:mt_buf(p->c_x_f16) offset:0 atIndex:1];
             [e setBytes:&xn length:sizeof(xn) atIndex:2];
-            [e dispatchThreads:MTLSizeMake((NSUInteger)xn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)((xn + 3u) >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             qkv_xf_ready = 1;
         }
         mp_encode_chunk_linear(e, &s->weights[bw + 1u], p->c_h, p->c_x_f16, p->c_q_in, p->d_dummy, c, qd, s->dim, 0, qkv_xf_ready);
@@ -2049,7 +2094,7 @@ static void mp_encode_chunk_body(
             [e setBuffer:mt_buf(p->c_h) offset:0 atIndex:0];
             [e setBuffer:mt_buf(p->c_x_f16) offset:0 atIndex:1];
             [e setBytes:&xn length:sizeof(xn) atIndex:2];
-            [e dispatchThreads:MTLSizeMake((NSUInteger)xn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)((xn + 3u) >> 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ffn_xf_ready = 1;
         }
         mp_encode_chunk_linear(e, &s->weights[bw + 6u], p->c_h, p->c_x_f16, p->c_gate, p->d_dummy, c, s->hidden, s->dim, 0, ffn_xf_ready);
@@ -2098,8 +2143,8 @@ int32_t marrow_metal_kv_batch_prefill_slot(
         for (uint64_t lblk = first_blk; lblk <= last_blk; ++lblk) {
             if (row[lblk] < 0 || p->h_page_refcount[row[lblk]] > 1u) need_pages += 1u;
         }
-        uint64_t free_pages = (p->total_pages >= p->pages_used) ? (p->total_pages - p->pages_used) : 0u;
-        if (need_pages > free_pages) return -6;
+        int32_t reserve = mp_reserve_pages(p, need_pages);
+        if (reserve != 0) return reserve;
         uint64_t off = 0u;
         while (off < seq_q) {
             uint64_t c = seq_q - off;

@@ -17,27 +17,32 @@ fn onnx_sample_axis(
     count: u64, out: u64, scale: f64, mode: str, transform: str, nearest: str,
 ) -> Vec<OnnxSample> fails { marrow_core.MarrowError } {
     let positions = Vec.with_capacity<OnnxSample>(out)
+    // In F32, 1 / (1 / 3) lands at index 3 before nearest-neighbor floor.
+    let ratio = scale.to_f32()
     for i in 0u64..out {
-        let at = i.to_f64()
-        let x = if transform == "asymmetric" { at / scale }
+        let at = i.to_f32()
+        let point = if transform == "asymmetric" { at / ratio }
             else if transform == "align_corners" {
-                if out == 1u64 { 0.0f64 } else { at * (count - 1u64).to_f64() / (out - 1u64).to_f64() }
-            } else if transform == "pytorch_half_pixel" && out == 1u64 { 0.0f64 }
+                if out == 1u64 { 0.0f32 } else { at * (count - 1u64).to_f32() / (out - 1u64).to_f32() }
+            } else if transform == "pytorch_half_pixel" && out == 1u64 { 0.0f32 }
             else if transform == "half_pixel" || transform == "pytorch_half_pixel" {
-                (at + 0.5f64) / scale - 0.5f64
+                (at + 0.5f32) / ratio - 0.5f32
             } else {
                 fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize coordinates ${transform}" }
             }
+        let x = point.to_f64()
         let last = count - 1u64
         let clipped = if x < 0.0f64 { 0.0f64 } else if x > last.to_f64() { last.to_f64() } else { x }
         let lo = std.f64.floor(clipped).to_u64()
         let hi = if lo < last { lo + 1u64 } else { last }
         let frac = clipped - lo.to_f64()
         if mode == "nearest" {
+            // ORT treats sub-micro-pixel division error around 0.5 as a tie.
+            let tie = std.f64.abs(frac - 0.5f64) <= 1e-6f64
             let upper = if nearest == "floor" { false }
                 else if nearest == "ceil" { frac > 0.0f64 }
-                else if nearest == "round_prefer_floor" { frac > 0.5f64 }
-                else if nearest == "round_prefer_ceil" { frac >= 0.5f64 }
+                else if nearest == "round_prefer_floor" { !tie && frac > 0.5f64 }
+                else if nearest == "round_prefer_ceil" { tie || frac > 0.5f64 }
                 else { fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize nearest_mode ${nearest}" } }
             let pos = if upper { hi } else { lo }
             positions.push(OnnxSample { lo: pos, hi: pos, weight: 0.0f32 })
@@ -100,7 +105,9 @@ fn onnx_resize(
         seen[a] = true
         let src = x.dims[a].to_f64()
         let ratio = if sizes.is_empty() { scales[j].to_f64() } else { sizes[j].to_f64() / src }
-        let length = if sizes.is_empty() { std.f64.floor(src * ratio) } else { sizes[j].to_f64() }
+        // Scales are F32. Widening before multiplication can lose a column:
+        // 5 * 1.4 rounds to 7 in F32, but falls just below 7 in F64.
+        let length = if sizes.is_empty() { std.f32.floor(src.to_f32() * scales[j]).to_f64() } else { sizes[j].to_f64() }
         if !(length >= 1.0f64 && length <= 2147483647.0f64) {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize invalid length" }
         }

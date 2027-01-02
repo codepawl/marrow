@@ -101,8 +101,24 @@ fn cpu_w_bytes(w: view CpuKvWeight) -> u64 {
     w.q_data.len() + (w.scales.len() + w.zeros.len()) * 4u64
 }
 
-fn cpu_linear_forward(w: view CpuKvWeight, x: [f32], seq: u64, mut out: [f32]) needs { std.tasks.Tasks } {
-    cpu_linear_rows(w, x, seq, seq, mut out)
+// Slots identify immutable projections, even for layers with identical shapes.
+fn host_linear(rocm: bool, slot: u64, w: view CpuKvWeight, x: [f32], seq: u64,
+    prompt_len: u64, mut out: [f32]) needs { std.tasks.Tasks, RunGpuSys } fails { marrow_core.MarrowError } {
+    if !rocm {
+        cpu_linear_rows(w, x, seq, prompt_len, mut out)
+        return ()
+    }
+    if w.kind != 0u8 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ROCm requires dense floating-point weights" }
+    }
+    if w.rows == 0u64 || w.cols == 0u64 || seq == 0u64 || x.len() / w.cols < seq ||
+        out.len() / w.rows < seq || w.f32_data.len() / w.cols < w.rows {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "invalid ROCm projection buffers" }
+    }
+    let rc = RunGpuSys.rocm_linear(slot, seq, w.rows, w.cols, x, w.f32_data.view_of(), mut out)
+    if rc != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "ROCm projection ${slot} failed at stage ${rc}: ${rocm_detail_str()}" }
+    }
 }
 
 // Keep the same grouped Q4 arithmetic when only the last prompt row is needed.
@@ -694,7 +710,7 @@ fn load_hf_cpu_kv_tail(model_dir: str, start_layer: u64, max_seq: u64, dmode: ma
     }
 }
 
-fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { marrow_core.MarrowError } {
+fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64, rocm: bool) -> Vec<f32> needs { std.tasks.Tasks, RunGpuSys } fails { marrow_core.MarrowError } {
     if seq == 0u64 || eng.pos + seq > eng.max_seq || hidden_in.len() < seq * eng.dim {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "cpu kv hidden sequence out of bounds" }
     }
@@ -732,9 +748,10 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
     for li in 0u64..eng.depth {
         let .Some(lyr) = eng.layers.get_view(li) else { continue }
         cpu_rmsnorm(x.view_of(), lyr.norm1_w.view_of(), seq, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
-        cpu_linear_forward(lyr.wq, h.view_of(), seq, mut q.view_of_mut())
-        cpu_linear_forward(lyr.wk, h.view_of(), seq, mut k.view_of_mut())
-        cpu_linear_forward(lyr.wv, h.view_of(), seq, mut v.view_of_mut())
+        let slot = li * 7u64
+        host_linear(rocm, slot, lyr.wq, h.view_of(), seq, seq, mut q.view_of_mut())?
+        host_linear(rocm, slot + 1u64, lyr.wk, h.view_of(), seq, seq, mut k.view_of_mut())?
+        host_linear(rocm, slot + 2u64, lyr.wv, h.view_of(), seq, seq, mut v.view_of_mut())?
         if !lyr.q_bias.is_empty() {
             for s in 0u64..seq { for c in 0u64..q_dim { q[s * q_dim + c] = q[s * q_dim + c] + lyr.q_bias[c] } }
         }
@@ -787,17 +804,17 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
         }
         let rows = seq - first
         let offset = first * dim
-        cpu_linear_rows(lyr.wo, attn_out[(first * q_dim)..(seq * q_dim)], rows, seq, mut proj.view_of_mut())
+        host_linear(rocm, slot + 3u64, lyr.wo, attn_out[(first * q_dim)..(seq * q_dim)], rows, seq, mut proj.view_of_mut())?
         if !lyr.post_attn_norm_w.is_empty() {
             cpu_rmsnorm_inplace(mut proj[0u64..(rows * dim)], lyr.post_attn_norm_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm)
         }
         for i in 0u64..(rows * dim) { x[offset + i] = x[offset + i] + proj[i] }
 
         cpu_rmsnorm(x[offset..(seq * dim)], lyr.norm2_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm, mut h.view_of_mut())
-        cpu_linear_rows(lyr.wg, h.view_of(), rows, seq, mut gate.view_of_mut())
-        cpu_linear_rows(lyr.wu, h.view_of(), rows, seq, mut up.view_of_mut())
+        host_linear(rocm, slot + 4u64, lyr.wg, h.view_of(), rows, seq, mut gate.view_of_mut())?
+        host_linear(rocm, slot + 5u64, lyr.wu, h.view_of(), rows, seq, mut up.view_of_mut())?
         cpu_gate(eng.use_gelu, rows, up.view_of(), mut gate[0u64..(rows * hidden)])
-        cpu_linear_rows(lyr.wd, gate.view_of(), rows, seq, mut proj.view_of_mut())
+        host_linear(rocm, slot + 6u64, lyr.wd, gate.view_of(), rows, seq, mut proj.view_of_mut())?
         if !lyr.post_ffn_norm_w.is_empty() {
             cpu_rmsnorm_inplace(mut proj[0u64..(rows * dim)], lyr.post_ffn_norm_w.view_of(), rows, dim, eng.eps, eng.unit_offset_norm)
         }
@@ -812,9 +829,9 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
     let logits = Vec.with_capacity<f32>(eng.vocab)
     for _z in 0u64..eng.vocab { logits.push(0.0f32) }
     if eng.tied_lm_head {
-        cpu_linear_forward(eng.tok_emb, h_last.view_of(), 1u64, mut logits.view_of_mut())
+        host_linear(rocm, eng.depth * 7u64, eng.tok_emb, h_last.view_of(), 1u64, 1u64, mut logits.view_of_mut())?
     } else {
-        cpu_linear_forward(eng.lm_head, h_last.view_of(), 1u64, mut logits.view_of_mut())
+        host_linear(rocm, eng.depth * 7u64, eng.lm_head, h_last.view_of(), 1u64, 1u64, mut logits.view_of_mut())?
     }
     if eng.final_logit_softcap > 0.0f32 {
         let cap = eng.final_logit_softcap
@@ -823,7 +840,7 @@ fn cpu_kv_forward_from_hidden(mut eng: CpuKvEngine, hidden_in: [f32], seq: u64) 
     logits
 }
 
-fn cpu_kv_forward_logits(mut eng: CpuKvEngine, tokens: [i64]) -> Vec<f32> needs { std.tasks.Tasks } fails { marrow_core.MarrowError } {
+fn cpu_kv_forward_logits(mut eng: CpuKvEngine, tokens: [i64], rocm: bool) -> Vec<f32> needs { std.tasks.Tasks, RunGpuSys } fails { marrow_core.MarrowError } {
     let seq = tokens.len()
     if seq == 0u64 || eng.pos + seq > eng.max_seq {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "cpu kv sequence out of bounds" }
@@ -862,7 +879,7 @@ fn cpu_kv_forward_logits(mut eng: CpuKvEngine, tokens: [i64]) -> Vec<f32> needs 
         let emb_scale = std.f32.sqrt(dim.to_f32())
         for i in 0u64..x.len() { x[i] = x[i] * emb_scale }
     }
-    cpu_kv_forward_from_hidden(mut eng, x.view_of(), seq)?
+    cpu_kv_forward_from_hidden(mut eng, x.view_of(), seq, rocm)?
 }
 
 fn gpu_upload_hf_weight(
@@ -1182,7 +1199,7 @@ fn run_generate_hybrid_offload(
             emit_error(json_mode, 7u8, "hybrid GPU raw hidden failed: ${hrc}")
             return 7u8
         }
-        let logits = cpu_kv_forward_from_hidden(mut cpu_tail, hidden_buf.view_of(), cur_seq) catch {
+        let logits = cpu_kv_forward_from_hidden(mut cpu_tail, hidden_buf.view_of(), cur_seq, false) catch {
             err => { emit_error(json_mode, 7u8, "hybrid CPU tail fwd failed: ${std.text.show(err)}"); return 7u8 }
         }
         apply_run_grammar_mask(mut run_gram, gstate, mut logits.view_of_mut())
@@ -1240,7 +1257,8 @@ fn load_gguf_tokenizer(bytes: [u8]) -> marrow_tokenizer.Tokenizer fails { marrow
     )
 }
 
-fn run_generate_cpu(
+fn run_generate_host(
+    rocm: bool,
     model_path: str,
     is_gguf: bool,
     tok_path: str,
@@ -1263,7 +1281,8 @@ fn run_generate_cpu(
     trace_path: str,
     view_path: str,
     mut run_gram: RunGrammar,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, DiskFsSys, std.tasks.Tasks, RunGpuSys } {
+    let device = if rocm { "rocm" } else { "cpu" }
     let resolved_tok = tok_path.clone()
     if resolved_tok.is_empty() {
         let base_dir = if is_gguf { parent_dir(model_path.clone()) } else { model_path.clone() }
@@ -1313,7 +1332,7 @@ fn run_generate_cpu(
     let machine = json_mode || bench_mode
     let status = 0u8
     if chat_mode && !machine {
-        std.sys.Stdio.write_out("marrow chat ready (${eng.model_type}, cpu). Type /reset or /quit.\n") catch { _ => {} }
+        std.sys.Stdio.write_out("marrow chat ready (${eng.model_type}, ${device}). Type /reset or /quit.\n") catch { _ => {} }
     }
     while true {
         let full_prompt = if chat_mode {
@@ -1353,15 +1372,16 @@ fn run_generate_cpu(
         let gstate = marrow_grammar.GrammarState.new(run_gram.schema)
         let grammar_bytes: u64 = 0u64
 
+        let calls_before = if rocm { RunGpuSys.rocm_calls() } else { 0i32 }
         for step in 0u64..max_tokens {
             let t0 = std.perf.now_ns()
             let logits = if step == 0u64 {
-                cpu_kv_forward_logits(mut eng, p_ids.view_of()) catch {
-                    err => { emit_error(json_mode, 7u8, "cpu fwd failed: ${std.text.show(err)}"); return 7u8 }
+                cpu_kv_forward_logits(mut eng, p_ids.view_of(), rocm) catch {
+                    err => { emit_error(machine, 7u8, "${device} fwd failed: ${std.text.show(err)}"); return 7u8 }
                 }
             } else {
-                cpu_kv_forward_logits(mut eng, [gen_ids[gen_ids.len() - 1u64]]) catch {
-                    err => { emit_error(json_mode, 7u8, "cpu fwd failed: ${std.text.show(err)}"); return 7u8 }
+                cpu_kv_forward_logits(mut eng, [gen_ids[gen_ids.len() - 1u64]], rocm) catch {
+                    err => { emit_error(machine, 7u8, "${device} fwd failed: ${std.text.show(err)}"); return 7u8 }
                 }
             }
             apply_run_grammar_mask(mut run_gram, gstate, mut logits.view_of_mut())
@@ -1383,7 +1403,7 @@ fn run_generate_cpu(
         let dec_steps = if gen_ids.len() > 1u64 { gen_ids.len() - 1u64 } else { 0u64 }
         let tps = if dec_steps > 0u64 && decode_ns > 0u64 { dec_steps.to_f64() / (decode_ns.to_f64() / 1.0e9f64) } else { 0.0f64 }
         write_generate_profile(
-            trace_path.clone(), view_path.clone(), model_path.clone(), eng.model_type.clone(), "cpu", "f32",
+            trace_path.clone(), view_path.clone(), model_path.clone(), eng.model_type.clone(), device.clone(), "f32",
             load_ms, prefill_ms, decode_ns, p_ids.len(), gen_ids.len(), eng.weight_bytes, eng.kv_bytes,
         )
 
@@ -1393,8 +1413,14 @@ fn run_generate_cpu(
             let ts = ""; std.text.push_f64(mut ts, tps, 2u8)
             let tdig = fnv1a_tokens_hex(gen_ids.view_of())
             let out = std.bytes.Bytes.new()
-            out.push_str("{\"status\":\"ok\",\"device\":\"cpu\",\"arch\":")
+            out.push_str("{\"status\":\"ok\",\"device\":\"${device}\",\"arch\":")
             json_string(mut out, eng.model_type.clone())
+            if rocm {
+                let uploads = 0u64
+                let bytes = RunGpuSys.rocm_weight_bytes(mut uploads)
+                let calls = RunGpuSys.rocm_calls() - calls_before
+                out.push_str(",\"backend\":\"rocBLAS+CpuSimd\",\"rocm_gemm_calls\":${calls},\"rocm_weight_bytes\":${bytes},\"rocm_weight_uploads\":${uploads}")
+            }
             report_format(mut out, cfmt, no_think)
             let prompt_digest = fnv1a_tokens_hex(p_ids.view_of())
             out.push_str(",\"prompt_digest\":\"${prompt_digest}\"")

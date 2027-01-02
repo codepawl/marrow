@@ -78,6 +78,15 @@ int32_t marrow_run_has_metal(void) { return marrow_metal_init() == 0 ? 1 : 0; }
 int32_t marrow_run_has_accel(void) { return 1; }
 int32_t marrow_run_has_rocm(void) { return 0; }
 int32_t marrow_run_rocm_calls(void) { return 0; }
+int32_t marrow_run_rocm_linear(uint64_t slot, uint64_t m, uint64_t n, uint64_t k,
+                              const float* x, const float* weight, float* y) {
+    (void)slot; (void)m; (void)n; (void)k; (void)x; (void)weight; (void)y;
+    return -1;
+}
+uint64_t marrow_run_rocm_weight_bytes(uint64_t* uploads) {
+    if (uploads) *uploads = 0;
+    return 0;
+}
 uint64_t marrow_run_rocm_detail(uint8_t* dst, uint64_t cap) {
     (void)dst;
     (void)cap;

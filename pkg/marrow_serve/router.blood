@@ -220,7 +220,7 @@ pub fn generation_error(stream: bool, metal: bool, phase: str, code: i32) -> str
         else if metal && code == -6i32 { "no free KV pages" }
         else if metal && code == -51i32 { "Metal command buffer failed" }
         else if metal && code == -52i32 { "Metal ran out of memory" }
-        else if metal && code == -53i32 { "Metal prefill buffer allocation failed" }
+        else if metal && code == -53i32 { "Metal buffer allocation failed" }
         else { "backend error" }
     let error = std.bytes.Bytes.new()
     error.push_str("{\"error\":{\"type\":\"server_error\",\"message\":")

@@ -1587,7 +1587,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             idx += 1u64
         } else if arg == "--help" || arg == "-h" {
             let input = if subcmd == "chat" { "chat <model.gguf|model.marrow|hf_dir>" } else { "generate <model.gguf|model.marrow|hf_dir> --prompt TEXT" }
-            std.sys.Stdio.write_out("usage: marrow_run $input [--tokenizer PATH] [--chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain] [--max-tokens N] [--max-seq N] [--quant auto|f32|f16|i8|i4] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--repeat-penalty R] [--presence-penalty F] [--frequency-penalty F] [--stop STR]... [--seed N] [--stream] [--device auto|cuda|metal|cpu] [--no-think] [--system TEXT] [--deterministic] [--kv-dtype f32|fp16|int8|q4_0] [--kv-quant-start N] [--repeat-last-n N] [--gpu-layers N|auto] [--speculative ngram] [--json-schema JSON|@FILE] [--grammar FILE] [--bench] [--json]\n") catch { _ => {} }
+            std.sys.Stdio.write_out("usage: marrow_run $input [--tokenizer PATH] [--chat-format auto|raw|llama3|qwen|chatml|gemma|mistral|llama2|phi3|plain] [--max-tokens N] [--max-seq N] [--quant auto|f32|f16|i8|i4] [--temp F] [--top-k K] [--top-p P] [--min-p M] [--repeat-penalty R] [--presence-penalty F] [--frequency-penalty F] [--stop STR]... [--seed N] [--stream] [--device auto|cuda|metal|cpu|rocm] [--no-think] [--system TEXT] [--deterministic] [--kv-dtype f32|fp16|int8|q4_0] [--kv-quant-start N] [--repeat-last-n N] [--gpu-layers N|auto] [--speculative ngram] [--json-schema JSON|@FILE] [--grammar FILE] [--bench] [--json]\n") catch { _ => {} }
             if subcmd == "chat" { std.sys.Stdio.write_out("Read one turn per line from stdin. Use /reset or /quit. --json writes one response per line.\n") catch { _ => {} } }
             return 0u8
         } else if std.text.starts_with(arg, "-") {
@@ -1666,6 +1666,10 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         }
     }
     model_path = resolved_model
+    if device_req == "rocm" && (ends_with_ci(model_path.clone(), ".gguf") || ends_with_ci(model_path.clone(), ".marrow")) {
+        emit_error_with_fix(json_mode || bench_mode, 2u8, "ROCm generation requires a dense Hugging Face model", "Pass a directory with floating-point safetensors.")
+        return 2u8
+    }
     if ends_with_ci(model_path.clone(), ".marrow") {
         if subcmd == "generate" && prompt_text.is_empty() {
             emit_error(json_mode, 2u8, "generate requires --prompt <text>")
@@ -1746,6 +1750,20 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
     } else if device_req == "metal" {
         if RunGpuSys.gpu_init(2i32) != 0i32 { emit_error(json_mode, 4u8, "Metal unavailable"); return 4u8 }
         active_dev_name = "metal"
+    } else if device_req == "rocm" {
+        if (quant_req != "auto" && quant_req != "f32") || (explicit_kv && kv_dtype_req != "f32" && kv_dtype_req != "fp32") || kv_quant_start != 0u64 {
+            emit_error_with_fix(json_mode || bench_mode, 2u8, "ROCm generation requires FP32 weights and KV", "Omit quantization flags or use --quant f32 --kv-dtype f32.")
+            return 2u8
+        }
+        if offload_requested || !spec_mode.is_empty() {
+            emit_error_with_fix(json_mode || bench_mode, 2u8, "ROCm generation offloads every dense projection", "Omit --gpu-layers and --speculative.")
+            return 2u8
+        }
+        if RunGpuSys.has_rocm() == 0i32 {
+            emit_error_with_fix(json_mode || bench_mode, 4u8, "ROCm unavailable: ${rocm_detail_str()}", "Check the AMD GPU, HIP runtime and rocBLAS library path")
+            return 4u8
+        }
+        active_dev_name = "rocm"
     } else if device_req == "cpu" {
         active_dev_name = "cpu"
     } else if device_req == "auto" {
@@ -1757,11 +1775,11 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             active_dev_name = "cpu"
         }
     } else {
-        emit_error(json_mode, 4u8, "unknown --device ${device_req} (use auto|cuda|metal|cpu)")
+        emit_error(json_mode, 4u8, "unknown --device ${device_req} (use auto|cuda|metal|cpu|rocm)")
         return 4u8
     }
 
-    if active_dev_name == "cpu" {
+    if active_dev_name == "cpu" || active_dev_name == "rocm" {
         if req_gl > 0i64 {
             emit_error_with_fix(json_mode, 2u8, "positive --gpu-layers requires a GPU", "Use --gpu-layers 0 for CPU inference.")
             return 2u8
@@ -1780,9 +1798,12 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         cpu_cfg.presence_penalty = if deterministic { 0.0f32 } else { presence_penalty }
         cpu_cfg.frequency_penalty = if deterministic { 0.0f32 } else { frequency_penalty }
         cpu_cfg.seed = if deterministic { 0u64 } else { seed }
-        return run_generate_cpu(
+        let rocm = active_dev_name == "rocm"
+        let host_mode = if rocm { marrow_nn.DecodeMode.F32 } else { dmode }
+        return run_generate_host(
+            rocm,
             model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
-            max_tokens, explicit_limit, max_seq, dmode, group_size, cpu_cfg, stop_strings.view_of(),
+            max_tokens, explicit_limit, max_seq, host_mode, group_size, cpu_cfg, stop_strings.view_of(),
             stream_out, json_mode, bench_mode, deterministic, subcmd == "chat", no_think,
             trace_path, view_path, mut run_gram,
         )
@@ -1821,7 +1842,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         hyb_cfg.frequency_penalty = if deterministic { 0.0f32 } else { frequency_penalty }
         hyb_cfg.seed = if deterministic { 0u64 } else { seed }
         if plan.gpu_layers == 0u64 {
-            return run_generate_cpu(
+            return run_generate_host(
+                false,
                 model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
                 max_tokens, explicit_limit, max_seq, dmode, group_size, hyb_cfg, stop_strings.view_of(),
                 stream_out, json_mode, bench_mode, deterministic, subcmd == "chat", no_think,

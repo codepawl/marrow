@@ -107,6 +107,7 @@ jobs:
           blood build marrow_mcp.main --frozen --release -o "build/marrow_mcp$EXT"
           blood build marrow_serve_bin.main --frozen --release -o "build/marrow_serve$EXT"
           "$PYTHON" tests/agent_quickstart.py "build"
+          "$PYTHON" tests/rocm_generate.py "$OUT"
           "$PYTHON" tests/marrow_pack_regression.py "$OUT"
           "$PYTHON" tests/mcp_client_regression.py "build/marrow_mcp$EXT"
           "$PYTHON" tests/train_cli_regression.py "$OUT"
@@ -138,6 +139,7 @@ jobs:
           python tests/test_cuda_prefill_protocol.py
           python tests/onnx_axis_gate.py --runner build/marrow_run
           python tests/onnx_vision_gate.py build/marrow_run cpu
+          python tests/onnx_issue17.py build/marrow_run cpu
           python tests/rocm_gemm.py build/marrow_run
           cc -std=c11 -Wall -Wextra -Werror tests/rocm_gemm_native.c -ldl -o build/rocm_gemm_native
           build/rocm_gemm_native || test "$?" -eq 77
