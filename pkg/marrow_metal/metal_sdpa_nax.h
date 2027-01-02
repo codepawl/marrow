@@ -37,7 +37,7 @@ struct NaxSdpaP {
     int causal, has_mask, write_lse, dt;
     float scale;
     int mask_dt;
-    ulong sb, sh, si, sj;
+    ulong sb, sh, si, sj, window_size, nax_q_base;
 };
 
 struct MarrowNaxFrag {
@@ -265,7 +265,8 @@ inline void md_nax_sdpa_fwd_impl(
     const bool reverse = ALIGNED && is_causal;
     const ulong bh = ulong(reverse ? bid.x : bid.y);
     if (bh >= p.batch * p.heads) return;
-    const ulong q_start = reverse ? p.sq - (ulong(bid.y) + 1) * BQ : ulong(bid.x) * BQ;
+    const ulong q_start = reverse ? (p.sq / BQ - ulong(bid.y) - 1) * BQ
+                                  : p.nax_q_base + ulong(bid.x) * BQ;
     if (q_start >= p.sq) return;
 
     const ulong b = bh / p.heads;
@@ -600,7 +601,7 @@ inline void md_nax_sdpa_fwd_ct_impl(
     constexpr float LOG2E = 1.4426950408889634f, LN2 = 0.6931471805599453f, NEG_INF = -3.4028235e38f;
     const ulong bh = ulong(fc_causal ? bid.x : bid.y);
     if (bh >= p.batch * p.heads) return;
-    const ulong qs = fc_causal ? p.sq - (ulong(bid.y) + 1) * BQ : ulong(bid.x) * BQ;
+    const ulong qs = fc_causal ? (p.sq / BQ - ulong(bid.y) - 1) * BQ : ulong(bid.x) * BQ;
     if (qs >= p.sq) return;
     const ulong b = bh / p.heads, h = bh % p.heads, kvh = h / (p.heads / p.kvh);
     const int qbr = int(qs) + int(sg) * 16;

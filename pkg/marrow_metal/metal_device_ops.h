@@ -2844,7 +2844,7 @@ typedef struct { uint64_t outer, dim_size, inner, k; int32_t kind, dt; } MDevAxi
 typedef struct { uint64_t rows, vocab; int64_t ignore_idx; int32_t need_dl, dt; float ls, lscale, valid_cnt; } MDevCeP;
 typedef struct { uint64_t n_ids, dim, vocab; int32_t dt; } MDevEmbP;
 typedef struct { uint64_t total_rows, seq_len, head_dim; int64_t pos_off; int32_t bwd, dt; float theta; } MDevRopeP;
-typedef struct { uint64_t batch, heads, kvh, sq, sk, hd; int32_t causal, has_mask, write_lse, dt; float scale; int32_t mask_dt; uint64_t sb, sh, si, sj, window_size; } MDevSdpaP;
+typedef struct { uint64_t batch, heads, kvh, sq, sk, hd; int32_t causal, has_mask, write_lse, dt; float scale; int32_t mask_dt; uint64_t sb, sh, si, sj, window_size, nax_q_base; } MDevSdpaP;
 
 static MDevSdpaP mdev_sdpa_params(const int64_t* ints, uint64_t n, int32_t dtype, float scale, int write_lse) {
     MDevSdpaP p = {
@@ -2854,7 +2854,7 @@ static MDevSdpaP mdev_sdpa_params(const int64_t* ints, uint64_t n, int32_t dtype
         n >= 13 ? (int32_t)ints[8] : dtype, n >= 13 ? (uint64_t)ints[9] : 0,
         n >= 13 ? (uint64_t)ints[10] : 0, n >= 13 ? (uint64_t)ints[11] : (uint64_t)ints[4],
         n >= 13 ? (uint64_t)ints[12] : 1,
-        (n >= 14 && ints[13] > 0) ? (uint64_t)ints[13] : 0u
+        (n >= 14 && ints[13] > 0) ? (uint64_t)ints[13] : 0u, 0u
     };
     return p;
 }
@@ -3500,6 +3500,24 @@ int32_t marrow_metal_dev_exec(
                     uint64_t nax_bq = 64u;
                     id<MTLComputePipelineState> nax_pso = mdev_pick_nax_sdpa_fwd(dtype_code, p.hd, p.sq, p.sk, p.causal, p.write_lse, &nax_bq);
                     if (nax_pso) {
+                        // A causal query cannot see later keys. Run complete HD128
+                        // tiles with the aligned pipeline and keep the real head
+                        // strides in p. The bounds-checked pipeline owns the tail.
+                        id<MTLComputePipelineState> tail = nil;
+                        uint64_t main_rows = p.sq;
+                        uint64_t prefix = p.sq & ~31ull;
+                        if (p.causal && p.hd == 128u && (dtype_code == 0 || dtype_code == 1) &&
+                            nax_bq == 64u && prefix >= 128u && p.sk >= prefix) {
+                            uint64_t width;
+                            id<MTLComputePipelineState> full = mdev_pick_nax_sdpa_fwd(
+                                dtype_code, p.hd, prefix, prefix, p.causal, p.write_lse, &width);
+                            if (full && width == 32u) {
+                                if (prefix < p.sq) tail = nax_pso;
+                                nax_pso = full;
+                                nax_bq = width;
+                                main_rows = prefix;
+                            }
+                        }
                         id<MTLComputeCommandEncoder> e = mt_enc();
                         [e setComputePipelineState:nax_pso];
                         [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
@@ -3510,12 +3528,19 @@ int32_t marrow_metal_dev_exec(
                         [e setBytes:&p length:sizeof(p) atIndex:5];
                         // The aligned causal kernels run the longest rows first.
                         // Adjacent heads share K/V and finish similar amounts of work.
-                        NSUInteger tiles = (p.sq + nax_bq - 1u) / nax_bq;
+                        NSUInteger tiles = (main_rows + nax_bq - 1u) / nax_bq;
                         NSUInteger heads = p.batch * p.heads;
                         MTLSize grid = p.causal && nax_bq == 32u
                             ? MTLSizeMake(heads, tiles, 1) : MTLSizeMake(tiles, heads, 1);
                         [e dispatchThreadgroups:grid
                             threadsPerThreadgroup:MTLSizeMake((NSUInteger)((nax_bq / 16u) * 32u), 1, 1)];
+                        if (tail) {
+                            p.nax_q_base = main_rows;
+                            [e setComputePipelineState:tail];
+                            [e setBytes:&p length:sizeof(p) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake(1, heads, 1)
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        }
                         return 0;
                     }
                 }
