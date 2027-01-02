@@ -107,7 +107,7 @@ def check_native(row, case, tokens):
         raise ValueError("Unexpected device, precision, offload or allocation.")
 
 
-def audit(rows, cases, tokens, passes, seed, *, warmup_only=False):
+def audit(rows, cases, tokens, passes, seed, *, warmup_only=False, by_case=False):
     """Rebuild the exact schedule before scoring, including all warmup results."""
     if not cases or len({c["id"] for c in cases}) != len(cases):
         raise ValueError("Missing or duplicate case names.")
@@ -115,6 +115,7 @@ def audit(rows, cases, tokens, passes, seed, *, warmup_only=False):
         if c["digest"] != token_digest(c["ids"]):
             raise ValueError("Corrupt reference prompt.")
     expected = {}
+    mismatches = {}
     groups = {c["id"]: [] for c in cases}
     plan = schedule(cases, passes, seed)
     if warmup_only:
@@ -131,15 +132,22 @@ def audit(rows, cases, tokens, passes, seed, *, warmup_only=False):
         if (type(t["prefill_ms"]) not in (int, float) or not 0 < t["prefill_ms"] < math.inf or
                 t["prompt_digest"] != case["digest"] or t["prompt_tokens"] != len(case["ids"])):
             raise ValueError("Wrong Torch input or timing.")
-        ref = case["expected"][:tokens] if case["expected"] else expected.setdefault(key, t["token_ids"])
-        if (not isinstance(t["token_ids"], list) or any(type(i) is not int for i in t["token_ids"])
-                or t["token_ids"] != ref or m["token_ids"] != ref):
-            raise ValueError(f"Token discrepancy on {key}, round {turn}.")
+        a, b = m["token_ids"], t["token_ids"]
+        if (not isinstance(b, list) or len(b) != tokens or any(type(i) is not int or i < 0 for i in b)
+                or expected.setdefault(key, (a, b)) != (a, b)):
+            raise ValueError(f"Missing or unstable output on {key}, round {turn}.")
+        # Cases with a known answer must always reproduce the whole sequence.
+        if case["expected"] and (a != case["expected"][:tokens] or b != a):
+            raise ValueError(f"Reference mismatch on {key}, round {turn}.")
+        if a != b:
+            if not by_case:
+                raise ValueError(f"Token discrepancy on {key}, round {turn}.")
+            mismatches[key] = dict(parity_pass=False, marrow_ids=a, torch_ids=b)
         if turn >= 0:
             groups[key].append(row)
     if warmup_only:
         return
-    return {k: summarize(v) for k, v in groups.items()}
+    return {k: mismatches[k] if k in mismatches else summarize(v) for k, v in groups.items()}
 
 
 def summarize(rows):
@@ -193,7 +201,7 @@ def measure(args, cases, request, rows, stats):
             check_native(row["marrow"], case, args.tokens)
             if turn == -1 and len(rows) == WARMUPS * len(cases):
                 # Require all warmups to agree before collecting any measured pair.
-                audit(rows, cases, args.tokens, args.passes, args.seed, warmup_only=True)
+                audit(rows, cases, args.tokens, args.passes, args.seed, warmup_only=True, by_case=args.by_case)
         stats["after"] = health()
 
 
@@ -244,11 +252,15 @@ def run(args):
             report["batches"].append(batch)
             try:
                 measure(args, group, request, batch["rows"], batch["telemetry"])
-                summaries[tokens] = audit(batch["rows"], group, tokens, args.passes, args.seed)
+                summaries[tokens] = audit(batch["rows"], group, tokens, args.passes, args.seed,
+                                          by_case=args.by_case)
             finally:
                 save(args.out, report)
             print("Verified", args.peer, tokens, len(batch["rows"]), flush=True)
-    report.update(complete=True, summary=summaries)
+    failed = [name for batch in summaries.values() for name, row in batch.items() if row.get("parity_pass") is False]
+    report.update(complete=True, summary=summaries, parity_pass=not failed, failed_cases=failed)
+    if failed:
+        print("OUTPUT MISMATCH, no suite ranking:", failed, file=sys.stderr)
     save(args.out, report)
 
 
@@ -261,5 +273,7 @@ if __name__ == "__main__":
     p.add_argument("--peer", choices=("gqa", "sdpa"), required=True)
     p.add_argument("--passes", type=int, default=24)
     p.add_argument("--seed", type=int, default=38179)
+    p.add_argument("--by-case", action="store_true",
+                   help="Preserve mismatched challenge cases without scoring them. Never produce a suite ranking.")
     p.add_argument("--revision", help="Source SHA when running from a git archive")
     run(p.parse_args())

@@ -15,7 +15,7 @@ else:
     import bench_cuda_prefill as bench
 
 
-def check_peer(data, name, cases):
+def check_peer(data, name, cases, by_case):
     info = data["peer"]
     if (data["complete"] is not True or data["warmups"] != bench.WARMUPS
             or data["context"] != bench.CONTEXT or data["model_sha256"] != bench.MODEL_SHA
@@ -30,7 +30,7 @@ def check_peer(data, name, cases):
         count = batch["tokens"]
         group = cases if count == 1 else [c for c in cases if c["expected"]]
         rows = batch["rows"]
-        summary = bench.audit(rows, group, count, data["passes"], data["seed"])
+        summary = bench.audit(rows, group, count, data["passes"], data["seed"], by_case=by_case)
         if summary != data["summary"][str(count)]:
             raise ValueError(f"{name} summary does not match the raw samples.")
         for r in rows:
@@ -43,6 +43,8 @@ def check_peer(data, name, cases):
                 if not math.isfinite(wall) or r[runtime]["prefill_ms"] > wall + 0.01:
                     raise ValueError(f"Model time exceeds request time for {r['id']}.")
         for key, stats in summary.items():
+            if stats.get("parity_pass") is False:
+                continue
             samples = [r for r in rows if r["id"] == key and r["turn"] >= 0]
             stats["paired_change_pct"] = median(100 * (r["marrow"]["prefill_ms"] /
                                                         r["torch"]["prefill_ms"] - 1) for r in samples)
@@ -51,10 +53,13 @@ def check_peer(data, name, cases):
                 latencies = sorted(r[runtime]["prefill_ms"] for r in samples)
                 stats[runtime + "_p95_ms"] = latencies[math.ceil(0.95 * len(samples)) - 1]
         verified[str(count)] = summary
+    failed = [k for group in verified.values() for k, v in group.items() if v.get("parity_pass") is False]
+    if data.get("parity_pass", True) is not (not failed) or data.get("failed_cases", []) != failed:
+        raise ValueError("Parity status disagrees with raw outputs.")
     return verified, outputs
 
 
-def compare(gqa, sdpa, cases):
+def compare(gqa, sdpa, cases, *, by_case=False):
     for field in ("runner", "cubin", "git", "gpu", "os", "files", "sources", "tokenizer", "model_sha256",
                   "metric", "seed", "passes", "warmups", "context"):
         if gqa[field] != sdpa[field]:
@@ -62,17 +67,20 @@ def compare(gqa, sdpa, cases):
     for field in ("cuda", "torch", "gpu", "decode_attended_limits"):
         if gqa["peer"][field] != sdpa["peer"][field]:
             raise ValueError(f"Different Torch {field} across reports.")
-    g, ids = check_peer(gqa, "gqa", cases)
-    s, ids2 = check_peer(sdpa, "sdpa", cases)
+    g, ids = check_peer(gqa, "gqa", cases, by_case)
+    s, ids2 = check_peer(sdpa, "sdpa", cases, by_case)
     if ids != ids2:
         raise ValueError("Different outputs across attention implementations.")
-    return dict(git=gqa["git"], gpu=gqa["gpu"], pairs_per_case=gqa["passes"], gqa=g, sdpa=s)
+    failed = {key: data.get("failed_cases", []) for key, data in (("gqa", gqa), ("sdpa", sdpa))}
+    return dict(parity_pass=not any(failed.values()), failed_cases=failed, git=gqa["git"], gpu=gqa["gpu"], pairs_per_case=gqa["passes"], gqa=g, sdpa=s)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("gqa", "sdpa", "model"):
         p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--by-case", action="store_true",
+                   help="Show failures alongside scoreable cases. The default requires full output parity.")
     args = p.parse_args()
     data = [json.loads(path.read_bytes()) for path in (args.gqa, args.sdpa)]
     if bench.digest(args.model / "model.safetensors") != bench.MODEL_SHA:
@@ -80,7 +88,7 @@ def main():
     for name in ("tokenizer.json", "config.json", "generation_config.json", "tokenizer_config.json"):
         if bench.digest(args.model / name) != data[0]["files"][name]:
             raise ValueError(f"Different model file {name}.")
-    verified = compare(*data, bench.workloads(args.model))
+    verified = compare(*data, bench.workloads(args.model), by_case=args.by_case)
     print(json.dumps(verified, indent=2, allow_nan=False))
 
 

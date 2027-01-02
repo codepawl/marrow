@@ -90,6 +90,19 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score(self.rows)
 
+    def test_independent_diagnostics_cannot_hide_or_score_disagreements(self):
+        for r in self.rows:
+            if r["id"] == "4":
+                r["torch"]["token_ids"] = [8]
+        with self.assertRaises(ValueError):
+            self.score(self.rows)
+        result = bench.audit(self.rows, self.cases, 1, 24, 19, by_case=True)
+        self.assertEqual(result["3"]["pairs"], 24)
+        self.assertEqual(result["4"], dict(parity_pass=False, marrow_ids=[5], torch_ids=[8]))
+        self.rows[-1]["torch"]["token_ids"] = [1]
+        with self.assertRaises(ValueError):
+            bench.audit(self.rows, self.cases, 1, 24, 19, by_case=True)
+
     def test_reference_layout(self):
         self.assertEqual(bench.TORCH_WEIGHTS, 1192099840)
         self.assertEqual(bench.WEIGHTS, 1192230912)
