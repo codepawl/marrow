@@ -289,13 +289,14 @@ fn turn_budget(prompt: u64, capacity: u64, requested: u64, explicit_limit: bool,
     0u64
 }
 
-fn next_chat_turn(mut messages: Vec<marrow_tokenizer.ChatMessage>, cfmt: Option<marrow_tokenizer.ChatFormat>, system: str, no_think: bool, machine: bool) -> Option<str> needs { std.sys.Stdio, DiskFsSys } {
+fn next_chat_turn(mut messages: Vec<marrow_tokenizer.ChatMessage>, cfmt: Option<marrow_tokenizer.ChatFormat>, system: str, no_think: bool, machine: bool, mut reset_cache: bool) -> Option<str> needs { std.sys.Stdio, DiskFsSys } {
     while true {
         if !machine { std.sys.Stdio.write_out("\n> ") catch { _ => {} } }
         let .Some(line) = read_chat_line() else { return .None }
         if line == "/quit" || line == "/exit" { return .None }
         if line == "/reset" || line == "/clear" {
             messages.clear()
+            reset_cache = true
             if !machine { std.sys.Stdio.write_out("[cache cleared]\n") catch { _ => {} } }
             continue
         }
@@ -1951,9 +1952,11 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         if chat_mode && !machine {
             std.sys.Stdio.write_out("marrow chat ready (${meta.model_type}, ${active_dev_name}). Type /reset or /quit.\n") catch { _ => {} }
         }
+        // A rejected turn must not consume a pending cache reset.
+        let reset_cache = false
         while true {
             let full_prompt = if chat_mode {
-                let .Some(rendered) = next_chat_turn(mut messages, actual_format, chat_system.clone(), no_think, machine) else { break }
+                let .Some(rendered) = next_chat_turn(mut messages, actual_format, chat_system.clone(), no_think, machine, mut reset_cache) else { break }
                 rendered
             } else {
                 render_prompt(actual_format, chat_system, prompt_text, no_think)
@@ -1971,7 +1974,17 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             gen_cfg.max_new_tokens = limit
             let p_ids = Vec.with_capacity<i64>(p_u.len())
             for i in 0u64..p_u.len() { p_ids.push(p_u[i].to_i64()) }
-            let reused_prefix: u64 = if chat_mode {
+            let reused_prefix: u64 = if reset_cache {
+                g.reset() catch {
+                    err => {
+                        emit_error(machine, 7u8, "chat reset failed: ${std.text.show(err)}")
+                        g.close() catch { _ => {} }
+                        return 7u8
+                    }
+                }
+                reset_cache = false
+                0u64
+            } else if chat_mode {
                 g.prepare_prefix_cache(p_ids.view_of()) catch { _ => { g.reset() catch { _ => {} }; 0u64 } }
             } else {
                 0u64
@@ -2072,6 +2085,10 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
                 report_format(mut out, actual_format, no_think)
                 let dch = RunGpuSys.disk_cache_hits()
                 let tdig = fnv1a_tokens_hex(gen_ids.view_of())
+                if chat_mode {
+                    let processed = p_ids.len() - reused_prefix
+                    out.push_str(",\"prefill_tokens\":${processed},\"reused_prefix_tokens\":${reused_prefix}")
+                }
                 out.push_str(",\"load_ms\":${ls},\"prefill_ms\":${ps},\"decode_tok_s\":${ts},\"kv_dtype\":\"${kv_dtype_req}\",\"deterministic\":${deterministic},\"token_digest\":\"${tdig}\",\"weight_bytes\":${meta.weight_bytes},\"kv_bytes\":${meta.kv_bytes},\"disk_cache_hits\":${dch},\"spec_proposed\":${spec_proposed},\"spec_accepted\":${spec_accepted},\"spec_accept_rate\":${rs},\"prompt_tokens\":${p_ids.len()},\"generated_tokens\":${gen_ids.len()},\"token_ids\":[${format_ids_csv(gen_ids.view_of())}],\"text\":")
                 json_string(mut out, text_out)
                 out.push_str("}\n")
