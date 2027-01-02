@@ -18,16 +18,19 @@ from pathlib import Path
 
 HOST = "127.0.0.1"
 QUESTION = "What is the capital of France? Answer with only the city name."
-LONG_PROMPT = "Describe the different fruits. " + "There are a lot of fruits. " * 20
+# The cancellation request must span more than one 512-token prefill chunk.
+LONG_PROMPT = "Describe the different fruits. " + "There are a lot of fruits. " * 100
+LONG_GRAMMAR = "root ::= " + json.dumps("red blue " * 96)
 HEALTH = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 
 
-def chat(prompt: str, stream: bool = False, keep_alive: bool = False) -> bytes:
+def chat(prompt: str, stream: bool = False, keep_alive: bool = False, **options) -> bytes:
     body = json.dumps({
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
         "max_tokens": 2,
         "stream": stream,
+        **options,
     }).encode()
     headers = (
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
@@ -73,12 +76,42 @@ def check_prefill_cancel(port: int) -> None:
     assert b"marrow_kv_pages_used 0\n" in request(port, "/metrics")
 
 
+def check_decode_cancel(port: int) -> None:
+    # Hold the only slot well past the first content delta, independent of EOS.
+    before = generated(port)
+    with socket.create_connection((HOST, port), timeout=20) as client:
+        client.sendall(chat("List colors.", stream=True, max_tokens=128, grammar=LONG_GRAMMAR))
+        with http.client.HTTPResponse(client) as response:
+            response.begin()
+            if response.status != 200:
+                raise AssertionError((response.status, response.read()))
+            for line in response:
+                if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+                    choice = json.loads(line[6:])["choices"][0]
+                    if choice["delta"].get("content"):
+                        break
+            else:
+                raise AssertionError("Expected an ongoing decode before disconnect")
+        reset(client)
+    deadline = time.monotonic() + 3
+    while True:
+        health = json.loads(request(port, "/health"))
+        if time.monotonic() >= deadline:
+            raise AssertionError("Cancelled decode stalled the server or retained its slot")
+        if health["active_slots"] == 0:
+            break
+    count = generated(port) - before
+    if not 0 < count < 128 or b"marrow_kv_pages_used 0\n" not in request(port, "/metrics"):
+        raise AssertionError(("Decode continued or leaked KV pages after disconnect", count))
+
+
 def check_queue(port: int) -> None:
-    # Hold the only slot in prefill. Each health response confirms another dispatch pass.
+    # Hold the only slot through queue admission, even with fast prefill.
+    gate_tokens = 48
     start = generated(port)
     with contextlib.ExitStack() as stack:
         gate = stack.enter_context(socket.create_connection((HOST, port), timeout=10))
-        gate.sendall(chat(LONG_PROMPT, stream=True))
+        gate.sendall(chat(LONG_PROMPT, stream=True, max_tokens=gate_tokens, grammar=LONG_GRAMMAR))
         stream = stack.enter_context(http.client.HTTPResponse(gate))
         stream.begin()
         assert stream.status == 200
@@ -103,8 +136,8 @@ def check_queue(port: int) -> None:
                 assert reply["choices"][0]["message"]["content"] == "The capital"
                 sequence.append(int(reply["id"].rsplit("-", 1)[1]))
         assert sequence == sorted(sequence), sequence
-        # Two tokens per live request, including the gate. The reset client gets none.
-        assert generated(port) - start == 2 * (1 + len(waiting))
+        # Two tokens per live waiter. The reset client gets none.
+        assert generated(port) - start == gate_tokens + 2 * len(waiting)
 
 
 def check_pipeline(port: int) -> None:
@@ -123,7 +156,7 @@ def run_suite(exe: Path, model: Path) -> None:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [str(exe), str(model), "--host", HOST, "--port", str(port),
-               "--max-batch", "1", "--max-seq", "256", "--kv-dtype", "fp16"]
+               "--max-batch", "1", "--max-seq", "1024", "--kv-dtype", "fp16"]
     proc = subprocess.Popen(command, cwd=exe.parent)
     try:
         deadline = time.monotonic() + 30
@@ -136,9 +169,10 @@ def run_suite(exe: Path, model: Path) -> None:
         else:
             raise RuntimeError("Server failed to start")
         check_prefill_cancel(port)
+        check_decode_cancel(port)
         check_queue(port)
         check_pipeline(port)
-        print("PASS queued chat order, cancellation and pipelined keep-alive")
+        print("PASS queued chat order, prefill and decode cancellation and pipelined keep-alive")
     finally:
         if proc.poll() is None:
             proc.terminate()

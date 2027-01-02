@@ -380,6 +380,25 @@ test "serve_http_framing_rejects_bad_content_length_and_malformed_chunks" {
 }
 
 test "serve_tool_calls_string_args_think_strip_and_reasoning_budget_no_close_leak" {
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"parameters\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}}}]"
+    let native = "<tool_call>\n{\"name\":\"calculator\",\"arguments\":{\"expr\":\"21+21\"}}\n</tool_call>"
+    let fenced = "```tool_code\ncalculator(\"21+21\")\n```"
+    let tc = declared_tool_call(native.clone(), "id", tools.clone()).get()?
+    assert(str_has(tc, "21+21"))
+    assert(declared_tool_call(fenced.clone(), "id", tools.clone()).get()? == tc)
+    assert(declared_tool_call(native, "id", "[]").is_none())
+    assert(declared_tool_call("example: ${fenced}", "id", tools.clone()).is_none())
+    assert(declared_tool_call("```tool_code\ncalculator(x + 1)\n```", "id", tools).is_none())
+    let nested = "{\"metadata\":{\"arguments\":{\"wrong\":0}},\"name\":\"f\",\"arguments\":{\"right\":1}}"
+    let picked = format_tool_calls_array(nested, "id").get()?
+    assert(str_has(picked, "right") && !str_has(picked, "wrong"))
+    assert(format_tool_calls_array("{\"name\":\"a\",\"name\":\"b\"}", "id").is_none())
+    let failure = generation_error(true, true, "prefill", -51i32)
+    assert(failure.starts_with("data: {\"error\":") && str_has(failure, "Metal command buffer failed"))
+    assert(str_has(failure, "\n\ndata: [DONE]\n\n"))
+    assert(str_has(generation_error(false, true, "decode", -5i32), "context capacity exceeded"))
+    assert(str_has(generation_error(true, true, "prefill", -6i32), "no free KV pages"))
+
     let tc_str = format_tool_calls_array("{\"name\":\"lookup\",\"arguments\":\"{\\\"id\\\":7}\"}", "call_s").get()?
     assert(str_has(tc_str, "\"name\":\"lookup\""))
     assert(str_has(tc_str, "\\\"id\\\":7"))

@@ -342,6 +342,12 @@ def make_rand(count: int, seed: int, scale: float = 0.08) -> list[float]:
 def write_mini_tokenizer(dst: Path, vocab_size: int = 64) -> None:
     vocab = {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2}
     toks = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "hello", "world", "user", "assistant", "\n", " ", "city", "Hanoi", "{", "}", "\"", ":", ",", "a", "b", "c", "d"]
+    # A constrained decoder may select "c" instead of "city". Every
+    # prefix it admits must still have a path to complete the tool call.
+    extra = ["name", "arguments", "get_weather"]
+    extra.extend(ch for ch in dict.fromkeys("nameargumentsget_weathercityHanoi") if ch not in toks)
+    if vocab_size >= len(toks) + len(extra):
+        toks.extend(extra)
     for index, token in enumerate(toks):
         vocab[token] = index
     for index in range(len(vocab), vocab_size):
@@ -491,9 +497,16 @@ def test_serve_suite(serve_exe: Path, model_dir: Path, dim: int) -> dict[str, ob
             resp = stream_conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
             stream_conn.close()
-            has_done = "data: [DONE]" in raw
-            n_data = raw.count("data: {")
-            return (resp.status, has_done, n_data)
+            data = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
+            if not data or data[-1] != "[DONE]":
+                raise AssertionError(("truncated SSE", raw[-240:]))
+            events = [json.loads(line) for line in data[:-1]]
+            if not events or any("error" in event for event in events):
+                raise AssertionError(("SSE generation failed", events[-2:]))
+            reasons = [item["choices"][0]["finish_reason"] for item in events]
+            if any(reasons[:-1]) or reasons[-1] not in ("stop", "length"):
+                raise AssertionError(("unexpected SSE finish", reasons))
+            return (resp.status, True, len(events))
 
         start_time = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
@@ -540,8 +553,15 @@ def test_serve_suite(serve_exe: Path, model_dir: Path, dim: int) -> dict[str, ob
             {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
             {"type": "function", "function": {"name": "add_nums", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}}},
         ]
-        tool_resp = chat_sync({"tools": tools_payload, "max_tokens": 16})
-        assert "tool_calls" in tool_resp["choices"][0]["message"] or tool_resp["choices"][0]["message"]["content"] is not None
+        literal = '{"name":"get_weather","arguments":{"city":"Hanoi"}}'
+        tool_resp = chat_sync({"tools": tools_payload, "max_tokens": 64,
+                               "grammar": "root ::= " + json.dumps(literal)})
+        choice = tool_resp["choices"][0]
+        calls = choice["message"].get("tool_calls") or []
+        if (choice["finish_reason"] != "tool_calls" or len(calls) != 1
+                or calls[0]["function"]["name"] != "get_weather"
+                or json.loads(calls[0]["function"]["arguments"]) != {"city": "Hanoi"}):
+            raise AssertionError(("missing structured tool call", choice))
 
         # 7. Embeddings return L2-normalized [dim] WITHOUT dropping prefix_cache_hits
         emb_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)

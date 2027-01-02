@@ -214,6 +214,105 @@ fn strip_leading_think_block(text: str) -> str {
     }
 }
 
+/// Report a failure on the response already negotiated with the client.
+pub fn generation_error(stream: bool, metal: bool, phase: str, code: i32) -> str {
+    let detail = if metal && code == -5i32 { "context capacity exceeded" }
+        else if metal && code == -6i32 { "no free KV pages" }
+        else if metal && code == -51i32 { "Metal command buffer failed" }
+        else { "backend error" }
+    let error = std.bytes.Bytes.new()
+    error.push_str("{\"error\":{\"type\":\"server_error\",\"message\":")
+    push_json_string(mut error, "${phase} failed: ${detail} (${code})")
+    error.push_str(",\"code\":${code}}}")
+    let body = std.bytes.Bytes.into_str_lossy(move error)
+    if stream {
+        let event = build_sse_event(body)
+        return "${event}data: [DONE]\n\n"
+    }
+    build_http_response(500u32, "Internal Server Error", "application/json", body)
+}
+
+fn tool_trim(text: str) -> str {
+    let bs = std.bytes.of_str(text)
+    let lo = 0u64
+    let hi = bs.len()
+    while lo < hi && ws(bs[lo]) { lo += 1u64 }
+    while hi > lo && ws(bs[hi - 1u64]) { hi -= 1u64 }
+    slice_to_str(bs, lo, hi)
+}
+
+// Only translate one positional JSON string for an unambiguous one-string schema.
+// Never evaluate generated code or interpret arbitrary expressions.
+fn single_string_call(func: std.json.DocNode, name: str, arg: str) -> Option<str> {
+    let .Some(params) = func.get("parameters") else { return .None }
+    let .Some(props) = params.get("properties") else { return .None }
+    let .Some(req) = params.get("required") else { return .None }
+    if props.kind() != std.json.Kind.Object || req.kind() != std.json.Kind.Array { return .None }
+    let props_it = props.fields()
+    let .Some(field) = props_it.next(props) else { return .None }
+    let key = field.key_str()
+    let .Some(kind) = field.value.get("type") else { return .None }
+    if (kind.as_str() ?? "") != "string" || props_it.next(props).is_some() { return .None }
+    let req_it = req.elems()
+    let .Some(first) = req_it.next(req) else { return .None }
+    if (first.as_str() ?? "") != key || req_it.next(req).is_some() { return .None }
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(arg)) catch { _ => return .None }
+    let .Some(value) = doc.root().as_str() else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    push_json_string(mut out, name)
+    out.push_str(",\"arguments\":{")
+    push_json_string(mut out, key)
+    out.push_byte(58u8)
+    push_json_string(mut out, value)
+    out.push_str("}}")
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Accept a whole tool response only when its name is declared in the request.
+pub fn declared_tool_call(text: str, call_id: str, tools: str) -> Option<str> {
+    let clean = tool_trim(strip_leading_think_block(text))
+    let raw = std.bytes.of_str(clean.clone())
+    let name = ""
+    let arg = ""
+    let body = clean.clone()
+    let fenced = clean.starts_with("```tool_code")
+    if fenced {
+        if raw.len() <= 15u64 || !ws(raw[12u64]) || !clean.ends_with("```") { return .None }
+        let inner = tool_trim(slice_to_str(raw, 12u64, raw.len() - 3u64))
+        if !inner.ends_with(")") { return .None }
+        let pair = std.text.split_once(inner, "(") catch { _ => return .None }
+        name = tool_trim(pair.before)
+        let rest = std.bytes.of_str(pair.after)
+        if rest.len() < 3u64 { return .None }
+        arg = tool_trim(slice_to_str(rest, 0u64, rest.len() - 1u64))
+    } else {
+        if clean.starts_with("<tool_call>") {
+            if raw.len() <= 23u64 || !clean.ends_with("</tool_call>") { return .None }
+            body = tool_trim(slice_to_str(raw, 11u64, raw.len() - 12u64))
+        }
+        let call = std.json.Doc.parse_bytes(std.bytes.of_str(body.clone())) catch { _ => return .None }
+        let .Some(n) = call.root().get("name") else { return .None }
+        name = n.as_str() ?? ""
+    }
+    if name.is_empty() { return .None }
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(tools)) catch { _ => return .None }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array { return .None }
+    let it = root.elems()
+    while it.next(root) is .Some(item) {
+        let func = item.get("function") ?? item
+        let .Some(n) = func.get("name") else { continue }
+        if (n.as_str() ?? "") != name { continue }
+        if fenced {
+            let .Some(obj) = single_string_call(func, name, arg) else { return .None }
+            body = obj
+        }
+        return format_tool_calls_array(body, call_id)
+    }
+    .None
+}
+
 /// Extract `{"name":"...","arguments":{...}}` into OpenAI `tool_calls` JSON when valid.
 pub fn format_tool_calls_array(raw_json: str, call_id: str) -> Option<str> {
     let clean_json = strip_leading_think_block(raw_json)
@@ -221,55 +320,40 @@ pub fn format_tool_calls_array(raw_json: str, call_id: str) -> Option<str> {
     let root = doc.root()
     let .Some(nv) = root.get("name") else { return .None }
     let .Some(fname) = nv.as_str() else { return .None }
+    // Scan only top-level fields. Preserve raw object bytes and refuse
+    // duplicate dispatch keys instead of forwarding ambiguous arguments.
+    let c = Cursor { data: std.bytes.of_str(clean_json), pos: 0u64 }
+    if !expect(mut c, 123u8) { return .None }
     let args_s = "{}"
-    let raw_bs = std.bytes.of_str(clean_json)
-    // Locate raw arguments JSON span for lossless forwarding, or accept stringified JSON arguments.
-    if root.get("arguments") is .Some(av) {
-        if av.as_str() is .Some(str_args) {
-            args_s = str_args.clone()
-        } else {
-            let key_tag = "\"arguments\""
-            let kb = std.bytes.of_str(key_tag)
-            if raw_bs.len() > kb.len() {
-                for i in 0u64..(raw_bs.len() - kb.len()) {
-                    let ok = true
-                    for j in 0u64..kb.len() {
-                        if raw_bs[i + j] != kb[j] { ok = false; break }
-                    }
-                    if ok {
-                        let p = i + kb.len()
-                        while p < raw_bs.len() && (raw_bs[p] == 32u8 || raw_bs[p] == 9u8 || raw_bs[p] == 10u8 || raw_bs[p] == 13u8 || raw_bs[p] == 58u8) { p += 1u64 }
-                        if p < raw_bs.len() && raw_bs[p] == 123u8 {
-                            let depth: i64 = 0i64
-                            let in_s = false
-                            let esc = false
-                            let s0 = p
-                            while p < raw_bs.len() {
-                                let ch = raw_bs[p]
-                                if in_s {
-                                    if esc { esc = false }
-                                    else if ch == 92u8 { esc = true }
-                                    else if ch == 34u8 { in_s = false }
-                                } else {
-                                    if ch == 34u8 { in_s = true }
-                                    else if ch == 123u8 { depth += 1i64 }
-                                    else if ch == 125u8 {
-                                        depth -= 1i64
-                                        if depth == 0i64 { p += 1u64; break }
-                                    }
-                                }
-                                p += 1u64
-                            }
-                            let ab = std.bytes.Bytes.new()
-                            for k in s0..p { ab.push_byte(raw_bs[k]) }
-                            args_s = std.bytes.Bytes.into_str_lossy(move ab)
-                        }
-                        break
-                    }
-                }
-            }
+    let saw_args = false
+    let saw_name = false
+    while !expect(mut c, 125u8) {
+        let key = parse_str(mut c) catch { _ => return .None }
+        if !expect(mut c, 58u8) { return .None }
+        if key == "name" {
+            if saw_name { return .None }
+            saw_name = true
         }
+        if key == "arguments" {
+            if saw_args { return .None }
+            saw_args = true
+            let raw_arg = parse_raw_slice(mut c) catch { _ => return .None }
+            let .Some(av) = root.get("arguments") else { return .None }
+            if av.kind() == std.json.Kind.Object {
+                args_s = raw_arg
+            } else {
+                let .Some(encoded) = av.as_str() else { return .None }
+                let args = std.json.Doc.parse_bytes(std.bytes.of_str(encoded.clone())) catch { _ => return .None }
+                if args.root().kind() != std.json.Kind.Object { return .None }
+                args_s = encoded
+            }
+        } else {
+            skip_value(mut c) catch { _ => return .None }
+        }
+        if expect(mut c, 125u8) { break }
+        if !expect(mut c, 44u8) { return .None }
     }
+    if !saw_name { return .None }
     let out = std.bytes.Bytes.new()
     out.push_str("[{\"index\":0,\"id\":")
     push_json_string(mut out, call_id)

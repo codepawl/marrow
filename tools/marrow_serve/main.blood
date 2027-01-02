@@ -458,6 +458,7 @@ struct ActiveGen {
     gbnf_prefix: str
     lora_adapter_id: i32
     has_tools: bool
+    tools_json: str
     schema: marrow_grammar.GrammarSchema
     gstate: marrow_grammar.GrammarState
     gcfg: marrow_nn.GenerateConfig
@@ -571,7 +572,8 @@ fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll
     if total == 0u64 { return true }
     let f = std.os.from_raw(raw_fd)
     let offset: u64 = 0u64
-    let deadline_ns = std.perf.now_ns() + 5_000_000_000u64
+    // A slow SSE reader must not block every other slot on the event loop.
+    let deadline_ns = std.perf.now_ns() + 20_000_000u64
     let wp_opt: Option<std.sys.Poller> = .None
     let w_evs = Vec.with_capacity<std.sys.PollEvent>(4u64)
     let ok = true
@@ -597,7 +599,7 @@ fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll
         match move wp_opt {
             .Some(p) => {
                 w_evs.clear()
-                let _ = std.sys.Poll.wait(mut p, mut w_evs, .Some(50_000_000u64)) catch { _ => 0u64 }
+                let _ = std.sys.Poll.wait(mut p, mut w_evs, .Some(2_000_000u64)) catch { _ => 0u64 }
                 wp_opt = .Some(move p)
             }
             .None => {
@@ -605,7 +607,7 @@ fn send_raw_ok(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Poll
                     let p = std.sys.Poll.open()?
                     std.sys.Poll.register(mut p, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Writable))?
                     w_evs.clear()
-                    let _ = std.sys.Poll.wait(mut p, mut w_evs, .Some(50_000_000u64)) catch { _ => 0u64 }
+                    let _ = std.sys.Poll.wait(mut p, mut w_evs, .Some(2_000_000u64)) catch { _ => 0u64 }
                     .Some(move p)
                 } catch {
                     _ => .None
@@ -740,7 +742,7 @@ fn format_choice_object_json(ag: view ActiveGen, text_out: str, index: u64) -> s
     out.push_str("{\"index\":${index},\"message\":{\"role\":\"assistant\"")
     let fin_reason = ag.finish_reason.clone()
     let tc_opt: Option<str> = if ag.has_tools {
-        marrow_serve.format_tool_calls_array(text_out.clone(), "call_${ag.request_id}_${index}")
+        marrow_serve.declared_tool_call(text_out.clone(), "call_${ag.request_id}_${index}", ag.tools_json.clone())
     } else {
         .None
     }
@@ -1998,6 +2000,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         gbnf_prefix: "",
                                         lora_adapter_id: lora_id_x,
                                         has_tools: false,
+                                        tools_json: "",
                                         schema: marrow_grammar.GrammarSchema.any_json(),
                                         gstate: marrow_grammar.GrammarState.new(marrow_grammar.GrammarSchema.any_json()),
                                         gcfg: move gcfg,
@@ -2058,11 +2061,18 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 let tc_choice = creq.tool_choice.clone()
                                 let has_tools = !creq.tools_json.is_empty() && tc_choice != "none"
                                 let msgs_ext = Vec.with_capacity<marrow_tokenizer.ChatMessageExt>(creq.messages.len() + 1u64)
+                                let tool_defs = if !has_tools { "" }
+                                    else if !creq.tool_choice_name.is_empty() {
+                                        filter_single_tool_json(creq.tools_json.clone(), creq.tool_choice_name.clone()) ?? ""
+                                    } else { creq.tools_json.clone() }
+                                let tool_prompt = if has_tools && meta.model_type.starts_with("qwen") {
+                                    "# Tools\n\n<tools>\n${tool_defs}\n</tools>\n\nFor a function call, reply with <tool_call>\n{\"name\": \"function name\", \"arguments\": {}}\n</tool_call>. Use only a listed function and its named parameters."
+                                } else { "Available tools (JSON):\n${tool_defs}" }
                                 let injected_tools = false
                                 for mi in 0u64..creq.messages.len() {
                                     let content_m = creq.messages[mi].content.clone()
                                     if has_tools && !injected_tools && creq.messages[mi].role == "system" {
-                                        content_m = "${content_m}\n\nAvailable tools (JSON):\n${creq.tools_json}"
+                                        content_m = "${content_m}\n\n${tool_prompt}"
                                         injected_tools = true
                                     }
                                     msgs_ext.push(marrow_tokenizer.ChatMessageExt {
@@ -2076,7 +2086,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                     let with_sys = Vec.with_capacity<marrow_tokenizer.ChatMessageExt>(msgs_ext.len() + 1u64)
                                     with_sys.push(marrow_tokenizer.ChatMessageExt {
                                         role: "system",
-                                        content: "Available tools (JSON):\n${creq.tools_json}",
+                                        content: "${tool_prompt}",
                                         tool_call_id: "",
                                         tool_calls_json: "",
                                     })
@@ -2103,14 +2113,8 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                             _ => { schema_err = "invalid json_schema"; marrow_grammar.GrammarSchema.any_json() }
                                         }
                                     } else if force_tool_grammar {
-                                        let tools_src = if !creq.tool_choice_name.is_empty() {
-                                            match filter_single_tool_json(creq.tools_json.clone(), creq.tool_choice_name.clone()) {
-                                                .Some(one) => move one
-                                                .None => { schema_err = "tool_choice function not found in tools"; "" }
-                                            }
-                                        } else {
-                                            creq.tools_json.clone()
-                                        }
+                                        let tools_src = tool_defs.clone()
+                                        if tools_src.is_empty() { schema_err = "tool_choice function not found in tools" }
                                         if schema_err.is_empty() {
                                             schema = marrow_grammar.compile_openai_tools_json(std.bytes.of_str(tools_src)) catch {
                                                 _ => { schema_err = "invalid tools schema"; marrow_grammar.GrammarSchema.any_json() }
@@ -2189,6 +2193,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         gbnf_prefix: "",
                                         lora_adapter_id: lora_id_c,
                                         has_tools: has_tools,
+                                        tools_json: tool_defs,
                                         schema: move schema,
                                         gstate: move gstate,
                                         gcfg: move gcfg,
@@ -2313,6 +2318,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                         gbnf_prefix: "",
                                         lora_adapter_id: lora_id_t,
                                         has_tools: false,
+                                        tools_json: "",
                                         schema: marrow_grammar.GrammarSchema.any_json(),
                                         gstate: marrow_grammar.GrammarState.new(marrow_grammar.GrammarSchema.any_json()),
                                         gcfg: move gcfg,
@@ -2395,7 +2401,10 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 let gi = (sched_cursor + step_i) % glen
                 if !gens[gi].active { continue }
                 let fd_raw = gens[gi].raw_fd
-                if read_inbox(fd_raw, mut gens[gi].inbox) is .Failed {
+                // EOF can be a valid HTTP half-close. A reset or an oversized
+                // pipelined request must release its slot before the next GPU step.
+                let state = read_inbox(fd_raw, mut gens[gi].inbox)
+                if state is .Failed || state is .Oversized {
                     close_raw_fd(fd_raw)
                     let _ = ServeGpuSys.kv_batch_reset_slot(batch_pool, gens[gi].slot)
                     gens[gi].active = false
@@ -2410,9 +2419,8 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                     let pslice = gens[gi].prompt_ids.view_of()[gens[gi].prefill_idx..(gens[gi].prefill_idx + chunk)]
                     let prc = ServeGpuSys.kv_batch_prefill_slot(batch_pool, gens[gi].slot, pslice, chunk)
                     if prc != 0i32 {
-                        if !gens[gi].stream_sse {
-                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_http_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"prefill failed: ${prc}\"}"))
-                        }
+                        let failure = marrow_serve.generation_error(gens[gi].stream_sse, !has_cuda, "prefill", prc)
+                        let _ = send_raw_ok(gens[gi].raw_fd, failure)
                         serve_metrics.http_errors_total += 1u64
                         close_raw_fd(gens[gi].raw_fd)
                         let _ = ServeGpuSys.kv_batch_reset_slot(batch_pool, gens[gi].slot)
@@ -2475,9 +2483,8 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                 if brc != 0i32 {
                     for bi in 0u64..bn {
                         let gi = b_gidx[bi]
-                        if !gens[gi].stream_sse {
-                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_http_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"batch step failed: ${brc}\"}"))
-                        }
+                        let failure = marrow_serve.generation_error(gens[gi].stream_sse, !has_cuda, "decode", brc)
+                        let _ = send_raw_ok(gens[gi].raw_fd, failure)
                         serve_metrics.http_errors_total += 1u64
                         close_raw_fd(gens[gi].raw_fd)
                         let _ = ServeGpuSys.kv_batch_reset_slot(batch_pool, gens[gi].slot)
@@ -2605,7 +2612,7 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 for fi in 0u64..fb.len() {
                                     let b0 = fb[fi]
                                     if b0 == 32u8 || b0 == 9u8 || b0 == 10u8 || b0 == 13u8 { continue }
-                                    gens[gi].buffer_tools = b0 == 123u8
+                                    gens[gi].buffer_tools = b0 == 123u8 || b0 == 60u8 || b0 == 96u8
                                     gens[gi].tool_stream_decided = true
                                     break
                                 }
@@ -2668,13 +2675,21 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
                                 park_or_reset_prompt(mut radix, batch_pool, gens[gi].slot, gens[gi].prompt_ids.view_of(), gens[gi].lora_adapter_id)
                                 if (gens[gi].buffer_tools || !gens[gi].tool_stream_decided) && !text_out.is_empty() {
                                     if gens[gi].buffer_tools {
-                                        if marrow_serve.format_tool_calls_array(text_out.clone(), "call_${gens[gi].request_id}") is .Some(tc_json) {
+                                        if marrow_serve.declared_tool_call(text_out.clone(), "call_${gens[gi].request_id}", gens[gi].tools_json.clone()) is .Some(tc_json) {
                                             let tc_chunk = marrow_serve.format_sse_tool_calls_chunk_for(gens[gi].request_id.clone(), model_id.clone(), tc_json)
                                             let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(tc_chunk))
                                             gens[gi].finish_reason = "tool_calls"
                                         } else {
-                                            let c_chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), text_out)
-                                            let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(c_chunk))
+                                            let (reason, answer) = gens[gi].reasoning_parser.push_delta(text_out)
+                                            let (rt, ct) = gens[gi].reasoning_parser.flush()
+                                            if !reason.is_empty() || !rt.is_empty() {
+                                                let chunk = marrow_serve.format_sse_reasoning_chunk_for(gens[gi].request_id.clone(), model_id.clone(), "${reason}${rt}")
+                                                let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(chunk))
+                                            }
+                                            if !answer.is_empty() || !ct.is_empty() {
+                                                let chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), "${answer}${ct}")
+                                                let _ = send_raw_ok(gens[gi].raw_fd, marrow_serve.build_sse_event(chunk))
+                                            }
                                         }
                                     } else {
                                         let c_chunk = marrow_serve.format_sse_chunk_for(gens[gi].request_id.clone(), model_id.clone(), text_out)
