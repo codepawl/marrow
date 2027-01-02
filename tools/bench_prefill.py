@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -24,14 +25,48 @@ def digest(file):
 def inputs(args):
     prompts = json.loads(args.prompts.read_bytes())
     if not prompts or not isinstance(prompts, list) or not all(
-            isinstance(p, str) and p and p[0] != "/" and not any(c in p for c in "\n\r\0") for p in prompts):
+            isinstance(p, str) and p and p == p.strip() and p[0] != "/" and p.isprintable() for p in prompts):
         raise ValueError("Provide a JSON list of single-line prompts without chat commands.")
     return prompts
 
 
-def schedule(count, passes):
-    # The first pass exercises every shape before any warm measurements.
-    return [(turn, (i + turn) % count) for turn in range(passes + 1) for i in range(count)]
+def token_digest(ids):
+    """Match the little-endian uint64 FNV-1a digest from marrow_run."""
+    h = 14695981039346656037
+    for token in ids:
+        for byte in token.to_bytes(8, "little"):
+            h = ((h ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return f"{h:016x}"
+
+
+def validate_independent(row, tokens, context, *, single=False):
+    n = row.get("prompt_tokens")
+    ids = row.get("token_ids")
+    signature = row.get("prompt_digest")
+    if (type(n) is not int or n <= 0 or n + tokens > context or
+            not isinstance(signature, str) or len(signature) != 16 or
+            any(c not in "0123456789abcdef" for c in signature)):
+        raise ValueError("Invalid prompt identity or context overflow.")
+    if not single and (type(row.get("prefill_tokens")) is not int or row["prefill_tokens"] != n
+                       or type(row.get("reused_prefix_tokens")) is not int or row["reused_prefix_tokens"] != 0):
+        raise ValueError("Missing full prefill evidence or contaminated prefix cache.")
+    if (not isinstance(ids, list) or len(ids) != tokens or
+            any(type(i) is not int or i < 0 for i in ids)):
+        raise ValueError("Invalid output IDs or early stop.")
+    if row.get("status") != "ok" or row.get("deterministic") is not True or row.get("chat_format") != "raw":
+        raise ValueError("Expected deterministic raw generation.")
+    if row.get("generated_tokens") != tokens or row.get("token_digest") != token_digest(ids):
+        raise ValueError("Inconsistent output token accounting.")
+    for k in ("prefill_ms", "decode_tok_s") if tokens > 1 else ("prefill_ms",):
+        v = row.get(k)
+        if type(v) not in (float, int) or not math.isfinite(v) or v <= 0:
+            raise ValueError(f"Invalid timing for {k}.")
+
+
+def schedule(count, passes, single=False):
+    # The second visit can trigger graph capture. Keep all startup passes separate.
+    return [(turn, (i + turn) % count) for turn in range(1 if single else -2, passes + 1)
+            for i in range(count)]
 
 
 def native(args, exe, prompts, order):
@@ -58,7 +93,10 @@ def native(args, exe, prompts, order):
             rows.extend(execute([*cmd, "--prompt", prompts[i]], None))
     else:
         rows = execute(cmd, stream.encode("utf8"))
+    if len(rows) != len(order):
+        raise RuntimeError("Incomplete response stream.")
     for row in rows:
+        validate_independent(row, args.tokens, args.context, single=args.single)
         if row["device"] != args.device or row.get("cpu_layers", 0) or row.get("gpu_layers") is not None:
             raise RuntimeError("Expected the whole model on the requested device.")
         if args.device == "cuda" and not (row["weight_bytes"] and row["kv_bytes"]):
@@ -87,7 +125,7 @@ def run_torch(args):
         raise RuntimeError("PyTorch parameter placement or precision mismatch.")
     tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
     tokenized = [tokenizer.encode(p, add_special_tokens=False).ids for p in inputs(args)]
-    prompts = [torch.tensor([ids], device=args.device) for ids in tokenized]
+    prompts = [torch.tensor([ids], pin_memory=cuda) for ids in tokenized]
     params = inspect.signature(model.forward).parameters
     cache_key = "past_key_values" if "past_key_values" in params else "cache"
     keep = "logits_to_keep" if "logits_to_keep" in params else "num_logits_to_keep"
@@ -105,9 +143,9 @@ def run_torch(args):
     @torch.inference_mode()
     def trial(prompt):
         cache = None
-        ids = prompt
         outputs = []
         start = perf_counter_ns()
+        ids = prompt.to(args.device, non_blocking=cuda)
         for i in range(args.tokens):
             result = model(input_ids=ids, use_cache=True, **{cache_key:cache}, **extra)
             cache = getattr(result, cache_key)
@@ -127,7 +165,7 @@ def run_torch(args):
         if hasattr(cache, "get_seq_length") and int(cache.get_seq_length()) != prompt.size(1) + len(tokens) - 1:
             raise RuntimeError("Unexpected KV cache length.")
         return dict(prefill_ms=(boundary-start)/1e6, decode_tok_s=(len(tokens)-1)*1e9/(end-boundary),
-                    prompt_tokens=prompt.size(1), token_ids=tokens)
+                    prompt_tokens=prompt.size(1), prompt_digest=token_digest(prompt[0].tolist()), token_ids=tokens)
 
     rows = [trial(prompts[i]) for _, i in schedule(len(prompts), args.passes)]
     print(json.dumps([info, rows], allow_nan=False))
@@ -143,6 +181,8 @@ def torch_child():
 
 
 def summarize(rows):
+    if not rows or not all(r["matches"] for r in rows):
+        raise ValueError("Refusing to score missing or mismatched runs.")
     result = {}
     for engine in sorted({r["engine"] for r in rows}):
         group = [r for r in rows if r["engine"] == engine]
@@ -161,12 +201,12 @@ def summarize(rows):
 
 def compare(args):
     prompts = inputs(args)
-    order = schedule(len(prompts), args.passes)
+    order = schedule(len(prompts), args.passes, args.single)
     runners = {"before":args.baseline, "marrow":args.runner}
     if not args.native_only:
         runners["torch"] = None
     report = dict(system=platform.platform(), device=args.device, dtype=args.dtype,
-                  mode="single" if args.single else "resident", threads=args.threads,
+                  mode="fresh-process" if args.single else "resident", warmups=0 if args.single else 3, threads=args.threads,
                   context=args.context, tokens=args.tokens, passes=args.passes,
                   prompts=prompts, models={p.name:digest(p) for p in args.model.glob("*.safetensors")
                                          if p.name.startswith("model")},
@@ -189,20 +229,25 @@ def compare(args):
                 raise RuntimeError("Incomplete response stream.")
             report["launches"].append(dict(engine=engine, round=rnd, info=info))
             for j, ((turn, index), sample) in enumerate(zip(order, samples)):
-                row = {k:sample[k] for k in ("prefill_ms","decode_tok_s","token_ids","prompt_tokens")}
+                row = {k:sample[k] for k in ("prefill_ms","decode_tok_s","token_ids","prompt_tokens","prompt_digest")}
                 if args.single:
                     row["wall_ms"] = sample["wall_ms"]
-                if len(row["token_ids"]) != args.tokens or min(row["prefill_ms"], row["decode_tok_s"]) <= 0:
+                if exe and not args.single:
+                    row.update(prefill_tokens=sample["prefill_tokens"], reused_prefix_tokens=sample["reused_prefix_tokens"])
+                if (len(row["token_ids"]) != args.tokens or row["prompt_tokens"] + args.tokens > args.context
+                        or not all(0 < row[k] < math.inf for k in ("prefill_ms", "decode_tok_s"))):
                     raise RuntimeError(f"Expected {args.tokens} tokens and valid timings. Check EOS and context.")
-                prediction = (row["prompt_tokens"],row["token_ids"])
+                prediction = (row["prompt_tokens"], row["prompt_digest"], row["token_ids"])
                 row["matches"] = expected.setdefault(index, prediction) == prediction
                 row.update(engine=engine, index=index, round=rnd, first=j==0)
                 row["pass"] = turn
                 report["runs"].append(row)
-            report["summary"] = summarize(report["runs"])
             report["mismatches"] = sum(not r["matches"] for r in report["runs"])
+            report["complete"] = len(report["launches"]) == len(names) * args.rounds
+            if report["complete"] and not report["mismatches"]:
+                report["summary"] = summarize(report["runs"])
             args.output.write_text(json.dumps(report,allow_nan=False,indent=2),encoding="utf8")
-            print(rnd,engine,report["summary"][engine],report["mismatches"],flush=True)
+            print(rnd, engine, len(samples), report["mismatches"], flush=True)
     if report["mismatches"]:
         raise RuntimeError("Token or length discrepancy. Inspect output before comparing timings.")
 

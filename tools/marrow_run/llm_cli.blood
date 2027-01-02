@@ -2085,6 +2085,8 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
                 report_format(mut out, actual_format, no_think)
                 let dch = RunGpuSys.disk_cache_hits()
                 let tdig = fnv1a_tokens_hex(gen_ids.view_of())
+                let prompt_digest = fnv1a_tokens_hex(p_ids.view_of())
+                out.push_str(",\"prompt_digest\":\"${prompt_digest}\"")
                 if chat_mode {
                     let processed = p_ids.len() - reused_prefix
                     out.push_str(",\"prefill_tokens\":${processed},\"reused_prefix_tokens\":${reused_prefix}")

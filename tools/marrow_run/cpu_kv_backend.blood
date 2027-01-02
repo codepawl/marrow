@@ -1370,6 +1370,8 @@ fn run_generate_cpu(
             out.push_str("{\"status\":\"ok\",\"device\":\"cpu\",\"arch\":")
             json_string(mut out, eng.model_type.clone())
             report_format(mut out, cfmt, no_think)
+            let prompt_digest = fnv1a_tokens_hex(p_ids.view_of())
+            out.push_str(",\"prompt_digest\":\"${prompt_digest}\"")
             if chat_mode { out.push_str(",\"prefill_tokens\":${p_ids.len()},\"reused_prefix_tokens\":0") }
             out.push_str(",\"load_ms\":${ls},\"prefill_ms\":${ps},\"decode_tok_s\":${ts},\"kv_dtype\":\"${kv_dtype_req}\",\"deterministic\":${deterministic},\"token_digest\":\"${tdig}\",\"weight_bytes\":${eng.weight_bytes},\"kv_bytes\":${eng.kv_bytes},\"disk_cache_hits\":0,\"spec_proposed\":0,\"spec_accepted\":0,\"spec_accept_rate\":0.0000,\"prompt_tokens\":${p_ids.len()},\"generated_tokens\":${gen_ids.len()},\"token_ids\":[${format_ids_csv(gen_ids.view_of())}],\"text\":")
             json_string(mut out, final_text.clone())

@@ -17,10 +17,10 @@ import threading
 from time import perf_counter_ns
 
 if __package__:
-    from .bench_prefill import digest, inputs
+    from .bench_prefill import digest, inputs, validate_independent
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from bench_prefill import digest, inputs
+    from bench_prefill import digest, inputs, validate_independent
 
 
 @contextmanager
@@ -106,6 +106,7 @@ def session(args):
 
 
 def validate(data, args):
+    validate_independent(data, args.tokens, args.context)
     if (data["device"] != "cuda" or data.get("cpu_layers", 0) or data.get("gpu_layers") is not None
             or not data["weight_bytes"] or not data["kv_bytes"] or data["kv_dtype"] != "fp16"):
         raise ValueError("Expected resident CUDA weights and an FP16 KV cache.")
@@ -135,11 +136,12 @@ def run(args, prompts):
                 data = send(packet)
                 end = perf_counter_ns()
                 token_hash = validate(data, args)
-                key = (data["prompt_tokens"], token_hash, data["weight_bytes"], data["kv_bytes"])
+                key = (data["prompt_tokens"], token_hash, data["weight_bytes"], data["kv_bytes"], data["prompt_digest"])
                 if expected.setdefault(i, key) != key:
                     raise ValueError(f"Prompt {i + 1} changed output, length or memory allocation.")
                 rows.append(dict(turn=turn, index=i, **snapshot, gap_ms=gap_ms, wall_ms=(end - start) / 1e6,
-                                 prompt_tokens=key[0], output_sha256=token_hash,
+                                 prompt_tokens=key[0], prompt_digest=key[4], output_sha256=token_hash,
+                                 prefill_tokens=data["prefill_tokens"], reused_prefix_tokens=data["reused_prefix_tokens"],
                                  prefill_ms=data["prefill_ms"], decode_tok_s=data["decode_tok_s"]))
             if expected[0][0] <= expected[1][0]:
                 raise ValueError("Put the longer prompt first.")
