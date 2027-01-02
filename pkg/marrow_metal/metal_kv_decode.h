@@ -1613,6 +1613,19 @@ kernel void mt_kv_gqa_sdpa_f32(
     for (uint64_t d = tid; d < p.head_dim; d += 128u) out[out_base + d] *= inv;
 }
 
+// Each lane owns two elements in one row of an Apple SIMD-group 8x8 matrix.
+// Rescale in registers. Staging the accumulator in shared score memory and
+// reloading it after lane-wise writes gave unstable results on M1 Pro.
+template <uint N>
+inline void mt_kv_rescale(thread simdgroup_float8x8 *acc, uint lane, thread const float *corr) {
+    uint row = ((lane >> 1) & 3u) + ((lane >> 4) << 2);
+    float factor = corr[row];
+    for (uint i = 0u; i < N; ++i) {
+        acc[i].thread_elements()[0] *= factor;
+        acc[i].thread_elements()[1] *= factor;
+    }
+}
+
 // Metal 3 simdgroup_half8x8 tiled FlashAttention with FP32 accumulators (BR=32, BC=32).
 template <uint HD>
 inline void mt_kv_flash_attn_impl(
@@ -1738,23 +1751,8 @@ inline void mt_kv_flash_attn_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Rescale o_acc by row_corr via smS (32-col chunks) and accumulate P @ V.
+        if (bc > 0u) mt_kv_rescale<NT>(o_acc, lane, row_corr);
         for (uint ch = 0u; ch < CHUNKS; ++ch) {
-            if (bc > 0u) {
-                simdgroup_store(o_acc[ch * 4u + 0u], smS + sg_r * 36u + 0u, 36u);
-                simdgroup_store(o_acc[ch * 4u + 1u], smS + sg_r * 36u + 8u, 36u);
-                simdgroup_store(o_acc[ch * 4u + 2u], smS + sg_r * 36u + 16u, 36u);
-                simdgroup_store(o_acc[ch * 4u + 3u], smS + sg_r * 36u + 24u, 36u);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint r = 0u; r < 8u; ++r) {
-                    smS[(sg_r + r) * 36u + lane] *= row_corr[r];
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_load(o_acc[ch * 4u + 0u], smS + sg_r * 36u + 0u, 36u);
-                simdgroup_load(o_acc[ch * 4u + 1u], smS + sg_r * 36u + 8u, 36u);
-                simdgroup_load(o_acc[ch * 4u + 2u], smS + sg_r * 36u + 16u, 36u);
-                simdgroup_load(o_acc[ch * 4u + 3u], smS + sg_r * 36u + 24u, 36u);
-            }
             for (uint kk = 0u; kk < 32u; kk += 8u) {
                 simdgroup_half8x8 pm, vm0, vm1, vm2, vm3;
                 simdgroup_load(pm, smP + sg_r * 36u + kk, 36u);
@@ -1970,22 +1968,8 @@ inline void mt_kv_flash_attn_f16_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        if (bc > 0u) mt_kv_rescale<NT>(o_acc, lane, row_corr);
         for (uint ch = 0u; ch < CHUNKS; ++ch) {
-            if (bc > 0u) {
-                simdgroup_store(o_acc[ch * 4u + 0u], smS + sg_r * 36u + 0u, 36u);
-                simdgroup_store(o_acc[ch * 4u + 1u], smS + sg_r * 36u + 8u, 36u);
-                simdgroup_store(o_acc[ch * 4u + 2u], smS + sg_r * 36u + 16u, 36u);
-                simdgroup_store(o_acc[ch * 4u + 3u], smS + sg_r * 36u + 24u, 36u);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint r = 0u; r < 8u; ++r) {
-                    smS[(sg_r + r) * 36u + lane] *= row_corr[r];
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_load(o_acc[ch * 4u + 0u], smS + sg_r * 36u + 0u, 36u);
-                simdgroup_load(o_acc[ch * 4u + 1u], smS + sg_r * 36u + 8u, 36u);
-                simdgroup_load(o_acc[ch * 4u + 2u], smS + sg_r * 36u + 16u, 36u);
-                simdgroup_load(o_acc[ch * 4u + 3u], smS + sg_r * 36u + 24u, 36u);
-            }
             for (uint kk = 0u; kk < 32u; kk += 8u) {
                 simdgroup_half8x8 pm, vm0, vm1, vm2, vm3;
                 simdgroup_load(pm, smP + sg_r * 36u + kk, 36u);
@@ -2103,7 +2087,6 @@ inline void mt_kv_fa256_impl(
     simdgroup_float8x8 o_acc[32];
     for (uint i = 0u; i < 32u; ++i) o_acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     uint sg_r = sg * 8u;
-    uint sgm_r = ((lane >> 1) & 3u) + ((lane >> 4) << 2);
     for (uint64_t bc = 0u; bc < max_valid; bc += BC) {
         for (uint i = tid; i < BC * (HD / 4u); i += NTG) {
             uint r = i / (HD / 4u);
@@ -2169,13 +2152,7 @@ inline void mt_kv_fa256_impl(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float rc = row_corr[sgm_r];
-        if (bc > 0u) {
-            for (uint i = 0u; i < 32u; ++i) {
-                o_acc[i].thread_elements()[0] *= rc;
-                o_acc[i].thread_elements()[1] *= rc;
-            }
-        }
+        if (bc > 0u) mt_kv_rescale<32u>(o_acc, lane, row_corr);
         for (uint kk = 0u; kk < BC; kk += 8u) {
             simdgroup_half8x8 pm;
             simdgroup_load(pm, smP + sg_r * SS + kk, SS);
