@@ -81,6 +81,8 @@ Check [the request handlers](../../tools/marrow_serve/main.blood) before relying
 
 ## 4. Zero-Python MCP Server (`marrow_mcp`)
 
+Use `tools/list` on the running server to choose arguments. For example, call `marrow_quantize` with `{"model_path":"model.safetensors","out_path":"weights-i4.safetensors","mode":"i4","group_size":64}`. Use the CLI for GGUF output. Check [the input size and grouping limits](../../docs/agent-quickstart.md#connect-an-mcp-client) before converting weights.
+
 `marrow_mcp` speaks JSON-RPC 2.0 over stdio with 7 tools (`marrow_info`, `marrow_doctor`, `marrow_models`, `marrow_inspect`, `marrow_fit`, `marrow_generate`, `marrow_quantize`) and no Python, no `.Net`, and no `.Process`. Zero-arg tools accept `arguments: null`, and `marrow_fit` includes `q4_0` KV cache sizing. Point any MCP client at `build/marrow_mcp` (or globally installed `marrow_mcp`). See [client setup and tool arguments](../../docs/agent-quickstart.md#connect-an-mcp-client).
 
 ## 5. `.pt2`, ONNX, and `marrow_aot.py` v3

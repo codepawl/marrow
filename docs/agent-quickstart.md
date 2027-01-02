@@ -26,7 +26,9 @@ Agents working in a different directory can start with the absolute path to `ski
 | `marrow_inspect` | `model_path` (supports GGUF, ONNX, `.mckpt` v2 checkpoint directory with `meta.json`, or raw file) |
 | `marrow_fit` | `model_path`, optional `max_seq` (estimates `fp16`, `int8`, and `q4_0` KV cache budgets) |
 | `marrow_generate` | `model_path`, `tokenizer_path`, `prompt`. Pass `json_schema` as a JSON string. |
-| `marrow_quantize` | `model_path`, `out_path`, optional `mode` (`i4`, `q8_0`, `q4_0`, `q4_k`, `iq4_xs`) and `group_size` |
+| `marrow_quantize` | `model_path`, `out_path`, optional `mode` (`i4`, `int4`, `i8`, `int8`) and `group_size` |
+
+MCP reads GGUF or safetensors up to 4 GiB and writes safetensors. Use a new output path. The default mode is `i8`. For `i4`, use a positive even group size (default 64). Matrices whose width is not divisible by the group size fall back to INT8. Check the resulting tensor shapes and types. For GGUF output, use `marrow_run quantize MODEL --mode q4_0 --out weights.gguf --json`. See `marrow_run quantize --help` for the other GGUF modes.
 
 After a bundle update, restart the MCP server. Verify that `result.serverInfo.version` from `initialize`, the `version` fields of `marrow_info` and `marrow_doctor`, and the installed runner all agree. If they differ, check the absolute command path in the client.
 
