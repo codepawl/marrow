@@ -398,6 +398,11 @@ test "serve_tool_calls_string_args_think_strip_and_reasoning_budget_no_close_lea
     assert(str_has(failure, "\n\ndata: [DONE]\n\n"))
     assert(str_has(generation_error(false, true, "decode", -5i32), "context capacity exceeded"))
     assert(str_has(generation_error(true, true, "prefill", -6i32), "no free KV pages"))
+    let oom = generation_error(true, true, "prefill", -52i32)
+    assert(str_has(oom, "Metal ran out of memory") && str_has(oom, "data: [DONE]"))
+    assert(str_has(generation_error(false, true, "decode", -52i32), "Metal ran out of memory"))
+    assert(str_has(generation_error(true, true, "prefill", -53i32), "buffer allocation failed"))
+    assert(!str_has(generation_error(true, false, "prefill", -52i32), "Metal"))
 
     let tc_str = format_tool_calls_array("{\"name\":\"lookup\",\"arguments\":\"{\\\"id\\\":7}\"}", "call_s").get()?
     assert(str_has(tc_str, "\"name\":\"lookup\""))

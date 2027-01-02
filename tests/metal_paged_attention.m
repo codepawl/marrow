@@ -84,8 +84,27 @@ static int check_tile(unsigned count, unsigned prefix, unsigned groups) {
     return 0;
 }
 
+static int check_failures(void) {
+    NSError *oom = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                      code:MTLCommandBufferErrorOutOfMemory userInfo:nil];
+    NSError *other = [NSError errorWithDomain:NSCocoaErrorDomain code:oom.code userInfo:nil];
+    if (mp_command_error(oom) != -52 || mp_command_error(other) != -51 ||
+        mp_command_error(nil) != -51) return 1;
+    // A split page, a new page, and a repeated slot in a failed command.
+    int32_t table[] = {1, 2, 0}, before[] = {0, -1, 1};
+    uint32_t refs[] = {1, 1, 1}, pos[] = {2, 0, 2};
+    uint64_t slots[] = {0, 1, 0};
+    MetalKvPagedPool p = {.h_block_table = table, .h_page_refcount = refs,
+        .h_slot_pos = pos, .max_blocks_per_seq = 1, .pages_used = 3};
+    mp_rollback_pages(&p, slots, before, 3);
+    return table[0] != 0 || table[1] != -1 || table[2] != 0 ||
+           refs[0] != 2 || refs[1] || refs[2] || p.pages_used != 1;
+}
+
 int main(void) {
     @autoreleasepool {
+        if (check_failures()) return 1;
+        puts("PASS Metal error classification and page rollback");
         if (mt_kv_init_pipelines() != 0) return 1;
         const unsigned cases[][3] = {
             {16, 0, 1}, {31, 15, 2}, {32, 16, 4}, {33, 31, 8},
