@@ -269,16 +269,16 @@ marrow inspect --json
 <!-- CODEPAWL-SPONSORS:START -->
 ## Sponsors
 
-CodePawl open-source tools and datasets stay free under permissive licenses. Sponsors fund GPU compute, hardware testing, and engineering time across GitHub, Hugging Face, and web.
+CodePawl open-source AI tools stay free under permissive licenses. Sponsors fund GPU compute, hardware testing, and engineering time across our active repositories and web benchmarks.
 
 <p align="center">
-  <a href="https://codepawl.com/sponsorship-deck.pdf">
+  <a href="https://codepawl.com/sponsor">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/codepawl/.github/main/sponsors/ecosystem-sponsors-dark.svg">
-      <img alt="CodePawl Ecosystem Sponsors" src="https://raw.githubusercontent.com/codepawl/.github/main/sponsors/ecosystem-sponsors.svg" width="840">
+      <img alt="Sponsor CodePawl" src="https://raw.githubusercontent.com/codepawl/.github/main/sponsors/ecosystem-sponsors.svg" width="840">
     </picture>
   </a>
 </p>
 
-Company sponsorships start at $100/month across all active CodePawl repos and 30 Hugging Face datasets. [View the sponsorship deck (PDF)](https://codepawl.com/sponsorship-deck.pdf) or [sponsor on GitHub](https://github.com/sponsors/codepawl).
+Company sponsorships start at $100/month across all active CodePawl repositories and web. [See sponsorship tiers](https://codepawl.com/sponsor), [sponsor on GitHub](https://github.com/sponsors/codepawl), or [tip on Ko-fi](https://ko-fi.com/codepawl).
 <!-- CODEPAWL-SPONSORS:END -->
