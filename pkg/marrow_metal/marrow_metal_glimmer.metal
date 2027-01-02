@@ -228,7 +228,10 @@ kernel void glm_rmsnorm_f32(
     device const uchar* wptr = w_base + p.w_off;
     bool aligned4 = ((p.w_off & 3ul) == 0ul) && ((p.cols & 3u) == 0u);
 
-    threadgroup float sm[8];
+    threadgroup float sm_sq[8];
+    threadgroup float sm_amax[8];
+    threadgroup float sm_inv;
+    threadgroup float sm_sc;
     float sq = 0.0f;
     if ((p.cols & 3u) == 0u) {
         uint cols4 = p.cols >> 2;
@@ -244,15 +247,15 @@ kernel void glm_rmsnorm_f32(
         }
     }
     sq = simd_sum(sq);
-    if (lane == 0u) sm[sg] = sq;
+    if (lane == 0u) sm_sq[sg] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_sq[lane] : 0.0f;
         t = simd_sum(t);
-        if (lane == 0u) sm[0] = rsqrt(t / (float)p.cols + p.eps);
+        if (lane == 0u) sm_inv = rsqrt(t / (float)p.cols + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = sm[0];
+    float inv = sm_inv;
 
     float amax = 0.0f;
     if (aligned4) {
@@ -279,21 +282,21 @@ kernel void glm_rmsnorm_f32(
 
     if (p.quant_act == 0u) return;
     amax = simd_max(amax);
-    if (lane == 0u) sm[sg] = amax;
+    if (lane == 0u) sm_amax[sg] = amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_amax[lane] : 0.0f;
         t = simd_max(t);
         if (lane == 0u) {
             float raw = max(t / 127.0f, GLIMMER_ACT_SCALE_MIN);
             float sc = (float)((half)raw);
             if (!isfinite(sc)) sc = 65504.0f;
-            sm[0] = sc;
+            sm_sc = sc;
             y_scale[bid] = sc;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sc = sm[0];
+    float sc = sm_sc;
     float inv_sc = 1.0f / sc;
     device char* qr = y_q + base;
     for (uint c = tid; c < p.cols; c += 256u) {
@@ -326,22 +329,25 @@ kernel void glm_rmsnorm_blksum_f32(
     uint cols4 = p.cols >> 2;
     uint nb = p.cols >> 8;
 
-    threadgroup float sm[8];
+    threadgroup float sm_sq[8];
+    threadgroup float sm_amax[8];
+    threadgroup float sm_inv;
+    threadgroup float sm_sc;
     float sq = 0.0f;
     for (uint c = tid; c < cols4; c += 256u) {
         float4 v = x4[c];
         sq += dot(v, v);
     }
     sq = simd_sum(sq);
-    if (lane == 0u) sm[sg] = sq;
+    if (lane == 0u) sm_sq[sg] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_sq[lane] : 0.0f;
         t = simd_sum(t);
-        if (lane == 0u) sm[0] = rsqrt(t / (float)p.cols + p.eps);
+        if (lane == 0u) sm_inv = rsqrt(t / (float)p.cols + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = sm[0];
+    float inv = sm_inv;
 
     if (p.quant_act == 0u) {
         for (uint b = sg; b < nb; b += 8u) {
@@ -366,21 +372,21 @@ kernel void glm_rmsnorm_blksum_f32(
         amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
     }
     amax = simd_max(amax);
-    if (lane == 0u) sm[sg] = amax;
+    if (lane == 0u) sm_amax[sg] = amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_amax[lane] : 0.0f;
         t = simd_max(t);
         if (lane == 0u) {
             float raw = max(t / 127.0f, GLIMMER_ACT_SCALE_MIN);
             float sc = (float)((half)raw);
             if (!isfinite(sc)) sc = 65504.0f;
-            sm[0] = sc;
+            sm_sc = sc;
             y_scale[bid] = sc;
         }
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float inv_sc = 1.0f / sm[0];
+    float inv_sc = 1.0f / sm_sc;
     device char4* q4 = (device char4*)(y_q + base);
     for (uint b = sg; b < nb; b += 8u) {
         uint c0 = (b << 6) + lane;
@@ -437,7 +443,12 @@ kernel void glm_post_add_pre_rms_blksum(
     uint cols4 = p.cols >> 2;
     uint nb = p.cols >> 8;
 
-    threadgroup float sm[8];
+    threadgroup float sm_y[8];
+    threadgroup float sm_x[8];
+    threadgroup float sm_a[8];
+    threadgroup float sm_inv_y;
+    threadgroup float sm_inv_x;
+    threadgroup float sm_sc;
     // 1. RMS of y_in
     float sq_y = 0.0f;
     for (uint c = tid; c < cols4; c += 256u) {
@@ -445,15 +456,15 @@ kernel void glm_post_add_pre_rms_blksum(
         sq_y += dot(v, v);
     }
     sq_y = simd_sum(sq_y);
-    if (lane == 0u) sm[sg] = sq_y;
+    if (lane == 0u) sm_y[sg] = sq_y;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_y[lane] : 0.0f;
         t = simd_sum(t);
-        if (lane == 0u) sm[0] = rsqrt(t / (float)p.cols + p.post_eps);
+        if (lane == 0u) sm_inv_y = rsqrt(t / (float)p.cols + p.post_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_y = sm[0];
+    float inv_y = sm_inv_y;
 
     // 2. x_io += y_in * inv_y * w_post, accumulating RMS of updated x_io in registers
     float sq_x = 0.0f;
@@ -463,15 +474,15 @@ kernel void glm_post_add_pre_rms_blksum(
         sq_x += dot(xn, xn);
     }
     sq_x = simd_sum(sq_x);
-    if (lane == 0u) sm[sg] = sq_x;
+    if (lane == 0u) sm_x[sg] = sq_x;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_x[lane] : 0.0f;
         t = simd_sum(t);
-        if (lane == 0u) sm[0] = rsqrt(t / (float)p.cols + p.pre_eps);
+        if (lane == 0u) sm_inv_x = rsqrt(t / (float)p.cols + p.pre_eps);
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float inv_x = sm[0];
+    float inv_x = sm_inv_x;
 
     // 3. h_out = x_io * inv_x * w_pre (+ optional block sums / INT8 quant)
     if (p.quant_act == 0u) {
@@ -503,21 +514,21 @@ kernel void glm_post_add_pre_rms_blksum(
         amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
     }
     amax = simd_max(amax);
-    if (lane == 0u) sm[sg] = amax;
+    if (lane == 0u) sm_a[sg] = amax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = (lane < 8u) ? sm[lane] : 0.0f;
+        float t = (lane < 8u) ? sm_a[lane] : 0.0f;
         t = simd_max(t);
         if (lane == 0u) {
             float raw = max(t / 127.0f, GLIMMER_ACT_SCALE_MIN);
             float sc = (float)((half)raw);
             if (!isfinite(sc)) sc = 65504.0f;
-            sm[0] = sc;
+            sm_sc = sc;
             h_scale[bid] = sc;
         }
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float inv_sc = 1.0f / sm[0];
+    float inv_sc = 1.0f / sm_sc;
     device char4* q4 = (device char4*)(h_q + base);
     if (p.emit_blksum != 0u) {
         for (uint b = sg; b < nb; b += 8u) {
