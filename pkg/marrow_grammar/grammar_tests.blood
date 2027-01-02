@@ -40,6 +40,22 @@ test "grammar_enum_and_mask_logits" {
     assert(logits[4u64] < -1.0e20f32)
 }
 
+test "grammar_enum_preserves_members_after_json_whitespace" {
+    let schema = compile_json_schema_str(
+        "{\"type\":\"object\",\"properties\":{\"decision\":{\"enum\":[\"ALLOW\", \"DENY\",\n\t\"HOLD\",\r\n \"REVIEW\"]}},\"required\":[\"decision\"],\"additionalProperties\":false}",
+    ) catch { _ => { assert(false); GrammarSchema.any_json() } }
+    let st = GrammarState.new(schema)
+    assert(st.accept_bytes(schema, std.bytes.of_str("{\"decision\":\"")))
+    let pieces = ["ALLOW", "DENY", "HOLD", "REVIEW", "OTHER"]
+    let logits = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    assert(mask_logits(schema, st, pieces, mut logits) == 4u64)
+    assert(logits[0u64] == 1.0f32)
+    assert(logits[1u64] == 2.0f32)
+    assert(logits[2u64] == 3.0f32)
+    assert(logits[3u64] == 4.0f32)
+    assert(logits[4u64] < -1.0e20f32)
+}
+
 test "grammar_array_of_numbers" {
     let schema = compile_json_schema_str(
         "{\"type\":\"array\",\"items\":{\"type\":\"number\"}}",

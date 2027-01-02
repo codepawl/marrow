@@ -502,6 +502,7 @@ fn parse_schema_node_ext(
                 skip_ws(mut c)
                 if !expect_byte(mut c, 93u8) {
                     while true {
+                        skip_ws(mut c)
                         if peek(c) is .Some(34u8) {
                             let ev = parse_json_string(mut c)?
                             enum_vals.push(ev)
