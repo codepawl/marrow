@@ -132,6 +132,67 @@ extern "C" __global__ void e4_kv_paged_rope_append_f16(
     }
 }
 
+// One warp per head. Reproduce the 128-thread RMSNorm reduction tree,
+// then rotate normalized pairs without writing intermediate Q or K rows.
+extern "C" __global__ void e4_kv_paged_norm_rope_f16(
+    const float* q_in, const float* k_in, const float* v_in, float* q_rot,
+    __half* k_pool, __half* v_pool, const int32_t* block_table,
+    const uint32_t* slot_pos, const float* inv_freq, uint64_t batch_n,
+    uint64_t max_blocks, uint64_t heads, uint64_t kv_heads, uint64_t head_dim,
+    float mscale, const float* q_norm, const float* k_norm, float eps
+) {
+    const uint32_t lane = threadIdx.x;
+    const uint64_t b = blockIdx.y;
+    if (b >= batch_n) return;
+    const bool key = blockIdx.x >= heads;
+    const uint64_t h = key ? blockIdx.x - heads : blockIdx.x;
+    const uint64_t off = (b * (key ? kv_heads : heads) + h) * head_dim;
+    const float* row = (key ? k_in : q_in) + off;
+    const float* weight = key ? k_norm : q_norm;
+    float sum[4] = {};
+    #pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t d = lane + i * 32u;
+        if (d < head_dim) sum[i] = row[d] * row[d];
+        if (d + 128u < head_dim) sum[i] = fmaf(row[d + 128u], row[d + 128u], sum[i]);
+    }
+    float sq = (__fadd_rn(sum[0], sum[2]) + __fadd_rn(sum[1], sum[3]));
+    #pragma unroll
+    for (int step = 16; step > 0; step >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, step);
+    }
+    const float inv = rsqrtf(sq / (float)head_dim + eps);
+    const uint32_t pos = slot_pos[b];
+    uint64_t dst = off;
+    if (key) {
+        int32_t pb = block_table[b * max_blocks + pos / E4_PAGE_TOKENS];
+        if (pb < 0) return;
+        dst = (((uint64_t)pb * kv_heads + h) * E4_PAGE_TOKENS + pos % E4_PAGE_TOKENS) * head_dim;
+    }
+    const uint32_t half_d = (uint32_t)head_dim >> 1;
+    for (uint32_t j = lane; j < half_d; j += 32u) {
+        const float angle = (float)pos * inv_freq[j];
+        const float cs = cosf(angle) * mscale;
+        const float sn = sinf(angle) * mscale;
+        const float x = row[j] * inv * weight[j];
+        const float y = row[j + half_d] * inv * weight[j + half_d];
+        const float a = x * cs - y * sn;
+        // Preserve the distinct Q and K multiply-add order from the
+        // unfused CUDA path before rounding keys to half precision.
+        const float z = key ? fmaf(x, sn, __fmul_rn(y, cs))
+                            : fmaf(y, cs, __fmul_rn(x, sn));
+        if (key) {
+            k_pool[dst + j] = __float2half_rn(a);
+            k_pool[dst + j + half_d] = __float2half_rn(z);
+            v_pool[dst + j] = __float2half_rn(v_in[off + j]);
+            v_pool[dst + j + half_d] = __float2half_rn(v_in[off + j + half_d]);
+        } else {
+            q_rot[dst + j] = a;
+            q_rot[dst + j + half_d] = z;
+        }
+    }
+}
+
 /* Paged RoPE + per-(page, kv_head, pit) symmetric INT8 KV append. Grid=(batch_n * kv_heads), Block=128. */
 extern "C" __global__ void e4_kv_paged_rope_append_i8(
     const float* k_in,

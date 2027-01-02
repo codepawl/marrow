@@ -629,6 +629,13 @@ static int32_t kv_paged_prevalidate_batch_pages(const CudaKvPagedPool* p, const 
     return 0;
 }
 
+static int32_t kv_paged_quantize_vector(CudaKvSession* s, uint64_t x, CUstream st) {
+    int32_t blocks = (int32_t)(s->dim >> 5);
+    if (kv_ensure_tmp_s(&s->d_q8_1, &s->q8_1_bytes, (size_t)blocks * 48u) != 0) return -28;
+    void* qp[3] = { &x, &s->d_q8_1, &blocks };
+    return p_cuLaunchKernel(g_decode.fn_quantize_q8_1, (blocks + 7) / 8, 1, 1, 256, 1, 1, 0, st, qp, NULL) ? -28 : 0;
+}
+
 static int32_t kv_paged_launch_forward_ex(
     CudaKvPagedPool* p, CudaKvSession* s, const uint64_t* slots, uint64_t batch_n, int32_t want_logits, int32_t want_argmax, CUstream st
 ) {
@@ -643,11 +650,23 @@ static int32_t kv_paged_launch_forward_ex(
         kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                          p->d_x, s->weights[base_w].d_f32, p->d_h, p->d_rstd, batch_n, s->dim, s->eps, 256, st);
 
-        int32_t qk_reuse = kv_paged_can_reuse_act(s->weights[base_w + 1u].kind, s->weights[base_w + 2u].kind, batch_n, s->dim);
-        int32_t qv_reuse = kv_paged_can_reuse_act(s->weights[base_w + 1u].kind, s->weights[base_w + 3u].kind, batch_n, s->dim);
-        int32_t rc = kv_linear_dispatch_s(s, &s->weights[base_w + 1u], p->d_h, p->d_q_in, batch_n, qd, s->dim, 0, 0);
-        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 2u], p->d_h, p->d_k_in, batch_n, s->kv_dim, s->dim, 0, qk_reuse);
-        if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 3u], p->d_h, p->d_v_in, batch_n, s->kv_dim, s->dim, 0, qv_reuse);
+        const CudaKvWeight* qkv = &s->weights[base_w + 1u];
+        int32_t rc = 0;
+        if (batch_n == 1u && (s->dim & 31u) == 0u && qkv[0].kind == 7 && qkv[1].kind == 7 &&
+            qkv[2].kind == 7 && qkv[0].d_q && qkv[1].d_q && qkv[2].d_q &&
+            g_decode.fn_q8_grouped_qkv && g_decode.fn_quantize_q8_1) {
+            if (kv_paged_quantize_vector(s, p->d_h, st) != 0) return -28;
+            int nq = (int)qd, nk = (int)s->kv_dim, cols = (int)s->dim;
+            uint64_t q = qkv[0].d_q, k = qkv[1].d_q, v = qkv[2].d_q;
+            void* args[] = { &q, &k, &v, &s->d_q8_1, &p->d_q_in, &p->d_k_in, &p->d_v_in, &nq, &nk, &cols };
+            if (p_cuLaunchKernel(g_decode.fn_q8_grouped_qkv, nq + 2 * nk, 1, 1, 128, 1, 1, 0, st, args, NULL)) return -28;
+        } else {
+            int32_t qk_reuse = kv_paged_can_reuse_act(s->weights[base_w + 1u].kind, s->weights[base_w + 2u].kind, batch_n, s->dim);
+            int32_t qv_reuse = kv_paged_can_reuse_act(s->weights[base_w + 1u].kind, s->weights[base_w + 3u].kind, batch_n, s->dim);
+            rc = kv_linear_dispatch_s(s, &s->weights[base_w + 1u], p->d_h, p->d_q_in, batch_n, qd, s->dim, 0, 0);
+            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 2u], p->d_h, p->d_k_in, batch_n, s->kv_dim, s->dim, 0, qk_reuse);
+            if (rc == 0) rc = kv_linear_dispatch_s(s, &s->weights[base_w + 3u], p->d_h, p->d_v_in, batch_n, s->kv_dim, s->dim, 0, qv_reuse);
+        }
         if (rc != 0) return rc;
         if (slots && p->lora_projs) {
             kv_paged_apply_lora_batch(p, slots, batch_n, l, 0u, p->d_h, p->d_q_in, s->dim, qd, st);
@@ -667,11 +686,15 @@ static int32_t kv_paged_launch_forward_ex(
             void* bp[4] = { &p->d_v_in, &s->d_v_bias[l], &batch_n, &s->kv_dim };
             kv_launch_1d_s(g_train.fn_add_row_bias, batch_n * s->kv_dim, bp, st);
         }
-        if (s->d_q_norm[l]) {
+        const int fuse_norm = p->kv_dtype == 1 && !s->rmsnorm_unit_offset &&
+            s->d_q_norm[l] && s->d_k_norm[l] && s->head_dim <= 256u && !(s->head_dim & 1u) &&
+            g_train.fn_e4_kv_paged_norm_rope_f16 && g_train.fn_e4_kv_paged_rope_f16 &&
+            g_train.fn_e4_kv_paged_sdpa_f16;
+        if (!fuse_norm && s->d_q_norm[l]) {
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              p->d_q_in, s->d_q_norm[l], p->d_q_in, p->d_rstd, batch_n * s->heads, s->head_dim, s->eps, 128, st);
         }
-        if (s->d_k_norm[l]) {
+        if (!fuse_norm && s->d_k_norm[l]) {
             kv_paged_rmsnorm(g_train.fn_rmsnorm_fwd, g_train.fn_rmsnorm_unit_offset, s->rmsnorm_unit_offset,
                              p->d_k_in, s->d_k_norm[l], p->d_k_in, p->d_rstd, batch_n * s->kv_heads, s->head_dim, s->eps, 128, st);
         }
@@ -685,12 +708,19 @@ static int32_t kv_paged_launch_forward_ex(
         float softcap = s->attn_logit_softcap;
 
         if (p->kv_dtype == 1 && g_train.fn_e4_kv_paged_rope_f16 && g_train.fn_e4_kv_paged_sdpa_f16) {
-            void* rp[15] = {
+            void* rp[18] = {
                 &p->d_q_in, &p->d_k_in, &p->d_v_in, &p->d_q_rot, &p->k_pool[l], &p->v_pool[l],
                 &p->d_block_table, &p->d_slot_pos, &s->d_inv_freq,
-                &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale
+                &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &s->rope_mscale,
+                &s->d_q_norm[l], &s->d_k_norm[l], &s->eps
             };
-            kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
+            if (fuse_norm) {
+                CUresult rc_norm = p_cuLaunchKernel(g_train.fn_e4_kv_paged_norm_rope_f16,
+                    (unsigned int)(s->heads + s->kv_heads), (unsigned int)batch_n, 1, 32, 1, 1, 0, st, rp, NULL);
+                if (rc_norm != 0) return (int32_t)rc_norm;
+            } else {
+                kv_launch_1d_s(g_train.fn_e4_kv_paged_rope_f16, rope_n, rp, st);
+            }
             void* ap[14] = {
                 &p->d_q_rot, &p->k_pool[l], &p->v_pool[l], &p->d_block_table, &p->d_slot_pos, &p->d_attn_out,
                 &batch_n, &p->max_blocks_per_seq, &s->heads, &s->kv_heads, &s->head_dim, &scale, &softcap, &eff_win
@@ -798,6 +828,16 @@ static int32_t kv_paged_launch_forward_ex(
                 p_cuLaunchKernel(g_decode.fn_gemm_q4_k_swiglu_dp4a, (unsigned int)h32, grid_y, 1, 128, 1, 1, 0, st, sp, NULL);
                 fused_sw = 1;
             }
+        }
+        if (batch_n == 1u && !has_lora && s->ffn_act == 0 && (s->dim & 31u) == 0u &&
+            wg->kind == 7 && wu->kind == 7 && wg->d_q && wu->d_q &&
+            g_decode.fn_q8_fused_swiglu && g_decode.fn_quantize_q8_1) {
+            if (kv_paged_quantize_vector(s, p->d_h, st) != 0) return -28;
+            int cols = (int)s->dim;
+            uint64_t gate = wg->d_q, up = wu->d_q;
+            void* args[] = { &gate, &up, &s->d_q8_1, &p->d_gate, &cols };
+            if (p_cuLaunchKernel(g_decode.fn_q8_fused_swiglu, s->hidden, 1, 1, 128, 1, 1, 0, st, args, NULL)) return -28;
+            fused_sw = 1;
         }
         if (!fused_sw) {
             int32_t gu_reuse = kv_paged_can_reuse_act(wg->kind, wu->kind, batch_n, s->dim);
