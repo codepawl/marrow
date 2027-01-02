@@ -996,7 +996,10 @@ int32_t marrow_run_glimmer_finalize(uint64_t handle) {
         s->buf_ids       = glm_alloc_buf((size_t)(ch * sizeof(uint32_t)), NULL);
         s->buf_x         = glm_alloc_buf((size_t)(ch * s->hidden_size * sizeof(float)), NULL);
         s->buf_h         = glm_alloc_buf((size_t)(ch * s->hidden_size * sizeof(float)), NULL);
-        s->buf_hq        = glm_alloc_buf((size_t)(ch * max_act_cols), NULL);
+        uint64_t hq_bytes = ch * max_act_cols;
+        uint64_t min_hq_f16 = 16ULL * max_act_cols * sizeof(uint16_t);
+        if (hq_bytes < min_hq_f16) hq_bytes = min_hq_f16;
+        s->buf_hq        = glm_alloc_buf((size_t)hq_bytes, NULL);
         s->buf_hsc       = glm_alloc_buf((size_t)(ch * sizeof(float)), NULL);
         s->buf_xblk_sum  = glm_alloc_buf((size_t)(ch * ((max_act_cols + 255u) / 256u) * sizeof(float)), NULL);
         s->buf_q         = glm_alloc_buf((size_t)(ch * q_dim * sizeof(float)), NULL);
@@ -1004,7 +1007,7 @@ int32_t marrow_run_glimmer_finalize(uint64_t handle) {
         s->buf_v         = glm_alloc_buf((size_t)(ch * kv_dim * sizeof(float)), NULL);
         s->buf_gate      = glm_alloc_buf((size_t)(ch * q_dim * sizeof(float)), NULL);
         s->buf_attn      = glm_alloc_buf((size_t)(ch * q_dim * sizeof(float)), NULL);
-        s->buf_attn_part = glm_alloc_buf((size_t)(256u * (uint64_t)s->n_heads * 130u * sizeof(float)), NULL);
+        s->buf_attn_part = glm_alloc_buf((size_t)(256u * (uint64_t)s->n_heads * 132u * sizeof(float)), NULL);
         s->buf_y         = glm_alloc_buf((size_t)(ch * s->hidden_size * sizeof(float)), NULL);
         s->buf_ff_g      = glm_alloc_buf((size_t)(ch * s->ff_dim * sizeof(float)), NULL);
         s->buf_ff_u      = glm_alloc_buf((size_t)(ch * s->ff_dim * sizeof(float)), NULL);

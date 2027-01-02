@@ -379,7 +379,7 @@ kernel void glm_rmsnorm_blksum_f32(
             y_scale[bid] = sc;
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float inv_sc = 1.0f / sm[0];
     device char4* q4 = (device char4*)(y_q + base);
     for (uint b = sg; b < nb; b += 8u) {
@@ -470,7 +470,7 @@ kernel void glm_post_add_pre_rms_blksum(
         t = simd_sum(t);
         if (lane == 0u) sm[0] = rsqrt(t / (float)p.cols + p.pre_eps);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float inv_x = sm[0];
 
     // 3. h_out = x_io * inv_x * w_pre (+ optional block sums / INT8 quant)
@@ -516,7 +516,7 @@ kernel void glm_post_add_pre_rms_blksum(
             h_scale[bid] = sc;
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float inv_sc = 1.0f / sm[0];
     device char4* q4 = (device char4*)(h_q + base);
     if (p.emit_blksum != 0u) {
@@ -2025,7 +2025,7 @@ kernel void glm_gqa_attn_gated_splitk(
                 uint lh = sg * q_per_sg + qk;
                 if (lh < group) {
                     uint h = kvh * group + lh;
-                    ulong pbase = (((ulong)t * (ulong)p.n_heads + (ulong)h) * (ulong)p.n_splits + (ulong)split_id) * 130ul;
+                    ulong pbase = (((ulong)t * (ulong)p.n_heads + (ulong)h) * (ulong)p.n_splits + (ulong)split_id) * 132ul;
                     part_out[pbase + 128ul] = -INFINITY;
                     part_out[pbase + 129ul] = 0.0f;
                 }
@@ -2141,7 +2141,7 @@ kernel void glm_gqa_attn_gated_splitk(
         uint lh = sg * q_per_sg + qk;
         if (lh >= group) continue;
         uint h = kvh * group + lh;
-        ulong pbase = (((ulong)t * (ulong)p.n_heads + (ulong)h) * (ulong)p.n_splits + (ulong)split_id) * 130ul;
+        ulong pbase = (((ulong)t * (ulong)p.n_heads + (ulong)h) * (ulong)p.n_splits + (ulong)split_id) * 132ul;
         *(device float4*)(part_out + pbase + lane * 4u) = acc[qk];
         if (lane == 0u) {
             part_out[pbase + 128ul] = m_run[qk];
@@ -2169,15 +2169,15 @@ kernel void glm_gqa_attn_gated_reduce(
     if (h >= p.n_heads || t >= p.seq_q) return;
 
     constexpr uint hd = 128u;
-    ulong head_part_base = ((ulong)t * (ulong)p.n_heads + (ulong)h) * (ulong)p.n_splits * 130ul;
+    ulong head_part_base = ((ulong)t * (ulong)p.n_heads + (ulong)h) * (ulong)p.n_splits * 132ul;
     float m_max = -INFINITY;
     for (uint s = 0u; s < p.n_splits; ++s) {
-        m_max = max(m_max, part_out[head_part_base + (ulong)s * 130ul + 128ul]);
+        m_max = max(m_max, part_out[head_part_base + (ulong)s * 132ul + 128ul]);
     }
     float l_tot = 0.0f;
     float4 acc_tot = float4(0.0f);
     for (uint s = 0u; s < p.n_splits; ++s) {
-        ulong sb = head_part_base + (ulong)s * 130ul;
+        ulong sb = head_part_base + (ulong)s * 132ul;
         float ls = part_out[sb + 129ul];
         if (ls > 0.0f) {
             float w = exp(part_out[sb + 128ul] - m_max);

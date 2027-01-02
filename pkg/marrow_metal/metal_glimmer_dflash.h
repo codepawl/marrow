@@ -387,7 +387,10 @@ int32_t marrow_run_glimmer_dflash_finalize(uint64_t handle) {
         d->buf_h     = glm_alloc_buf((size_t)ch * dd * sizeof(float), NULL);
         d->buf_h2    = glm_alloc_buf((size_t)bsz * dd * sizeof(float), NULL);
         d->buf_dyn   = glm_alloc_buf((size_t)bsz * dyn_dim * sizeof(float), NULL);
-        d->buf_hq    = glm_alloc_buf((size_t)ch * max_k, NULL);
+        uint64_t df_hq_bytes = (uint64_t)ch * (uint64_t)max_k;
+        uint64_t df_min_hq_f16 = 16ULL * (uint64_t)max_k * sizeof(uint16_t);
+        if (df_hq_bytes < df_min_hq_f16) df_hq_bytes = df_min_hq_f16;
+        d->buf_hq    = glm_alloc_buf((size_t)df_hq_bytes, NULL);
         d->buf_hsc   = glm_alloc_buf((size_t)ch * sizeof(float), NULL);
         d->buf_xblk_sum = glm_alloc_buf((size_t)ch * ((max_k + 255u) / 256u) * sizeof(float), NULL);
         d->buf_q     = glm_alloc_buf((size_t)bsz * qd * sizeof(float), NULL);
