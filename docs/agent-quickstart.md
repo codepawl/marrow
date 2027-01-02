@@ -152,12 +152,39 @@ repeats the same sentence. To check a different continuation, pass
 `pieces` in token order. The script rejects output that differs from this
 reference. Reopening a file can still involve physical disk reads.
 
+## Generate text and serve chat requests
+
+For CPU generation, `--quant auto` and `--quant f16` retain BF16 matrices from
+safetensors and widen values on demand. `--quant f32` expands them at load
+time. Check `weight_bytes` and `kv_bytes` separately in `--bench` output.
+
+Keep `marrow_cuda_e4_ops.cubin` beside the main CUDA module. A custom
+installation can set `MARROW_CUDA_E4_CUBIN` to its absolute path. When
+the paged kernels are missing, CUDA prefill can fall back to processing
+one token at a time. Run `uv run --no-project python tools/build_cuda_train.py --all`
+to build the full set from source.
+
+After HTTP 200, handle a streaming `error` object before treating
+`[DONE]` as success. A disconnected stream may end without either event.
+During paged generation, Metal distinguishes context overflow (`-5`),
+unavailable KV pages (`-6`), command failure (`-51`), GPU memory exhaustion
+(`-52`) and prefill buffer allocation failure (`-53`). For memory pressure,
+reduce `--max-batch` or `--max-seq` and check other GPU workloads.
+
+For chat completions, supply a `tools` array and check for
+`finish_reason: "tool_calls"`. The server recognizes a single named JSON
+call or a Qwen `<tool_call>` envelope. It can also map a fenced `tool_code`
+call with one positional JSON string to a single required string property.
+Other code remains text. Validate arguments against the tool schema
+before invoking a function in the client.
+
 ## ONNX and optional matrix backends
 
 The importer resolves node dependencies, including a Cast serialized after
 its consumers. It accepts BOOL and byte initializers. Byte tensors are
-decoded into the existing numeric representation. Quantized operator
-coverage is separate. Spatial Resize supports nearest and linear sampling
+decoded into the existing numeric representation. The importer supports
+scalar and per-axis 8-bit `DequantizeLinear`. Other quantized operators need
+separate support. Spatial Resize supports nearest and linear sampling
 of NCHW images. On macOS, `--device accelerate` selects Accelerate for
 matrix operations. Compare the small graphs against ONNX Runtime with
 
