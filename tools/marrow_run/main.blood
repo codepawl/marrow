@@ -42,6 +42,9 @@ extern service RunGpuSys {
     fn has_accel() -> i32 = "marrow_run_has_accel"
     fn has_rocm() -> i32 = "marrow_run_has_rocm"
     fn rocm_calls() -> i32 = "marrow_run_rocm_calls"
+    fn rocm_linear(slot: u64, m: u64, n: u64, k: u64,
+        @ptr x: [f32], @ptr weight: [f32], @ptr mut y: [f32]) -> i32 = "marrow_run_rocm_linear"
+    fn rocm_weight_bytes(mut uploads: u64) -> u64 = "marrow_run_rocm_weight_bytes"
     fn rocm_detail(@ptr mut dst: [u8], cap: u64) -> u64 = "marrow_run_rocm_detail"
     fn set_device(dev_idx: i32) -> i32 = "marrow_run_set_device"
     fn dev_alloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_run_dev_alloc"

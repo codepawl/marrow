@@ -7,6 +7,12 @@
 #include <limits.h>
 
 typedef struct {
+    void* data;
+    int rows;
+    int cols;
+} MrRocmWeight;
+
+typedef struct {
     void* hip;
     void* blas;
     void* handle;
@@ -20,6 +26,9 @@ typedef struct {
                  const float*, int, const float*, float*, int);
     void* buffers[3];
     size_t capacity[3];
+    MrRocmWeight* weights;
+    size_t weight_count;
+    uint64_t weight_bytes;
     const char* library;
     const char* operation;
     int status;
@@ -32,6 +41,11 @@ static MrRocm mr_rocm;
 
 static void mr_rocm_close(void) {
     MrRocm* r = &mr_rocm;
+    for (size_t i = 0; i < r->weight_count; ++i) r->release(r->weights[i].data);
+    free(r->weights);
+    r->weights = NULL;
+    r->weight_count = 0;
+    r->weight_bytes = 0;
     for (int i = 0; i < 3; ++i) {
         if (r->buffers[i]) r->release(r->buffers[i]);
         r->buffers[i] = NULL;
@@ -155,10 +169,10 @@ static int mr_rocm_upload(MrRocm* r, int slot, const float* src, int64_t stride,
     return r->status;
 }
 
-static int mr_rocm_gemm(
+static int mr_rocm_product(
     MrRocm* r, int ta, int tb, int64_t m, int64_t n, int64_t k,
     float alpha, const float* a, int64_t lda, const float* b, int64_t ldb,
-    float beta, float* c, int64_t ldc
+    float beta, float* c, int64_t ldc, const void* resident_b
 ) {
     if (!r->handle || r->error) return -1;
     if (m == 0 || n == 0) return 0;
@@ -171,14 +185,15 @@ static int mr_rocm_gemm(
     int ac = (int)(ta ? m : k);
     int br = (int)(tb ? n : k);
     int bc = (int)(tb ? k : n);
-    if (mr_rocm_reserve(r, 0, ar, ac) || mr_rocm_reserve(r, 1, br, bc) ||
+    if (mr_rocm_reserve(r, 0, ar, ac) || (!resident_b && mr_rocm_reserve(r, 1, br, bc)) ||
         mr_rocm_reserve(r, 2, (size_t)m, (size_t)n)) return -3;
-    if (mr_rocm_upload(r, 0, a, lda, ar, ac) || mr_rocm_upload(r, 1, b, ldb, br, bc)) return -4;
+    if (mr_rocm_upload(r, 0, a, lda, ar, ac) ||
+        (!resident_b && mr_rocm_upload(r, 1, b, ldb, br, bc))) return -4;
     if (beta != 0.0f && mr_rocm_upload(r, 2, c, ldc, (int)m, (int)n)) return -4;
     enum { roc_none = 111, roc_transpose = 112 };
     r->operation = "rocblas_sgemm failed";
     r->status = r->sgemm(r->handle, tb ? roc_transpose : roc_none, ta ? roc_transpose : roc_none,
-                 (int)n, (int)m, (int)k, &alpha, r->buffers[1], bc, r->buffers[0], ac,
+                 (int)n, (int)m, (int)k, &alpha, resident_b ? resident_b : r->buffers[1], bc, r->buffers[0], ac,
                  &beta, r->buffers[2], (int)n);
     if (r->status) return -5;
     size_t width = (size_t)n * sizeof(float);
@@ -189,6 +204,58 @@ static int mr_rocm_gemm(
     r->operation = NULL;
     if (r->calls < INT_MAX) ++r->calls;
     return 0;
+}
+
+static int mr_rocm_gemm(
+    MrRocm* r, int ta, int tb, int64_t m, int64_t n, int64_t k,
+    float alpha, const float* a, int64_t lda, const float* b, int64_t ldb,
+    float beta, float* c, int64_t ldc
+) {
+    return mr_rocm_product(r, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, NULL);
+}
+
+/* One immutable model per CLI process. Only generate/chat use these slots.
+ * Graph inputs are mutable and must always take the uncached SGEMM path. */
+MARROW_API int32_t marrow_run_rocm_linear(
+    uint64_t slot, uint64_t m, uint64_t n, uint64_t k,
+    const float* x, const float* weight, float* y
+) {
+    MrRocm* r = &mr_rocm;
+    if (!r->handle || r->error) return -1;
+    r->operation = "invalid ROCm projection slot, dimensions or buffers";
+    r->status = 0;
+    if (!x || !weight || !y || !m || !n || !k || m > INT_MAX || n > INT_MAX || k > INT_MAX ||
+        slot > r->weight_count || slot >= SIZE_MAX / sizeof(MrRocmWeight) ||
+        n > SIZE_MAX / sizeof(float) / k) return -2;
+    if (slot == r->weight_count) {
+        size_t bytes = (size_t)n * k * sizeof(float);
+        r->operation = "cannot grow ROCm projection table";
+        MrRocmWeight* table = realloc(r->weights, (slot + 1) * sizeof(*table));
+        if (!table) return -3;
+        r->weights = table;
+        void* data = NULL;
+        r->operation = "hipMalloc for projection failed";
+        r->status = r->alloc(&data, bytes);
+        if (r->status || !data) return -3;
+        size_t width = (size_t)k * sizeof(float);
+        r->operation = "hipMemcpy2D projection upload failed";
+        r->status = r->copy(data, width, weight, width, width, (size_t)n, 1);
+        if (r->status) {
+            r->release(data);
+            return -4;
+        }
+        table[slot] = (MrRocmWeight){data, (int)n, (int)k};
+        r->weight_count++;
+        r->weight_bytes += bytes;
+    }
+    MrRocmWeight w = r->weights[slot];
+    if (w.rows != (int)n || w.cols != (int)k) return -2;
+    return mr_rocm_product(r, 0, 1, m, n, k, 1.0f, x, k, weight, k, 0.0f, y, n, w.data);
+}
+
+MARROW_API uint64_t marrow_run_rocm_weight_bytes(uint64_t* uploads) {
+    if (uploads) *uploads = mr_rocm.weight_count;
+    return mr_rocm.weight_bytes;
 }
 
 #endif
