@@ -1,10 +1,49 @@
 """Exercise MCP errors and recovery over a single stdio session. No model download required."""
 import argparse
 import json
+import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+
+def check_quantization(binary: Path, tools: list[dict]) -> None:
+    tool = next(t for t in tools if t["name"] == "marrow_quantize")
+    modes = set(tool["inputSchema"]["properties"]["mode"]["enum"])
+    guide = (Path(__file__).resolve().parents[1] / "docs/agent-quickstart.md").read_text(encoding="utf-8")
+    row = next(line for line in guide.splitlines() if line.startswith("| `marrow_quantize`"))
+    documented = re.findall(r"`([^`]+)`", row.split("`mode`", 1)[1].split(")", 1)[0])
+    assert set(documented) == modes, (documented, modes)
+    assert modes == {"i4", "int4", "i8", "int8"}
+    # Run each advertised spelling against a real, group-aligned FP32 matrix.
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        header = json.dumps({"proj": {"dtype": "F32", "shape": [2, 64], "data_offsets": [0, 512]}}).encode()
+        header += b" " * (-len(header) % 8)
+        source = root / "input.safetensors"
+        source.write_bytes(struct.pack("<Q", len(header)) + header + struct.pack("<128f", *range(128)))
+        requests = []
+        for i, mode in enumerate(sorted(modes)):
+            args = {"model_path": source.name, "out_path": f"{mode}.safetensors", "mode": mode}
+            requests.append(json.dumps({"jsonrpc": "2.0", "id": str(i), "method": "tools/call",
+                                        "params": {"name": tool["name"], "arguments": args}}))
+        proc = subprocess.run([str(binary)], cwd=td, text=True, input="\n".join(requests) + "\n",
+                              encoding="utf-8", capture_output=True, check=True, timeout=20)
+        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+        assert [r["id"] for r in replies] == [str(i) for i in range(len(modes))]
+        for mode, reply in zip(sorted(modes), replies):
+            result = reply["result"]
+            assert not result["isError"], result
+            data = json.loads(result["content"][0]["text"])
+            assert data["mode"] == "i" + mode[-1] and data["quantized_tensors"] == 1, data
+            raw = (root / f"{mode}.safetensors").read_bytes()
+            n, = struct.unpack_from("<Q", raw)
+            meta = json.loads(raw[8:8+n])["proj.qweight"]
+            expected = ("U8", [2, 32]) if mode.endswith("4") else ("I8", [2, 64])
+            assert (meta["dtype"], meta["shape"]) == expected, meta
+    print("OK: documented MCP quantization modes and four safetensors outputs")
 
 
 def check(binary: Path) -> None:
@@ -72,6 +111,7 @@ def check(binary: Path) -> None:
         "marrow_fit", "marrow_inspect", "marrow_generate", "marrow_quantize",
     }
     assert expected_tools <= tool_names, tool_names
+    check_quantization(binary, replies[1]["result"]["tools"])
     for response, (_, _, expected) in zip(replies[2:], cases):
         result = response["result"]
         assert result["isError"], response
