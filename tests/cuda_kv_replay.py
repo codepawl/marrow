@@ -104,6 +104,19 @@ def run(library, cubin, head_dim=64):
             count = api.captured_graphs(session)
             assert count >= 7, count
             print(f"Captured {count} graphs")
+        # Fill the cache before switching to short prompts. On replay the
+        # final layer must use exactly the rows used by the eager call, even
+        # when a full 64-row tile would start before the input.
+        for n in (16, 31, 63, 64, 65, 127, 128, 192, 255, 256, 512):
+            tokens = rng.integers(vocab, size=n, dtype=np.uint32)
+            other = rng.integers(vocab, size=n, dtype=np.uint32)
+            expected = fresh("forward_logits", tokens, vocab)
+            fresh("forward_logits", other, vocab)
+            replay = fresh("forward_logits", tokens, vocab)
+            np.testing.assert_array_equal(replay, expected)
+            if hasattr(api, "has_prompt_graph"):
+                assert api.has_prompt_graph(session, U(n), 1), n
+            passed += 1
         print(f"PASS shared session cases={passed} verify_rows={4 * 257}")
     finally:
         api.marrow_cuda_kv_close(session)
