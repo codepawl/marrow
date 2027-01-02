@@ -263,7 +263,11 @@ inline void md_nax_sdpa_fwd_impl(
     const bool wr_lse = USE_FC ? fc_write_lse : (p.write_lse != 0);
 
     const bool reverse = ALIGNED && is_causal;
-    const ulong bh = ulong(reverse ? bid.x : bid.y);
+    const ulong group_size = p.heads / p.kvh;
+    const bool grouped = reverse && HD == 128 && is_same_v<T, float> && (group_size % 4u == 0u);
+    // For grouped heads bid.x selects a quartet and the low or high
+    // 16 rows. All four SIMD groups then read the same K/V tile.
+    const ulong bh = grouped ? ulong(bid.x / 2u) * 4u + sg : ulong(reverse ? bid.x : bid.y);
     if (bh >= p.batch * p.heads) return;
     const ulong q_start = reverse ? (p.sq / BQ - ulong(bid.y) - 1) * BQ
                                   : p.nax_q_base + ulong(bid.x) * BQ;
@@ -271,11 +275,11 @@ inline void md_nax_sdpa_fwd_impl(
 
     const ulong b = bh / p.heads;
     const ulong h = bh % p.heads;
-    const ulong kvh = h / (p.heads / p.kvh);
+    const ulong kvh = h / group_size;
     const ulong q_hb = bh * p.sq * HD;
     const ulong kv_hb = (b * p.kvh + kvh) * p.sk * HD;
 
-    const int tm = int(sg) * 16;
+    const int tm = int(grouped ? (bid.x & 1u) : sg) * 16;
     const int q_base_row = int(q_start) + tm;
     if (!ALIGNED && q_base_row >= int(p.sq)) return;
 
@@ -762,7 +766,7 @@ inline void md_nax_sdpa_fwd_ct_impl(
 }
 
 #define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR, USE_FC) \
-[[kernel, max_total_threads_per_threadgroup((BQ / 16) * 32)]] void NAME( \
+[[kernel, max_total_threads_per_threadgroup((ALIGNED && HD == 128 && sizeof(T) == 4) ? 128 : (BQ / 16) * 32)]] void NAME( \
     device const T* Q [[buffer(0)]], \
     device const T* K [[buffer(1)]], \
     device const T* V [[buffer(2)]], \

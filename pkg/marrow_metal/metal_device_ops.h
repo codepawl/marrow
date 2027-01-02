@@ -3530,10 +3530,14 @@ int32_t marrow_metal_dev_exec(
                         // Adjacent heads share K/V and finish similar amounts of work.
                         NSUInteger tiles = (main_rows + nax_bq - 1u) / nax_bq;
                         NSUInteger heads = p.batch * p.heads;
+                        // Four SIMD groups can share the same key/value rows.
+                        // Each pair of threadgroups covers 32 rows of four heads.
+                        bool grouped = p.causal && nax_bq == 32u && dtype_code == 0 &&
+                            p.hd == 128u && p.kvh && (p.heads / p.kvh) % 4u == 0u;
                         MTLSize grid = p.causal && nax_bq == 32u
-                            ? MTLSizeMake(heads, tiles, 1) : MTLSizeMake(tiles, heads, 1);
+                            ? MTLSizeMake(grouped ? heads / 2 : heads, tiles, 1) : MTLSizeMake(tiles, heads, 1);
                         [e dispatchThreadgroups:grid
-                            threadsPerThreadgroup:MTLSizeMake((NSUInteger)((nax_bq / 16u) * 32u), 1, 1)];
+                            threadsPerThreadgroup:MTLSizeMake(grouped ? 128u : (nax_bq / 16u) * 32u, 1, 1)];
                         if (tail) {
                             p.nax_q_base = main_rows;
                             [e setComputePipelineState:tail];
