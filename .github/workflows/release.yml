@@ -199,6 +199,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v3
         with:
+          name: ${{ github.ref_name }}
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true

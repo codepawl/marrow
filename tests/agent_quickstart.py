@@ -39,6 +39,9 @@ def check(build: Path, work: Path) -> None:
         assert tool in guide, tool
     for tool in ("marrow_run", "marrow_hub"):
         assert invoke(tool, "--version").strip() == f"{tool} {info['version']}"
+    serve_help = invoke("marrow_serve", "--help")
+    for option in ("--host", "--port", "--max-batch", "--max-seq", "--kv-dtype"):
+        assert option in serve_help, option
     assert "pack" in info["commands"] and ".marrow" in info["formats"]
     assert ".marrow" in invoke("marrow_run", "hybrid", "--help")
     for command in info["commands"]:

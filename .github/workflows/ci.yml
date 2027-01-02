@@ -84,7 +84,7 @@ jobs:
           blood check --frozen | tee ci-check.log
           blood test --frozen | tee ci-test.log
 
-      - name: Build and test the runner and Hub
+      - name: Build and test the five native tools
         shell: bash
         run: |
           set -euo pipefail
@@ -105,6 +105,7 @@ jobs:
           if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
           blood build marrow_bench.main --frozen --release -o "build/marrow_bench$EXT"
           blood build marrow_mcp.main --frozen --release -o "build/marrow_mcp$EXT"
+          blood build marrow_serve_bin.main --frozen --release -o "build/marrow_serve$EXT"
           "$PYTHON" tests/agent_quickstart.py "build"
           "$PYTHON" tests/marrow_pack_regression.py "$OUT"
           "$PYTHON" tests/mcp_client_regression.py "build/marrow_mcp$EXT"
