@@ -302,7 +302,7 @@ def run_gpu_e5_probe(is_macos: bool) -> str:
         probe_dir.mkdir(parents=True, exist_ok=True)
         (probe_dir / "main.blood").write_text(source, encoding="utf-8")
         (probe_dir / "package.blood").write_text(
-            f'Package {{\n    name: "e5_gpu_probe"\n    version: "0.3.11"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
+            f'Package {{\n    name: "e5_gpu_probe"\n    version: "0.3.12"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
             f'        Dep {{ name: "marrow_core" }}\n        Dep {{ name: "marrow_autograd" }}\n'
             f'        Dep {{ name: "marrow_nn" }}\n        Dep {{ name: "marrow_optim" }}\n'
             f'        Dep {{ name: "marrow_io" }}\n        Dep {{ name: "{gpu_pkg}", allow_ffi: true }}\n    ]\n}}\n',

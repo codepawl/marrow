@@ -4,10 +4,19 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
-- Add native Apple Silicon Metal inference (`marrow_run glimmer`), MRW1 v3 `.marrow` packing, DFlash-2 speculative decoding (`--draft`), and OpenAI HTTP/SSE serving (`marrow_serve`) for Muse Glimmer 1.5.
-- Run 8-bit quantization, integer projections and 2D integer convolutions in supported ONNX graphs. Fix Resize dimensions and nearest sampling at pixel boundaries. [#17](https://github.com/codepawl/marrow/issues/17)
-- Add experimental `--device rocm` for dense Hugging Face generation and chat. FP32 projection weights stay on the GPU. Attention and KV storage stay on the CPU. AMD hardware verification is pending. [#18](https://github.com/codepawl/marrow/issues/18)
-- Grow automatic Metal KV pools on demand. Reject invalid paged serving limits before opening a port. [#25](https://github.com/codepawl/marrow/issues/25)
+## [0.3.12] - 2027-01-03
+
+### Muse Glimmer 1.5 on Apple Silicon Metal
+
+- Add native Apple Silicon Metal inference (`marrow_run glimmer`), MRW1 v3 `.marrow` packing (`Q4_G256` + `output.head1b`), DFlash-2 speculative decoding (`--draft`), and OpenAI HTTP/SSE serving (`marrow_serve`) for Muse Glimmer 1.5. Bundle `marrow_metal_glimmer.metallib` (Metal 4.0 with Metal 3.2 fallback) in the `macos-arm64` release archive. [#29](https://github.com/codepawl/marrow/pull/29)
+- Accelerate Muse Glimmer on Apple M5 with `MAP_SHARED` zero-copy weight wiring, Metal 4 NAX Q4_G256 prefill GEMM (`64x64`/`32x64` + register-direct `16x16x32`) and GQA-16 FlashAttention, FlashDecoding Split-K decode attention, fused `M=1` QKV+Gate/Gate+Up+SwiGLU/RMSNorm kernels, coalesced/NAX `head1b`, and NAX FP16 DFlash-2 `conv_proj`. On a clean-boot 24 GB M5 (0 MB swap added), `pp512` rises from `66.7` to `190.6-196.7 tok/s`, `tg128@pos512` rises from `5.88` to `8.99-9.17 tok/s` (`137.3 GB/s`), and `fib-64` DFlash-2 reaches `51.64 tok/s` (`1.57 s` E2E, `64/64` exact parity). [#34](https://github.com/codepawl/marrow/pull/34)
+
+### Metal, ONNX, and ROCm
+
+- Rescale Metal prefill FlashAttention accumulators directly in registers to eliminate nondeterministic shared-memory handoffs on Apple Silicon, with an 8-variant repeatability and scalar softmax regression test. [#30](https://github.com/codepawl/marrow/pull/30)
+- Grow automatic Metal paged KV pools on demand (starting at most 8,192 shared tokens), reject invalid paged serving limits before listening, and batch Metal prefill dispatches. [#25](https://github.com/codepawl/marrow/issues/25), [#28](https://github.com/codepawl/marrow/pull/28)
+- Run 8-bit quantization (`QuantizeLinear`/`DequantizeLinear`, dynamic UINT8), `MatMulInteger`/`QLinearMatMul`, and 2D `ConvInteger`/`QLinearConv` on the host in supported ONNX graphs. Fix NCHW `Resize` output dimensions and nearest-neighbor half-pixel tie rounding, and test adjacent FP32 Resize scale boundaries against ONNX Runtime. [#17](https://github.com/codepawl/marrow/issues/17), [#28](https://github.com/codepawl/marrow/pull/28), [#32](https://github.com/codepawl/marrow/pull/32)
+- Add experimental `--device rocm` for dense floating-point Hugging Face `generate` and `chat` (FP32 projection weights cached on GPU via rocBLAS, attention and KV cache on CPU). AMD hardware verification is pending. [#18](https://github.com/codepawl/marrow/issues/18), [#28](https://github.com/codepawl/marrow/pull/28)
 
 ## [0.3.11] - 2027-01-02
 

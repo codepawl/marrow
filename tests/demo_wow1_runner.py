@@ -217,7 +217,7 @@ def run_gpu_wow1(is_macos: bool) -> dict[str, object]:
         app_dir.mkdir(parents=True, exist_ok=True)
         (app_dir / "main.blood").write_text(source, encoding="utf-8")
         (app_dir / "package.blood").write_text(
-            f'Package {{\n    name: "wow1_gpu"\n    version: "0.3.11"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
+            f'Package {{\n    name: "wow1_gpu"\n    version: "0.3.12"\n    caps: [.Stdio, .Env, .Fs]\n    deps: [\n'
             f'        Dep {{ name: "marrow_core" }}\n        Dep {{ name: "marrow_autograd" }}\n'
             f'        Dep {{ name: "marrow_nn" }}\n        Dep {{ name: "marrow_optim" }}\n'
             f'        Dep {{ name: "marrow_io" }}\n        Dep {{ name: "{gpu_pkg}", allow_ffi: true }}\n    ]\n}}\n',
