@@ -89,7 +89,7 @@ Use `tools/list` on the running server to choose arguments. For example, call `m
 
 ## 5. `.pt2`, ONNX, and `marrow_aot.py` v3
 
-Check [ONNX coverage](../../docs/agent-quickstart.md#onnx-and-optional-matrix-backends) before selecting a backend. Supply every required input. Compare outputs against ONNX Runtime, including a second run with different values of the same shape. FP16 and BF16 casts round values. Scalar and per-axis 8-bit `DequantizeLinear` support does not imply support for every quantized operator.
+Check [ONNX coverage](../../docs/agent-quickstart.md#onnx-and-optional-matrix-backends) before selecting a backend. Supply every required input. Compare outputs against ONNX Runtime, including a second run with different values of the same shape. FP16 and BF16 casts round values. For quantized graphs, check zero point types, scale axes and the output shape after Resize. Integer convolutions and projections run on the host.
 
 For repeated Blood calls, prepare an `OnnxDeviceSession`, call `update_inputs` for the next batch and check its Boolean result. If shapes change, close and prepare a new session. Call `run_dev_only`, pass its device tensors to `read_outputs` and close the session when done. See [API signatures](../marrow.sig).
 

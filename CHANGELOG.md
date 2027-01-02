@@ -4,6 +4,10 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Run 8-bit quantization, integer projections and 2D integer convolutions in supported ONNX graphs. Fix Resize dimensions and nearest sampling at pixel boundaries. [#17](https://github.com/codepawl/marrow/issues/17)
+- Add experimental `--device rocm` for dense Hugging Face generation and chat. FP32 projection weights stay on the GPU. Attention and KV storage stay on the CPU. AMD hardware verification is pending. [#18](https://github.com/codepawl/marrow/issues/18)
+- Grow automatic Metal KV pools on demand. Reject invalid paged serving limits before opening a port. [#25](https://github.com/codepawl/marrow/issues/25)
+
 ## [0.3.11] - 2027-01-02
 
 ### Agent tools
