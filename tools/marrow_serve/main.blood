@@ -1227,7 +1227,6 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
             idx += 1u64
         }
     }
-    if max_batch > 32u64 { max_batch = 32u64 }
     if model_path.is_empty() {
         std.sys.Stdio.write_err_bytes("usage: marrow_serve <model.gguf|hf_dir> [--host 127.0.0.1] [--port 8080] [--device auto|cuda[:N]|metal]\n") catch { _ => {} }
         return 2u8
@@ -1375,6 +1374,13 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
         }
     }
 
+    // Both paged backends reject these sizes. Do not announce a healthy
+    // server that can only return 503 for every generation request.
+    if max_batch > 32u64 || max_seq > 32768u64 {
+        std.sys.Stdio.write_err_bytes("marrow_serve: paged serving requires --max-batch <= 32 and --max-seq <= 32768\n") catch { _ => {} }
+        return 2u8
+    }
+
     // Auto-detect sharded HF safetensors index when present.
     let idx_bytes_opt: Option<Vec<u8>> = if !is_gguf {
         try {
@@ -1428,6 +1434,11 @@ fn run_server_main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.s
     let batch_pool: u64 = 0u64
     let batch_rc = ServeGpuSys.kv_batch_create(g.session, max_batch, max_seq, 0u64, mut batch_pool)
     let have_batch = batch_rc == 0i32 && batch_pool != 0u64
+    if !have_batch {
+        std.sys.Stdio.write_err_bytes("marrow_serve: paged KV pool creation failed (rc=${batch_rc}, max_batch=${max_batch}, max_seq=${max_seq}). Try a smaller --max-batch or --max-seq.\n") catch { _ => {} }
+        provide { ServeKvBackend } { g.close() catch { _ => {} } }
+        return 6u8
+    }
     let radix = marrow_serve.RadixPrefixCache.new(max_batch)
     if have_batch && !lora_specs.is_empty() {
         for li in 0u64..lora_specs.len() {
