@@ -24,6 +24,9 @@ pub struct OnnxTensor {
     pub name: str
     pub dims: Vec<u64>
     pub data: Vec<f32>
+    // TensorProto type when known. F32 storage alone cannot distinguish
+    // signed and unsigned zero points, especially when their value is zero.
+    pub elem_type: i64 = 0i64
 }
 
 pub struct OnnxProgram {
@@ -240,7 +243,7 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
     } else {
         fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX initializer type ${data_type}" }
     }
-    (OnnxTensor { name: name, dims: move dims, data: move f_vals }, move i_vals)
+    (OnnxTensor { name: name, dims: move dims, data: move f_vals, elem_type: data_type }, move i_vals)
 }
 
 fn parse_onnx_attr(data: [u8], start: u64, end: u64) -> OnnxAttr fails { marrow_core.MarrowError } {
@@ -509,7 +512,7 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
                         for j in 0u64..tv.data.len() { data_copy.push(tv.data[j]) }
                         let dims_copy = Vec.with_capacity<u64>(tv.dims.len())
                         for j in 0u64..tv.dims.len() { dims_copy.push(tv.dims[j]) }
-                        prog.initializers.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move dims_copy, data: move data_copy })
+                        prog.initializers.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move dims_copy, data: move data_copy, elem_type: tv.elem_type })
                     }
                 } else if aname == "value_int" && prog.nodes[ni].attrs[ai].has_i {
                     let iv0 = prog.nodes[ni].attrs[ai].i_val
@@ -769,8 +772,20 @@ fn onnx_eval_node_ext(
     move out_name: str,
 ) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_type.clone()
-    if op == "DequantizeLinear" {
-        let y = onnx_dequantize_linear(env, prog, inputs, node, out_name.clone())?
+    if op == "DynamicQuantizeLinear" {
+        let (y, scale, zero) = onnx_dynamic_quantize(env, prog, inputs, node)?
+        env.insert(out_name, move y)
+        env.insert(node.outputs[1].clone(), move scale)
+        env.insert(node.outputs[2].clone(), move zero)
+        return true
+    }
+    if op == "MatMulInteger" || op == "QLinearMatMul" || op == "ConvInteger" || op == "QLinearConv" {
+        let y = onnx_integer_product(env, prog, inputs, node, out_name.clone())?
+        env.insert(out_name, move y)
+        return true
+    }
+    if op == "QuantizeLinear" || op == "DequantizeLinear" {
+        let y = onnx_quantization_linear(env, prog, inputs, node, out_name.clone())?
         env.insert(out_name, move y)
         return true
     }
@@ -1056,7 +1071,7 @@ fn onnx_eval_node_ext(
             else if to_dt == 16i64 { src_vals[i] = marrow_core.Bf16.from_f32_rne(v).to_f32() }
             else if to_dt == 6i64 || to_dt == 7i64 || to_dt == 2i64 || to_dt == 3i64 || to_dt == 12i64 || to_dt == 13i64 { src_vals[i] = v.to_i64().to_f32() }
         }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move src_vals })
+        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move src_vals, elem_type: to_dt })
         return true
     }
     if op == "Shape" {
@@ -1406,7 +1421,7 @@ fn clone_onnx_tensor(t: view OnnxTensor) -> OnnxTensor {
     for i in 0u64..t.dims.len() { nd.push(t.dims[i]) }
     let nf = Vec.with_capacity<f32>(t.data.len())
     for i in 0u64..t.data.len() { nf.push(t.data[i]) }
-    OnnxTensor { name: t.name.clone(), dims: move nd, data: move nf }
+    OnnxTensor { name: t.name.clone(), dims: move nd, data: move nf, elem_type: t.elem_type }
 }
 
 /// Check operator names without allocating input tensors or running the graph.
@@ -1425,7 +1440,9 @@ pub fn check_onnx_cpu_ops(prog: view OnnxProgram) fails { marrow_core.MarrowErro
             if op == "Identity" || op == "Transpose" || op == "Squeeze" || op == "Unsqueeze" { continue }
             if op == "Constant" || op == "Cast" || op == "Shape" || op == "ConstantOfShape" || op == "Range" { continue }
             if op == "Expand" || op == "Where" || op == "Equal" || op == "Less" || op == "Greater" { continue }
-            if op == "ReduceMax" || op == "Mod" || op == "Resize" || op == "DequantizeLinear" { continue }
+            if op == "ReduceMax" || op == "Mod" || op == "Resize" { continue }
+            if op == "QuantizeLinear" || op == "DequantizeLinear" || op == "DynamicQuantizeLinear" { continue }
+            if op == "MatMulInteger" || op == "QLinearMatMul" || op == "ConvInteger" || op == "QLinearConv" { continue }
             if op == "Clip" || op == "Split" || op == "ReduceSum" || op == "ArgMax" || op == "TopK" { continue }
             fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX node ${i}: ${op}" }
         }

@@ -1,31 +1,43 @@
 namespace marrow_io
 
+fn onnx_round_byte(x: f32, scale: f32, zero: f32, signed: bool) -> f32 {
+    let v = std.f32.round_ties_even(x / scale) + zero
+    let lo = if signed { -128.0f32 } else { 0.0f32 }
+    let hi = lo + 255.0f32
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
 // Byte values are exact in the F32 host representation. For channel-wise
 // weights, reuse one scale and zero point across every trailing dimension.
-fn onnx_dequantize_linear(
+fn onnx_quantization_linear(
     env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
     node: view OnnxNode, name: str,
 ) -> OnnxTensor fails { marrow_core.MarrowError } {
+    let op = node.op_type.clone()
+    let quantize = op == "QuantizeLinear"
+    let dtype = attr_i(node, "output_dtype", 0i64)
     if node.inputs.len() > 3u64 || node.outputs.len() != 1u64 {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DequantizeLinear expects two or three inputs and one output" }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX ${op} expects two or three inputs and one output" }
     }
     let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0]) else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DequantizeLinear missing input" }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX ${op} missing input" }
     }
     let .Some(scale) = onnx_lookup(env, prog, inputs, node.inputs[1]) else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DequantizeLinear missing scale" }
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX ${op} missing scale" }
     }
     onnx_check_size(x.dims.view_of(), x.data.len())?
     onnx_check_size(scale.dims.view_of(), scale.data.len())?
-    if scale.dims.len() > 1u64 || attr_i(node, "block_size", 0i64) != 0i64 || attr_i(node, "output_dtype", 1i64) != 1i64 {
-        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX DequantizeLinear requires scalar or per-axis scale and float output" }
+    if scale.dims.len() > 1u64 || attr_i(node, "block_size", 0i64) != 0i64 ||
+       (quantize && scale.elem_type != 0i64 && scale.elem_type != 1i64) ||
+       (!quantize && dtype != 0i64 && dtype != 1i64) {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX ${op} requires scalar or per-axis F32 scales" }
     }
     let channels = scale.data.len()
     let stride = 1u64
     if scale.dims.len() == 1u64 && channels != 1u64 {
         let axis = onnx_axis(attr_i(node, "axis", 1i64), x.dims.len())?
         if x.dims[axis] != channels {
-            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX DequantizeLinear scale does not match axis" }
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${op} scale does not match axis" }
         }
         if !x.data.is_empty() {
             for i in (axis + 1u64)..x.dims.len() { stride *= x.dims[i] }
@@ -33,26 +45,79 @@ fn onnx_dequantize_linear(
     }
     for i in 0u64..channels {
         if !std.f32.is_finite(scale.data[i]) || scale.data[i] <= 0.0f32 {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DequantizeLinear invalid scale" }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX ${op} invalid scale" }
         }
     }
     let zeros = Vec.with_capacity<f32>(channels)
     if node.inputs.len() > 2u64 && !node.inputs[2].is_empty() {
         let .Some(z) = onnx_lookup(env, prog, inputs, node.inputs[2]) else {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DequantizeLinear missing zero point" }
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX ${op} missing zero point" }
         }
         onnx_check_size(z.dims.view_of(), z.data.len())?
         if z.dims.len() != scale.dims.len() || z.data.len() != channels {
-            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX DequantizeLinear zero point and scale shapes differ" }
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${op} zero point and scale shapes differ" }
+        }
+        if quantize {
+            onnx_check_bytes(z)?
+            if dtype == 0i64 { dtype = z.elem_type }
+            if z.elem_type != 0i64 && dtype != z.elem_type {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX QuantizeLinear zero point dtype mismatch" }
+            }
+            if dtype == 0i64 {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX QuantizeLinear unknown zero point dtype" }
+            }
+        } else if x.elem_type != 0i64 && z.elem_type != 0i64 && x.elem_type != z.elem_type {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DequantizeLinear zero point dtype mismatch" }
         }
         for i in 0u64..channels { zeros.push(z.data[i]) }
     } else {
         for i in 0u64..channels { zeros.push(0.0f32) }
     }
+    if quantize && dtype == 0i64 { dtype = 2i64 }
+    if quantize && dtype != 2i64 && dtype != 3i64 {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX QuantizeLinear supports INT8 and UINT8 output" }
+    }
     let values = Vec.with_capacity<f32>(x.data.len())
     for i in 0u64..x.data.len() {
         let c = if channels == 1u64 { 0u64 } else { (i / stride) % channels }
-        values.push((x.data[i] - zeros[c]) * scale.data[c])
+        if quantize { values.push(onnx_round_byte(x.data[i], scale.data[c], zeros[c], dtype == 3i64)) }
+        else { values.push((x.data[i] - zeros[c]) * scale.data[c]) }
     }
-    OnnxTensor { name: name.clone(), dims: onnx_shape_to_u64(x.dims.view_of()), data: move values }
+    OnnxTensor { name: name.clone(), dims: onnx_shape_to_u64(x.dims.view_of()), data: move values,
+                 elem_type: if quantize { dtype } else { 1i64 } }
+}
+
+fn onnx_dynamic_quantize(
+    env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
+    node: view OnnxNode,
+) -> (OnnxTensor, OnnxTensor, OnnxTensor) fails { marrow_core.MarrowError } {
+    if node.inputs.len() != 1u64 || node.outputs.len() != 3u64 ||
+       node.outputs[1].is_empty() || node.outputs[2].is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DynamicQuantizeLinear expects one input and three outputs" }
+    }
+    let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0]) else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DynamicQuantizeLinear missing input" }
+    }
+    onnx_check_size(x.dims.view_of(), x.data.len())?
+    let low = 0.0f32
+    let high = 0.0f32
+    for i in 0u64..x.data.len() {
+        let v = x.data[i]
+        if !std.f32.is_finite(v) {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DynamicQuantizeLinear nonfinite input" }
+        }
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    let scale = if high == low { 1.0f32 } else { (high - low) / 255.0f32 }
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX DynamicQuantizeLinear invalid scale" }
+    }
+    let zero = onnx_round_byte(-low, scale, 0.0f32, false)
+    let values = Vec.with_capacity<f32>(x.data.len())
+    for i in 0u64..x.data.len() { values.push(onnx_round_byte(x.data[i], scale, zero, false)) }
+    let y = OnnxTensor { name: node.outputs[0].clone(), dims: onnx_shape_to_u64(x.dims.view_of()), data: move values, elem_type: 2i64 }
+    let s = OnnxTensor { name: node.outputs[1].clone(), dims: [], data: [scale], elem_type: 1i64 }
+    let z = OnnxTensor { name: node.outputs[2].clone(), dims: [], data: [zero], elem_type: 2i64 }
+    (move y, move s, move z)
 }
