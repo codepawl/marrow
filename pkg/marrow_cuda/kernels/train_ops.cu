@@ -3057,6 +3057,19 @@ __global__ void t_kv_rope_append_devpos_freq_f32(
 
 /* One warp per token and head. Reduce in the same column order as
  * t_rmsnorm_fwd, then rotate directly into the query or cache layout. */
+__device__ __forceinline__ void kv_packed_block(unsigned& group, unsigned& head, bool adjacent) {
+    group = blockIdx.x;
+    head = blockIdx.y;
+#if __CUDA_ARCH__ == 750
+    // Adjacent heads share projection rows and rotary data on Turing.
+    if (adjacent && gridDim.x <= UINT32_MAX / gridDim.y) {
+        unsigned index = blockIdx.y * gridDim.x + blockIdx.x;
+        group = index / gridDim.y;
+        head = index % gridDim.y;
+    }
+#endif
+}
+
 __device__ __forceinline__ void kv_norm_rope_f16_body(
     const float* q, const float* k, const float* v, float* rot,
     __half* kc, __half* vc, uint64_t seq, uint64_t heads, uint64_t kv_heads,
@@ -3065,10 +3078,12 @@ __device__ __forceinline__ void kv_norm_rope_f16_body(
     bool half_q = false, bool use_table = false
 ) {
     uint32_t lane = threadIdx.x & 31u;
-    uint64_t token = blockIdx.x * 4ull + (threadIdx.x >> 5);
+    unsigned group, head;
+    kv_packed_block(group, head, half_q && dim == 128u);
+    uint64_t token = group * 4ull + (threadIdx.x >> 5);
     if (token >= seq) return;
-    bool is_key = blockIdx.y >= heads;
-    uint64_t h = is_key ? blockIdx.y - heads : blockIdx.y;
+    bool is_key = head >= heads;
+    uint64_t h = is_key ? head - heads : head;
     uint64_t pos = offset + token;
     uint64_t stride_heads = packed_heads ? packed_heads : (is_key ? kv_heads : heads);
     uint64_t src = (token * stride_heads + h) * dim + lane;
@@ -3264,6 +3279,14 @@ __global__ void t_kv_norm_rope_q16(
     const float* qw, const float* kw, float eps
 ) {
     const float* k = qkv + heads * dim;
+#if __CUDA_ARCH__ == 750
+    // Specialize the two rotary pairs when no angle table is available.
+    if (dim == 128u) {
+        kv_norm_rope_f16_body(qkv, k, k + kv_heads * dim, rot, kc, vc, seq, heads, kv_heads, 128u,
+                              offset, capacity, freq, mscale, qw, kw, eps, heads + 2u * kv_heads, false, true);
+        return;
+    }
+#endif
     kv_norm_rope_f16_body(qkv, k, k + kv_heads * dim, rot, kc, vc, seq, heads, kv_heads, dim,
                           offset, capacity, freq, mscale, qw, kw, eps, heads + 2u * kv_heads, false, true);
 }
@@ -3328,16 +3351,8 @@ __global__ void t_kv_packed_angles_h16(
 ) {
     (void)mscale;
     uint32_t lane = threadIdx.x & 31u;
-    unsigned group = blockIdx.x, head = blockIdx.y;
-#if __CUDA_ARCH__ == 750
-    // Visit adjacent heads of the same four tokens together on Turing.
-    // They share the angle table and contiguous packed projection rows.
-    if (dim == 128u && gridDim.x <= UINT32_MAX / gridDim.y) {
-        unsigned index = blockIdx.y * gridDim.x + blockIdx.x;
-        group = index / gridDim.y;
-        head = index % gridDim.y;
-    }
-#endif
+    unsigned group, head;
+    kv_packed_block(group, head, dim == 128u);
     uint64_t token = group * 4ull + (threadIdx.x >> 5);
     if (token >= seq) return;
     bool is_key = head >= heads;

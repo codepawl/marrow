@@ -563,6 +563,11 @@ def check(cubin):
             print(f"PASS t_kv_packed_norm_rope_f16 {dim=} cases={len(errors)} "
                   f"max_q_error={max(q_errors):.9g} max_k_error={max(k_errors):.9g}")
 
+        tail_rng = np.random.default_rng(11763)
+        for rows, prefix in ((127, 0), (128, 5), (4096, 0)):
+            run_norm_case(call, kernel, tail_rng, 128, rows, prefix, 16, 8, packed=True, variants=variants)
+        print("PASS packed FP16 queries with and without an angle table")
+
         call("cuModuleGetFunction", c.byref(kernel), module, b"t_kv_packed_swiglu_f16")
         pairs = ((16, 16), (31, 752), (32, 1024), (33, 1040),
                  (113, 1344), (241, 3072), (511, 3072), (512, 3072),
