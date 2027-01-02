@@ -78,6 +78,7 @@ typedef struct {
     void *buf_x;
     void *buf_h;
     void *buf_h2;
+    void *buf_h16;
     void *buf_dyn;
     void *buf_hq;
     void *buf_hsc;
@@ -128,7 +129,7 @@ static void df_close_impl(DfSession *d) {
             df_rel(&d->blk_k[l]); df_rel(&d->blk_v[l]);
         }
         df_rel(&d->buf_ids); df_rel(&d->buf_inp_g); df_rel(&d->buf_x);
-        df_rel(&d->buf_h); df_rel(&d->buf_h2); df_rel(&d->buf_dyn);
+        df_rel(&d->buf_h); df_rel(&d->buf_h2); df_rel(&d->buf_h16); df_rel(&d->buf_dyn);
         df_rel(&d->buf_hq); df_rel(&d->buf_hsc); df_rel(&d->buf_xblk_sum);
         df_rel(&d->buf_q); df_rel(&d->buf_k); df_rel(&d->buf_v);
         df_rel(&d->buf_attn); df_rel(&d->buf_y);
@@ -182,7 +183,7 @@ int32_t marrow_run_glimmer_dflash_create(
     struct stat st;
     if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < file_size) { close(fd); return -4; }
     size_t mlen = (size_t)st.st_size;
-    void *ptr = mmap(NULL, mlen, PROT_READ, MAP_PRIVATE, fd, 0);
+    void *ptr = mmap(NULL, mlen, PROT_READ, MAP_SHARED, fd, 0);
     if (ptr == MAP_FAILED) { close(fd); return -5; }
     (void)madvise(ptr, mlen, MADV_NORMAL);
 
@@ -386,6 +387,7 @@ int32_t marrow_run_glimmer_dflash_finalize(uint64_t handle) {
         d->buf_x     = glm_alloc_buf((size_t)bsz * dd * sizeof(float), NULL);
         d->buf_h     = glm_alloc_buf((size_t)ch * dd * sizeof(float), NULL);
         d->buf_h2    = glm_alloc_buf((size_t)bsz * dd * sizeof(float), NULL);
+        d->buf_h16   = glm_alloc_buf((size_t)(ch + 64u) * max_k * sizeof(uint16_t), NULL);
         d->buf_dyn   = glm_alloc_buf((size_t)bsz * dyn_dim * sizeof(float), NULL);
         d->buf_hq    = glm_alloc_buf((size_t)ch * max_k, NULL);
         d->buf_hsc   = glm_alloc_buf((size_t)ch * sizeof(float), NULL);
@@ -434,6 +436,42 @@ static void df_enc_linear(
         [e setBytes:&p length:sizeof(p) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((n + 3u) / 4u), (NSUInteger)((m + 7u) / 8u), 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (glm_can_use_h16_g256(w, m, k) && d->buf_h16) {
+        id<MTLBuffer> bh16 = glm_b(d->buf_h16);
+        glm_enc_act_to_h16(e, x_f32, glm_b(d->buf_hq), glm_b(d->buf_hsc), bh16, m, k, 0u);
+        if (m >= 49u && g_glm_pso_g256_nax64_h16) {
+            [e setComputePipelineState:g_glm_pso_g256_nax64_h16];
+            [e setBuffer:wb offset:0 atIndex:0];
+            [e setBuffer:bh16 offset:0 atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBytes:&p length:sizeof(p) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 63u) / 64u), (NSUInteger)((n + 63u) / 64u), 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (m >= 25u && g_glm_pso_g256_nax32_h16) {
+            [e setComputePipelineState:g_glm_pso_g256_nax32_h16];
+            [e setBuffer:wb offset:0 atIndex:0];
+            [e setBuffer:bh16 offset:0 atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBytes:&p length:sizeof(p) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 31u) / 32u), (NSUInteger)((n + 63u) / 64u), 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (m >= 5u && g_glm_pso_g256_reg16_h16) {
+            [e setComputePipelineState:g_glm_pso_g256_reg16_h16];
+            [e setBuffer:wb offset:0 atIndex:0];
+            [e setBuffer:bh16 offset:0 atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBytes:&p length:sizeof(p) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 15u) / 16u), (NSUInteger)((n + 63u) / 64u), 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [e setComputePipelineState:g_glm_pso_g256_s4_h16];
+            [e setBuffer:wb offset:0 atIndex:0];
+            [e setBuffer:bh16 offset:0 atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBytes:&p length:sizeof(p) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((m + 3u) / 4u), (NSUInteger)((n + 7u) / 8u), 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     } else if (w->ggml_type == 100u && m >= 32u && g_glm_pso_g256_nax32 && (k % 64u) == 0u) {
         [e setComputePipelineState:g_glm_pso_g256_nax32];
         [e setBuffer:wb offset:0 atIndex:0];

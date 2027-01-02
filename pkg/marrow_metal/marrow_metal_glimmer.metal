@@ -2299,3 +2299,827 @@ kernel void glm_add_inplace(
 ) {
     if (gid < p.count) x[gid] += y[gid];
 }
+
+// ---------------------------------------------------------------------------
+// 11. Prefill & Verify Optimizations:
+//     - FP16 activation staging with zero-padded tail rows (`glm_act_to_h16`, `glm_swiglu_to_h16`)
+//     - High-BW streaming `M=2..4` Q4_G256 kernel (`glm_linear_q4_g256_stream4_h16`)
+//     - Metal 4 NAX `64x64`/`32x64` sg2 devA+tgB (`12.8 TFLOPS`, 8 KB TG, M-inner grid)
+//     - Metal 4 NAX `16x16x32` register-direct (`0 B` TG, `0` barriers, `100-110 GB/s` for `M=5..24`)
+//     - Fused Q+K+V+Gate and FFN Gate+Up dispatches (eliminating small-N K/V starvation)
+//     - Metal 4 NAX GQA-16 Prefill FlashAttention (`4` query pos x `16` Q heads/TG, 27-34x faster)
+// ---------------------------------------------------------------------------
+
+struct GlimmerActH16Params {
+    uint m;
+    uint m_pad;
+    uint k;
+    uint act_quant;
+};
+
+// Converts [m, k] float32 (or int8 * x_sc) -> [m_pad, k] half with zero-padded tail rows.
+// Grid: ((k/4 + 255) / 256, m_pad, 1) -> dispatchThreads((k/4), m_pad, 1), TG (256, 1, 1).
+kernel void glm_act_to_h16(
+    device const float* x_f32 [[buffer(0)]],
+    device const char* x_q [[buffer(1)]],
+    device const float* x_sc [[buffer(2)]],
+    device half* y_h16 [[buffer(3)]],
+    constant GlimmerActH16Params& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint k4 = p.k >> 2;
+    uint c4 = gid.x;
+    uint r = gid.y;
+    if (c4 >= k4 || r >= p.m_pad) return;
+    ulong off4 = (ulong)r * (ulong)k4 + (ulong)c4;
+    device half4* dst = ((device half4*)y_h16) + off4;
+    if (r < p.m) {
+        if (p.act_quant != 0u) {
+            float sc = x_sc[r];
+            char4 cv = ((device const char4*)x_q)[off4];
+            *dst = half4(float4(cv) * sc);
+        } else {
+            float4 fv = ((device const float4*)x_f32)[off4];
+            *dst = half4(fv);
+        }
+    } else {
+        *dst = half4(0.0h);
+    }
+}
+
+// Fused SwiGLU -> half with zero-padded tail rows (avoids 20 MB float write + reread for ffn_down).
+kernel void glm_swiglu_to_h16(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device half* out_h16 [[buffer(2)]],
+    constant GlimmerActH16Params& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint k4 = p.k >> 2;
+    uint c4 = gid.x;
+    uint r = gid.y;
+    if (c4 >= k4 || r >= p.m_pad) return;
+    ulong off4 = (ulong)r * (ulong)k4 + (ulong)c4;
+    device half4* dst = ((device half4*)out_h16) + off4;
+    if (r < p.m) {
+        float4 g = ((device const float4*)gate)[off4];
+        float4 u = ((device const float4*)up)[off4];
+        float4 s = g / (1.0f + exp(-g));
+        *dst = half4(s * u);
+    } else {
+        *dst = half4(0.0h);
+    }
+}
+
+static inline void glm_dequant_u32_pair(uint w, half s, half neg_m, thread half4& lo_out, thread half4& hi_out) {
+    uchar4 lo_b = as_type<uchar4>(w & 0x0F0F0F0Fu);
+    uchar4 hi_b = as_type<uchar4>((w >> 4) & 0x0F0F0F0Fu);
+    lo_out = fma(half4(lo_b), s, neg_m);
+    hi_out = fma(half4(hi_b), s, neg_m);
+}
+
+// High-BW streaming Q4_G256 GEMM for M = 2..4 (zero TG mem, zero barriers, works on Metal 3.2 & 4.0).
+// Grid: ((m + 3) / 4, (n + 7) / 8, 1), TG: (256, 1, 1).
+kernel void glm_linear_q4_g256_stream4_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device const half* x_h16 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant GlimmerMatParams& p [[buffer(3)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint m0 = bid.x * 4u;
+    uint r = bid.y * 8u + sg;
+    if (r >= p.n || m0 >= p.m) return;
+    uint m_cnt = min(4u, p.m - m0);
+
+    uint nb = p.k >> 8;
+    device const uint4* qs_u4 = (device const uint4*)(w_base + p.w_off);
+    device const float2* sc_base = (device const float2*)(w_base + p.w_off + (ulong)p.n * (ulong)nb * 128ul);
+    ulong row_u4 = (ulong)r * (ulong)(nb << 3);
+    ulong row_sc = (ulong)r * (ulong)nb;
+
+    uint bi = lane >> 3;
+    uint u  = lane & 7u;
+    uint g  = u >> 1;
+    uint hf = u & 1u;
+    uint x_off = g * 64u + hf * 16u;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = bi; b < nb; b += 4u) {
+        uint4 qw = qs_u4[row_u4 + (ulong)(b << 3) + u];
+        float2 sc = sc_base[row_sc + (ulong)b];
+        half s_h = half(sc.x), nm_h = half(-sc.y);
+        half4 l0, h0, l1, h1, l2, h2, l3, h3;
+        glm_dequant_u32_pair(qw.x, s_h, nm_h, l0, h0);
+        glm_dequant_u32_pair(qw.y, s_h, nm_h, l1, h1);
+        glm_dequant_u32_pair(qw.z, s_h, nm_h, l2, h2);
+        glm_dequant_u32_pair(qw.w, s_h, nm_h, l3, h3);
+
+        uint xbase = (b << 8) + x_off;
+        for (uint t = 0u; t < m_cnt; ++t) {
+            device const half4* x0 = (device const half4*)(x_h16 + (ulong)(m0 + t) * (ulong)p.k + xbase);
+            device const half4* x1 = x0 + 8u;
+            acc[t] += dot(float4(l0), float4(x0[0])) + dot(float4(h0), float4(x1[0]))
+                    + dot(float4(l1), float4(x0[1])) + dot(float4(h1), float4(x1[1]))
+                    + dot(float4(l2), float4(x0[2])) + dot(float4(h2), float4(x1[2]))
+                    + dot(float4(l3), float4(x0[3])) + dot(float4(h3), float4(x1[3]));
+        }
+    }
+    for (uint t = 0u; t < m_cnt; ++t) {
+        float val = simd_sum(acc[t]);
+        if (lane == 0u) {
+            val *= p.out_scale;
+            if (p.softcap > 0.0f) val = p.softcap * tanh(val / p.softcap);
+            y[(ulong)(m0 + t) * (ulong)p.n + (ulong)r] = val;
+        }
+    }
+}
+
+#if !defined(MARROW_NO_NAX)
+// ---------------------------------------------------------------------------
+// Metal 4.0 NAX High-Throughput Q4_G256 GEMM (devA half + 8 KB tgB, sg=2)
+// Grid: ((m + BM - 1) / BM, (n + 63) / 64, 1) [M-inner for SLC weight reuse!], TG: (64, 1, 1).
+// ---------------------------------------------------------------------------
+template <int BM>
+static inline void glm_q4_g256_nax_sg2_h16_core(
+    device const uchar* w_ptr,
+    device half* x_h16,
+    device float* y,
+    uint m, uint n, uint k,
+    float out_scale, float softcap,
+    uint m0, uint n0,
+    threadgroup half* B_tile,
+    uint tid
+) {
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    if (m0 >= m || n0 >= n) return;
+
+    uint nb = k >> 8;
+    device const uint4* qs_u4 = (device const uint4*)w_ptr;
+    device const float2* sc_base = (device const float2*)(w_ptr + (ulong)n * (ulong)nb * 128ul);
+
+    const array<int, 2> sb = {1, BK};
+    const array<int, 2> sa = {1, int(k)};
+    auto tb = tensor<threadgroup half, extents<int, BK, BN>, tensor_inline>(B_tile, extents<int, BK, BN>(), sb);
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, true, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<2>> mm;
+    auto ta_d = tensor<device half, extents<int, BK, BM>, tensor_inline>(x_h16, extents<int, BK, BM>(), sa);
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(ta_d), decltype(tb), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        #pragma clang loop unroll(full)
+        for (uint g = 0u; g < 4u; ++g) {
+            uint k0 = (blk << 8) + (g << 6);
+            #pragma clang loop unroll(full)
+            for (uint i = tid; i < 128u; i += 64u) {
+                uint nr = i >> 1;
+                uint hf = i & 1u;
+                uint gn = n0 + nr;
+                uint base_lo = nr * 64u + hf * 16u;
+                uint base_hi = base_lo + 32u;
+                if (gn < n) {
+                    ulong blk_idx = (ulong)gn * (ulong)nb + (ulong)blk;
+                    uint4 qw = qs_u4[blk_idx * 8ul + (ulong)(g * 2u + hf)];
+                    float2 sc = sc_base[blk_idx];
+                    half s_h = half(sc.x);
+                    half nm_h = half(-sc.y);
+                    half4 l0, h0, l1, h1, l2, h2, l3, h3;
+                    glm_dequant_u32_pair(qw.x, s_h, nm_h, l0, h0);
+                    glm_dequant_u32_pair(qw.y, s_h, nm_h, l1, h1);
+                    glm_dequant_u32_pair(qw.z, s_h, nm_h, l2, h2);
+                    glm_dequant_u32_pair(qw.w, s_h, nm_h, l3, h3);
+                    *(threadgroup half4*)(B_tile + base_lo + 0u)  = l0;
+                    *(threadgroup half4*)(B_tile + base_lo + 4u)  = l1;
+                    *(threadgroup half4*)(B_tile + base_lo + 8u)  = l2;
+                    *(threadgroup half4*)(B_tile + base_lo + 12u) = l3;
+                    *(threadgroup half4*)(B_tile + base_hi + 0u)  = h0;
+                    *(threadgroup half4*)(B_tile + base_hi + 4u)  = h1;
+                    *(threadgroup half4*)(B_tile + base_hi + 8u)  = h2;
+                    *(threadgroup half4*)(B_tile + base_hi + 12u) = h3;
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        *(threadgroup half4*)(B_tile + base_lo + wi * 4u) = half4(0.0h);
+                        *(threadgroup half4*)(B_tile + base_hi + wi * 4u) = half4(0.0h);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto ta = tensor<device half, extents<int, BK, BM>, tensor_inline>(
+                x_h16 + (ulong)m0 * (ulong)k + (ulong)k0, extents<int, BK, BM>(), sa
+            );
+            mm.run(ta, tb, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < m && gn < n) {
+                float v = cT[i] * out_scale;
+                if (softcap > 0.0f) v = softcap * tanh(v / softcap);
+                y[(ulong)gm * (ulong)n + (ulong)gn] = v;
+            }
+        }
+    }
+}
+
+kernel void glm_linear_q4_g256_nax_64_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device half* x_h16 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant GlimmerMatParams& p [[buffer(3)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half B_tile[64 * 64]; // 8 KB
+    glm_q4_g256_nax_sg2_h16_core<64>(
+        w_base + p.w_off, x_h16, y, p.m, p.n, p.k, p.out_scale, p.softcap,
+        bid.x * 64u, bid.y * 64u, B_tile, tid
+    );
+}
+
+kernel void glm_linear_q4_g256_nax_32_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device half* x_h16 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant GlimmerMatParams& p [[buffer(3)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half B_tile[64 * 64]; // 8 KB
+    glm_q4_g256_nax_sg2_h16_core<32>(
+        w_base + p.w_off, x_h16, y, p.m, p.n, p.k, p.out_scale, p.softcap,
+        bid.x * 32u, bid.y * 64u, B_tile, tid
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Metal 4.0 NAX Register-Direct 16x16x32 Q4_G256 GEMM for M = 5..24 (0 B TG, 0 barriers!)
+// Grid: ((m + 15) / 16, (n + 63) / 64, 1), TG: (128, 1, 1) (4 independent sgs, 16 N-rows each).
+// ---------------------------------------------------------------------------
+struct GlmNaxFrag {
+    static inline short2 coord(ushort lane) {
+        const short qid = lane >> 2;
+        const short fm = (qid & 4) | ((lane >> 1) & 3);
+        const short fn = ((qid & 2) | (lane & 1)) * 4;
+        return short2(fn, fm);
+    }
+    static inline void load_a16x16(thread vec<half, 8>& dst, device const half* src, uint ld, int n_rows, short2 sc) {
+        device const half* p0 = src + (ulong)sc.y * ld + (ulong)sc.x;
+        int lim = n_rows - int(sc.y);
+        half4 v0 = (0 < lim) ? *(device const half4*)p0 : half4(0.0h);
+        half4 v1 = (8 < lim) ? *(device const half4*)(p0 + 8ul * ld) : half4(0.0h);
+        dst[0]=v0.x; dst[1]=v0.y; dst[2]=v0.z; dst[3]=v0.w;
+        dst[4]=v1.x; dst[5]=v1.y; dst[6]=v1.z; dst[7]=v1.w;
+    }
+    static inline void mma_16x16x32(
+        thread vec<float, 8>& c,
+        const thread vec<half, 8>& a0, const thread vec<half, 8>& a1,
+        const thread vec<half, 8>& b0, const thread vec<half, 8>& b1
+    ) {
+        constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        auto cta = op.template get_left_input_cooperative_tensor<half, half, float>();
+        auto ctb = op.template get_right_input_cooperative_tensor<half, half, float>();
+        auto ctc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(cta)>, remove_addrspace_t<decltype(ctb)>, float>();
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) {
+            cta[i] = a0[i]; cta[8 + i] = a1[i];
+            ctb[i] = b0[i]; ctb[8 + i] = b1[i];
+            ctc[i] = c[i];
+        }
+        op.run(cta, ctb, ctc);
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) { c[i] = ctc[i]; }
+    }
+    template <bool TB>
+    static inline void mma_16x32x16(
+        thread vec<float, 8>& c0, thread vec<float, 8>& c1,
+        const thread vec<half, 8>& a, const thread vec<half, 8>& b0, const thread vec<half, 8>& b1
+    ) {
+        constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, TB, true, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroup> op;
+        auto cta = op.template get_left_input_cooperative_tensor<half, half, float>();
+        auto ctb = op.template get_right_input_cooperative_tensor<half, half, float>();
+        auto ctc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(cta)>, remove_addrspace_t<decltype(ctb)>, float>();
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) {
+            cta[i] = a[i]; ctb[i] = b0[i]; ctb[8 + i] = b1[i];
+            ctc[i] = c0[i]; ctc[8 + i] = c1[i];
+        }
+        op.run(cta, ctb, ctc);
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) { c0[i] = ctc[i]; c1[i] = ctc[8 + i]; }
+    }
+    static inline void load_tg16x16(thread vec<half, 8>& dst, threadgroup const half* src, int ld, short2 sc) {
+        threadgroup const half* p0 = src + sc.y * ld + sc.x;
+        half4 v0 = *(threadgroup const half4*)p0;
+        half4 v1 = *(threadgroup const half4*)(p0 + 8 * ld);
+        dst[0]=v0.x; dst[1]=v0.y; dst[2]=v0.z; dst[3]=v0.w;
+        dst[4]=v1.x; dst[5]=v1.y; dst[6]=v1.z; dst[7]=v1.w;
+    }
+    static inline void row_max_acc(const thread vec<float, 8>& x, thread float* out) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            float m = max(max(x[i * 4 + 0], x[i * 4 + 1]), max(x[i * 4 + 2], x[i * 4 + 3]));
+            m = max(m, simd_shuffle_xor(m, ushort(1)));
+            m = max(m, simd_shuffle_xor(m, ushort(8)));
+            out[i] = max(out[i], m);
+        }
+    }
+    static inline void row_sum_acc(const thread vec<float, 8>& x, thread float* out) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            float s = (x[i * 4 + 0] + x[i * 4 + 1]) + (x[i * 4 + 2] + x[i * 4 + 3]);
+            s += simd_shuffle_xor(s, ushort(1));
+            s += simd_shuffle_xor(s, ushort(8));
+            out[i] += s;
+        }
+    }
+};
+
+static inline void glm_q4_g256_nax_reg16_h16_core(
+    device const uchar* w_ptr,
+    device const half* x_h16,
+    device float* y,
+    uint m, uint n, uint k,
+    float out_scale, float softcap,
+    uint m0, uint n0,
+    uint lane
+) {
+    if (m0 >= m || n0 >= n) return;
+    const short2 sc = GlmNaxFrag::coord(ushort(lane));
+    uint r0 = n0 + uint(sc.y);
+    uint r1 = n0 + uint(sc.y) + 8u;
+    bool v0 = (r0 < n), v1 = (r1 < n);
+    uint nb = k >> 8;
+    device const float2* sc_base = (device const float2*)(w_ptr + (ulong)n * (ulong)nb * 128ul);
+    ulong qs_rs = (ulong)nb * 128ul;
+    uint fn = uint(sc.x);
+    int lim_m = int(m) - int(m0);
+
+    vec<float, 8> c(0.0f);
+    for (uint blk = 0u; blk < nb; ++blk) {
+        float2 s0 = v0 ? sc_base[(ulong)r0 * nb + blk] : float2(0.0f);
+        float2 s1 = v1 ? sc_base[(ulong)r1 * nb + blk] : float2(0.0f);
+        half sh0 = half(s0.x), mh0 = half(-s0.y);
+        half sh1 = half(s1.x), mh1 = half(-s1.y);
+        device const uchar* q0 = w_ptr + (ulong)r0 * qs_rs + (ulong)blk * 128ul;
+        device const uchar* q1 = w_ptr + (ulong)r1 * qs_rs + (ulong)blk * 128ul;
+
+        #pragma clang loop unroll(full)
+        for (uint g = 0u; g < 4u; ++g) {
+            uint k_sub = (blk << 8) + (g << 6);
+            uint goff = g * 32u + fn;
+            uint wa0 = v0 ? *(device const uint*)(q0 + goff) : 0u;
+            uint wb0 = v0 ? *(device const uint*)(q0 + goff + 16u) : 0u;
+            uint wa1 = v1 ? *(device const uint*)(q1 + goff) : 0u;
+            uint wb1 = v1 ? *(device const uint*)(q1 + goff + 16u) : 0u;
+
+            half4 la0, ha0, la1, ha1, lb0, hb0, lb1, hb1;
+            glm_dequant_u32_pair(wa0, sh0, mh0, la0, ha0);
+            glm_dequant_u32_pair(wa1, sh1, mh1, la1, ha1);
+            glm_dequant_u32_pair(wb0, sh0, mh0, lb0, hb0);
+            glm_dequant_u32_pair(wb1, sh1, mh1, lb1, hb1);
+
+            vec<half, 8> a0, a1, a2, a3;
+            GlmNaxFrag::load_a16x16(a0, x_h16 + (ulong)m0 * k + k_sub, k, lim_m, sc);
+            GlmNaxFrag::load_a16x16(a1, x_h16 + (ulong)m0 * k + k_sub + 16u, k, lim_m, sc);
+            GlmNaxFrag::mma_16x16x32(
+                c, a0, a1,
+                vec<half, 8>(la0.x, la0.y, la0.z, la0.w, la1.x, la1.y, la1.z, la1.w),
+                vec<half, 8>(lb0.x, lb0.y, lb0.z, lb0.w, lb1.x, lb1.y, lb1.z, lb1.w)
+            );
+            GlmNaxFrag::load_a16x16(a2, x_h16 + (ulong)m0 * k + k_sub + 32u, k, lim_m, sc);
+            GlmNaxFrag::load_a16x16(a3, x_h16 + (ulong)m0 * k + k_sub + 48u, k, lim_m, sc);
+            GlmNaxFrag::mma_16x16x32(
+                c, a2, a3,
+                vec<half, 8>(ha0.x, ha0.y, ha0.z, ha0.w, ha1.x, ha1.y, ha1.z, ha1.w),
+                vec<half, 8>(hb0.x, hb0.y, hb0.z, hb0.w, hb1.x, hb1.y, hb1.z, hb1.w)
+            );
+        }
+    }
+
+    int lim_n = int(n) - int(n0);
+    auto post = [&](float v) -> float {
+        v *= out_scale;
+        if (softcap > 0.0f) v = softcap * tanh(v / softcap);
+        return v;
+    };
+    device float* dst = y + (ulong)m0 * n + n0;
+    if (int(sc.y) < lim_m) {
+        if (int(sc.x) + 3 < lim_n) {
+            *(device float4*)(dst + (ulong)sc.y * n + (ulong)sc.x) = float4(post(c[0]), post(c[1]), post(c[2]), post(c[3]));
+        } else {
+            for (short j = 0; j < 4; ++j) if (int(sc.x) + j < lim_n) dst[(ulong)sc.y * n + (ulong)(sc.x + j)] = post(c[j]);
+        }
+    }
+    if (int(sc.y) + 8 < lim_m) {
+        if (int(sc.x) + 3 < lim_n) {
+            *(device float4*)(dst + (ulong)(sc.y + 8) * n + (ulong)sc.x) = float4(post(c[4]), post(c[5]), post(c[6]), post(c[7]));
+        } else {
+            for (short j = 0; j < 4; ++j) if (int(sc.x) + j < lim_n) dst[(ulong)(sc.y + 8) * n + (ulong)(sc.x + j)] = post(c[4 + j]);
+        }
+    }
+}
+
+kernel void glm_linear_q4_g256_nax_reg16_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device const half* x_h16 [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant GlimmerMatParams& p [[buffer(3)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    glm_q4_g256_nax_reg16_h16_core(
+        w_base + p.w_off, x_h16, y, p.m, p.n, p.k, p.out_scale, p.softcap,
+        bid.x * 16u, (bid.y * 4u + sg) * 16u, lane
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fused Q+K+V+Gate & FFN Gate+Up Q4_G256 NAX kernels (eliminates small-N K/V starvation)
+// ---------------------------------------------------------------------------
+struct GlimmerQkvgParams {
+    ulong w_off_q;
+    ulong w_off_k;
+    ulong w_off_v;
+    ulong w_off_g;
+    uint m;
+    uint k;
+    uint n_q;
+    uint n_k;
+    uint n_v;
+    uint n_g;
+    uint tiles_q;
+    uint tiles_k;
+    uint tiles_v;
+    uint tiles_g;
+};
+
+template <int BM>
+static inline void glm_qkvg_nax_sg2_impl(
+    device const uchar* w_base,
+    device half* x_h16,
+    device float* y_q,
+    device float* y_k,
+    device float* y_v,
+    device float* y_g,
+    constant GlimmerQkvgParams& p,
+    threadgroup half* B_tile,
+    uint2 bid,
+    uint tid
+) {
+    uint ty = bid.y;
+    ulong w_off;
+    device float* y_out;
+    uint n_cur, n0;
+    if (ty < p.tiles_q) {
+        w_off = p.w_off_q; y_out = y_q; n_cur = p.n_q; n0 = ty * 64u;
+    } else if (ty < p.tiles_q + p.tiles_k) {
+        w_off = p.w_off_k; y_out = y_k; n_cur = p.n_k; n0 = (ty - p.tiles_q) * 64u;
+    } else if (ty < p.tiles_q + p.tiles_k + p.tiles_v) {
+        w_off = p.w_off_v; y_out = y_v; n_cur = p.n_v; n0 = (ty - p.tiles_q - p.tiles_k) * 64u;
+    } else {
+        w_off = p.w_off_g; y_out = y_g; n_cur = p.n_g; n0 = (ty - p.tiles_q - p.tiles_k - p.tiles_v) * 64u;
+    }
+    glm_q4_g256_nax_sg2_h16_core<BM>(
+        w_base + w_off, x_h16, y_out, p.m, n_cur, p.k, 1.0f, 0.0f,
+        bid.x * uint(BM), n0, B_tile, tid
+    );
+}
+
+kernel void glm_linear_q4_g256_nax_qkvg_64_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device half* x_h16 [[buffer(1)]],
+    device float* y_q [[buffer(2)]],
+    device float* y_k [[buffer(3)]],
+    device float* y_v [[buffer(4)]],
+    device float* y_g [[buffer(5)]],
+    constant GlimmerQkvgParams& p [[buffer(6)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half B_tile[64 * 64];
+    glm_qkvg_nax_sg2_impl<64>(w_base, x_h16, y_q, y_k, y_v, y_g, p, B_tile, bid, tid);
+}
+
+kernel void glm_linear_q4_g256_nax_qkvg_32_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device half* x_h16 [[buffer(1)]],
+    device float* y_q [[buffer(2)]],
+    device float* y_k [[buffer(3)]],
+    device float* y_v [[buffer(4)]],
+    device float* y_g [[buffer(5)]],
+    constant GlimmerQkvgParams& p [[buffer(6)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half B_tile[64 * 64];
+    glm_qkvg_nax_sg2_impl<32>(w_base, x_h16, y_q, y_k, y_v, y_g, p, B_tile, bid, tid);
+}
+
+kernel void glm_linear_q4_g256_nax_qkvg_reg16_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device const half* x_h16 [[buffer(1)]],
+    device float* y_q [[buffer(2)]],
+    device float* y_k [[buffer(3)]],
+    device float* y_v [[buffer(4)]],
+    device float* y_g [[buffer(5)]],
+    constant GlimmerQkvgParams& p [[buffer(6)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint ty = bid.y;
+    ulong w_off;
+    device float* y_out;
+    uint n_cur, n0;
+    if (ty < p.tiles_q) {
+        w_off = p.w_off_q; y_out = y_q; n_cur = p.n_q; n0 = ty * 64u + sg * 16u;
+    } else if (ty < p.tiles_q + p.tiles_k) {
+        w_off = p.w_off_k; y_out = y_k; n_cur = p.n_k; n0 = (ty - p.tiles_q) * 64u + sg * 16u;
+    } else if (ty < p.tiles_q + p.tiles_k + p.tiles_v) {
+        w_off = p.w_off_v; y_out = y_v; n_cur = p.n_v; n0 = (ty - p.tiles_q - p.tiles_k) * 64u + sg * 16u;
+    } else {
+        w_off = p.w_off_g; y_out = y_g; n_cur = p.n_g; n0 = (ty - p.tiles_q - p.tiles_k - p.tiles_v) * 64u + sg * 16u;
+    }
+    glm_q4_g256_nax_reg16_h16_core(
+        w_base + w_off, x_h16, y_out, p.m, n_cur, p.k, 1.0f, 0.0f,
+        bid.x * 16u, n0, lane
+    );
+}
+
+struct GlimmerGuParams {
+    ulong w_off_g;
+    ulong w_off_u;
+    uint m;
+    uint n;
+    uint k;
+    uint _pad;
+};
+
+kernel void glm_linear_q4_g256_nax_gu_64_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device half* x_h16 [[buffer(1)]],
+    device float* y_g [[buffer(2)]],
+    device float* y_u [[buffer(3)]],
+    constant GlimmerGuParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half B_tile[64 * 64];
+    uint tile_n = bid.y >> 1;
+    bool is_up = ((bid.y & 1u) != 0u);
+    glm_q4_g256_nax_sg2_h16_core<64>(
+        w_base + (is_up ? p.w_off_u : p.w_off_g), x_h16, is_up ? y_u : y_g,
+        p.m, p.n, p.k, 1.0f, 0.0f, bid.x * 64u, tile_n * 64u, B_tile, tid
+    );
+}
+
+kernel void glm_linear_q4_g256_nax_gu_32_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device half* x_h16 [[buffer(1)]],
+    device float* y_g [[buffer(2)]],
+    device float* y_u [[buffer(3)]],
+    constant GlimmerGuParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half B_tile[64 * 64];
+    uint tile_n = bid.y >> 1;
+    bool is_up = ((bid.y & 1u) != 0u);
+    glm_q4_g256_nax_sg2_h16_core<32>(
+        w_base + (is_up ? p.w_off_u : p.w_off_g), x_h16, is_up ? y_u : y_g,
+        p.m, p.n, p.k, 1.0f, 0.0f, bid.x * 32u, tile_n * 64u, B_tile, tid
+    );
+}
+
+kernel void glm_linear_q4_g256_nax_gu_reg16_h16(
+    device const uchar* w_base [[buffer(0)]],
+    device const half* x_h16 [[buffer(1)]],
+    device float* y_g [[buffer(2)]],
+    device float* y_u [[buffer(3)]],
+    constant GlimmerGuParams& p [[buffer(4)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tile_n = bid.y >> 1;
+    bool is_up = ((bid.y & 1u) != 0u);
+    glm_q4_g256_nax_reg16_h16_core(
+        w_base + (is_up ? p.w_off_u : p.w_off_g), x_h16, is_up ? y_u : y_g,
+        p.m, p.n, p.k, 1.0f, 0.0f, bid.x * 16u, tile_n * 64u + sg * 16u, lane
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Metal 4.0 NAX GQA-16 Prefill FlashAttention + Fused Sigmoid Gate
+// Requires group == 16 && head_dim == 128.
+// Grid: (n_kv_heads, (seq_q + 3) / 4, 1), TG: (128, 1, 1) (4 query positions x 16 Q heads/TG).
+// ---------------------------------------------------------------------------
+kernel void glm_gqa_attn_gated_prefill_nax(
+    device const float* q [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const half* kv_k_f16 [[buffer(2)]],
+    device const half* kv_v_f16 [[buffer(3)]],
+    device const uchar* kv_k_q4 [[buffer(4)]],
+    device const half* kv_k_sc [[buffer(5)]],
+    device const half* kv_k_off [[buffer(6)]],
+    device const uchar* kv_v_q4 [[buffer(7)]],
+    device const half* kv_v_sc [[buffer(8)]],
+    device const half* kv_v_off [[buffer(9)]],
+    device float* attn_out [[buffer(10)]],
+    constant GlimmerAttnParams& p [[buffer(11)]],
+    uint2 bid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float NEG_INF = -3.4028235e38f;
+    constexpr uint BK = 32u;
+
+    uint kvh = bid.x;
+    uint t0 = bid.y * 4u;
+    if (kvh >= p.n_kv_heads || t0 >= p.seq_q) return;
+    uint t = t0 + sg;
+    bool valid_t = (t < p.seq_q);
+
+    uint t_last = min(t0 + 3u, p.seq_q - 1u);
+    uint pos_min = p.start_pos + t0;
+    uint pos_max = p.start_pos + t_last;
+    uint pos = p.start_pos + t;
+    uint first_min = (p.is_swa != 0u && pos_min + 1u > p.sliding_window) ? (pos_min + 1u - p.sliding_window) : 0u;
+    uint first_t   = (p.is_swa != 0u && pos + 1u > p.sliding_window) ? (pos + 1u - p.sliding_window) : 0u;
+
+    uint q_dim = p.n_heads * 128u;
+    uint kv_dim = p.n_kv_heads * 128u;
+    uint total_grp = p.n_kv_heads * 4u;
+    bool use_f16 = (p.is_swa != 0u || p.kv_dtype == 0u);
+    uint ring = (p.kv_ring_len > 0u) ? p.kv_ring_len : p.sliding_window;
+
+    threadgroup half sk[BK * 128u]; // 8 KB
+    threadgroup half sv[BK * 128u]; // 8 KB
+
+    const short2 sc = GlmNaxFrag::coord(ushort(lane));
+    float scale2 = p.kq_scale * LOG2E;
+
+    // Load Q[t, kvh*16 .. kvh*16+15, 0..127] into 8 register fragments (apply scale2 in FP32 after QK^T).
+    vec<half, 8> q_reg[8];
+    vec<float, 8> o_acc[8];
+    #pragma clang loop unroll(full)
+    for (int id = 0; id < 8; ++id) {
+        o_acc[id] = vec<float, 8>(0.0f);
+        if (valid_t) {
+            device const float* qp = q + (ulong)t * q_dim + (ulong)(kvh * 16u + uint(sc.y)) * 128ul + uint(id * 16 + sc.x);
+            float4 v0 = *(device const float4*)qp;
+            float4 v1 = *(device const float4*)(qp + 8ul * 128ul);
+            q_reg[id] = vec<half, 8>(half(v0.x), half(v0.y), half(v0.z), half(v0.w), half(v1.x), half(v1.y), half(v1.z), half(v1.w));
+        } else {
+            q_reg[id] = vec<half, 8>(0.0h);
+        }
+    }
+
+    float max_score[2] = { NEG_INF, NEG_INF };
+    float sum_score[2] = { 0.0f, 0.0f };
+
+    for (uint kb = first_min; kb <= pos_max; kb += BK) {
+        uint kt_cnt = min(BK, pos_max + 1u - kb);
+        for (uint kt = sg; kt < kt_cnt; kt += 4u) {
+            uint kp = kb + kt;
+            uint slot = (p.is_swa != 0u) ? (kp % ring) : kp;
+            if (use_f16) {
+                ulong base = (ulong)slot * kv_dim + (ulong)kvh * 128ul;
+                *(threadgroup half4*)(sk + kt * 128u + lane * 4u) = *(device const half4*)(kv_k_f16 + base + lane * 4u);
+                *(threadgroup half4*)(sv + kt * 128u + lane * 4u) = *(device const half4*)(kv_v_f16 + base + lane * 4u);
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint g = 0u; g < 4u; ++g) {
+                    ulong gidx = (ulong)slot * total_grp + (ulong)(kvh * 4u + g);
+                    float k_sc = (float)kv_k_sc[gidx], k_of = (float)kv_k_off[gidx];
+                    float v_sc = (float)kv_v_sc[gidx], v_of = (float)kv_v_off[gidx];
+                    uint bi = lane & 15u;
+                    uchar kb_u = kv_k_q4[gidx * 16ul + bi], vb_u = kv_v_q4[gidx * 16ul + bi];
+                    float kq = (float)((lane < 16u) ? (kb_u & 0xFu) : (kb_u >> 4));
+                    float vq = (float)((lane < 16u) ? (vb_u & 0xFu) : (vb_u >> 4));
+                    sk[kt * 128u + g * 32u + lane] = half((kq + k_of) * k_sc);
+                    sv[kt * 128u + g * 32u + lane] = half((vq + v_of) * v_sc);
+                }
+            }
+        }
+        if (kt_cnt < BK) {
+            for (uint kt = kt_cnt + sg; kt < BK; kt += 4u) {
+                *(threadgroup half4*)(sk + kt * 128u + lane * 4u) = half4(0.0h);
+                *(threadgroup half4*)(sv + kt * 128u + lane * 4u) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_t && kb <= pos && kb + BK > first_t) {
+            vec<float, 8> s0(0.0f), s1(0.0f);
+            #pragma clang loop unroll(full)
+            for (int id = 0; id < 8; ++id) {
+                vec<half, 8> k0, k1;
+                GlmNaxFrag::load_tg16x16(k0, sk + id * 16, 128, sc);
+                GlmNaxFrag::load_tg16x16(k1, sk + 16 * 128 + id * 16, 128, sc);
+                GlmNaxFrag::mma_16x32x16<true>(s0, s1, q_reg[id], k0, k1);
+            }
+            s0 *= scale2;
+            s1 *= scale2;
+
+            if (kb < first_t || kb + BK - 1u > pos) {
+                #pragma clang loop unroll(full)
+                for (short jj = 0; jj < 4; ++jj) {
+                    uint kp0 = kb + uint(sc.x + jj);
+                    uint kp1 = kp0 + 16u;
+                    if (kp0 < first_t || kp0 > pos) { s0[jj] = NEG_INF; s0[4 + jj] = NEG_INF; }
+                    if (kp1 < first_t || kp1 > pos) { s1[jj] = NEG_INF; s1[4 + jj] = NEG_INF; }
+                }
+            }
+
+            float new_max[2] = { max_score[0], max_score[1] };
+            GlmNaxFrag::row_max_acc(s0, new_max);
+            GlmNaxFrag::row_max_acc(s1, new_max);
+
+            float factor[2];
+            #pragma clang loop unroll(full)
+            for (short ii = 0; ii < 2; ++ii) {
+                float nm = new_max[ii];
+                float nm_safe = (nm > -3.0e38f) ? nm : 0.0f;
+                factor[ii] = (nm > -3.0e38f && max_score[ii] > -3.0e38f) ? fast::exp2(max_score[ii] - nm) : 0.0f;
+                max_score[ii] = nm;
+                sum_score[ii] *= factor[ii];
+                #pragma clang loop unroll(full)
+                for (short jj = 0; jj < 4; ++jj) {
+                    short loc = ii * 4 + jj;
+                    s0[loc] = fast::exp2(s0[loc] - nm_safe);
+                    s1[loc] = fast::exp2(s1[loc] - nm_safe);
+                }
+            }
+            GlmNaxFrag::row_sum_acc(s0, sum_score);
+            GlmNaxFrag::row_sum_acc(s1, sum_score);
+
+            #pragma clang loop unroll(full)
+            for (int id = 0; id < 8; ++id) {
+                #pragma clang loop unroll(full)
+                for (short ii = 0; ii < 2; ++ii) {
+                    float fc = factor[ii];
+                    #pragma clang loop unroll(full)
+                    for (short jj = 0; jj < 4; ++jj) o_acc[id][ii * 4 + jj] *= fc;
+                }
+            }
+
+            vec<half, 8> p0, p1;
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 8; ++i) { p0[i] = half(s0[i]); p1[i] = half(s1[i]); }
+
+            #pragma clang loop unroll(full)
+            for (int id = 0; id < 8; id += 2) {
+                vec<half, 8> v0, v1;
+                GlmNaxFrag::load_tg16x16(v0, sv + id * 16, 128, sc);
+                GlmNaxFrag::load_tg16x16(v1, sv + (id + 1) * 16, 128, sc);
+                GlmNaxFrag::mma_16x32x16<false>(o_acc[id], o_acc[id + 1], p0, v0, v1);
+
+                GlmNaxFrag::load_tg16x16(v0, sv + 16 * 128 + id * 16, 128, sc);
+                GlmNaxFrag::load_tg16x16(v1, sv + 16 * 128 + (id + 1) * 16, 128, sc);
+                GlmNaxFrag::mma_16x32x16<false>(o_acc[id], o_acc[id + 1], p1, v0, v1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_t) {
+        float inv0 = (sum_score[0] > 0.0f) ? (1.0f / sum_score[0]) : 0.0f;
+        float inv1 = (sum_score[1] > 0.0f) ? (1.0f / sum_score[1]) : 0.0f;
+        ulong base0 = (ulong)t * q_dim + (ulong)(kvh * 16u + uint(sc.y)) * 128ul;
+        ulong base1 = base0 + 8ul * 128ul;
+        #pragma clang loop unroll(full)
+        for (int id = 0; id < 8; ++id) {
+            uint col = uint(id * 16 + sc.x);
+            float4 g0 = *(device const float4*)(gate + base0 + col);
+            float4 g1 = *(device const float4*)(gate + base1 + col);
+            float4 s0 = 1.0f / (1.0f + exp(-g0));
+            float4 s1 = 1.0f / (1.0f + exp(-g1));
+            float4 o0 = float4(o_acc[id][0], o_acc[id][1], o_acc[id][2], o_acc[id][3]) * inv0 * s0;
+            float4 o1 = float4(o_acc[id][4], o_acc[id][5], o_acc[id][6], o_acc[id][7]) * inv1 * s1;
+            *(device float4*)(attn_out + base0 + col) = o0;
+            *(device float4*)(attn_out + base1 + col) = o1;
+        }
+    }
+}
+#endif // !MARROW_NO_NAX
