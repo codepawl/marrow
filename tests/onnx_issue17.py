@@ -142,6 +142,10 @@ def fixtures():
             h.make_node("Resize", ["x", "", "s"], ["y"], mode="nearest", nearest_mode=nearest,
                         coordinate_transformation_mode=transform)], [raw("s", [1, 1, 1, out / width])]
 
+    yield "5-nearest-round_prefer_floor-sizes", 17, {"x": np.arange(18, dtype=np.float32).reshape(1, 1, 1, 18)}, [
+        h.make_node("Resize", ["x", "", "", "sizes"], ["y"], mode="nearest", nearest_mode="round_prefer_floor",
+                    coordinate_transformation_mode="half_pixel")], [raw("sizes", [1, 1, 1, 21], np.int64)]
+
     prefix, key = chain(48)
     yield "6-mod", 17, {"x": image}, [
         *prefix, h.make_node("Cast", [key], ["xi"], to=T.INT64),
@@ -157,6 +161,22 @@ def fixtures():
         h.make_node("Reshape", ["tokens", "dims"], ["v"]),
         h.make_node("MatMul", ["v", "w"], ["y"])], [
             raw("dims", [1, 4, 1], np.int64), raw("w", (np.arange(11331) % 13).reshape(1, -1))]
+
+
+def half_pixel_floor_reference(image, ort_result):
+    # Exact round_prefer_floor for half_pixel is ceil((x + 0.5) * width / out) - 1.
+    # At x=17 this maps 14.5 to pixel 14. ORT 1.19.2 and 1.22.1 can choose 15
+    # after F32 division. Require the same integer result from Marrow on all versions.
+    width, out = image.shape[-1], 21
+    indices = ((2 * np.arange(out) + 1) * width - 1) // (2 * out)
+    exact = image[..., indices]
+    if not np.array_equal(exact, ort_result):
+        legacy = exact.copy()
+        legacy[..., 17] = image[..., 15]
+        np.testing.assert_array_equal(ort_result, legacy)
+        print("ORT", ort.__version__, "chooses pixel 15 at x=17. Checking Marrow against exact pixel 14.")
+    return exact
+
 
 def invoke(*cmd):
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
@@ -189,6 +209,8 @@ def run(runner, devices, tmp):
         path = tmp / f"{name}.onnx"
         path.write_bytes(model.SerializeToString())
         expected = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"]).run(None, feeds)[0]
+        if name.startswith("5-nearest-round_prefer_floor"):
+            expected = half_pixel_floor_reference(feeds["x"], expected)
         try:
             inspection = invoke(runner, path, "--inspect", "--json")
             fields = ("status", "format", "ir_version", "opset", "nodes", "inputs", "outputs")
