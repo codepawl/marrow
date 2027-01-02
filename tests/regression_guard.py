@@ -130,16 +130,14 @@ def check_cuda_smem_barriers() -> list[str]:
                 if "__syncthreads()" in code:
                     saw_broadcast_read.clear()
                     continue
-                if saw_broadcast_read:
-                    wm = write_pat.search(code)
-                    if wm and wm.group(1) in saw_broadcast_read:
-                        # Ignore assignment that also reads the broadcast slot on the same line (no overwrite hazard inside one statement).
-                        lhs = code.split("=", 1)[0]
-                        if re.search(rf"\b{wm.group(1)}\s*\[", lhs):
-                            errs.append(
-                                f"{kf.relative_to(REPO_ROOT)}:{kname}+{lno} writes shared mem '{wm.group(1)}' after reading slot 0 without __syncthreads()"
-                            )
-                            saw_broadcast_read.discard(wm.group(1))
+                wm = write_pat.search(code) if saw_broadcast_read else None
+                if wm and wm.group(1) in saw_broadcast_read:
+                    lhs = code.split("=", 1)[0]
+                    if re.search(rf"\b{wm.group(1)}\s*\[", lhs):
+                        errs.append(
+                            f"{kf.relative_to(REPO_ROOT)}:{kname}+{lno} writes shared mem '{wm.group(1)}' after reading slot 0 without __syncthreads()"
+                        )
+                        saw_broadcast_read.discard(wm.group(1))
                 if "=" in code:
                     rhs = code.split("=", 1)[1]
                     for rm in read_pat.finditer(rhs):
@@ -512,6 +510,12 @@ def check_marrow_sig_coverage() -> list[str]:
         "ag_gated_delta_rule_ext",
         "ag_momentum_delta_rule_ext",
         "ag_sparse_bank_gdn",
+        "Context.dev_sdpa_window",
+        "gemm_bf16_weights_mt",
+        "quant_gemm_q4_q8_mt",
+        "declared_tool_call",
+        "generation_error",
+        "OnnxDeviceSession.update_inputs",
     )
     for sym in required_symbols:
         if sym not in sig_text:

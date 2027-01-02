@@ -5,6 +5,11 @@
 #define CUDA_KV_PROMPT_SLOTS 8u
 
 typedef struct {
+    uint64_t rows;
+    int mode;
+} CudaKvPromptKey;
+
+typedef struct {
     int32_t kind; /* 0=F32, 1=FP16, 2=INT8, 3=INT4, 4=GGML_Q4_K, 5=GGML_Q5_K, 6=GGML_Q6_K, 7=GGML_Q8_0, 8=packed GGUF with FP activations */
     int32_t ggml_type;
     uint64_t rows;
@@ -132,9 +137,15 @@ typedef struct {
     /* Bounded cache for recurring prompt shapes. No input IDs or KV entries
      * are shared across requests. */
     CUgraphExec prompt_graph[CUDA_KV_PROMPT_SLOTS];
-    uint64_t prompt_length[CUDA_KV_PROMPT_SLOTS];
-    int prompt_mode[CUDA_KV_PROMPT_SLOTS];
-    uint32_t prompt_next;
+    // Gate/up shape and precision are fixed per session except for row count.
+    uint64_t gate_plan_rows;
+    int gate_plan_valid;
+    cublasLtMatmulAlgo_t gate_plan;
+    CudaKvPromptKey prompt_key[CUDA_KV_PROMPT_SLOTS];
+    CudaKvPromptKey prompt_recent[CUDA_KV_PROMPT_SLOTS];
+    uint64_t prompt_used[CUDA_KV_PROMPT_SLOTS];
+    uint64_t prompt_clock;
+    unsigned prompt_next;
     int32_t prompt_capture_failed;
     /* Pinned host staging for prompt token H2D and greedy argmax D2H. */
     uint32_t* h_tokens_pin;
@@ -1402,6 +1413,23 @@ MARROW_API int32_t marrow_cuda_kv_set_weight_bf16(
     w->rows = exp_r;
     w->cols = exp_c;
     uint64_t bf16_bytes = numel * 2u;
+    int32_t to_f16 = (s->mode == 1 && kv_is_proj_weight(s, index)) ||
+                     (index == 0u && s->mode != 0 && s->tied_lm_head);
+    if (to_f16) {
+        // Both formats use two bytes. Each conversion thread reads and
+        // replaces only its own element, including within packed views.
+        int32_t rc = kv_alloc_projection(s, index, bf16_bytes);
+        if (rc != 0) return rc;
+        rc = marrow_cuda_train_h2d_bytes(w->d_f16, raw_bf16, bf16_bytes);
+        if (rc != 0) { kv_free_weight(w); return rc; }
+        void* p[3] = { &w->d_f16, &w->d_f16, &numel };
+        tr_launch_1d(g_train.fn_bf16_to_f16, numel, p);
+        rc = marrow_cuda_train_sync();
+        if (rc != 0) { kv_free_weight(w); return -4; }
+        w->kind = 1;
+        w->bytes = bf16_bytes;
+        return 0;
+    }
     uint64_t d_stage = 0u;
     int32_t rc = marrow_cuda_train_alloc(bf16_bytes, &d_stage);
     if (rc != 0) return rc;
@@ -1409,23 +1437,6 @@ MARROW_API int32_t marrow_cuda_kv_set_weight_bf16(
     if (rc != 0) {
         marrow_cuda_train_free(d_stage);
         return rc;
-    }
-    int32_t to_f16 = (s->mode == 1 && kv_is_proj_weight(s, index)) ||
-                     (index == 0u && s->mode != 0 && s->tied_lm_head);
-    if (to_f16) {
-        rc = kv_alloc_projection(s, index, bf16_bytes);
-        if (rc != 0) {
-            marrow_cuda_train_free(d_stage);
-            return rc;
-        }
-        void* p[3] = { &d_stage, &w->d_f16, &numel };
-        tr_launch_1d(g_train.fn_bf16_to_f16, numel, p);
-        rc = marrow_cuda_train_sync();
-        marrow_cuda_train_free(d_stage);
-        if (rc != 0) { kv_free_weight(w); return -4; }
-        w->kind = 1;
-        w->bytes = bf16_bytes;
-        return 0;
     }
     uint64_t f32_bytes = numel * sizeof(float);
     rc = marrow_cuda_train_alloc(f32_bytes, &w->d_f32);
@@ -2072,15 +2083,52 @@ static int kv_norm_project(CudaKvSession* s, uint64_t residual, const CudaKvWeig
                           s->d_ws, s->ws_bytes, s->stream);
 }
 
+// On SM86 the default wide projection can schedule many small tiles.
+// Ask cuBLASLt for a larger tile only when it can halve the wave count
+// without a reduction workspace. Leave the shared training plan untouched.
+static int kv_pick_gate_plan(CudaKvSession* s, const TrGemmCacheEntry* e) {
+    if (g_disk.sm_key != 806u || e->m < 384u || e->m % 128u != 0u || e->n < 5u * e->k) return 0;
+    if (s->gate_plan_rows == e->m) return s->gate_plan_valid;
+    s->gate_plan_rows = e->m;
+    s->gate_plan_valid = 0;
+    cublasLtMatmulPreference_t pref = NULL;
+    if (p_cublasLtMatmulPreferenceCreate(&pref)) return 0;
+    cublasLtMatmulHeuristicResult_t first, alt;
+    int count = 0;
+    if (!p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                &s->ws_bytes, sizeof(s->ws_bytes)) &&
+        !p_cublasLtMatmulAlgoGetHeuristic(g_lt, e->desc, e->lb, e->la, e->lc, e->lc, pref, 1, &first, &count) &&
+        count == 1 && !first.state && first.wavesCount > 4.f) {
+        float limit = first.wavesCount * 0.5f;
+        count = 0;
+        if (!p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WAVES_COUNT,
+                                                    &limit, sizeof(limit)) &&
+            !p_cublasLtMatmulAlgoGetHeuristic(g_lt, e->desc, e->lb, e->la, e->lc, e->lc, pref, 1, &alt, &count) &&
+            count == 1 && !alt.state && !alt.workspaceSize && alt.wavesCount >= 1.f && alt.wavesCount <= limit) {
+            s->gate_plan = alt.algo;
+            s->gate_plan_valid = 1;
+        }
+    }
+    p_cublasLtMatmulPreferenceDestroy(pref);
+    return s->gate_plan_valid;
+}
+
 static int kv_norm_project_f16(CudaKvSession* s, uint64_t residual, const CudaKvWeight* norm,
                                CUdeviceptr in_h16, CUdeviceptr out_h16,
-                               uint64_t seq, uint64_t columns, int have_in_h16) {
+                               uint64_t seq, uint64_t columns, int gate_up) {
     if (!g_train.fn_kv_norm_cast || !s->stream || !s->d_ws ||
         (s->single_prompt && seq <= 128u && s->dim <= 768u)) return 0;
     TrGemmCacheEntry* e = tr_get_gemm_entry(0, 1, seq, columns, s->dim,
                                            CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F);
     if (!e) return 0;
-    if (!have_in_h16 && !kv_norm_to_half(s, residual, norm->d_f32, in_h16, seq)) return 0;
+    if (!kv_norm_to_half(s, residual, norm->d_f32, in_h16, seq)) return 0;
+    if (gate_up && kv_pick_gate_plan(s, e)) {
+        TrGemmCacheEntry alt = *e;
+        alt.algo = s->gate_plan;
+        if (kv_matmul_fp16(&alt, norm[1].d_f16, in_h16, out_h16, 0.f,
+                           s->d_ws, s->ws_bytes, s->stream)) return 1;
+        s->gate_plan_valid = 0;
+    }
     return kv_matmul_fp16(e, norm[1].d_f16, in_h16, out_h16, 0.f,
                           s->d_ws, s->ws_bytes, s->stream);
 }
@@ -2117,7 +2165,7 @@ static int kv_turing_gate(CudaKvSession* s, CUdeviceptr residual, CudaKvWeight* 
  * A missing algorithm leaves the residual untouched for the ordinary path. */
 static int kv_packed_ffn(CudaKvSession* s, uint64_t residual, CudaKvWeight* gate, uint64_t seq) {
     if (kv_can_packed_ffn_h16(s, gate, seq) &&
-        kv_norm_project_f16(s, residual, gate - 1, s->d_h, s->d_gate, seq, 2u * s->hidden, 0)) {
+        kv_norm_project_f16(s, residual, gate - 1, s->d_h, s->d_gate, seq, 2u * s->hidden, 1)) {
         unsigned width8 = (unsigned)(s->hidden / 8u);
         void* sargs[] = { &s->d_gate, &s->d_q_rot, &width8 };
         if (p_cuLaunchKernel(g_train.fn_kv_packed_swiglu_h16, (width8 + 255u) / 256u,
@@ -2271,7 +2319,7 @@ static int32_t kv_enqueue_prompt(CudaKvSession* s, uint64_t seq_q, int last_only
         // layer's residual. Keep a full tile for the same Tensor Core path.
         // Verification and partial offload still request all hidden rows.
         uint64_t rows = seq_q;
-        if (last_only && l + 1u == s->depth && packed_qkv &&
+        if (last_only && seq_q >= 256u && l + 1u == s->depth && packed_qkv &&
             s->weights[b + 4u].kind == 1 && s->weights[b + 6u].kind == 1 &&
             s->weights[b + 7u].kind == 1 && s->weights[b + 8u].kind == 1)
             rows = 64u + seq_q % 64u;
@@ -2325,6 +2373,12 @@ static int32_t kv_enqueue_prompt(CudaKvSession* s, uint64_t seq_q, int last_only
                 uint64_t tail_blocks = s->heads * ((rows + 63u) / 64u);
                 uint64_t values = s->d_attn_out + skip * qd * sizeof(uint16_t);
                 CUfunction store = half_q ? g_train.fn_kv_flash_q16_halfout : g_train.fn_kv_flash_attn2_halfout;
+                // Turing can skip padded loads when every query tile is
+                // complete and the prefix ends on a key tile boundary.
+                if (half_q && g_train.fn_kv_flash_q16_full && s->head_dim == 128u &&
+                    seq_q % 64u == 0u && pos_offset % 32u == 0u &&
+                    pos_offset <= s->max_seq && seq_q <= s->max_seq - pos_offset)
+                    store = g_train.fn_kv_flash_q16_full;
                 if (out && p_cuLaunchKernel(store,
                         (unsigned int)tail_blocks, 1, 1, 128, 1, 1, 0, st, sp, NULL) == 0) {
                     applied_output = kv_matmul_fp16(out, s->weights[b + 4u].d_f16,
@@ -2488,26 +2542,31 @@ static void kv_ensure_prompt_pin(CudaKvSession* s, uint64_t seq_q) {
 /* mode: 0 = hidden only, 1 = hidden + LM-head logits, 2 = hidden + LM-head + argmax. */
 static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int mode) {
     if (s->pos || s->single_prompt || rows < 16u || s->mode != 1 || s->kv_dtype != 1 ||
-        s->prompt_capture_failed || !s->stream || !s->d_ws || !s->d_up || !s->d_q_rot ||
+        !s->stream || !s->d_ws || !s->d_up || !s->d_q_rot ||
         (s->q_dim && s->dim > 2u * s->q_dim) || !p_cuStreamBeginCapture_v2 ||
         !p_cuStreamEndCapture || !p_cuGraphInstantiateWithFlags || !p_cuGraphDestroy ||
         !p_cuGraphExecDestroy || !p_cuGraphLaunch) return NULL;
+    // Only capture a shape seen twice in a short window. An isolated
+    // request cannot evict a hot graph or pay for a one-use capture.
+    uint64_t tick = ++s->prompt_clock;
     unsigned i = 0;
-    while (i < CUDA_KV_PROMPT_SLOTS &&
-           (s->prompt_length[i] != rows || s->prompt_mode[i] != mode)) ++i;
-    if (i == CUDA_KV_PROMPT_SLOTS) {
-        // Run unseen lengths normally to initialize cuBLAS and avoid
-        // capturing a graph that may never be replayed.
-        for (unsigned n = 0; n < CUDA_KV_PROMPT_SLOTS; ++n) {
-            unsigned next = s->prompt_next++ % CUDA_KV_PROMPT_SLOTS;
-            if (s->prompt_graph[next]) continue;
-            s->prompt_length[next] = rows;
-            s->prompt_mode[next] = mode;
-            break;
+    unsigned seen = CUDA_KV_PROMPT_SLOTS;
+    for (unsigned j = 0; j < CUDA_KV_PROMPT_SLOTS; ++j) {
+        if (s->prompt_key[j].rows == rows && s->prompt_key[j].mode == mode) {
+            s->prompt_used[j] = tick;
+            return s->prompt_graph[j];
         }
+        if (s->prompt_recent[j].rows == rows && s->prompt_recent[j].mode == mode) seen = j;
+        if (s->prompt_used[j] < s->prompt_used[i]) i = j;
+    }
+    CudaKvPromptKey key = {rows, mode};
+    if (s->prompt_capture_failed) return NULL;
+    if (seen == CUDA_KV_PROMPT_SLOTS) {
+        s->prompt_recent[s->prompt_next++ % CUDA_KV_PROMPT_SLOTS] = key;
         return NULL;
     }
-    if (s->prompt_graph[i]) return s->prompt_graph[i];
+    s->prompt_recent[seen].rows = 0;
+    if (s->prompt_graph[i] && tick - s->prompt_used[i] <= CUDA_KV_PROMPT_SLOTS) return NULL;
     // Quantized projections can reallocate their dequantization buffers.
     for (uint64_t j = 1; j < s->n_weights - 2; ++j) {
         if (kv_is_proj_weight(s, j) && s->weights[j].kind != 1) return NULL;
@@ -2527,8 +2586,14 @@ static CUgraphExec kv_prompt_graph(CudaKvSession* s, uint64_t rows, int mode) {
         if (!status && !end && graph && p_cuGraphInstantiateWithFlags(&exec, graph, 0) != 0) exec = NULL;
         if (graph) p_cuGraphDestroy(graph);
     }
-    if (!exec) s->prompt_capture_failed = 1;
+    if (!exec) {
+        s->prompt_capture_failed = 1;
+        return NULL;
+    }
+    if (s->prompt_graph[i]) p_cuGraphExecDestroy(s->prompt_graph[i]);
     s->prompt_graph[i] = exec;
+    s->prompt_key[i] = key;
+    s->prompt_used[i] = tick;
     return exec;
 }
 
@@ -2546,16 +2611,13 @@ static int32_t kv_prefill_rows(CudaKvSession* s, const uint32_t* tokens, uint64_
     // The caller's token buffer changes on every invocation. Never capture it.
     CUresult hrc = p_cuMemcpyHtoDAsync_v2((CUdeviceptr)s->d_tokens, src_toks, (size_t)(seq_q * sizeof(uint32_t)), st);
     if (hrc != 0) return (int32_t)hrc;
-    // Short inputs always need the same work in either mode.
-    int graph_mode = (seq_q < 256u && mode == 0) ? 0 : mode;
-    int last_only = (mode != 0 && seq_q >= 256u) ? 1 : 0;
-    CUgraphExec graph = kv_prompt_graph(s, seq_q, graph_mode);
+    CUgraphExec graph = kv_prompt_graph(s, seq_q, mode);
     int32_t status = 0;
     if (graph) {
         status = (int32_t)p_cuGraphLaunch(graph, st);
         if (status == 0 && mode >= 1 && out_did_tail) *out_did_tail = 1;
     } else {
-        status = kv_enqueue_prompt(s, seq_q, last_only);
+        status = kv_enqueue_prompt(s, seq_q, mode != 0);
     }
     if (status != 0) return status;
     s->pos += seq_q;

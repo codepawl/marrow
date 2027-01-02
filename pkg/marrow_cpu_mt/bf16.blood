@@ -1,0 +1,77 @@
+/// BF16 safetensors remain in their original little-endian row order.
+/// Widen by shifting the stored bits into the high half of each F32.
+namespace marrow_cpu_mt
+
+@inline @overflow(wrap)
+fn bf16x8(raw: [u8], offset: u64) -> simd<f32, 8> {
+    let v = std.simd.i16x8.to_array(std.simd.i16x8.load(raw, offset))
+    let bits = std.simd.u32x8.from_array([
+        v[0u64].to_u32(), v[1u64].to_u32(), v[2u64].to_u32(), v[3u64].to_u32(),
+        v[4u64].to_u32(), v[5u64].to_u32(), v[6u64].to_u32(), v[7u64].to_u32(),
+    ])
+    std.simd.f32x8.from_bits(bits << std.simd.u32x8.splat(16u32))
+}
+
+@overflow(wrap)
+fn widen_bf16(raw: [u8], mut out: [f32]) {
+    let i = 0u64
+    while i + 8u64 <= out.len() {
+        std.simd.f32x8.store_slice(bf16x8(raw, i * 2u64), mut out, i)
+        i += 8u64
+    }
+    while i < out.len() {
+        out[i] = std.f32.from_bits(std.bytes.load_u16_le(raw, i * 2u64).to_u32() << 16u32)
+        i += 1u64
+    }
+}
+
+// Match the F32 GEMV reduction order, including partial vectors.
+@overflow(wrap)
+fn bf16_dot(x: [f32], raw: [u8]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let j = 0u64
+    while j + 8u64 <= x.len() {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, j), bf16x8(raw, j * 2u64), acc)
+        j += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while j < x.len() {
+        sum += x[j] * std.f32.from_bits(std.bytes.load_u16_le(raw, j * 2u64).to_u32() << 16u32)
+        j += 1u64
+    }
+    sum
+}
+
+/// Multiply contiguous F32 inputs [m, k] by transposed BF16 weights [n, k].
+pub fn gemm_bf16_weights_mt(raw: [u8], x: [f32], m: u64, n: u64, k: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 { return () }
+    if use_short_nt(m, n, k) {
+        for j in 0u64..(m * n) { out[j] = 0.0f32 }
+        gemm_short_nt(m, n, k, x, k, [], raw, k, mut out, n)
+        return ()
+    }
+    if use_row_dot(m, n, k) {
+        for token in 0u64..m {
+            let input = x[(token * k)..((token + 1u64) * k)]
+            let width = 64u64
+            std.tasks.par_for_chunks_mut(mut out[(token * n)..((token + 1u64) * n)], width, |chunk: u64, mut dst: [f32]| {
+                for j in 0u64..dst.len() {
+                    let start = (chunk * width + j) * k * 2u64
+                    dst[j] = bf16_dot(input, raw[start..(start + k * 2u64)])
+                }
+            })
+        }
+        return ()
+    }
+
+    // Widen one panel at a time for the existing blocked F32 prefill kernels.
+    let width = if n < 1024u64 { n } else { 1024u64 }
+    let panel = Vec.filled<f32>(width * k, 0.0f32)
+    let start = 0u64
+    while start < n {
+        let count = if n - start < width { n - start } else { width }
+        widen_bf16(raw[(start * k * 2u64)..((start + count) * k * 2u64)], mut panel[0u64..(count * k)])
+        gemm_f32_mt(false, true, m, count, k, 1.0f32, x, k, panel.view_of(), k, 0.0f32, mut out[start..(m * n)], n)
+        start += count
+    }
+}

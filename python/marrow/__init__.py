@@ -8,7 +8,7 @@ import os
 import subprocess
 from pathlib import Path
 
-__version__ = "0.3.10"
+__version__ = "0.3.11"
 
 _DLPACK_NAME = b"dltensor"
 _DLPACK_USED_NAME = b"used_dltensor"
@@ -296,4 +296,5 @@ class Tensor:
         try:
             self.close()
         except Exception:
+            # The native library may already be unloaded during interpreter shutdown.
             pass

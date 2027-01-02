@@ -22,6 +22,20 @@ def fixtures():
             bias = (h.make_tensor("b", tp, [3], vals) if typed else nh.from_array(np.array(vals, dtype), "b"))
             yield f"byte_{tp}_{typed}", np.ones(3, np.float32), [
                 h.make_node("Cast", ["b"], ["f"], to=T.FLOAT), h.make_node("Add", ["x", "f"], ["y"])], [bias]
+        for per_axis in (False, True):
+            shape = (2, 3, 2)
+            scale = np.array([0.25, 2, 0.5] if per_axis else 0.125, np.float32)
+            zeros = np.array([3, 5, 1] if per_axis else 7, dtype)
+            q = np.array(vals * 4, dtype).reshape(shape)
+            yield f"dequant_{tp}_{per_axis}", np.ones(shape, np.float32), [
+                h.make_node("DequantizeLinear", ["q", "scale", "zeros"], ["f"], axis=1),
+                h.make_node("Add", ["x", "f"], ["y"])], [
+                nh.from_array(q, "q"), nh.from_array(scale, "scale"), nh.from_array(zeros, "zeros")]
+    for tp in (T.FLOAT16, T.BFLOAT16):
+        values = np.array([1.0008, -0.33337, 2049, 4095.9], np.float32)
+        yield f"round_{tp}", values, [
+            h.make_node("Cast", ["small"], ["y"], to=T.FLOAT),
+            h.make_node("Cast", ["x"], ["small"], to=tp)], []
     yield "late_cast", x, [
         h.make_node("Shape", ["half"], ["dims"]),
         h.make_node("Conv", ["half", "weights"], ["conv"]),
@@ -68,6 +82,8 @@ def run(runner, folder, devices):
         np.save(source, x)
         session = ort.InferenceSession(raw, options, providers=["CPUExecutionProvider"])
         want = session.run(None, {"x": x})[0]
+        if name.startswith("round_") and np.array_equal(want, x):
+            raise AssertionError(f"Reference skipped the narrowing cast in {name}")
         for device in devices:
             dest.unlink(missing_ok=True)
             cmd = [runner, model, "--device", device, "--in", source, "--out", dest, "--json"]

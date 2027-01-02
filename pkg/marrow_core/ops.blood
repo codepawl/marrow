@@ -1183,7 +1183,7 @@ pub fn Context.softmax(mut ctx: Context, input: Tensor, dim: i64) -> Tensor need
     let numel = compute_numel(x_meta.shape, x_meta.rank)
     let x_idx = ctx.storage_index(x_meta.storage_key_raw)?
     let x_off = x_meta.storage_offset.to_u64()
-    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let (out_data, bucket) = ctx.take_f32_for_overwrite(numel)
     let storages_view = ctx.storages.values_view()
     match storages_view[x_idx].buf {
         StorageBuf.CpuF32 { data: x_data } => {

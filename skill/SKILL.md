@@ -1,6 +1,6 @@
 ---
 name: marrow
-description: "Use marrow to install tools, train or fine-tune models, run LLMs and graphs, serve APIs, debug Blood or compare benchmarks. Dùng khi cài marrow, huấn luyện, lượng tử hóa hoặc chạy mô hình."
+description: "Use Marrow for installation and upgrades, CPU or GPU inference, ONNX, training, HTTP streaming, tool calls, MCP, Blood APIs and benchmarks. Dùng khi cài marrow, huấn luyện, lượng tử hóa hoặc chạy mô hình."
 license: MIT
 ---
 
@@ -14,6 +14,8 @@ license: MIT
 4. For a Blood package or custom kernel change, [build from source](../docs/getting-started.md#build-from-source). For an existing release, use its binaries directly.
 
 Use native commands outside a project. Inside a directory containing `marrow.json`, use `marrow` to apply the recipe and track runs. It needs Python 3.10+. The five native tools run independently. Check exit status and JSON error fields before using output. Run [MCP discovery](../docs/agent-quickstart.md#connect-an-mcp-client) for live schemas.
+
+Before upgrading, check `marrow update --check --json` on a connected installation. For an approved upgrade, stop active jobs and follow the [bundle upgrade guide](../docs/getting-started.md#upgrade-an-existing-installation). Restart MCP and reopen this skill from the new bundle. Compare the version in MCP `initialize`, `marrow_info` and `marrow_run --version` before issuing model calls.
 
 ## Verify the setup without weights
 
@@ -39,6 +41,7 @@ Read the linked section for the requested task. Resolve documentation and source
 | Build vision, sequence, transformer, MoE or multimodal models | [Architectures](../docs/architectures.md), [paired media](../docs/paired-media.md) and [examples](../examples/README.md) |
 | Select a backend, train on GPU, shard or distribute | [Backends](../docs/gpu-and-backends.md), [decoder training](../examples/decoder_gpu/README.md), [DDP](../examples/ddp/README.md) and [Hybrid 25M](../examples/hybrid25/README.md) |
 | Download or inspect weights, resolve model names | [Hub](../docs/model-hub.md) and [local models](../docs/getting-started.md#find-and-run-a-model) |
+| Diagnose memory pressure, slow prefill, missing tool calls or truncated streams | [Generation and serving checks](../docs/agent-quickstart.md#generate-text-and-serve-chat-requests) |
 | Chat, generate, constrain output, quantize, run hybrid GGUF, serve HTTP or connect MCP | [Inference and serving](recipes/inference-hybrid-and-serving.md) and [agent guide](../docs/agent-quickstart.md) |
 | Import PyTorch or Keras, run ONNX or `.pt2`, generate Blood | [Migration](../docs/pytorch-migration.md), [Keras](../docs/keras.md) and [graph recipes](recipes/inference-hybrid-and-serving.md) |
 | Export to browsers, C or Android | [WebGPU](../examples/webgpu/README.md) and [edge targets](../examples/edge/README.md) |
@@ -62,7 +65,7 @@ Replace uppercase placeholders with local paths or values. Check exit status bef
 | Quantize weights | `marrow_run quantize MODEL --mode iq4_xs --out weights.gguf --json` (or `--mode i4`, `q4_0`, `q4_k`, `q8_0`) |
 | Inspect or profile a graph | `marrow_run model.pt2 --inspect --view report.html` or `marrow_run model.onnx --trace trace.json --view report.html` |
 | Read weight metadata | `marrow_hub inspect weights.safetensors` |
-| Serve locally | `marrow_serve MODEL --host 127.0.0.1 --port 8080 --kv-dtype q4_0` (or `int8`, `--lora name=dir`, GBNF `grammar`, native Qwen3.5 hybrid GGUF, `/metrics`) |
+| Serve locally | `marrow_serve MODEL --host 127.0.0.1 --port 8080 --max-batch 1 --max-seq 2048 --kv-dtype fp16` (or `int8`, `q4_0`, `--lora name=dir`, GBNF `grammar`, native Qwen3.5 hybrid GGUF, `/metrics`) |
 | Connect an MCP client | Launch `marrow_mcp` over stdio, initialize and call `tools/list` (7 tools) |
 | Measure CPU operations | `marrow_bench timings.json --host-tag local` in a fresh directory |
 

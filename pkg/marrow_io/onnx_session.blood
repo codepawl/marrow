@@ -15,6 +15,7 @@ pub struct OnnxDeviceSession {
     dev_inits: Map<str, marrow_core.Tensor>
     dev_i64_inits: Map<str, marrow_core.Tensor>
     static_env: Map<str, OnnxTensor>
+    feed_dependent: Map<str, bool>
     pinned_handles: Vec<marrow_core.Tensor>
 }
 
@@ -199,7 +200,7 @@ fn onnx_sess_ensure_dev(
         return dt
     }
     if env.get_view_str(name.clone()) is .Some(a) {
-        if allow_pin_const {
+        if allow_pin_const && sess.feed_dependent.lookup(name.clone()).is_none() {
             let dt = onnx_sess_pin_f32(mut sess, a.data.view_of(), a.dims.view_of())?
             sess.dev_inits.insert(name.clone(), dt)
             dev_env.insert(name.clone(), dt)
@@ -256,7 +257,7 @@ fn onnx_sess_run_graph(
     let env = Map.new<str, OnnxTensor>()
     let dev_env = Map.new<str, marrow_core.Tensor>()
     let on_dev = Map.new<str, bool>()
-    let used_cpu = false
+    let used_cpu = !allow_pin_const && !sess.all_gpu_static
 
     for ni in 0u64..prog.nodes.len() {
         let node = prog.nodes[ni]
@@ -710,6 +711,21 @@ fn onnx_sess_run_graph(
                 if !node.outputs[oi].is_empty() { on_dev.insert(node.outputs[oi].clone(), false) }
             }
         }
+        // Track data dependencies once during preparation. A host Cast of
+        // a feed must be uploaded again after update_inputs. Shape alone
+        // stays constant for fixed input dimensions on a static graph.
+        if allow_pin_const && (op != "Shape" || used_cpu) {
+            for ii in 0u64..node.inputs.len() {
+                if sess.feed_dependent.lookup(node.inputs[ii].clone()).is_none() { continue }
+                for oi in 0u64..node.outputs.len() {
+                    let key = node.outputs[oi].clone()
+                    if key.is_empty() { continue }
+                    if on_dev.lookup(key.clone()) is .Some(false) { used_cpu = true }
+                    sess.feed_dependent.insert(move key, true)
+                }
+                break
+            }
+        }
     }
 
     let dev_outs = Vec.with_capacity<marrow_core.Tensor>(prog.output_names.len())
@@ -762,10 +778,12 @@ pub fn OnnxDeviceSession.prepare(
         dev_inits: Map.new<str, marrow_core.Tensor>(),
         dev_i64_inits: Map.new<str, marrow_core.Tensor>(),
         static_env: Map.new<str, OnnxTensor>(),
+        feed_dependent: Map.new<str, bool>(),
         pinned_handles: Vec.new<marrow_core.Tensor>(),
     }
     for i in 0u64..sample_inputs.len() {
         let inp = sample_inputs[i]
+        sess.feed_dependent.insert(inp.name.clone(), true)
         sess.input_names.push(inp.name.clone())
         sess.input_dims.push(onnx_shape_to_u64(inp.dims.view_of()))
         let dt = onnx_sess_pin_f32(mut sess, inp.data.view_of(), inp.dims.view_of())?
@@ -796,6 +814,7 @@ pub fn OnnxDeviceSession.prepare(
     let mark = sess.ctx.begin_scope()
     let (_outs, all_gpu) = onnx_sess_run_graph(mut sess, prog, sample_inputs, true)?
     sess.all_gpu_static = all_gpu
+    sess.feed_dependent = Map.new<str, bool>()
     sess.ctx.end_scope_backend(mark)
     sess.ctx.drain_external_frees_backend()
     sess

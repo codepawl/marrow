@@ -113,6 +113,10 @@ def run(runner, folder):
     def trailing(tensor):
         tensor.raw_data += b"!"
 
+    def mixed(tensor):
+        tensor.float_data.extend([1, 1, 1])
+
+    check("Add", None, np.ones((3,), np.float32), damage=mixed)
     check("Add", None, np.ones((3,), np.float32), damage=truncate)
     check("Add", None, np.ones((3,), np.float32), damage=trailing)
     check("Gather", None, [0, 1], damage=truncate)

@@ -322,7 +322,7 @@ def build_kv_runner(workspace: Path) -> Path:
     (app / "package.blood").write_text(
         """Package {
     name: "b3_kv_gate"
-    version: "0.3.10"
+    version: "0.3.11"
     entry: "b3_kv_gate.main"
     caps: [.Stdio, .Env]
     deps: [

@@ -2,10 +2,19 @@
 /// repacking the much larger weight matrix on every projection.
 namespace marrow_cpu_mt
 
+// Use the same reduction order for dense F32 and BF16 checkpoint weights.
+fn use_row_dot(m: u64, n: u64, k: u64) -> bool {
+    m < 12u64 && n * k >= 32768u64
+}
+
+fn use_short_nt(m: u64, n: u64, k: u64) -> bool {
+    m >= 8u64 && m <= 256u64 && n >= 96u64 && k >= 64u64
+}
+
 @overflow(wrap)
 fn gemm_short_nt(
     m: u64, n: u64, k: u64, a: [f32], lda: u64,
-    b: [f32], ldb: u64, mut c: [f32], ldc: u64,
+    b: [f32], bf16: [u8], ldb: u64, mut c: [f32], ldc: u64,
 ) needs { std.tasks.Tasks } {
     let panels = (m + GEMM_NR - 1u64) / GEMM_NR
     let pitch = panels * GEMM_NR
@@ -45,11 +54,19 @@ fn gemm_short_nt(
     std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), width * pitch, |i: u64, mut values: [f32]| {
         let base = i * width
         let size = values.len() / pitch
+        // Each worker reuses one six-channel buffer across every input panel.
+        let scratch = if bf16.is_empty() { Vec.new<f32>() } else { Vec.filled<f32>(6u64 * k, 0.0f32) }
         let row = 0u64
         while row < size {
             let count = if size - row < 6u64 { size - row } else { 6u64 }
             let off = (base + row) * ldb
-            let weights = b[off..(off + (count - 1u64) * ldb + k)]
+            let weights = if bf16.is_empty() {
+                b[off..(off + (count - 1u64) * ldb + k)]
+            } else {
+                let len = count * k
+                widen_bf16(bf16[(2u64 * off)..(2u64 * (off + len))], mut scratch[0u64..len])
+                scratch.view_of()[0u64..len]
+            }
             for p in 0u64..panels {
                 let x = p * k
                 let inputs = packed[x..(x + k)]

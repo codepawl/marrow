@@ -1844,7 +1844,9 @@ kernel void mt_kv_flash_attn_128_f32(
 }
 
 // FP16-KV tiled FlashAttention (loads half4 directly into threadgroup half).
-template <uint HD>
+// The paged server keeps query rows in token order and stores each KV
+// head in 16-token pages. The dense runner keeps all three head-major.
+template <uint HD, bool Paged>
 inline void mt_kv_flash_attn_f16_impl(
     device const float* q,
     device const half* k_cache,
@@ -1858,7 +1860,8 @@ inline void mt_kv_flash_attn_f16_impl(
     threadgroup half* smQ,
     threadgroup half* smKV,
     threadgroup float* smS,
-    threadgroup half* smP
+    threadgroup half* smP,
+    device const int* pages
 ) {
     constexpr uint DS = HD + 8u;
     constexpr uint CHUNKS = HD / 32u;
@@ -1868,8 +1871,8 @@ inline void mt_kv_flash_attn_f16_impl(
     if (h >= p.heads || t0 >= p.seq_q) return;
     uint64_t group = p.heads / p.kv_heads;
     uint64_t kv_h = h / group;
-    uint64_t q_head_base = h * p.seq_q * HD;
-    uint64_t kv_head_base = kv_h * p.max_seq * HD;
+    uint64_t q_head_base = h * (Paged ? 1u : p.seq_q) * HD;
+    uint64_t q_stride = (Paged ? p.heads : 1u) * HD;
     uint64_t max_valid = p.pos_offset + min(t0 + 32u, p.seq_q);
 
     for (uint i = tid; i < 32u * (HD / 4u); i += 128u) {
@@ -1877,7 +1880,7 @@ inline void mt_kv_flash_attn_f16_impl(
         uint c4 = (i % (HD / 4u)) * 4u;
         uint64_t sq = t0 + r;
         if (sq < p.seq_q) {
-            float4 qv = *((device const float4*)(q + q_head_base + sq * HD + c4));
+            float4 qv = *((device const float4*)(q + q_head_base + sq * q_stride + c4));
             *((threadgroup half4*)(smQ + r * DS + c4)) = half4(qv);
         } else {
             *((threadgroup half4*)(smQ + r * DS + c4)) = half4(0.0h);
@@ -1904,7 +1907,10 @@ inline void mt_kv_flash_attn_f16_impl(
             uint c4 = (i % (HD / 4u)) * 4u;
             uint64_t sk = bc + r;
             if (sk < max_valid) {
-                *((threadgroup half4*)(smKV + r * DS + c4)) = *((device const half4*)(k_cache + kv_head_base + sk * HD + c4));
+                uint64_t row = Paged
+                    ? ((uint64_t)pages[sk / 16u] * p.kv_heads + kv_h) * 16u + sk % 16u
+                    : kv_h * p.max_seq + sk;
+                *((threadgroup half4*)(smKV + r * DS + c4)) = *((device const half4*)(k_cache + row * HD + c4));
             } else {
                 *((threadgroup half4*)(smKV + r * DS + c4)) = half4(0.0h);
             }
@@ -1954,7 +1960,10 @@ inline void mt_kv_flash_attn_f16_impl(
             uint c4 = (i % (HD / 4u)) * 4u;
             uint64_t sk = bc + r;
             if (sk < max_valid) {
-                *((threadgroup half4*)(smKV + r * DS + c4)) = *((device const half4*)(v_cache + kv_head_base + sk * HD + c4));
+                uint64_t row = Paged
+                    ? ((uint64_t)pages[sk / 16u] * p.kv_heads + kv_h) * 16u + sk % 16u
+                    : kv_h * p.max_seq + sk;
+                *((threadgroup half4*)(smKV + r * DS + c4)) = *((device const half4*)(v_cache + row * HD + c4));
             } else {
                 *((threadgroup half4*)(smKV + r * DS + c4)) = half4(0.0h);
             }
@@ -2018,7 +2027,7 @@ kernel void mt_kv_flash_attn_32_f16(
 ) {
     threadgroup half smQ[32u * 40u]; threadgroup half smKV[32u * 40u];
     threadgroup float smS[32u * 36u]; threadgroup half smP[32u * 36u];
-    mt_kv_flash_attn_f16_impl<32u>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP);
+    mt_kv_flash_attn_f16_impl<32u, false>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP, nullptr);
 }
 
 kernel void mt_kv_flash_attn_64_f16(
@@ -2029,7 +2038,7 @@ kernel void mt_kv_flash_attn_64_f16(
 ) {
     threadgroup half smQ[32u * 72u]; threadgroup half smKV[32u * 72u];
     threadgroup float smS[32u * 36u]; threadgroup half smP[32u * 36u];
-    mt_kv_flash_attn_f16_impl<64u>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP);
+    mt_kv_flash_attn_f16_impl<64u, false>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP, nullptr);
 }
 
 kernel void mt_kv_flash_attn_128_f16(
@@ -2040,7 +2049,19 @@ kernel void mt_kv_flash_attn_128_f16(
 ) {
     threadgroup half smQ[32u * 136u]; threadgroup half smKV[32u * 136u];
     threadgroup float smS[32u * 36u]; threadgroup half smP[32u * 36u];
-    mt_kv_flash_attn_f16_impl<128u>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP);
+    mt_kv_flash_attn_f16_impl<128u, false>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP, nullptr);
+}
+
+kernel void mt_kv_flash_attn_128_paged_f16(
+    device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]], device const half* v_cache [[buffer(2)]],
+    device float* out [[buffer(3)]], constant KvSdpaParams& p [[buffer(4)]],
+    device const int* pages [[buffer(5)]],
+    uint2 bid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half smQ[32u * 136u]; threadgroup half smKV[32u * 136u];
+    threadgroup float smS[32u * 36u]; threadgroup half smP[32u * 36u];
+    mt_kv_flash_attn_f16_impl<128u, true>(q, k_cache, v_cache, out, p, bid, tid, lane, sg, smQ, smKV, smS, smP, pages);
 }
 
 // HD=256 tiled FlashAttention (BR=16, BC=16, 2 simdgroups=64 threads -> ~18.8 KB threadgroup memory).
@@ -5230,6 +5251,7 @@ static id<MTLComputePipelineState> g_mt_kv_fa128_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_fa32_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_fa64_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_fa128_f16_slot = nil;
+static id<MTLComputePipelineState> g_mt_kv_fa128_paged_f16_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_emb_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_gemv_slot = nil;
 static id<MTLComputePipelineState> g_mt_kv_gguf_gemv_rms_slot = nil;
@@ -5366,6 +5388,7 @@ static int32_t mt_kv_init_pipelines(void) {
 #define g_mt_kv_fa128 mt_kv_lazy(&g_mt_kv_fa128_slot, @"mt_kv_flash_attn_128_f32")
 #define g_mt_kv_fa32_f16 mt_kv_lazy(&g_mt_kv_fa32_f16_slot, @"mt_kv_flash_attn_32_f16")
 #define g_mt_kv_fa64_f16 mt_kv_lazy(&g_mt_kv_fa64_f16_slot, @"mt_kv_flash_attn_64_f16")
+#define g_mt_kv_fa128_paged_f16 mt_kv_lazy(&g_mt_kv_fa128_paged_f16_slot, @"mt_kv_flash_attn_128_paged_f16")
 #define g_mt_kv_fa128_f16 mt_kv_lazy(&g_mt_kv_fa128_f16_slot, @"mt_kv_flash_attn_128_f16")
 #define g_mt_kv_fa256 mt_kv_lazy(&g_mt_kv_fa256_slot, @"mt_kv_flash_attn_256_f32")
 #define g_mt_kv_fa256_f16 mt_kv_lazy(&g_mt_kv_fa256_f16_slot, @"mt_kv_flash_attn_256_f16")

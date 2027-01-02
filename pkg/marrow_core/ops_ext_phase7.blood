@@ -167,8 +167,7 @@ pub fn Context.sdpa_window(
     }
     let qm0 = ctx.resolve_meta(q)?
     if dev_is_gpu(qm0.device) {
-        let (out, _lse) = ctx.dev_sdpa_window(q, k, v, attn_mask, is_causal, window_size, scale)?
-        return out
+        return ctx.sdpa_output(q, k, v, attn_mask, is_causal, window_size, scale)?
     }
     let args = ctx.sdpa_args(q, k, v, attn_mask, is_causal)?
     let qc = ctx.contiguous(q)?
@@ -268,8 +267,7 @@ pub fn Context.sdpa_masked(
     }
     let qm0 = ctx.resolve_meta(q)?
     if dev_is_gpu(qm0.device) {
-        let (out, _lse) = ctx.dev_sdpa(q, k, v, .Some(mask_t), is_causal, scale)?
-        return out
+        return ctx.sdpa_output(q, k, v, .Some(mask_t), is_causal, 0u64, scale)?
     }
     let args = ctx.sdpa_args(q, k, v, .Some(mask_t), is_causal)?
     let qc = ctx.contiguous(q)?

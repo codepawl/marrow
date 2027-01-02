@@ -5,6 +5,16 @@ namespace marrow_io
 fn onnx_order_nodes(mut prog: OnnxProgram) fails { marrow_core.MarrowError } {
     let n = prog.nodes.len()
     let producers = Map.new<str, u64>()
+    // A graph input may share its name with its default initializer, but
+    // neither can be redefined by a node in this graph.
+    let feeds = Map.new<str, bool>()
+    for i in 0u64..prog.input_names.len() {
+        let name = prog.input_names[i].clone()
+        if feeds.lookup(name.clone()).is_some() {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate ONNX input ${name}" }
+        }
+        feeds.insert(move name, true)
+    }
     let starts = Vec.with_capacity<u64>(n)
     let counts = Vec.with_capacity<u64>(n)
     for i in 0u64..n {
@@ -13,7 +23,8 @@ fn onnx_order_nodes(mut prog: OnnxProgram) fails { marrow_core.MarrowError } {
         for j in 0u64..prog.nodes[i].outputs.len() {
             let name = prog.nodes[i].outputs[j].clone()
             if name.is_empty() { continue }
-            if producers.lookup(name.clone()).is_some() {
+            if producers.lookup(name.clone()).is_some() || feeds.lookup(name.clone()).is_some() ||
+               prog.initializers.get_view_str(name.clone()).is_some() {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "duplicate ONNX producer for ${name}" }
             }
             producers.insert(move name, i)

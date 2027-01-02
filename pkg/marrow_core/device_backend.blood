@@ -906,8 +906,12 @@ pub fn Context.sdpa_args(ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask: Op
     args
 }
 
-pub fn Context.dev_sdpa_window(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
-    let base_args = ctx.sdpa_args(q, k, v, mask_opt, is_causal)?
+// A zero LSE pointer requests output only. Backward needs the saved row
+// normalizers, so only the inference entry points may omit that tensor.
+fn Context.launch_sdpa(
+    mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>,
+    base_args: [i64; 13], window_size: u64, scale: f32, lptr: u64,
+) -> Tensor needs { Backend } fails { MarrowError } {
     let args = [
         base_args[0u64], base_args[1u64], base_args[2u64], base_args[3u64],
         base_args[4u64], base_args[5u64], base_args[6u64], base_args[7u64],
@@ -921,13 +925,24 @@ pub fn Context.dev_sdpa_window(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor
     let mptr = match mask_opt { .Some(mt) => (ctx.dev_ptr_contig(mt)?).0, .None => 0u64 }
     let out = ctx.alloc_device_tensor(qm.shape, qm.rank, qm.dtype, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
-    let lse_shape = [args[0u64].to_u64(), args[1u64].to_u64(), args[3u64].to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64]
-    let lse = ctx.alloc_device_tensor(lse_shape, 3u8, DType.F32, dev, false)?
-    let (lptr, _ld, _lm) = ctx.dev_tensor_ptr(lse)?
     match Backend.dev_exec(dev, DEV_OP_SDPA_FWD, qm.dtype, [qptr, kptr, vptr, mptr, optr, lptr], args, [eff_scale]) {
-        .Ok(_) => {}
+        .Ok(_) => out
         .Err(err) => fail err
     }
+}
+
+fn Context.sdpa_output(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> Tensor needs { Backend } fails { MarrowError } {
+    let args = ctx.sdpa_args(q, k, v, mask_opt, is_causal)?
+    ctx.launch_sdpa(q, k, v, mask_opt, args, window_size, scale, 0u64)?
+}
+
+pub fn Context.dev_sdpa_window(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    let args = ctx.sdpa_args(q, k, v, mask_opt, is_causal)?
+    let lse_shape = [args[0u64].to_u64(), args[1u64].to_u64(), args[3u64].to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64]
+    let dev = ctx.resolve_meta(q)?.device
+    let lse = ctx.alloc_device_tensor(lse_shape, 3u8, DType.F32, dev, false)?
+    let (lptr, _ld, _lm) = ctx.dev_tensor_ptr(lse)?
+    let out = ctx.launch_sdpa(q, k, v, mask_opt, args, window_size, scale, lptr)?
     (out, lse)
 }
 

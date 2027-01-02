@@ -107,7 +107,7 @@ def build_driver(blood_bin: str, backend: str) -> Path:
 
     app_dir = ws_dir / "app"
     app_dir.mkdir(parents=True, exist_ok=True)
-    for fixture in ("gpu_reduction_grad", "gpu_shape_autograd", "gpu_device_contracts", "gpu_loss_edges", "gpu_index_contracts"):
+    for fixture in ("gpu_reduction_grad", "gpu_shape_autograd", "gpu_device_contracts", "gpu_loss_edges", "gpu_index_contracts", "gpu_sdpa_aligned"):
         shutil.copy2(REPO_ROOT / "tests" / f"{fixture}.blood", app_dir)
     scan_test = ""
     if backend == "cuda":
@@ -789,6 +789,7 @@ pub fn main() -> u8 needs {{ std.sys.Stdio, std.sys.Env }} {{
         let reductions_ok = check_reductions(dev) catch {{ err => {{ say("ERR reductions: ${{err}}"); return 32u8 }} }}
         if !reductions_ok {{ all_ok = false }}
         run_shape_suite(dev) catch {{ err => {{ say("ERR shapes: ${{err}}"); return 33u8 }} }}
+        check_aligned_sdpa(dev) catch {{ err => {{ say("ERR aligned SDPA: ${{err}}"); return 36u8 }} }}
         {scan_test}
         for destination in [marrow_core.Device.Cpu, dev] {{
             check_index_edges(destination) catch {{

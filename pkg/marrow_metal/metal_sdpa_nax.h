@@ -1,6 +1,6 @@
 /*
  * Register-resident Apple10 (Metal 4) NAX 16x16 SDPA forward kernels.
- * Zero threadgroup memory and zero barriers inside the KV loop.
+ * The KV loop works in SIMD groups without threadgroup memory.
  */
 #ifndef MARROW_METAL_SDPA_NAX_H
 #define MARROW_METAL_SDPA_NAX_H
@@ -37,7 +37,7 @@ struct NaxSdpaP {
     int causal, has_mask, write_lse, dt;
     float scale;
     int mask_dt;
-    ulong sb, sh, si, sj;
+    ulong sb, sh, si, sj, window_size, nax_q_base;
 };
 
 struct MarrowNaxFrag {
@@ -195,12 +195,15 @@ struct MarrowNaxFrag {
         }
     }
 
+    template <bool LOCAL>
     static inline void row_sum_acc(const thread vec<float, 8>& x, thread float* out) {
         #pragma clang loop unroll(full)
         for (short i = 0; i < 2; ++i) {
             float s = (x[i * 4 + 0] + x[i * 4 + 1]) + (x[i * 4 + 2] + x[i * 4 + 3]);
-            s += simd_shuffle_xor(s, ushort(1));
-            s += simd_shuffle_xor(s, ushort(8));
+            if constexpr (!LOCAL) {
+                s += simd_shuffle_xor(s, ushort(1));
+                s += simd_shuffle_xor(s, ushort(8));
+            }
             out[i] += s;
         }
     }
@@ -259,18 +262,26 @@ inline void md_nax_sdpa_fwd_impl(
     const bool is_causal = USE_FC ? fc_causal : (p.causal != 0);
     const bool wr_lse = USE_FC ? fc_write_lse : (p.write_lse != 0);
 
-    const ulong bh = ulong(bid.y);
+    const bool reverse = ALIGNED && is_causal;
+    const ulong group_size = p.heads / p.kvh;
+    const bool grouped = reverse && HD == 128 && is_same_v<T, float> && (group_size % 2u == 0u);
+    const bool dual = grouped && group_size % 4u != 0u;
+    // A quartet selects its half tile via bid.x. With just two heads
+    // per KV head, assign two SIMD groups to each head instead.
+    const ulong bh = dual ? ulong(bid.x) * 2u + (sg >> 1u)
+                          : grouped ? ulong(bid.x / 2u) * 4u + sg : ulong(reverse ? bid.x : bid.y);
     if (bh >= p.batch * p.heads) return;
-    const ulong q_start = ulong(bid.x) * BQ;
+    const ulong q_start = reverse ? (p.sq / BQ - ulong(bid.y) - 1) * BQ
+                                  : p.nax_q_base + ulong(bid.x) * BQ;
     if (q_start >= p.sq) return;
 
     const ulong b = bh / p.heads;
     const ulong h = bh % p.heads;
-    const ulong kvh = h / (p.heads / p.kvh);
+    const ulong kvh = h / group_size;
     const ulong q_hb = bh * p.sq * HD;
     const ulong kv_hb = (b * p.kvh + kvh) * p.sk * HD;
 
-    const int tm = int(sg) * 16;
+    const int tm = int(dual ? (sg & 1u) : grouped ? (bid.x & 1u) : sg) * 16;
     const int q_base_row = int(q_start) + tm;
     if (!ALIGNED && q_base_row >= int(p.sq)) return;
 
@@ -369,7 +380,19 @@ inline void md_nax_sdpa_fwd_impl(
                 }
             }
         }
-        if (do_causal) {
+        if (ALIGNED && do_causal) {
+            // Only one of the two 16-column blocks intersects the diagonal.
+            #pragma clang loop unroll(full)
+            for (short ii = 0; ii < 2; ++ii) {
+                #pragma clang loop unroll(full)
+                for (short jj = 0; jj < 4; ++jj) {
+                    if (sc.x + jj > ii * 8 + sc.y) {
+                        if (skip_hi) s0[ii * 4 + jj] = NEG_INF;
+                        else s1[ii * 4 + jj] = NEG_INF;
+                    }
+                }
+            }
+        } else if (do_causal) {
             #pragma clang loop unroll(full)
             for (short ii = 0; ii < 2; ++ii) {
                 const int r = q_base_row + ii * 8 + sc.y;
@@ -408,9 +431,9 @@ inline void md_nax_sdpa_fwd_impl(
             }
         }
 
-        MarrowNaxFrag::row_sum_acc(s0, sum_score);
+        MarrowNaxFrag::row_sum_acc<ALIGNED>(s0, sum_score);
         if constexpr (BK > 16) {
-            if (!skip_hi) MarrowNaxFrag::row_sum_acc(s1, sum_score);
+            if (!skip_hi) MarrowNaxFrag::row_sum_acc<ALIGNED>(s1, sum_score);
         }
 
         #pragma clang loop unroll(full)
@@ -425,7 +448,14 @@ inline void md_nax_sdpa_fwd_impl(
             }
         }
 
-        simdgroup_barrier(mem_flags::mem_none);
+        // On complete causal tiles all four SIMD groups visit the same
+        // keys. Start their reads of V together while the tile is hot.
+        // The diagonal can skip different halves, so keep its barrier local.
+        if (grouped && !do_causal) {
+            threadgroup_barrier(mem_flags::mem_none);
+        } else {
+            simdgroup_barrier(mem_flags::mem_none);
+        }
 
         if constexpr (is_same_v<T, float>) {
             #pragma clang loop unroll(full)
@@ -498,9 +528,9 @@ inline void md_nax_sdpa_fwd_impl(
     if constexpr (ALIGNED) {
         if (is_causal) {
             for (int kb = 0; kb < kb_full_end; ++kb) step_kb(kb, false, false);
-            for (int kb = kb_full_end; kb < kb_lim; ++kb) {
-                const bool skip_hi = (BK == 32) && ((q_base_row & 31) == 0);
-                step_kb(kb, true, skip_hi);
+            if (kb_full_end < nk) {
+                if ((q_base_row & 31) == 0) step_kb(kb_full_end, true, true);
+                else step_kb(kb_full_end, true, false);
             }
         } else {
             for (int kb = 0; kb < nk; ++kb) step_kb(kb, false, false);
@@ -511,7 +541,15 @@ inline void md_nax_sdpa_fwd_impl(
         }
     }
 
-    if constexpr (!ALIGNED) {
+    if constexpr (ALIGNED) {
+        // Every lane in a row uses the same running maximum. Accumulate
+        // lane-local sums and combine them just once before normalization.
+        #pragma clang loop unroll(full)
+        for (short j = 0; j < 2; ++j) {
+            sum_score[j] += simd_shuffle_xor(sum_score[j], ushort(1));
+            sum_score[j] += simd_shuffle_xor(sum_score[j], ushort(8));
+        }
+    } else {
         simdgroup_barrier(mem_flags::mem_none);
     }
 
@@ -574,9 +612,9 @@ inline void md_nax_sdpa_fwd_ct_impl(
 ) {
     constexpr int BQ = 32, BK = 32, TD = HD / 16;
     constexpr float LOG2E = 1.4426950408889634f, LN2 = 0.6931471805599453f, NEG_INF = -3.4028235e38f;
-    const ulong bh = ulong(bid.y);
+    const ulong bh = ulong(fc_causal ? bid.x : bid.y);
     if (bh >= p.batch * p.heads) return;
-    const ulong qs = ulong(bid.x) * BQ;
+    const ulong qs = fc_causal ? (p.sq / BQ - ulong(bid.y) - 1) * BQ : ulong(bid.x) * BQ;
     if (qs >= p.sq) return;
     const ulong b = bh / p.heads, h = bh % p.heads, kvh = h / (p.heads / p.kvh);
     const int qbr = int(qs) + int(sg) * 16;
@@ -709,7 +747,15 @@ inline void md_nax_sdpa_fwd_ct_impl(
     };
     if (fc_causal) {
         for (int kb = 0; kb < kb_full; ++kb) step(kb, false, false);
-        for (int kb = kb_full; kb < kb_lim; ++kb) step(kb, true, ((qbr & 31) == 0));
+        if constexpr (HD == 64) {
+            if (kb_full < nk) {
+                if ((qbr & 31) == 0) step(kb_full, true, true);
+                else step(kb_full, true, false);
+            }
+        } else {
+            // Keep one copy of the larger HD128 tile to limit register pressure.
+            for (int kb = kb_full; kb < kb_lim; ++kb) step(kb, true, ((qbr & 31) == 0));
+        }
     } else {
         for (int kb = 0; kb < nk; ++kb) step(kb, false, false);
     }
@@ -729,7 +775,7 @@ inline void md_nax_sdpa_fwd_ct_impl(
 }
 
 #define DEFINE_NAX_SDPA_FWD(NAME, T, HD, BQ, BK, HOIST_Q, ALIGNED, PRE_Q, V_BAR, USE_FC) \
-[[kernel, max_total_threads_per_threadgroup((BQ / 16) * 32)]] void NAME( \
+[[kernel, max_total_threads_per_threadgroup((ALIGNED && HD == 128 && sizeof(T) == 4) ? 128 : (BQ / 16) * 32)]] void NAME( \
     device const T* Q [[buffer(0)]], \
     device const T* K [[buffer(1)]], \
     device const T* V [[buffer(2)]], \

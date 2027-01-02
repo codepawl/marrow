@@ -965,6 +965,37 @@ static int32_t mp_alloc_page(MetalKvPagedPool *p) {
     return -1;
 }
 
+static int32_t mp_command_error(NSError *error) {
+    if ([error.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+        error.code == MTLCommandBufferErrorOutOfMemory) return -52;
+    return -51;
+}
+
+static int32_t mp_submit(id<MTLCommandBuffer> cb) {
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted) return 0;
+    NSError *error = cb.error;
+    if (error) fprintf(stderr, "marrow_metal_paged: %s\n", error.localizedDescription.UTF8String);
+    return mp_command_error(error);
+}
+
+/* The GPU reads the new table during decode. A failed blit must not leave
+   the next request pointing at a partial copy. Unwind repeated slots last first. */
+static void mp_rollback_pages(MetalKvPagedPool *p, const uint64_t *slots,
+                              const int32_t *previous, uint64_t count) {
+    while (count > 0u) {
+        uint64_t b = --count;
+        uint64_t sl = slots[b];
+        uint64_t block = p->h_slot_pos[sl] / METAL_KV_PAGE_TOKENS;
+        int32_t *entry = &p->h_block_table[sl * p->max_blocks_per_seq + block];
+        if (*entry == previous[b]) continue;
+        if (--p->h_page_refcount[*entry] == 0u) p->pages_used--;
+        if (previous[b] >= 0) p->h_page_refcount[previous[b]]++;
+        *entry = previous[b];
+    }
+}
+
 static void mp_free_slot_pages(MetalKvPagedPool *p, uint64_t slot) {
     if (slot >= p->max_batch) return;
     uint64_t base = slot * p->max_blocks_per_seq;
@@ -1428,20 +1459,30 @@ int32_t marrow_metal_kv_batch_decode_step(
         if (vrc != 0) return vrc;
         uint64_t eb = mp_elem_bytes(p->kv_dtype);
         id<MTLCommandBuffer> cb = [mt_kv_queue(s) commandBufferWithUnretainedReferences];
+        int32_t previous[METAL_KV_MAX_BATCH];
         id<MTLBlitCommandEncoder> cow_blit = nil;
         for (uint64_t b = 0u; b < batch_n; ++b) {
             uint64_t sl = slots[b];
             uint32_t pos = p->h_slot_pos[sl];
             uint64_t lblk = (uint64_t)(pos / METAL_KV_PAGE_TOKENS);
             int32_t *row = &p->h_block_table[sl * p->max_blocks_per_seq];
+            previous[b] = row[lblk];
             if (row[lblk] < 0) {
                 int32_t np = mp_alloc_page(p);
-                if (np < 0) { if (cow_blit) [cow_blit endEncoding]; return -6; }
+                if (np < 0) {
+                    if (cow_blit) [cow_blit endEncoding];
+                    mp_rollback_pages(p, slots, previous, b);
+                    return -6;
+                }
                 row[lblk] = np;
             } else if (p->h_page_refcount[row[lblk]] > 1u) {
                 int32_t old_p = row[lblk];
                 int32_t new_p = mp_alloc_page(p);
-                if (new_p < 0) { if (cow_blit) [cow_blit endEncoding]; return -6; }
+                if (new_p < 0) {
+                    if (cow_blit) [cow_blit endEncoding];
+                    mp_rollback_pages(p, slots, previous, b);
+                    return -6;
+                }
                 uint64_t page_bytes = p->kv_heads * METAL_KV_PAGE_TOKENS * p->head_dim * eb;
                 uint64_t so = (uint64_t)old_p * page_bytes;
                 uint64_t doff = (uint64_t)new_p * page_bytes;
@@ -1481,9 +1522,11 @@ int32_t marrow_metal_kv_batch_decode_step(
             [e dispatchThreads:MTLSizeMake((NSUInteger)scp.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        int32_t result = mp_submit(cb);
+        if (result != 0) {
+            mp_rollback_pages(p, slots, previous, batch_n);
+            return result;
+        }
         memcpy(logits_out, [mt_buf(p->d_logits) contents], (size_t)(batch_n * s->vocab * sizeof(float)));
         for (uint64_t b = 0u; b < batch_n; ++b) p->h_slot_pos[slots[b]] += 1u;
         return 0;
@@ -1535,9 +1578,8 @@ int32_t marrow_metal_kv_forward_hidden(
         [e setBytes:&rpf length:sizeof(rpf) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        int32_t result = mp_submit(cb);
+        if (result != 0) return result;
         memcpy(hidden_out, [mt_buf(p->d_h) contents], (size_t)(s->dim * sizeof(float)));
         double norm_sq = 0.0;
         for (uint64_t i = 0u; i < s->dim; ++i) norm_sq += (double)hidden_out[i] * (double)hidden_out[i];
@@ -1609,8 +1651,7 @@ static int32_t mp_run_arch_single(MetalKvSession *s, const uint32_t *tokens, uin
                     [ae setBytes:&ap length:sizeof(ap) atIndex:2];
                     [ae dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [ae endEncoding];
-                    [acb commit];
-                    [acb waitUntilCompleted];
+                    rc = mp_submit(acb);
                 } else {
                     uint32_t best = 0u;
                     float best_v = -1.0e38f;
@@ -1620,7 +1661,7 @@ static int32_t mp_run_arch_single(MetalKvSession *s, const uint32_t *tokens, uin
                     memcpy([mt_buf(s->d_argmax) contents], &best, sizeof(uint32_t));
                 }
             }
-            s->pos += seq_q;
+            if (rc == 0) s->pos += seq_q;
         }
         free(logits_tmp);
         return rc;
@@ -1681,9 +1722,8 @@ int32_t marrow_metal_kv_e4_forward_raw_hidden(
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
                 mp_encode_chunk_body(e, p, s, c, pos0);
                 [e endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+                int32_t result = mp_submit(cb);
+                if (result != 0) return result;
                 memcpy(hidden_out + done * s->dim, [mt_buf(p->c_x) contents], (size_t)(c * s->dim * sizeof(float)));
                 p->h_slot_pos[0] = (uint32_t)(pos0 + c);
                 s->pos = (uint64_t)p->h_slot_pos[0];
@@ -1707,9 +1747,8 @@ int32_t marrow_metal_kv_e4_forward_raw_hidden(
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             mp_encode_batch_body(e, p, s, 1u, 0);
             [e endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+            int32_t result = mp_submit(cb);
+            if (result != 0) return result;
             memcpy(hidden_out + t * s->dim, [mt_buf(p->d_x) contents], (size_t)(s->dim * sizeof(float)));
             p->h_slot_pos[0] = pos + 1u;
             s->pos = (uint64_t)p->h_slot_pos[0];
@@ -1759,8 +1798,12 @@ int32_t marrow_metal_kv_batch_step_no_logits(
                     }
                 }
                 [blit endEncoding];
-                [bcb commit];
-                [bcb waitUntilCompleted];
+                int32_t copy_result = mp_submit(bcb);
+                if (copy_result != 0) {
+                    p->h_page_refcount[new_p] = 0u;
+                    p->pages_used--;
+                    return copy_result;
+                }
                 p->h_page_refcount[old_p] -= 1u;
                 row[lblk] = new_p;
             }
@@ -1774,9 +1817,8 @@ int32_t marrow_metal_kv_batch_step_no_logits(
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         mp_encode_batch_body(e, p, s, batch_n, 0);
         [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+        int32_t result = mp_submit(cb);
+        if (result != 0) return result;
         for (uint64_t b = 0u; b < batch_n; ++b) p->h_slot_pos[slots[b]] += 1u;
         return 0;
     }
@@ -1814,7 +1856,7 @@ static int32_t mp_ensure_chunk_bufs(MetalKvPagedPool *p, const MetalKvSession *s
     if (qd > max_in) max_in = qd;
     if (s->hidden > max_in) max_in = s->hidden;
     rc |= marrow_metal_train_alloc(cap * max_in * sizeof(uint16_t), &p->c_x_f16);
-    if (rc != 0) return -5;
+    if (rc != 0) return -53;
     p->chunk_cap = cap;
     return 0;
 }
@@ -1951,16 +1993,37 @@ static void mp_encode_chunk_body(
             int32_t is_local = (s->swa_pattern == 0u) || ((l % s->swa_pattern) != (s->swa_pattern - 1u));
             if (is_local) eff_win = s->sliding_window;
         }
-        struct { uint64_t sq, p0, h, kvh, hd, win; float sc, cap; uint32_t dt, pad; } sp = {
-            c, pos0, s->heads, s->kv_heads, s->head_dim, eff_win, scale, s->attn_logit_softcap, (uint32_t)p->kv_dtype, 0u
-        };
-        [e setComputePipelineState:g_mp_sdpa_chunk];
-        [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
-        [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
-        [e setBuffer:bks offset:0 atIndex:3]; [e setBuffer:bvs offset:0 atIndex:4];
-        [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
-        [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:6]; [e setBytes:&sp length:sizeof(sp) atIndex:7];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        // Use the runner's tiled attention without copying or flattening the page pool.
+        id<MTLComputePipelineState> flash = nil;
+        if (c >= 16u && p->kv_dtype == 1 && s->head_dim == 128u &&
+            !eff_win && s->attn_logit_softcap <= 0.f && METAL_KV_PAGE_TOKENS == 16u) {
+            flash = g_mt_kv_fa128_paged_f16;
+        }
+        if (flash) {
+            struct { uint64_t h, kvh, sq, hd, p0, max_seq; float sc; } sp = {
+                s->heads, s->kv_heads, c, s->head_dim, pos0, p->max_seq, scale
+            };
+            [e setComputePipelineState:flash];
+            [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
+            [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1];
+            [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
+            [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:3];
+            [e setBytes:&sp length:sizeof(sp) atIndex:4];
+            [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((c + 31u) / 32u), (NSUInteger)s->heads, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            struct { uint64_t sq, p0, h, kvh, hd, win; float sc, cap; uint32_t dt, pad; } sp = {
+                c, pos0, s->heads, s->kv_heads, s->head_dim, eff_win, scale, s->attn_logit_softcap, (uint32_t)p->kv_dtype, 0u
+            };
+            [e setComputePipelineState:g_mp_sdpa_chunk];
+            [e setBuffer:mt_buf(p->c_q_rot) offset:0 atIndex:0];
+            [e setBuffer:mt_buf(p->k_pool[l]) offset:0 atIndex:1]; [e setBuffer:mt_buf(p->v_pool[l]) offset:0 atIndex:2];
+            [e setBuffer:bks offset:0 atIndex:3]; [e setBuffer:bvs offset:0 atIndex:4];
+            [e setBuffer:mt_buf(p->d_block_table) offset:0 atIndex:5];
+            [e setBuffer:mt_buf(p->c_attn_out) offset:0 atIndex:6]; [e setBytes:&sp length:sizeof(sp) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(c * s->heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
 
         if (s->d_post_attn_norm && s->d_post_attn_norm[l] && g_mt_kv_rms_add) {
             mp_encode_chunk_linear(e, &s->weights[bw + 4u], p->c_attn_out, p->c_x_f16, p->c_q_in, p->d_dummy, c, s->dim, qd, 0, 0);
@@ -2069,8 +2132,12 @@ int32_t marrow_metal_kv_batch_prefill_slot(
                         }
                     }
                     [blit endEncoding];
-                    [bcb commit];
-                    [bcb waitUntilCompleted];
+                    int32_t copy_result = mp_submit(bcb);
+                    if (copy_result != 0) {
+                        p->h_page_refcount[new_p] = 0u;
+                        p->pages_used--;
+                        return copy_result;
+                    }
                     p->h_page_refcount[old_p] -= 1u;
                     row[lblk] = new_p;
                 }
@@ -2081,9 +2148,8 @@ int32_t marrow_metal_kv_batch_prefill_slot(
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             mp_encode_chunk_body(e, p, s, c, pos0);
             [e endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) return -5;
+            int32_t result = mp_submit(cb);
+            if (result != 0) return result;
             p->h_slot_pos[slot] += (uint32_t)c;
             off += c;
             if (off == seq_q) {

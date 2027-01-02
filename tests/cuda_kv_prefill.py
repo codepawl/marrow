@@ -504,6 +504,18 @@ def check(cubin):
             print(f"PASS t_kv_flash_attn2_f16 {dim=} cases={len(errors)} "
                   f"max_error={max(maximum):.9g} max_rms={max(rms):.9g}")
 
+        # Cross the 64-query and 32-key boundaries independently. In
+        # particular, a full prompt tile can still end in a partial KV tile.
+        aligned_rng = np.random.default_rng(78351)
+        full = both
+        if (major.value, minor.value) == (7, 5):
+            full = c.c_void_p()
+            call("cuModuleGetFunction", c.byref(full), module, b"t_kv_flash_q16_full")
+        for rows, prefix in ((511, 32), (512, 31), (512, 32), (512, 33), (513, 32), (1024, 0)):
+            target = both if rows % 64 or prefix % 32 else full
+            run_case(call, kernel, aligned_rng, 128, rows, prefix, 4, 2, half_out, half_in, target)
+        print("PASS FP16 prefill around aligned queries and cached prefixes")
+
         call("cuModuleGetFunction", c.byref(kernel), module, b"t_kv_norm_rope_f16")
         for dim in (64, 128):
             errors = [run_norm_case(call, kernel, rng, dim, *case) for case in CASES]
@@ -550,6 +562,11 @@ def check(cubin):
             q_errors, k_errors = zip(*errors)
             print(f"PASS t_kv_packed_norm_rope_f16 {dim=} cases={len(errors)} "
                   f"max_q_error={max(q_errors):.9g} max_k_error={max(k_errors):.9g}")
+
+        tail_rng = np.random.default_rng(11763)
+        for rows, prefix in ((127, 0), (128, 5), (4096, 0)):
+            run_norm_case(call, kernel, tail_rng, 128, rows, prefix, 16, 8, packed=True, variants=variants)
+        print("PASS packed FP16 queries with and without an angle table")
 
         call("cuModuleGetFunction", c.byref(kernel), module, b"t_kv_packed_swiglu_f16")
         pairs = ((16, 16), (31, 752), (32, 1024), (33, 1040),

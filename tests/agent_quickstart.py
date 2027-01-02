@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -27,13 +28,20 @@ def check(build: Path, work: Path) -> None:
     for path in ("skill/SKILL.md", "docs/agent-quickstart.md", "skill/marrow.sig"):
         assert f"]({path})" in instructions and (ROOT / path).is_file(), path
     assert len(guide.splitlines()) <= 100 and len(guide.encode()) <= 8000
-    for dest in re.findall(r"\]\(([^)#]+)", guide):
-        assert (skill.parent / dest).is_file(), dest
+    for page in (skill, *sorted((skill.parent / "recipes").glob("*.md"))):
+        text = page.read_text(encoding="utf-8")
+        for dest in re.findall(r"\]\(([^)#]+)", text):
+            if not dest.startswith(("https://", "http://")):
+                assert (page.parent / dest).is_file(), (page, dest)
     info = run("--info")
+    version = info["version"]
     for tool in ("marrow_run", "marrow_hub", "marrow_serve", "marrow_bench", "marrow_mcp"):
         assert tool in guide, tool
     for tool in ("marrow_run", "marrow_hub"):
         assert invoke(tool, "--version").strip() == f"{tool} {info['version']}"
+    serve_help = invoke("marrow_serve", "--help")
+    for option in ("--host", "--port", "--max-batch", "--max-seq", "--kv-dtype"):
+        assert option in serve_help, option
     assert "pack" in info["commands"] and ".marrow" in info["formats"]
     assert ".marrow" in invoke("marrow_run", "hybrid", "--help")
     for command in info["commands"]:
@@ -51,7 +59,15 @@ def check(build: Path, work: Path) -> None:
 
     doctor = run("doctor", "--json")
     assert doctor["status"] == "ok" and doctor["pure_core_packages"] == 11, doctor
+    assert doctor["version"] == info["version"], doctor
     train = ("train", "--demo", "--device", "cpu", "--steps", "1")
+    # Only run the fixed demo commands below. Check that agents see the same arguments.
+    demo = [shlex.split(line) for line in guide.splitlines() if line.startswith("marrow_run ")]
+    assert demo == [
+        ["marrow_run", *train, "--save-ckpt", "first-run", "--json"],
+        ["marrow_run", "inspect", "first-run", "--json"],
+        ["marrow_run", *train, "--resume", "first-run", "--json"],
+    ], demo
     assert run(*train, "--save-ckpt", "first-run", "--json")["step"] == 1
     info = run("inspect", "first-run", "--json")
     assert info["step"] == 1 and info["can_generate"] is False
@@ -61,6 +77,7 @@ def check(build: Path, work: Path) -> None:
 
     sys.path.insert(0, str(ROOT / "python"))
     import marrow as marrow_py
+    assert marrow_py.__version__ == version, (marrow_py.__version__, version)
     old_default = marrow_py.default_binary
     try:
         suffix = ".exe" if os.name == "nt" else ""

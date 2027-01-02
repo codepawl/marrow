@@ -1,0 +1,66 @@
+/// Exercise both SDPA outputs across query tiles, grouped heads and batches.
+namespace a2_gate
+
+fn check_aligned_sdpa(dev: marrow_core.Device) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for hd in [64u64, 128u64] {
+        for dt in [marrow_core.DType.F32, marrow_core.DType.F16, marrow_core.DType.Bf16] {
+            check_sdpa_tiles(dev, dt, hd, 96u64, 64u64, 3u64)?
+        }
+    }
+    // One or both SIMD groups own a partial last tile. The first
+    // 128 query rows must not read any of the trailing keys.
+    for dt in [marrow_core.DType.F32, marrow_core.DType.F16] {
+        check_sdpa_tiles(dev, dt, 128u64, 129u64, 129u64, 3u64)?
+        check_sdpa_tiles(dev, dt, 128u64, 159u64, 149u64, 3u64)?
+    }
+    // Four query heads share each KV head, on full and partial tiles.
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 128u64, 128u64, 4u64)?
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 145u64, 149u64, 4u64)?
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 145u64, 149u64, 2u64)?
+    // Exercise repeated shared K/V tiles before the divergent diagonal.
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 512u64, 512u64, 4u64)?
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 1024u64, 1024u64, 2u64)?
+}
+
+fn check_sdpa_tiles(dev: marrow_core.Device, dt: marrow_core.DType, hd: u64, sq: u64, sk: u64, group_size: u64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let ctx = marrow_core.Context.default(79u64)
+    ctx.strict_device = true
+    let mark = ctx.begin_scope()
+    let q = ctx.full_f32([2u64, 2u64 * group_size, sq, hd], 0.0f32, false)?
+    let k = ctx.full_f32([2u64, 2u64, sk, hd], 0.0f32, false)?
+    let values = Vec.with_capacity<f32>(4u64 * sk * hd)
+    for group in 0u64..4u64 {
+        for row in 0u64..sk {
+            for col in 0u64..hd {
+                values.push((group * 16u64 + row + col % 2u64).to_f32() / 128.0f32)
+            }
+        }
+    }
+    let v = ctx.from_f32_slice(values.view_of(), [2u64, 2u64, sk, hd], false)?
+    let qd = ctx.dev_cast_dtype(ctx.to_device_backend(q, dev)?, dt)?
+    let kd = ctx.dev_cast_dtype(ctx.to_device_backend(k, dev)?, dt)?
+    let vd = ctx.dev_cast_dtype(ctx.to_device_backend(v, dev)?, dt)?
+    let mask = ctx.to_device_backend(ctx.full_f32([sk], 0.0f32, false)?, dev)?
+    for causal in [true, false] {
+        let y = ctx.sdpa(qd, kd, vd, causal, 0.125f32)?
+        let masked = ctx.sdpa_masked(qd, kd, vd, .Some(mask), causal, 0.125f32)?
+        let window = ctx.sdpa_window(qd, kd, vd, .None, causal, sq, 0.125f32)?
+        let (saved, lse) = ctx.dev_sdpa(qd, kd, vd, .None, causal, 0.125f32)?
+        let logs = ctx.to_f32_vec(ctx.to_device_backend(lse, marrow_core.Device.Cpu)?)?
+        for output in [y, masked, window, saved] {
+            let vals = ctx.to_f32_vec(ctx.to_device_backend(ctx.dev_cast_dtype(output, marrow_core.DType.F32)?, marrow_core.Device.Cpu)?)?
+            // With zero logits the exact output is a prefix mean.
+            for i in 0u64..(4u64 * group_size * sq) {
+                let row = i % sq
+                let last = if causal && row < sk { row } else { sk - 1u64 }
+                let bias = (i / sq / group_size * 16u64).to_f32()
+                assert(std.f32.abs(logs[i] - std.f32.ln((last + 1u64).to_f32())) < 1e-5f32)
+                for col in 0u64..hd {
+                    let expected = (bias + last.to_f32() * 0.5f32 + (col % 2u64).to_f32()) / 128.0f32
+                    assert(std.f32.abs(vals[i * hd + col] - expected) < 1e-5f32)
+                }
+            }
+        }
+    }
+    ctx.end_scope_backend(mark)
+}

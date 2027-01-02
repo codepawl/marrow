@@ -1,7 +1,7 @@
 /// OpenAI-compatible HTTP/SSE serving package built on `std.sys.Net` (zero C socket FFI, zero `unsafe`).
 Package {
     name: "marrow_serve"
-    version: "0.3.10"
+    version: "0.3.11"
     caps: [.Net, .Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "marrow_core" }

@@ -3057,6 +3057,19 @@ __global__ void t_kv_rope_append_devpos_freq_f32(
 
 /* One warp per token and head. Reduce in the same column order as
  * t_rmsnorm_fwd, then rotate directly into the query or cache layout. */
+__device__ __forceinline__ void kv_packed_block(unsigned& group, unsigned& head, bool adjacent) {
+    group = blockIdx.x;
+    head = blockIdx.y;
+#if __CUDA_ARCH__ == 750
+    // Adjacent heads share projection rows and rotary data on Turing.
+    if (adjacent && gridDim.x <= UINT32_MAX / gridDim.y) {
+        unsigned index = blockIdx.y * gridDim.x + blockIdx.x;
+        group = index / gridDim.y;
+        head = index % gridDim.y;
+    }
+#endif
+}
+
 __device__ __forceinline__ void kv_norm_rope_f16_body(
     const float* q, const float* k, const float* v, float* rot,
     __half* kc, __half* vc, uint64_t seq, uint64_t heads, uint64_t kv_heads,
@@ -3065,10 +3078,12 @@ __device__ __forceinline__ void kv_norm_rope_f16_body(
     bool half_q = false, bool use_table = false
 ) {
     uint32_t lane = threadIdx.x & 31u;
-    uint64_t token = blockIdx.x * 4ull + (threadIdx.x >> 5);
+    unsigned group, head;
+    kv_packed_block(group, head, half_q && dim == 128u);
+    uint64_t token = group * 4ull + (threadIdx.x >> 5);
     if (token >= seq) return;
-    bool is_key = blockIdx.y >= heads;
-    uint64_t h = is_key ? blockIdx.y - heads : blockIdx.y;
+    bool is_key = head >= heads;
+    uint64_t h = is_key ? head - heads : head;
     uint64_t pos = offset + token;
     uint64_t stride_heads = packed_heads ? packed_heads : (is_key ? kv_heads : heads);
     uint64_t src = (token * stride_heads + h) * dim + lane;
@@ -3264,6 +3279,14 @@ __global__ void t_kv_norm_rope_q16(
     const float* qw, const float* kw, float eps
 ) {
     const float* k = qkv + heads * dim;
+#if __CUDA_ARCH__ == 750
+    // Specialize the two rotary pairs when no angle table is available.
+    if (dim == 128u) {
+        kv_norm_rope_f16_body(qkv, k, k + kv_heads * dim, rot, kc, vc, seq, heads, kv_heads, 128u,
+                              offset, capacity, freq, mscale, qw, kw, eps, heads + 2u * kv_heads, false, true);
+        return;
+    }
+#endif
     kv_norm_rope_f16_body(qkv, k, k + kv_heads * dim, rot, kc, vc, seq, heads, kv_heads, dim,
                           offset, capacity, freq, mscale, qw, kw, eps, heads + 2u * kv_heads, false, true);
 }
@@ -3328,10 +3351,12 @@ __global__ void t_kv_packed_angles_h16(
 ) {
     (void)mscale;
     uint32_t lane = threadIdx.x & 31u;
-    uint64_t token = blockIdx.x * 4ull + (threadIdx.x >> 5);
+    unsigned group, head;
+    kv_packed_block(group, head, dim == 128u);
+    uint64_t token = group * 4ull + (threadIdx.x >> 5);
     if (token >= seq) return;
-    bool is_key = blockIdx.y >= heads;
-    uint64_t h = is_key ? blockIdx.y - heads : blockIdx.y;
+    bool is_key = head >= heads;
+    uint64_t h = is_key ? head - heads : head;
     uint64_t pos = offset + token;
     uint64_t stride_heads = heads + 2u * kv_heads;
     uint64_t dst = is_key ? (h * capacity + pos) * dim : (h * seq + token) * dim;
@@ -4975,7 +5000,7 @@ __device__ __forceinline__ void kv_fa2_stage(
 }
 #endif
 
-template <int D, int BC, typename Cache, typename Out, typename Query>
+template <int D, int BC, bool FullTiles = false, typename Cache, typename Out, typename Query>
 __device__ __forceinline__ void kv_fa2_body(
     const Query* __restrict__ q,
     const Cache* __restrict__ k_cache,
@@ -5011,8 +5036,8 @@ __device__ __forceinline__ void kv_fa2_body(
     uint32_t sq_base = q_tile * BR + wid * 16u;
     uint32_t sq0 = sq_base + r;
     uint32_t sq1 = sq_base + r + 8u;
-    bool vq0 = (sq0 < seq_q);
-    bool vq1 = (sq1 < seq_q);
+    bool vq0 = FullTiles || (sq0 < seq_q);
+    bool vq1 = FullTiles || (sq1 < seq_q);
 
     const Query* q_head = q + (uint64_t)h * seq_q * D;
     const Cache* k_head = k_cache + (uint64_t)kv_h * max_seq * D;
@@ -5043,7 +5068,7 @@ __device__ __forceinline__ void kv_fa2_body(
     float s0 = 0.f, s1 = 0.f;
 
     uint32_t block_q_end = min(seq_q, (q_tile + 1u) * BR);
-    uint32_t max_sk = min(max_seq, pos_offset + block_q_end);
+    uint32_t max_sk = FullTiles ? pos_offset + (q_tile + 1u) * BR : min(max_seq, pos_offset + block_q_end);
 #if __CUDA_ARCH__ >= 800
     constexpr bool pipeline = sizeof(Cache) == 2;
     if constexpr (pipeline) {
@@ -5070,7 +5095,7 @@ __device__ __forceinline__ void kv_fa2_body(
             uint32_t sk = k0 + row;
             uint16_t* kd = k_smem + row * SMS + col8;
             uint16_t* vd = v_smem + row * SMS + col8;
-            if (sk >= max_sk) {
+            if (!FullTiles && sk >= max_sk) {
                 *reinterpret_cast<uint4*>(kd) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(vd) = make_uint4(0u, 0u, 0u, 0u);
             } else if constexpr (sizeof(Cache) == 2) {
@@ -5329,6 +5354,20 @@ extern "C" __global__ void t_kv_flash_q16(
     kv_flash_cached(q, k_cache, v_cache, out, heads, kv_heads, seq_q,
                     head_dim, pos_offset, max_seq, scale);
 }
+
+#if __CUDA_ARCH__ == 750
+// Keep the aligned specialization separate so partial tiles retain
+// their original kernel and register footprint.
+extern "C" __global__ void t_kv_flash_q16_full(
+    const __half* q, const __half* k_cache, const __half* v_cache, __half* out,
+    uint64_t heads, uint64_t kv_heads, uint64_t seq_q,
+    uint64_t head_dim, uint64_t pos_offset, uint64_t max_seq, float scale
+) {
+    __shared__ __align__(16) uint16_t smem[2 * 4352];
+    kv_fa2_body<128, 32, true>(q, k_cache, v_cache, out, smem, smem + 4352,
+        heads, kv_heads, seq_q, pos_offset, max_seq, scale);
+}
+#endif
 
 extern "C" __global__ void t_kv_flash_q16_halfout(
     const __half* q, const __half* k_cache, const __half* v_cache, __half* out,

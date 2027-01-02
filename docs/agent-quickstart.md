@@ -21,12 +21,14 @@ Agents working in a different directory can start with the absolute path to `ski
 | Tool | Input |
 | --- | --- |
 | `marrow_info` | No arguments (`{}`, omitted, or `null`) (returns version, `recommended_backend`, `cuda_sm`, VRAM, sandbox caps) |
-| `marrow_doctor` | No arguments (`{}`, omitted, or `null`) (full runtime health report matching `marrow_run doctor --json`) |
+| `marrow_doctor` | No arguments (`{}`, omitted, or `null`) (runtime health, memory and local model count). Use `marrow_run doctor --json` to check ROCm. |
 | `marrow_models` | No arguments (`{}`, omitted, or `null`) (lists locally cached GGUF and safetensors models) |
 | `marrow_inspect` | `model_path` (supports GGUF, ONNX, `.mckpt` v2 checkpoint directory with `meta.json`, or raw file) |
 | `marrow_fit` | `model_path`, optional `max_seq` (estimates `fp16`, `int8`, and `q4_0` KV cache budgets) |
 | `marrow_generate` | `model_path`, `tokenizer_path`, `prompt`. Pass `json_schema` as a JSON string. |
 | `marrow_quantize` | `model_path`, `out_path`, optional `mode` (`i4`, `q8_0`, `q4_0`, `q4_k`, `iq4_xs`) and `group_size` |
+
+After a bundle update, restart the MCP server. Verify that `result.serverInfo.version` from `initialize`, the `version` fields of `marrow_info` and `marrow_doctor`, and the installed runner all agree. If they differ, check the absolute command path in the client.
 
 Check JSON-RPC `error` first and then `result.isError`. Parse JSON from `result.content[0].text`. The server works with local files. Use [Hub](model-hub.md) separately to download weights. Training, evaluation and serving use the [CLI recipes](../skill/SKILL.md#native-command-reference).
 
@@ -152,12 +154,39 @@ repeats the same sentence. To check a different continuation, pass
 `pieces` in token order. The script rejects output that differs from this
 reference. Reopening a file can still involve physical disk reads.
 
+## Generate text and serve chat requests
+
+For CPU generation, `--quant auto` and `--quant f16` retain BF16 matrices from
+safetensors and widen values on demand. `--quant f32` expands them at load
+time. Check `weight_bytes` and `kv_bytes` separately in `--bench` output.
+
+Keep `marrow_cuda_e4_ops.cubin` beside the main CUDA module. A custom
+installation can set `MARROW_CUDA_E4_CUBIN` to its absolute path. When
+the paged kernels are missing, CUDA prefill can fall back to processing
+one token at a time. Run `uv run --no-project python tools/build_cuda_train.py --all`
+to build the full set from source.
+
+After HTTP 200, handle a streaming `error` object before treating
+`[DONE]` as success. A disconnected stream may end without either event.
+During paged generation, Metal distinguishes context overflow (`-5`),
+unavailable KV pages (`-6`), command failure (`-51`), GPU memory exhaustion
+(`-52`) and prefill buffer allocation failure (`-53`). For memory pressure,
+reduce `--max-batch` or `--max-seq` and check other GPU workloads.
+
+For chat completions, supply a `tools` array and check for
+`finish_reason: "tool_calls"`. The server recognizes a single named JSON
+call or a Qwen `<tool_call>` envelope. It can also map a fenced `tool_code`
+call with one positional JSON string to a single required string property.
+Other code remains text. Validate arguments against the tool schema
+before invoking a function in the client.
+
 ## ONNX and optional matrix backends
 
 The importer resolves node dependencies, including a Cast serialized after
 its consumers. It accepts BOOL and byte initializers. Byte tensors are
-decoded into the existing numeric representation. Quantized operator
-coverage is separate. Spatial Resize supports nearest and linear sampling
+decoded into the existing numeric representation. The importer supports
+scalar and per-axis 8-bit `DequantizeLinear`. Other quantized operators need
+separate support. Spatial Resize supports nearest and linear sampling
 of NCHW images. On macOS, `--device accelerate` selects Accelerate for
 matrix operations. Compare the small graphs against ONNX Runtime with
 

@@ -25,6 +25,7 @@ fn Context.masked_fill(mut ctx, a: Tensor, mask: Tensor, value: f32) -> Tensor n
 fn Context.tril(mut ctx, a: Tensor, diagonal: i64) -> Tensor needs { Backend } fails { MarrowError }
 fn Context.triu(mut ctx, a: Tensor, diagonal: i64) -> Tensor needs { Backend } fails { MarrowError }
 fn Context.scatter_add(mut ctx, a: Tensor, dim: i64, index: Tensor, src: Tensor) -> Tensor needs { Backend } fails { MarrowError }
+fn Context.dev_sdpa_window(mut ctx: Context, q: Tensor, k: Tensor, v: Tensor, mask_opt: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> (Tensor, Tensor) needs { Backend } fails { MarrowError }
 fn Context.sdpa_window(mut ctx, q: Tensor, k: Tensor, v: Tensor, attn_mask: Option<Tensor>, is_causal: bool, window_size: u64, scale: f32) -> Tensor needs { Backend } fails { MarrowError }
 // GPU-native elementwise & compare ops (all needs { Backend }):
 //   neg, abs, exp, expm1, log, log1p, sqrt, rsqrt, reciprocal, sin, cos, erf, tanh, sigmoid, relu, silu, gelu, sign
@@ -199,6 +200,9 @@ fn encode_mckpt_v2_backend(mut ctx: Context, weights: Map<str, Tensor>, optim_st
 
 // --- Wave E3: CPU multithreaded quantized GEMM & GPU/VRAM profiler tracks ---
 package marrow_cpu_mt
+fn gemm_bf16_weights_mt(raw: [u8], x: [f32], m: u64, n: u64, k: u64, mut out: [f32]) needs { std.tasks.Tasks }
+// Opt-in GGML Q4_0 with Q8 activation rounding per 32 values. k must be a multiple of 32.
+fn quant_gemm_q4_q8_mt(w_bytes: [u8], x: [f32], m: u64, n: u64, k: u64, mut out: [f32]) needs { std.tasks.Tasks }
 fn quant_gemm_i8_per_channel_f32_mt(w_q: [u8], scales: [f32], x: [f32], m: u64, n: u64, k: u64, mut out: [f32]) needs { std.tasks.Tasks }
 fn quant_gemm_q4_groupwise_f32_mt(packed: [u8], scales: [f32], zeros: [f32], x: [f32], m: u64, n: u64, k: u64, group_size: u64, mut out: [f32]) needs { std.tasks.Tasks }
 
@@ -234,6 +238,8 @@ fn Tokenizer.from_sentencepiece_bytes(data: [u8]) -> Tokenizer fails { MarrowErr
 
 package marrow_serve // (caps: [.Net, .Fs, .Stdio, .Env, .Scheduler], 0 unsafe)
 struct RadixPrefixCache
+fn generation_error(stream: bool, metal: bool, phase: str, code: i32) -> str
+fn declared_tool_call(text: str, call_id: str, tools: str) -> Option<str>
 // Continuous-batching HTTP/1.1 keep-alive server routes (CUDA & Metal paged KV, max_batch=32):
 //   OPTIONS *, GET /health, GET /metrics, GET /v1/models
 //   POST /v1/chat/completions (SSE, seed, logprobs, penalties, stop, tools, structured grammar, bearer auth)
@@ -263,7 +269,13 @@ struct VisionLanguageModel
 
 package marrow_io // (caps: [], 0 unsafe)
 // Extended ONNX ops: Conv, BatchNormalization, MaxPool, AveragePool, GlobalAveragePool, Concat, Slice, Gather, Div, Sqrt, Pow, Tanh, Erf, ReduceMean, Squeeze, Unsqueeze
-fn run_onnx_device(prog: view OnnxProgram, inputs: [OnnxTensor], target_dev: Device) -> Vec<OnnxTensor> needs { Backend } fails { MarrowError }
+fn run_onnx_device(prog: view OnnxProgram, inputs: [OnnxTensor], target: marrow_core.Device) -> Vec<OnnxTensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError }
+struct OnnxDeviceSession
+fn OnnxDeviceSession.prepare(prog: view OnnxProgram, sample_inputs: [OnnxTensor], target: marrow_core.Device) -> OnnxDeviceSession needs { marrow_core.Backend } fails { marrow_core.MarrowError }
+fn OnnxDeviceSession.update_inputs(mut sess: OnnxDeviceSession, inputs: [OnnxTensor]) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError }
+fn OnnxDeviceSession.run_dev_only(mut sess: OnnxDeviceSession, prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Vec<marrow_core.Tensor>, bool) needs { marrow_core.Backend } fails { marrow_core.MarrowError }
+fn OnnxDeviceSession.read_outputs(mut sess: OnnxDeviceSession, prog: view OnnxProgram, dev_outs: [marrow_core.Tensor]) -> Vec<OnnxTensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError }
+fn OnnxDeviceSession.close(mut sess: OnnxDeviceSession) needs { marrow_core.Backend }
 
 package marrow_py // (caps: [] FFI, 0 unsafe, dlpack_bridge.c)
 service DlpackSys { live_handles, create_f32, free_handle, ndim, add, matmul, copy_f32, to_dlpack, from_dlpack }
