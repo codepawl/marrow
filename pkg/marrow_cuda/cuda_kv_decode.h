@@ -2373,6 +2373,12 @@ static int32_t kv_enqueue_prompt(CudaKvSession* s, uint64_t seq_q, int last_only
                 uint64_t tail_blocks = s->heads * ((rows + 63u) / 64u);
                 uint64_t values = s->d_attn_out + skip * qd * sizeof(uint16_t);
                 CUfunction store = half_q ? g_train.fn_kv_flash_q16_halfout : g_train.fn_kv_flash_attn2_halfout;
+                // Turing can skip padded loads when every query tile is
+                // complete and the prefix ends on a key tile boundary.
+                if (half_q && g_train.fn_kv_flash_q16_full && s->head_dim == 128u &&
+                    seq_q % 64u == 0u && pos_offset % 32u == 0u &&
+                    pos_offset <= s->max_seq && seq_q <= s->max_seq - pos_offset)
+                    store = g_train.fn_kv_flash_q16_full;
                 if (out && p_cuLaunchKernel(store,
                         (unsigned int)tail_blocks, 1, 1, 128, 1, 1, 0, st, sp, NULL) == 0) {
                     applied_output = kv_matmul_fp16(out, s->weights[b + 4u].d_f16,
