@@ -1,0 +1,849 @@
+/// Native OpenAI-compatible HTTP+SSE server path for Muse Glimmer 1.5 (MRW1 v3 `.marrow` or `.gguf`)
+/// with optional DFlash-2 speculative decoding (`--draft dflash.marrow`) and longest-prefix KV reuse.
+namespace marrow_serve_bin
+
+fn glimmer_srv_is_mrw(path: str, fsize: u64) -> bool needs { DiskFsSys } {
+    if fsize < marrow_io.MRW1_HEADER_BYTES { return false }
+    let pb = std.bytes.of_str(path)
+    let magic = Vec.filled<u8>(8u64, 0u8)
+    if DiskFsSys.pread_bytes(pb.view_of(), pb.len(), 0u64, mut magic, 8u64) != 0i32 { return false }
+    marrow_io.is_mrw1_magic(magic.view_of())
+}
+
+fn glimmer_srv_read_span(pb: [u8], off: u64, len: u64) -> Vec<u8> needs { DiskFsSys } fails { marrow_core.MarrowError } {
+    let buf = Vec.filled<u8>(len, 0u8)
+    if len == 0u64 { return buf }
+    if DiskFsSys.pread_bytes(pb, pb.len(), off, mut buf, len) != 0i32 {
+        fail marrow_core.MarrowError.Io { detail: "failed reading MRW1 span" }
+    }
+    buf
+}
+
+fn glimmer_srv_last_error(handle: u64) -> str needs { ServeGpuSys } {
+    let cap: u64 = 512u64
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let raw_len: u64 = 0u64
+    let _rc = ServeGpuSys.glimmer_last_error(handle, mut buf, cap, mut raw_len)
+    let safe_len = if raw_len < cap { raw_len } else { cap }
+    let out = std.bytes.Bytes.with_capacity(safe_len)
+    for i in 0u64..safe_len { out.push_byte(buf[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn glimmer_srv_parse_meta(bytes: [u8]) -> (marrow_io.GlimmerConfig, u64) fails { marrow_core.MarrowError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 v3 glimmer meta JSON" }
+    }
+    let root = doc.root()
+    let arch = if root.get("arch") is .Some(a) { a.as_str() ?? "" } else { "" }
+    if arch != "muse-glimmer" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected muse-glimmer MRW1 v3 meta, got '${arch}'" }
+    }
+    let .Some(shn) = root.get("shape") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 v3 meta missing shape" }
+    }
+    if shn.len() < 10u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 v3 meta shape too short" }
+    }
+    let sv = Vec.new<u64>()
+    for i in 0u64..10u64 {
+        let .Some(el) = shn.at(i) else { break }
+        sv.push(el.as_u64() ?? 0u64)
+    }
+    let is_swa = Vec.new<u8>()
+    if root.get("layer_is_swa") is .Some(ln) {
+        for i in 0u64..ln.len() {
+            if ln.at(i) is .Some(el) {
+                is_swa.push(if (el.as_u64() ?? 0u64) != 0u64 { 1u8 } else { 0u8 })
+            }
+        }
+    } else {
+        is_swa = marrow_io.default_glimmer_swa_pattern(sv[3u64])
+    }
+    let rms_eps = if root.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-5f64).to_f32() } else { 1.0e-5f32 }
+    let post_eps = if root.get("post_norm_eps") is .Some(n) { (n.as_f64() ?? 1.0e-8f64).to_f32() } else { 1.0e-8f32 }
+    let theta = if root.get("rope_theta") is .Some(n) { (n.as_f64() ?? 500000.0f64).to_f32() } else { 500000.0f32 }
+    let logit_scale = if root.get("logit_scale") is .Some(n) { (n.as_f64() ?? 1.0f64).to_f32() } else { 1.0f32 }
+    let softcap = if root.get("final_logit_softcap") is .Some(n) { (n.as_f64() ?? 0.0f64).to_f32() } else { 0.0f32 }
+    let bos_id = if root.get("bos_token_id") is .Some(n) { (n.as_u64() ?? 200000u64).to_u32() } else { 200000u32 }
+    let eos_id = if root.get("eos_token_id") is .Some(n) { (n.as_u64() ?? 200001u64).to_u32() } else { 200001u32 }
+    let eot_id = if root.get("eot_token_id") is .Some(n) { (n.as_u64() ?? eos_id.to_u64()).to_u32() } else { eos_id }
+    let n_tensors = if root.get("n_tensors") is .Some(n) { n.as_u64() ?? 0u64 } else { 0u64 }
+    let cfg = marrow_io.GlimmerConfig {
+        n_layers: sv[3u64],
+        context_length: sv[0u64],
+        vocab_size: sv[4u64],
+        hidden_size: sv[1u64],
+        ff_dim: sv[2u64],
+        n_heads: sv[5u64],
+        n_kv_heads: sv[6u64],
+        head_dim: sv[7u64],
+        rms_norm_eps: rms_eps,
+        post_norm_eps: post_eps,
+        sliding_window: sv[9u64],
+        layer_is_swa: move is_swa,
+        rope_theta: theta,
+        rope_dim: sv[8u64],
+        final_logit_softcap: softcap,
+        logit_scale: logit_scale,
+        bos_token_id: bos_id,
+        eos_token_id: eos_id,
+        eot_token_id: eot_id,
+        add_bos: false,
+    }
+    marrow_io.validate_glimmer_config(cfg)?
+    (move cfg, n_tensors)
+}
+
+fn glimmer_srv_is_glimmer_mrw(path: str, fsize: u64) -> bool needs { DiskFsSys } {
+    if !glimmer_srv_is_mrw(path.clone(), fsize) { return false }
+    let pb = std.bytes.of_str(path)
+    let head = glimmer_srv_read_span(pb.view_of(), 0u64, marrow_io.MRW1_HEADER_BYTES) catch { _ => return false }
+    let h = marrow_io.decode_mrw_header(head.view_of()) catch { _ => return false }
+    let mbytes = glimmer_srv_read_span(pb.view_of(), h.meta_offset, h.meta_len) catch { _ => return false }
+    let doc = std.json.Doc.parse_bytes(mbytes.view_of()) catch { _ => return false }
+    let arch = if doc.root().get("arch") is .Some(a) { a.as_str() ?? "" } else { "" }
+    arch == "muse-glimmer"
+}
+
+fn glimmer_srv_thermal_str(code: i32) -> str {
+    if code == 1i32 { return "fair" }
+    if code == 2i32 { return "serious" }
+    if code == 3i32 { return "critical" }
+    "nominal"
+}
+
+fn glimmer_srv_find_sub(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > hay.len() { return .None }
+    let lim = hay.len() - needle.len() + 1u64
+    let i = start
+    while i < lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn glimmer_srv_slice_str(bs: [u8], s: u64, e: u64) -> str {
+    if s >= e || s >= bs.len() { return "" }
+    let end = if e < bs.len() { e } else { bs.len() }
+    let out = std.bytes.Bytes.with_capacity(end - s)
+    for i in s..end { out.push_byte(bs[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Splits Muse Glimmer output into `(reasoning_content, visible_content, tool_calls_json)`.
+fn glimmer_srv_parse_output(raw: str, req_id: str) -> (str, str, str) {
+    let bs = std.bytes.of_str(raw.clone())
+    let self_tag = std.bytes.of_str("to=self<|message|>")
+    let user_tag = std.bytes.of_str("to=user<|message|>")
+    let eot_tag = std.bytes.of_str("<|eot|>")
+    let eom_tag = std.bytes.of_str("<|eom|>")
+    let start_tag = std.bytes.of_str("<|start|>assistant")
+    let fc_open = std.bytes.of_str("<atem:function_calls>")
+    let fc_close = std.bytes.of_str("</atem:function_calls>")
+
+    let reasoning = ""
+    let content = raw.clone()
+    if glimmer_srv_find_sub(bs, self_tag.view_of(), 0u64) is .Some(sp) {
+        let r_start = sp + self_tag.len()
+        let r_end = match glimmer_srv_find_sub(bs, eom_tag.view_of(), r_start) {
+            .Some(em) => em
+            .None => match glimmer_srv_find_sub(bs, eot_tag.view_of(), r_start) {
+                .Some(ep) => ep
+                .None => match glimmer_srv_find_sub(bs, user_tag.view_of(), r_start) {
+                    .Some(up) => up
+                    .None => bs.len()
+                }
+            }
+        }
+        reasoning = glimmer_srv_slice_str(bs, r_start, r_end)
+        if glimmer_srv_find_sub(bs, user_tag.view_of(), r_end) is .Some(up2) {
+            let c_start = up2 + user_tag.len()
+            let c_end = match glimmer_srv_find_sub(bs, eot_tag.view_of(), c_start) {
+                .Some(ce) => ce
+                .None => bs.len()
+            }
+            content = glimmer_srv_slice_str(bs, c_start, c_end)
+        } else {
+            content = ""
+        }
+    } else if glimmer_srv_find_sub(bs, user_tag.view_of(), 0u64) is .Some(up) {
+        let c_start = up + user_tag.len()
+        let c_end = match glimmer_srv_find_sub(bs, eot_tag.view_of(), c_start) {
+            .Some(ce) => ce
+            .None => bs.len()
+        }
+        content = glimmer_srv_slice_str(bs, c_start, c_end)
+    } else if glimmer_srv_find_sub(bs, start_tag.view_of(), 0u64) is .Some(_st) {
+        if glimmer_srv_find_sub(bs, eot_tag.view_of(), 0u64) is .Some(ce) {
+            content = glimmer_srv_slice_str(bs, 0u64, ce)
+        }
+    }
+
+    let tool_calls = ""
+    let cbs = std.bytes.of_str(content.clone())
+    if glimmer_srv_find_sub(cbs, fc_open.view_of(), 0u64) is .Some(f0) {
+        let inner_s = f0 + fc_open.len()
+        let inner_e = match glimmer_srv_find_sub(cbs, fc_close.view_of(), inner_s) {
+            .Some(f1) => f1
+            .None => cbs.len()
+        }
+        let inner_raw = glimmer_srv_slice_str(cbs, inner_s, inner_e)
+        let tb = std.bytes.Bytes.new()
+        tb.push_str("[{\"id\":")
+        marrow_serve.push_json_string(mut tb, "call_${req_id}")
+        tb.push_str(",\"type\":\"function\",\"function\":{\"name\":\"atem\",\"arguments\":")
+        marrow_serve.push_json_string(mut tb, inner_raw)
+        tb.push_str("}}]")
+        tool_calls = std.bytes.Bytes.into_str_lossy(move tb)
+        content = glimmer_srv_slice_str(cbs, 0u64, f0)
+    }
+    (reasoning, content, tool_calls)
+}
+
+fn glimmer_srv_format_json(
+    req_id: str,
+    model: str,
+    is_text: bool,
+    content: str,
+    reasoning: str,
+    tool_calls: str,
+    finish_reason: str,
+    pt: u64,
+    ct: u64,
+    cached_n: u64,
+    ttft_ms: f64,
+    tps: f64,
+    draft_active: bool,
+    df_steps: u64,
+    df_acc: u64,
+    df_drafted: u64,
+) -> str {
+    let ttft_s = ""; std.text.push_f64(mut ttft_s, ttft_ms, 2u8)
+    let tps_s = ""; std.text.push_f64(mut tps_s, tps, 2u8)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    marrow_serve.push_json_string(mut out, req_id)
+    if is_text {
+        out.push_str(",\"object\":\"text_completion\",\"model\":")
+    } else {
+        out.push_str(",\"object\":\"chat.completion\",\"model\":")
+    }
+    marrow_serve.push_json_string(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,")
+    if is_text {
+        out.push_str("\"text\":")
+        marrow_serve.push_json_string(mut out, content)
+    } else {
+        out.push_str("\"message\":{\"role\":\"assistant\",\"content\":")
+        marrow_serve.push_json_string(mut out, content)
+        if !reasoning.is_empty() {
+            out.push_str(",\"reasoning_content\":")
+            marrow_serve.push_json_string(mut out, reasoning)
+        }
+        if !tool_calls.is_empty() {
+            out.push_str(",\"tool_calls\":")
+            out.push_str(tool_calls)
+        }
+        out.push_str("}")
+    }
+    out.push_str(",\"finish_reason\":")
+    marrow_serve.push_json_string(mut out, finish_reason)
+    out.push_str("}],\"usage\":{\"prompt_tokens\":${pt},\"completion_tokens\":${ct},\"total_tokens\":${pt + ct},\"cached_tokens\":${cached_n}},\"timings\":{\"ttft_ms\":${ttft_s},\"decode_tok_s\":${tps_s},\"draft_active\":${if draft_active { "true" } else { "false" }},\"dflash_steps\":${df_steps},\"dflash_accepted\":${df_acc},\"dflash_drafted\":${df_drafted}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn glimmer_srv_load_dflash(target_handle: u64, draft_path: str) -> Result<u64, str> needs { DiskFsSys, ServeGpuSys } {
+    if draft_path.is_empty() { return .Ok(0u64) }
+    let dpb = std.bytes.of_str(draft_path.clone())
+    let df_size = DiskFsSys.file_size(dpb.view_of(), dpb.len())
+    if df_size < 1024u64 || !glimmer_srv_is_mrw(draft_path.clone(), df_size) {
+        return .Err("DFlash-2 --draft requires a valid packed .marrow file: ${draft_path}")
+    }
+    let dhdr = glimmer_srv_read_span(dpb.view_of(), 0u64, marrow_io.MRW1_HEADER_BYTES) catch {
+        err => return .Err("dflash header error: ${err}")
+    }
+    let dh = marrow_io.decode_mrw_header(dhdr.view_of()) catch {
+        err => return .Err("dflash decode error: ${err}")
+    }
+    let dm = glimmer_srv_read_span(dpb.view_of(), dh.meta_offset, dh.meta_len) catch {
+        err => return .Err("dflash meta error: ${err}")
+    }
+    let ddoc = std.json.Doc.parse_bytes(dm.view_of()) catch {
+        _ => return .Err("invalid dflash meta JSON")
+    }
+    let dr = ddoc.root()
+    let d_arch = if dr.get("arch") is .Some(a) { a.as_str() ?? "" } else { "" }
+    if d_arch != "muse-glimmer-dflash" {
+        return .Err("expected muse-glimmer-dflash .marrow, got '${d_arch}'")
+    }
+    let .Some(dsh) = dr.get("shape") else { return .Err("dflash meta missing shape") }
+    let dsv = Vec.new<u32>()
+    for i in 0u64..15u64 {
+        let v = if dsh.at(i) is .Some(el) { (el.as_u64() ?? 0u64).to_u32() } else { 0u32 }
+        dsv.push(v)
+    }
+    let d_eps = if dr.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-5f64).to_f32() } else { 1.0e-5f32 }
+    let d_theta = if dr.get("rope_theta") is .Some(n) { (n.as_f64() ?? 500000.0f64).to_f32() } else { 500000.0f32 }
+    let d_lscale = if dr.get("logit_scale") is .Some(n) { (n.as_f64() ?? 0.0f64).to_f32() } else { 0.0f32 }
+    let d_scap = if dr.get("final_logit_softcap") is .Some(n) { (n.as_f64() ?? 0.0f64).to_f32() } else { 0.0f32 }
+    let d_sac = if dr.get("softcap_after_correction") is .Some(b) { if b.as_bool() ?? false { 1u32 } else { 0u32 } } else { 0u32 }
+    let d_taps = Vec.new<u32>()
+    if dr.get("target_layers") is .Some(tl) {
+        for i in 0u64..tl.len() {
+            if tl.at(i) is .Some(el) { d_taps.push((el.as_u64() ?? 0u64).to_u32()) }
+        }
+    }
+    let du_cfg: [u32] = [
+        dsv[3u64], dsv[1u64], dsv[2u64], dsv[5u64], dsv[6u64], dsv[7u64], dsv[8u64],
+        dsv[0u64], dsv[10u64], dsv[11u64], dsv[12u64], dsv[13u64], dsv[9u64], dsv[14u64], d_sac,
+    ]
+    let df_cfg: [f32] = [d_eps, d_theta, d_lscale, d_scap]
+    let df_handle: u64 = 0u64
+    let drc = ServeGpuSys.glimmer_dflash_create(
+        target_handle, dpb.view_of(), dpb.len(), df_size,
+        du_cfg, 15u64, df_cfg, 4u64, d_taps.view_of(), d_taps.len(), mut df_handle,
+    )
+    if drc != 0i32 || df_handle == 0u64 { return .Err("glimmer_dflash_create failed: rc=${drc}") }
+    let dtoc = glimmer_srv_read_span(dpb.view_of(), dh.toc_offset, dh.toc_len) catch {
+        err => { ServeGpuSys.glimmer_dflash_close(df_handle); return .Err("dflash toc error: ${err}") }
+    }
+    let dp: u64 = 0u64
+    for _i in 0u64..dh.n_tensors {
+        let nl = std.bytes.load_u32_le(dtoc.view_of(), dp).to_u64()
+        let tname = std.text.from_utf8_slice(dtoc[dp + 4u64..dp + 4u64 + nl]) catch { _ => "" }
+        dp += 4u64 + nl
+        let ty = std.bytes.load_u32_le(dtoc.view_of(), dp)
+        let rows = std.bytes.load_u32_le(dtoc.view_of(), dp + 4u64).to_u64()
+        let cols = std.bytes.load_u32_le(dtoc.view_of(), dp + 8u64).to_u64()
+        let start = std.bytes.load_u64_le(dtoc.view_of(), dp + 16u64)
+        let len = std.bytes.load_u64_le(dtoc.view_of(), dp + 24u64)
+        dp += 32u64
+        let dslot = marrow_io.glimmer_dflash_weight_slot(tname, dsv[3u64].to_u64())
+        if dslot >= 0i64 {
+            let brc = ServeGpuSys.glimmer_dflash_bind_weight(df_handle, dslot.to_u64(), ty, start, len, rows, cols)
+            if brc != 0i32 { ServeGpuSys.glimmer_dflash_close(df_handle); return .Err("dflash bind ${tname} failed: ${brc}") }
+        }
+    }
+    let dfrc = ServeGpuSys.glimmer_dflash_finalize(df_handle)
+    if dfrc != 0i32 { ServeGpuSys.glimmer_dflash_close(df_handle); return .Err("glimmer_dflash_finalize failed: ${dfrc}") }
+    .Ok(df_handle)
+}
+
+fn run_glimmer_server(
+    model_path: str,
+    draft_path: str,
+    model_id: str,
+    model_json: str,
+    host: str,
+    port: u16,
+    api_key: str,
+    max_seq: u64,
+    max_requests: u64,
+    default_effort: str,
+) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.os.Libc, DiskFsSys, ServeGpuSys } {
+    let t_load0 = std.perf.now_ns()
+    let pb = std.bytes.of_str(model_path.clone())
+    let fsize = DiskFsSys.file_size(pb.view_of(), pb.len())
+    if fsize < 1024u64 {
+        std.sys.Stdio.write_err_bytes("marrow_serve: glimmer model not found: ${model_path}\n") catch { _ => {} }
+        return 5u8
+    }
+    let is_mrw = glimmer_srv_is_mrw(model_path.clone(), fsize)
+    let handle: u64 = 0u64
+    let cfg_eos: u32 = 200001u32
+    let cfg_eot: u32 = 200008u32
+    let cfg_swa: u64 = 0u64
+    let tok_opt: Option<marrow_tokenizer.Tokenizer> = .None
+    let prefill_chunk: u64 = 256u64
+
+    if is_mrw {
+        let head = glimmer_srv_read_span(pb.view_of(), 0u64, marrow_io.MRW1_HEADER_BYTES) catch {
+            err => { std.sys.Stdio.write_err_bytes("marrow_serve: MRW1 header error: ${err}\n") catch { _ => {} }; return 5u8 }
+        }
+        let h = marrow_io.decode_mrw_header(head.view_of()) catch {
+            err => { std.sys.Stdio.write_err_bytes("marrow_serve: MRW1 decode error: ${err}\n") catch { _ => {} }; return 5u8 }
+        }
+        let mbytes = glimmer_srv_read_span(pb.view_of(), h.meta_offset, h.meta_len) catch {
+            err => { std.sys.Stdio.write_err_bytes("marrow_serve: MRW1 meta error: ${err}\n") catch { _ => {} }; return 5u8 }
+        }
+        let (cfg, _nt) = glimmer_srv_parse_meta(mbytes.view_of()) catch {
+            err => { std.sys.Stdio.write_err_bytes("marrow_serve: MRW1 glimmer meta error: ${err}\n") catch { _ => {} }; return 5u8 }
+        }
+        let toc = glimmer_srv_read_span(pb.view_of(), h.toc_offset, h.toc_len) catch {
+            err => { std.sys.Stdio.write_err_bytes("marrow_serve: MRW1 toc error: ${err}\n") catch { _ => {} }; return 5u8 }
+        }
+        cfg_eos = cfg.eos_token_id
+        cfg_eot = cfg.eot_token_id
+        cfg_swa = cfg.sliding_window
+        let has_output = false
+        let scan_p: u64 = 0u64
+        for _i in 0u64..h.n_tensors {
+            let nl = std.bytes.load_u32_le(toc.view_of(), scan_p).to_u64()
+            let tname = std.text.from_utf8_slice(toc[scan_p + 4u64..scan_p + 4u64 + nl]) catch { _ => "" }
+            if tname == "output.weight" { has_output = true }
+            scan_p += 4u64 + nl + 32u64
+        }
+        let tied_head = !has_output
+        let u_cfg: [u32] = [
+            cfg.n_layers.to_u32(), cfg.hidden_size.to_u32(), cfg.ff_dim.to_u32(),
+            cfg.n_heads.to_u32(), cfg.n_kv_heads.to_u32(), cfg.head_dim.to_u32(),
+            cfg.rope_dim.to_u32(), cfg.vocab_size.to_u32(), cfg.sliding_window.to_u32(),
+            max_seq.to_u32(), prefill_chunk.to_u32(), if tied_head { 1u32 } else { 0u32 },
+        ]
+        let f_cfg: [f32] = [cfg.rms_norm_eps, cfg.post_norm_eps, cfg.rope_theta, cfg.logit_scale, cfg.final_logit_softcap]
+        let data_start = marrow_io.align_up_16384(h.toc_offset + h.toc_len)
+        let rc = ServeGpuSys.glimmer_create(
+            pb.view_of(), pb.len(), data_start, fsize,
+            u_cfg, 12u64, f_cfg, 5u64, cfg.layer_is_swa.view_of(), cfg.layer_is_swa.len(),
+            0i32, 1i32, mut handle,
+        )
+        if rc != 0i32 || handle == 0u64 {
+            std.sys.Stdio.write_err_bytes("marrow_serve: glimmer_create failed: rc=${rc}\n") catch { _ => {} }
+            return 6u8
+        }
+        let p: u64 = 0u64
+        for _i in 0u64..h.n_tensors {
+            let nl = std.bytes.load_u32_le(toc.view_of(), p).to_u64()
+            let tname = std.text.from_utf8_slice(toc[p + 4u64..p + 4u64 + nl]) catch { _ => "" }
+            p += 4u64 + nl
+            let ty = std.bytes.load_u32_le(toc.view_of(), p)
+            let rows = std.bytes.load_u32_le(toc.view_of(), p + 4u64).to_u64()
+            let cols = std.bytes.load_u32_le(toc.view_of(), p + 8u64).to_u64()
+            let start = std.bytes.load_u64_le(toc.view_of(), p + 16u64)
+            let len = std.bytes.load_u64_le(toc.view_of(), p + 24u64)
+            p += 32u64
+            let slot = marrow_io.glimmer_weight_slot(tname, cfg.n_layers)
+            if slot >= 0i64 {
+                let brc = ServeGpuSys.glimmer_bind_weight(handle, slot.to_u64(), ty, start, len, rows, cols)
+                if brc != 0i32 {
+                    let msg = glimmer_srv_last_error(handle)
+                    ServeGpuSys.glimmer_close(handle)
+                    std.sys.Stdio.write_err_bytes("marrow_serve: bind ${tname} failed: ${brc} (${msg})\n") catch { _ => {} }
+                    return 6u8
+                }
+            }
+        }
+        if h.tok_len > 0u64 {
+            let tb = glimmer_srv_read_span(pb.view_of(), h.tok_offset, h.tok_len) catch { _ => Vec.new<u8>() }
+            if !tb.is_empty() {
+                let mtb_opt: Option<marrow_io.MrwTokenizerBlob> = try { .Some(marrow_io.decode_mrw_tokenizer(tb.view_of())?) } catch { _ => .None }
+                if mtb_opt is .Some(mtb) {
+                    tok_opt = .Some(marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+                        mtb.tokens.view_of(), mtb.merges.view_of(), mtb.scores.view_of(),
+                        mtb.kind, mtb.bos_token_id.to_i64(), mtb.eos_token_id.to_i64(), mtb.token_types.view_of(),
+                    ))
+                }
+            }
+        }
+    } else {
+        let hdr_res: Result<(Vec<u8>, u64), marrow_core.MarrowError> = provide { DiskByteSource } {
+            try { let (hdr, fs) = marrow_io.read_gguf_header_streaming(model_path.clone())?; .Ok((move hdr, fs)) }
+            catch { err => .Err(err) }
+        }
+        let .Ok((hdr, _fs)) = hdr_res else {
+            std.sys.Stdio.write_err_bytes("marrow_serve: failed reading glimmer GGUF header\n") catch { _ => {} }
+            return 5u8
+        }
+        let info = gguf.inspect(hdr.view_of(), fsize)
+        let cfg = marrow_io.parse_glimmer_config_with_size(hdr.view_of(), fsize) catch {
+            err => { std.sys.Stdio.write_err_bytes("marrow_serve: glimmer config error: ${err}\n") catch { _ => {} }; return 5u8 }
+        }
+        cfg_eos = cfg.eos_token_id
+        cfg_eot = cfg.eot_token_id
+        cfg_swa = cfg.sliding_window
+        let tied_head = gguf.find_tensor(hdr.view_of(), info, "output.weight").is_none()
+        let u_cfg: [u32] = [
+            cfg.n_layers.to_u32(), cfg.hidden_size.to_u32(), cfg.ff_dim.to_u32(),
+            cfg.n_heads.to_u32(), cfg.n_kv_heads.to_u32(), cfg.head_dim.to_u32(),
+            cfg.rope_dim.to_u32(), cfg.vocab_size.to_u32(), cfg.sliding_window.to_u32(),
+            max_seq.to_u32(), prefill_chunk.to_u32(), if tied_head { 1u32 } else { 0u32 },
+        ]
+        let f_cfg: [f32] = [cfg.rms_norm_eps, cfg.post_norm_eps, cfg.rope_theta, cfg.logit_scale, cfg.final_logit_softcap]
+        let rc = ServeGpuSys.glimmer_create(
+            pb.view_of(), pb.len(), info.data_offset, fsize,
+            u_cfg, 12u64, f_cfg, 5u64, cfg.layer_is_swa.view_of(), cfg.layer_is_swa.len(),
+            0i32, 1i32, mut handle,
+        )
+        if rc != 0i32 || handle == 0u64 {
+            std.sys.Stdio.write_err_bytes("marrow_serve: glimmer_create failed: rc=${rc}\n") catch { _ => {} }
+            return 6u8
+        }
+        let it = gguf.TensorIter.new(info)
+        loop {
+            let .Some(t_info) = it.next(hdr.view_of()) else { break }
+            let .Some(gname) = t_info.name.to_str(hdr.view_of()) else { continue }
+            let slot = marrow_io.glimmer_weight_slot(gname, cfg.n_layers)
+            if slot < 0i64 { continue }
+            let .Some(span) = gguf.tensor_data_span(info, t_info) else { ServeGpuSys.glimmer_close(handle); return 6u8 }
+            let cols = t_info.dims[0u64]
+            let rows: u64 = 1u64
+            for di in 1u32..t_info.n_dims { rows *= t_info.dims[di.to_u64()] }
+            let brc = ServeGpuSys.glimmer_bind_weight(handle, slot.to_u64(), t_info.elem_type, span.offset, span.len, rows, cols)
+            if brc != 0i32 { ServeGpuSys.glimmer_close(handle); return 6u8 }
+        }
+        let gt_opt: Option<marrow_io.GgufTokenizerData> = try { .Some(marrow_io.read_gguf_tokenizer_full(hdr.view_of())?) } catch { _ => .None }
+        if gt_opt is .Some(gt) {
+            tok_opt = .Some(marrow_tokenizer.Tokenizer.from_gguf_vocab_with_types(
+                gt.tokens.view_of(), gt.merges.view_of(), gt.scores.view_of(),
+                gt.tokenizer_kind(hdr.view_of()), gt.bos_token_id, gt.eos_token_id, gt.token_types.view_of(),
+            ))
+        }
+    }
+
+    let frc = ServeGpuSys.glimmer_finalize(handle)
+    if frc != 0i32 {
+        let msg = glimmer_srv_last_error(handle)
+        ServeGpuSys.glimmer_close(handle)
+        std.sys.Stdio.write_err_bytes("marrow_serve: glimmer_finalize failed: ${frc} (${msg})\n") catch { _ => {} }
+        return 6u8
+    }
+    let .Some(tok) = move tok_opt else {
+        ServeGpuSys.glimmer_close(handle)
+        std.sys.Stdio.write_err_bytes("marrow_serve: glimmer model missing embedded tokenizer\n") catch { _ => {} }
+        return 5u8
+    }
+    let df_handle: u64 = match glimmer_srv_load_dflash(handle, draft_path.clone()) {
+        .Ok(dh) => dh
+        .Err(msg) => {
+            ServeGpuSys.glimmer_close(handle)
+            std.sys.Stdio.write_err_bytes("marrow_serve: ${msg}\n") catch { _ => {} }
+            return 6u8
+        }
+    }
+    let draft_active = df_handle != 0u64
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1.0e6f64
+    let load_s = ""; std.text.push_f64(mut load_s, load_ms, 1u8)
+
+    let ip = std.sys.Ipv4Addr.parse(host.clone()) catch { _ => std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]) }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        err => {
+            std.sys.Stdio.write_err_bytes("marrow_serve: listen failed: ${std.text.show(err)}\n") catch { _ => {} }
+            if df_handle != 0u64 { ServeGpuSys.glimmer_dflash_close(df_handle) }
+            ServeGpuSys.glimmer_close(handle)
+            return 7u8
+        }
+    }
+    let fed_tokens = Vec.new<u32>()
+    let prefix_hits: u64 = 0u64
+    let handled: u64 = 0u64
+    let tokens_generated_total: u64 = 0u64
+    let call_seq: u64 = 0u64
+    let server_id = std.perf.now_ns()
+    let serve_metrics = marrow_serve.ServeMetrics.new()
+    std.sys.Stdio.write_out("marrow_serve ready http://${host}:${port} model=${model_id} arch=muse-glimmer draft=${draft_active} load_ms=${load_s} max_seq=${max_seq}\n") catch { _ => {} }
+
+    while max_requests == 0u64 || handled < max_requests {
+        let conn = std.sys.Net.accept(listener) catch { _ => continue }
+        std.sys.Net.set_nonblocking(conn, true) catch { _ => {} }
+        let fd_raw = std.os.into_raw(move conn)
+        let inbox = std.bytes.Bytes.new()
+        let keep_conn = true
+        while keep_conn && (max_requests == 0u64 || handled < max_requests) {
+            let ready_len: u64 = 0u64
+            let bad_req = false
+            loop {
+                match marrow_serve.check_request_framing(inbox.view_of()) {
+                    .Ready { len } => { ready_len = len; break }
+                    .BadRequest => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("malformed HTTP framing"), false))
+                        serve_metrics.http_errors_total += 1u64; handled += 1u64; bad_req = true; break
+                    }
+                    .PayloadTooLarge => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(413u32, "Payload Too Large", "application/json", format_error_json("request body exceeds limit"), false))
+                        serve_metrics.http_errors_total += 1u64; handled += 1u64; bad_req = true; break
+                    }
+                    .Incomplete => {}
+                }
+                let prev_len = inbox.len()
+                let st = read_inbox(fd_raw, mut inbox)
+                if st is .Oversized {
+                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(413u32, "Payload Too Large", "application/json", format_error_json("request body exceeds limit"), false))
+                    serve_metrics.http_errors_total += 1u64; handled += 1u64; bad_req = true; break
+                }
+                if (st is .Failed) || (st is .Eof) { bad_req = true; break }
+                if (st is .Open) && inbox.len() == prev_len {
+                    let pol = std.sys.Poll.open() catch { _ => { bad_req = true; break } }
+                    std.sys.Poll.register(mut pol, fd_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable)) catch { _ => {} }
+                    let evs = Vec.with_capacity<std.sys.PollEvent>(2u64)
+                    let _ = std.sys.Poll.wait(mut pol, mut evs, .Some(50_000_000u64)) catch { _ => 0u64 }
+                    std.sys.Poll.deregister(mut pol, fd_raw) catch { _ => {} }
+                    std.sys.Poll.close(mut pol) catch { _ => {} }
+                }
+            }
+            if bad_req || ready_len == 0u64 { break }
+            let req_slice = inbox.view_of()[0u64..ready_len]
+            let req_opt = marrow_serve.parse_http_request(req_slice)
+            let rem = std.bytes.Bytes.new()
+            let fv = inbox.view_of()
+            for ri in ready_len..fv.len() { rem.push_byte(fv[ri]) }
+            inbox = move rem
+            let .Some(req) = req_opt else { break }
+            let ka = req.keep_alive
+            let authorized = marrow_serve.check_bearer_auth(req.authorization.clone(), api_key.clone())
+            if req.method == "OPTIONS" {
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(204u32, "No Content", "text/plain", "", ka))
+                handled += 1u64; if !ka { keep_conn = false }
+            } else if !authorized {
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(401u32, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}", false))
+                serve_metrics.http_errors_total += 1u64; handled += 1u64; keep_conn = false
+            } else if req.method == "GET" && req.path == "/health" {
+                let st_u = Vec.filled<u64>(6u64, 0u64)
+                let st_f = Vec.filled<f64>(3u64, 0.0f64)
+                let _sr = ServeGpuSys.glimmer_stats(handle, mut st_u, 6u64, mut st_f, 3u64)
+                let th = glimmer_srv_thermal_str(ServeGpuSys.glimmer_thermal_state())
+                let body = "{\"status\":\"ok\",\"model\":${model_json},\"arch\":\"muse-glimmer\",\"draft_active\":${if draft_active { "true" } else { "false" }},\"thermal_state\":\"${th}\",\"working_set_bytes\":${st_u[2u64]},\"allocated_bytes\":${st_u[3u64]},\"prefix_cache_hits\":${prefix_hits},\"ctx_pos\":${st_u[4u64]},\"requests_handled\":${handled}}"
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, ka))
+                handled += 1u64; if !ka { keep_conn = false }
+            } else if req.method == "GET" && req.path == "/v1/models" {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+                marrow_serve.push_json_string(mut out, model_id.clone())
+                out.push_str(",\"object\":\"model\",\"owned_by\":\"marrow\"}]}")
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", std.bytes.Bytes.into_str_lossy(move out), ka))
+                handled += 1u64; if !ka { keep_conn = false }
+            } else if req.method == "GET" && req.path == "/metrics" {
+                let st_u = Vec.filled<u64>(6u64, 0u64)
+                let st_f = Vec.filled<f64>(3u64, 0.0f64)
+                let _sr = ServeGpuSys.glimmer_stats(handle, mut st_u, 6u64, mut st_f, 3u64)
+                let mbody = marrow_serve.format_metrics_prometheus_full(model_id.clone(), handled, 0u64, tokens_generated_total, prefix_hits, 0u64, 0u64, 0u64, st_u[3u64], st_u[2u64], serve_metrics)
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "text/plain; version=0.0.4", mbody, ka))
+                handled += 1u64; if !ka { keep_conn = false }
+            } else if req.method == "POST" && req.path == "/v1/tokenize" {
+                let tdoc = std.json.Doc.parse_bytes(std.bytes.of_str(req.body.clone())) catch {
+                    _ => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("invalid json"), ka))
+                        serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                    }
+                }
+                let tr = tdoc.root()
+                let txt = if tr.get("text") is .Some(tv) { tv.as_str() ?? "" } else if tr.get("prompt") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+                let ids = tok.encode(txt, false)
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", marrow_serve.format_tokenize_json(ids.view_of()), ka))
+                handled += 1u64; if !ka { keep_conn = false }
+            } else if req.method == "POST" && req.path == "/v1/detokenize" {
+                let ddoc = std.json.Doc.parse_bytes(std.bytes.of_str(req.body.clone())) catch {
+                    _ => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("invalid json"), ka))
+                        serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                    }
+                }
+                let ids = Vec.new<u32>()
+                if ddoc.root().get("tokens") is .Some(arr) {
+                    let it = arr.elems()
+                    while it.next(arr) is .Some(item) {
+                        if item.as_i64() is .Some(iv) { if iv >= 0i64 { ids.push(iv.to_u32()) } }
+                    }
+                }
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", marrow_serve.format_detokenize_json(tok.decode_prefix(ids.view_of(), false)), ka))
+                handled += 1u64; if !ka { keep_conn = false }
+            } else if req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions") {
+                let is_text = req.path == "/v1/completions"
+                let doc = std.json.Doc.parse_bytes(std.bytes.of_str(req.body.clone())) catch {
+                    _ => {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("invalid json"), ka))
+                        serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                    }
+                }
+                let root = doc.root()
+                let effort = if root.get("reasoning_effort") is .Some(rv) { rv.as_str() ?? default_effort.clone() } else { default_effort.clone() }
+                let prompt_ids = Vec.new<u32>()
+                if is_text {
+                    let ptxt = if root.get("prompt") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+                    let enc = tok.encode(ptxt, false)
+                    for ei in 0u64..enc.len() { prompt_ids.push(enc[ei]) }
+                } else {
+                    let msgs = Vec.new<marrow_tokenizer.ChatMessage>()
+                    if root.get("messages") is .Some(mv) {
+                        if mv.kind() == std.json.Kind.Array {
+                            let mit = mv.elems()
+                            while mit.next(mv) is .Some(mitem) {
+                                let role_s = if mitem.get("role") is .Some(rv) { rv.as_str() ?? "user" } else { "user" }
+                                let content = if mitem.get("content") is .Some(cv) { extract_content_text(cv) } else { "" }
+                                let role = if role_s == "system" { marrow_tokenizer.ChatRole.System }
+                                    else if role_s == "assistant" { marrow_tokenizer.ChatRole.Assistant }
+                                    else { marrow_tokenizer.ChatRole.User }
+                                msgs.push(marrow_tokenizer.ChatMessage { role: role, content: content })
+                            }
+                        }
+                    }
+                    if msgs.is_empty() {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("messages must be a non-empty array"), ka))
+                        serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                    }
+                    let formatted = marrow_tokenizer.format_chat_glimmer(msgs.view_of(), effort, true)
+                    let enc = tok.encode(formatted, false)
+                    for ei in 0u64..enc.len() { prompt_ids.push(enc[ei]) }
+                }
+                if prompt_ids.is_empty() { prompt_ids.push(200000u32) }
+                if prompt_ids.len() >= max_seq {
+                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(400u32, "Bad Request", "application/json", format_error_json("prompt exceeds max_seq"), ka))
+                    serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                }
+                let raw_mt: i64 = if root.get("max_tokens") is .Some(mtv) { mtv.as_i64() ?? 128i64 }
+                    else if root.get("max_completion_tokens") is .Some(mtv) { mtv.as_i64() ?? 128i64 }
+                    else { 128i64 }
+                let max_new: u64 = if raw_mt > 0i64 { raw_mt.to_u64() } else { 128u64 }
+                let avail = max_seq - prompt_ids.len()
+                if max_new > avail { max_new = avail }
+                let want_stream = if root.get("stream") is .Some(sv) { sv.as_bool() ?? false } else { false }
+
+                // Longest-prefix KV cache reuse via glimmer_truncate + glimmer_dflash_truncate.
+                let t_start = std.perf.now_ns()
+                let st_u = Vec.filled<u64>(6u64, 0u64)
+                let st_f = Vec.filled<f64>(3u64, 0.0f64)
+                let _sr0 = ServeGpuSys.glimmer_stats(handle, mut st_u, 6u64, mut st_f, 3u64)
+                let cur_pos = st_u[4u64]
+                let max_lcp = if fed_tokens.len() < cur_pos { fed_tokens.len() } else { cur_pos }
+                if prompt_ids.len() > 1u64 && prompt_ids.len() - 1u64 < max_lcp { max_lcp = prompt_ids.len() - 1u64 }
+                let lcp: u64 = 0u64
+                if prompt_ids.len() > 1u64 {
+                    while lcp < max_lcp && fed_tokens[lcp] == prompt_ids[lcp] { lcp += 1u64 }
+                }
+                // Do not truncate back into SWA ring slots that were already overwritten past sliding_window.
+                if lcp > 0u64 && cfg_swa > 0u64 && cur_pos > cfg_swa && lcp < cur_pos {
+                    lcp = 0u64
+                }
+                if lcp > 0u64 {
+                    let _tr = ServeGpuSys.glimmer_truncate(handle, lcp)
+                    if draft_active { let _dtr = ServeGpuSys.glimmer_dflash_truncate(df_handle, lcp) }
+                    prefix_hits += 1u64
+                } else {
+                    let _rr = ServeGpuSys.glimmer_reset(handle)
+                    if draft_active { let _dtr = ServeGpuSys.glimmer_dflash_truncate(df_handle, 0u64) }
+                }
+                let suffix = Vec.with_capacity<u32>(prompt_ids.len() - lcp)
+                for si in lcp..prompt_ids.len() { suffix.push(prompt_ids[si]) }
+
+                let first_tok: u32 = 0u32
+                let prc: i32 = if draft_active {
+                    ServeGpuSys.glimmer_dflash_prefill_inject(df_handle, suffix.view_of(), suffix.len(), mut first_tok)
+                } else {
+                    let empty_l = Vec.filled<f32>(0u64, 0.0f32)
+                    ServeGpuSys.glimmer_prefill(handle, suffix.view_of(), suffix.len(), mut empty_l, 0u64, mut first_tok)
+                }
+                if prc != 0i32 {
+                    fed_tokens.clear()
+                    let _ = ServeGpuSys.glimmer_reset(handle)
+                    if draft_active { let _ = ServeGpuSys.glimmer_dflash_truncate(df_handle, 0u64) }
+                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json("glimmer prefill failed: rc=${prc}"), ka))
+                    serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                }
+                let first_tok_ns = std.perf.now_ns()
+                serve_metrics.ttft.observe((first_tok_ns - t_start).to_f64() / 1.0e9f64)
+
+                let out_toks = Vec.filled<u32>(max_new, 0u32)
+                let gen_count: u64 = 0u64
+                let df_u = Vec.filled<u64>(5u64, 0u64)
+                let df_f = Vec.filled<f64>(3u64, 0.0f64)
+                let drc: i32 = 0i32
+                if draft_active {
+                    drc = ServeGpuSys.glimmer_dflash_decode_steps(
+                        df_handle, prompt_ids.view_of(), prompt_ids.len(),
+                        first_tok, max_new, cfg_eos, cfg_eot, mut out_toks, mut gen_count, mut df_u, mut df_f,
+                    )
+                } else {
+                    out_toks[0u64] = first_tok
+                    gen_count = 1u64
+                    if first_tok != cfg_eos && first_tok != cfg_eot && max_new > 1u64 {
+                        let cur_t = first_tok
+                        while gen_count < max_new {
+                            let nxt_t: u32 = 0u32
+                            let grc = ServeGpuSys.glimmer_decode_greedy(handle, cur_t, mut nxt_t)
+                            if grc != 0i32 { drc = grc; break }
+                            out_toks[gen_count] = nxt_t
+                            gen_count += 1u64
+                            cur_t = nxt_t
+                            if nxt_t == cfg_eos || nxt_t == cfg_eot { break }
+                        }
+                    }
+                }
+                let fin_ns = std.perf.now_ns()
+                if drc != 0i32 {
+                    fed_tokens.clear()
+                    let _ = ServeGpuSys.glimmer_reset(handle)
+                    if draft_active { let _ = ServeGpuSys.glimmer_dflash_truncate(df_handle, 0u64) }
+                    let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(500u32, "Internal Server Error", "application/json", format_error_json("glimmer decode failed: rc=${drc}"), ka))
+                    serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }; continue
+                }
+
+                // Sync fed_tokens strictly to actual KV cache pos.
+                let _sr1 = ServeGpuSys.glimmer_stats(handle, mut st_u, 6u64, mut st_f, 3u64)
+                let end_pos = st_u[4u64]
+                fed_tokens.clear()
+                for pi in 0u64..prompt_ids.len() {
+                    if fed_tokens.len() < end_pos { fed_tokens.push(prompt_ids[pi]) }
+                }
+                for gi in 0u64..gen_count {
+                    if fed_tokens.len() < end_pos { fed_tokens.push(out_toks[gi]) }
+                }
+
+                let gen_slice = Vec.with_capacity<u32>(gen_count)
+                let finish_reason = "length"
+                for gi in 0u64..gen_count {
+                    let tk = out_toks[gi]
+                    if tk == cfg_eos || tk == cfg_eot { finish_reason = "stop"; break }
+                    gen_slice.push(tk)
+                }
+                tokens_generated_total += gen_slice.len()
+                let ttft_ms = (first_tok_ns - t_start).to_f64() / 1.0e6f64
+                let dec_ns = if fin_ns >= first_tok_ns { fin_ns - first_tok_ns } else { 0u64 }
+                let tps = if gen_count > 1u64 && dec_ns > 0u64 {
+                    (gen_count - 1u64).to_f64() / (dec_ns.to_f64() / 1.0e9f64)
+                } else { 0.0f64 }
+                serve_metrics.e2e.observe((fin_ns - t_start).to_f64() / 1.0e9f64)
+
+                call_seq += 1u64
+                let rid = if is_text { "cmpl_${server_id}_${call_seq}" } else { "chatcmpl_${server_id}_${call_seq}" }
+                let raw_text = tok.decode_prefix(gen_slice.view_of(), false)
+                let (reasoning, content, tool_calls) = if is_text { ("", raw_text, "") } else { glimmer_srv_parse_output(raw_text, rid.clone()) }
+                if !tool_calls.is_empty() { finish_reason = "tool_calls" }
+
+                if want_stream {
+                    let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_headers())
+                    if !is_text {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_event(marrow_serve.format_sse_role_chunk_for(rid.clone(), model_id.clone())))
+                    }
+                    if !reasoning.is_empty() {
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_event(marrow_serve.format_sse_reasoning_chunk_for(rid.clone(), model_id.clone(), reasoning)))
+                    }
+                    if !content.is_empty() {
+                        let ev = if is_text {
+                            marrow_serve.format_text_sse_chunk_for(rid.clone(), model_id.clone(), content)
+                        } else {
+                            marrow_serve.format_sse_chunk_for(rid.clone(), model_id.clone(), content)
+                        }
+                        let _ = send_raw_ok(fd_raw, marrow_serve.build_sse_event(ev))
+                    }
+                    let term = marrow_serve.build_sse_finish_with_usage_for(rid, model_id.clone(), finish_reason, is_text, true, prompt_ids.len(), gen_slice.len(), lcp)
+                    let _ = send_raw_ok(fd_raw, term)
+                    keep_conn = false
+                } else {
+                    let body = glimmer_srv_format_json(
+                        rid, model_id.clone(), is_text, content, reasoning, tool_calls, finish_reason,
+                        prompt_ids.len(), gen_slice.len(), lcp, ttft_ms, tps,
+                        draft_active, df_u[0u64], df_u[2u64], df_u[1u64],
+                    )
+                    let sent = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(200u32, "OK", "application/json", body, ka))
+                    if !sent || !ka { keep_conn = false }
+                }
+                handled += 1u64
+            } else {
+                let _ = send_raw_ok(fd_raw, marrow_serve.build_http_response_ka(404u32, "Not Found", "application/json", "{\"error\":\"not found\"}", ka))
+                serve_metrics.http_errors_total += 1u64; handled += 1u64; if !ka { keep_conn = false }
+            }
+        }
+        close_raw_fd(fd_raw)
+    }
+    if df_handle != 0u64 { ServeGpuSys.glimmer_dflash_close(df_handle) }
+    ServeGpuSys.glimmer_close(handle)
+    std.sys.Net.close_quiet(move listener)
+    0u8
+}

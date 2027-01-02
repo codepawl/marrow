@@ -1,0 +1,499 @@
+/// Pure-Blood Muse Glimmer 1.5 (`muse-glimmer`) and DFlash-2 (`dflash`) GGUF metadata
+/// parsers and tensor slot validators (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+pub const GLIMMER_POST_NORM_EPS: f32 = 1.0e-8f32
+pub const GLIMMER_ACT_SCALE_MIN: f32 = 5.9604645e-8f32
+pub const GLIMMER_DEFAULT_SLIDING_WINDOW: u64 = 2048u64
+
+pub struct GlimmerConfig {
+    pub n_layers: u64
+    pub context_length: u64
+    pub vocab_size: u64
+    pub hidden_size: u64
+    pub ff_dim: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub rms_norm_eps: f32
+    pub post_norm_eps: f32
+    pub sliding_window: u64
+    pub layer_is_swa: Vec<u8>
+    pub rope_theta: f32
+    pub rope_dim: u64
+    pub final_logit_softcap: f32
+    pub logit_scale: f32
+    pub bos_token_id: u32
+    pub eos_token_id: u32
+    pub eot_token_id: u32
+    pub add_bos: bool
+}
+
+pub struct DFlash2Config {
+    pub n_layers: u64
+    pub hidden_size: u64
+    pub ff_dim: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub rms_norm_eps: f32
+    pub rope_theta: f32
+    pub rope_dim: u64
+    pub block_size: u64
+    pub conv_kernel: u64
+    pub conv_group_size: u64
+    pub selector_rank: u64
+    pub selector_top_k: u64
+    pub target_layers: Vec<u64>
+    pub sliding_window: u64
+    pub layer_is_swa: Vec<u8>
+    pub logit_scale: f32
+    pub final_logit_softcap: f32
+    pub softcap_after_correction: bool
+    pub mask_token_id: u32
+}
+
+fn gguf_get_bool_default(buf: [u8], key: str, fallback: bool) -> bool {
+    if gguf.find_kv(buf, key) is .Some(entry) {
+        if entry.as_bool(buf) is .Some(v) { return v }
+        if entry.as_u32(buf) is .Some(v) { return v != 0u32 }
+        if entry.as_u64(buf) is .Some(v) { return v != 0u64 }
+    }
+    fallback
+}
+
+fn gguf_read_bool_vec_key(buf: [u8], key: str) -> Option<Vec<u8>> {
+    let .Some(entry) = gguf.find_kv(buf, key) else { return .None }
+    let .Some(arr) = entry.as_array_info(buf) else { return .None }
+    let out = Vec.with_capacity<u8>(arr.count)
+    let pos = arr.data_offset
+    if arr.elem_type == gguf.ValueType.Bool || arr.elem_type == gguf.ValueType.Uint8 || arr.elem_type == gguf.ValueType.Int8 {
+        if arr.count > buf.len() || pos > buf.len() - arr.count { return .None }
+        for i in 0u64..arr.count {
+            out.push(if buf[pos + i] != 0u8 { 1u8 } else { 0u8 })
+        }
+        return .Some(move out)
+    }
+    if arr.elem_type == gguf.ValueType.Uint32 || arr.elem_type == gguf.ValueType.Int32 {
+        let need = arr.count * 4u64
+        if need > buf.len() || pos > buf.len() - need { return .None }
+        for i in 0u64..arr.count {
+            let v = std.bytes.load_u32_le(buf, pos + i * 4u64)
+            out.push(if v != 0u32 { 1u8 } else { 0u8 })
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+fn gguf_read_u64_vec_key(buf: [u8], key: str) -> Option<Vec<u64>> {
+    let .Some(entry) = gguf.find_kv(buf, key) else { return .None }
+    let .Some(arr) = entry.as_array_info(buf) else { return .None }
+    let out = Vec.with_capacity<u64>(arr.count)
+    let pos = arr.data_offset
+    if arr.elem_type == gguf.ValueType.Int32 || arr.elem_type == gguf.ValueType.Uint32 {
+        let need = arr.count * 4u64
+        if need > buf.len() || pos > buf.len() - need { return .None }
+        for i in 0u64..arr.count {
+            out.push(std.bytes.load_u32_le(buf, pos + i * 4u64).to_u64())
+        }
+        return .Some(move out)
+    }
+    if arr.elem_type == gguf.ValueType.Int64 || arr.elem_type == gguf.ValueType.Uint64 {
+        let need = arr.count * 8u64
+        if need > buf.len() || pos > buf.len() - need { return .None }
+        for i in 0u64..arr.count {
+            out.push(std.bytes.load_u64_le(buf, pos + i * 8u64))
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Parses `general.architecture` from a GGUF header buffer.
+pub fn gguf_arch_name(buf: [u8]) -> str {
+    if gguf.find_kv(buf, "general.architecture") is .Some(ae) {
+        if ae.to_str(buf) is .Some(s) { return s }
+    }
+    ""
+}
+
+pub fn is_muse_glimmer_gguf(buf: [u8]) -> bool {
+    gguf_arch_name(buf) == "muse-glimmer"
+}
+
+pub fn is_dflash2_gguf(buf: [u8]) -> bool {
+    is_dflash2_gguf_with_size(buf, buf.len())
+}
+
+pub fn is_dflash2_gguf_with_size(buf: [u8], file_size: u64) -> bool {
+    if gguf_arch_name(buf) != "dflash" { return false }
+    let info = gguf.inspect(buf, file_size)
+    if !info.is_ok() { return false }
+    if gguf.find_tensor(buf, info, "selector_hidden.weight") is .Some(_t) { return true }
+    if gguf.find_tensor(buf, info, "selector_predecessor.weight") is .Some(_t) { return true }
+    false
+}
+
+/// Returns `layer_is_swa` array as `Vec<u8>` (1 = SWA + RoPE, 0 = global NoPE).
+pub fn default_glimmer_swa_pattern(n_layers: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n_layers)
+    for il in 0u64..n_layers {
+        out.push(if (il % 4u64) != 3u64 { 1u8 } else { 0u8 })
+    }
+    out
+}
+
+pub fn validate_glimmer_config(cfg: view GlimmerConfig) fails { marrow_core.MarrowError } {
+    if cfg.n_layers == 0u64 || cfg.hidden_size == 0u64 || cfg.ff_dim == 0u64
+        || cfg.n_heads == 0u64 || cfg.n_kv_heads == 0u64 || cfg.head_dim == 0u64
+        || cfg.vocab_size == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: zero model dimension" }
+    }
+    if (cfg.n_heads % cfg.n_kv_heads) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: n_heads must be divisible by n_kv_heads" }
+    }
+    if cfg.layer_is_swa.len() < cfg.n_layers {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: sliding_window_pattern shorter than n_layers" }
+    }
+    let has_swa = false
+    for il in 0u64..cfg.n_layers {
+        if cfg.layer_is_swa[il] != 0u8 { has_swa = true }
+    }
+    if has_swa && cfg.sliding_window == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: zero sliding_window with SWA layers" }
+    }
+    if cfg.rope_dim == 0u64 || cfg.rope_dim > cfg.head_dim || (cfg.rope_dim % 2u64) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: invalid rope_dim ${cfg.rope_dim}" }
+    }
+    if cfg.rms_norm_eps.is_nan() || cfg.rms_norm_eps.is_infinite() || cfg.rms_norm_eps <= 0.0f32
+        || cfg.post_norm_eps.is_nan() || cfg.post_norm_eps.is_infinite() || cfg.post_norm_eps <= 0.0f32
+        || cfg.rope_theta.is_nan() || cfg.rope_theta.is_infinite() || cfg.rope_theta <= 0.0f32
+        || cfg.logit_scale.is_nan() || cfg.logit_scale.is_infinite() || cfg.logit_scale <= 0.0f32
+        || cfg.final_logit_softcap.is_nan() || cfg.final_logit_softcap.is_infinite() || cfg.final_logit_softcap < 0.0f32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: invalid float hyperparameter" }
+    }
+}
+
+/// Parses `GlimmerConfig` from a GGUF header buffer (using `buf.len()` as file size).
+pub fn parse_glimmer_config(buf: [u8]) -> GlimmerConfig fails { marrow_core.MarrowError } {
+    parse_glimmer_config_with_size(buf, buf.len())?
+}
+
+/// Parses `GlimmerConfig` from a GGUF header prefix with the full backing file size.
+pub fn parse_glimmer_config_with_size(buf: [u8], file_size: u64) -> GlimmerConfig fails { marrow_core.MarrowError } {
+    let arch = gguf_arch_name(buf)
+    if arch != "muse-glimmer" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected muse-glimmer architecture, got ${arch}" }
+    }
+    let n_layers = gguf_get_u64_default(buf, "muse-glimmer.block_count", 0u64)
+    let hidden_size = gguf_get_u64_default(buf, "muse-glimmer.embedding_length", 0u64)
+    let ff_dim = gguf_get_u64_default(buf, "muse-glimmer.feed_forward_length", 0u64)
+    let n_heads = gguf_get_u64_default(buf, "muse-glimmer.attention.head_count", 0u64)
+    let n_kv_heads = gguf_get_u64_default(buf, "muse-glimmer.attention.head_count_kv", n_heads)
+    let default_hd = if n_heads > 0u64 { hidden_size / n_heads } else { 0u64 }
+    let head_dim = gguf_get_u64_default(buf, "muse-glimmer.attention.key_length", default_hd)
+    let val_hd = gguf_get_u64_default(buf, "muse-glimmer.attention.value_length", head_dim)
+    if val_hd != head_dim {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "muse-glimmer: key_length (${head_dim}) != value_length (${val_hd})" }
+    }
+    let context_length = gguf_get_u64_default(buf, "muse-glimmer.context_length", 0u64)
+    let vocab_size = gguf_get_u64_default(buf, "muse-glimmer.vocab_size", 0u64)
+    if vocab_size == 0u64 {
+        let info = gguf.inspect(buf, file_size)
+        if info.is_ok() {
+            if gguf.find_tensor(buf, info, "token_embd.weight") is .Some(ti) {
+                if ti.n_dims >= 2u32 { vocab_size = ti.dims[1u64] }
+            }
+        }
+    }
+    let rms_norm_eps = gguf_get_f32_default(buf, "muse-glimmer.attention.layer_norm_rms_epsilon", 0.0f32)
+    let sliding_window = gguf_get_u64_default(buf, "muse-glimmer.attention.sliding_window", 0u64)
+    let layer_is_swa = match gguf_read_bool_vec_key(buf, "muse-glimmer.attention.sliding_window_pattern") {
+        .Some(v) => v
+        .None => default_glimmer_swa_pattern(n_layers)
+    }
+    let rope_base = gguf_get_f32_default(buf, "muse-glimmer.rope.freq_base", 10000.0f32)
+    let rope_theta = gguf_get_f32_default(buf, "muse-glimmer.rope.freq_base_swa", rope_base)
+    let rope_dim = gguf_get_u64_default(buf, "muse-glimmer.rope.dimension_count", head_dim)
+    let final_logit_softcap = gguf_get_f32_default(buf, "muse-glimmer.final_logit_softcapping", 0.0f32)
+    let logit_scale = gguf_get_f32_default(buf, "muse-glimmer.logit_scale", 0.0f32)
+    let bos_id = gguf_get_u64_default(buf, "tokenizer.ggml.bos_token_id", 200000u64).to_u32()
+    let eos_id = gguf_get_u64_default(buf, "tokenizer.ggml.eos_token_id", 200001u64).to_u32()
+    let eot_id = gguf_get_u64_default(buf, "tokenizer.ggml.eot_token_id", eos_id.to_u64()).to_u32()
+    let add_bos = gguf_get_bool_default(buf, "tokenizer.ggml.add_bos_token", false)
+    let cfg = GlimmerConfig {
+        n_layers: n_layers,
+        context_length: context_length,
+        vocab_size: vocab_size,
+        hidden_size: hidden_size,
+        ff_dim: ff_dim,
+        n_heads: n_heads,
+        n_kv_heads: n_kv_heads,
+        head_dim: head_dim,
+        rms_norm_eps: rms_norm_eps,
+        post_norm_eps: GLIMMER_POST_NORM_EPS,
+        sliding_window: sliding_window,
+        layer_is_swa: move layer_is_swa,
+        rope_theta: rope_theta,
+        rope_dim: rope_dim,
+        final_logit_softcap: final_logit_softcap,
+        logit_scale: logit_scale,
+        bos_token_id: bos_id,
+        eos_token_id: eos_id,
+        eot_token_id: eot_id,
+        add_bos: add_bos,
+    }
+    validate_glimmer_config(cfg)?
+    cfg
+}
+
+pub fn validate_dflash2_config(cfg: view DFlash2Config) fails { marrow_core.MarrowError } {
+    if cfg.n_layers == 0u64 || cfg.hidden_size == 0u64 || cfg.ff_dim == 0u64
+        || cfg.n_heads == 0u64 || cfg.n_kv_heads == 0u64 || cfg.head_dim == 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: zero model dimension" }
+    }
+    if (cfg.n_heads % cfg.n_kv_heads) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: n_heads must be divisible by n_kv_heads" }
+    }
+    if cfg.block_size < 2u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: block_size must be >= 2" }
+    }
+    if cfg.conv_kernel == 0u64 || cfg.conv_group_size == 0u64 || (cfg.hidden_size % cfg.conv_group_size) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: invalid conv geometry" }
+    }
+    if cfg.selector_rank == 0u64 || cfg.selector_top_k == 0u64 || cfg.target_layers.is_empty() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: invalid selector or target_layers" }
+    }
+    if cfg.rope_dim == 0u64 || cfg.rope_dim > cfg.head_dim || (cfg.rope_dim % 2u64) != 0u64 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: invalid rope_dim" }
+    }
+    if cfg.layer_is_swa.len() < cfg.n_layers {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: sliding_window_pattern shorter than n_layers" }
+    }
+    if cfg.rms_norm_eps.is_nan() || cfg.rms_norm_eps.is_infinite() || cfg.rms_norm_eps <= 0.0f32
+        || cfg.rope_theta.is_nan() || cfg.rope_theta.is_infinite() || cfg.rope_theta <= 0.0f32 {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: eps and rope_theta must be positive" }
+    }
+}
+
+/// Parses `DFlash2Config` from a DFlash-2 drafter GGUF header buffer.
+pub fn parse_dflash2_config(buf: [u8]) -> DFlash2Config fails { marrow_core.MarrowError } {
+    parse_dflash2_config_with_size(buf, buf.len())?
+}
+
+/// Parses `DFlash2Config` from a DFlash-2 GGUF header prefix with the full file size.
+pub fn parse_dflash2_config_with_size(buf: [u8], file_size: u64) -> DFlash2Config fails { marrow_core.MarrowError } {
+    let arch = gguf_arch_name(buf)
+    if arch != "dflash" {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "expected dflash architecture, got ${arch}" }
+    }
+    if !is_dflash2_gguf_with_size(buf, file_size) {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: missing selector tensors" }
+    }
+    let n_layers = gguf_get_u64_default(buf, "dflash.block_count", 0u64)
+    let hidden_size = gguf_get_u64_default(buf, "dflash.embedding_length", 0u64)
+    let ff_dim = gguf_get_u64_default(buf, "dflash.feed_forward_length", 0u64)
+    let n_heads = gguf_get_u64_default(buf, "dflash.attention.head_count", 0u64)
+    let n_kv_heads = gguf_get_u64_default(buf, "dflash.attention.head_count_kv", n_heads)
+    let default_hd = if n_heads > 0u64 { hidden_size / n_heads } else { 0u64 }
+    let head_dim = gguf_get_u64_default(buf, "dflash.attention.key_length", default_hd)
+    let rms_norm_eps = gguf_get_f32_default(buf, "dflash.attention.layer_norm_rms_epsilon", 0.0f32)
+    let rope_theta = gguf_get_f32_default(buf, "dflash.rope.freq_base", 10000.0f32)
+    let rope_dim = gguf_get_u64_default(buf, "dflash.rope.dimension_count", head_dim)
+    let block_size = gguf_get_u64_default(buf, "dflash.block_size", 0u64)
+    let conv_kernel = gguf_get_u64_default(buf, "dflash.conv_kernel_size", 0u64)
+    let conv_group_size = gguf_get_u64_default(buf, "dflash.conv_group_size", 0u64)
+    let selector_rank = gguf_get_u64_default(buf, "dflash.selector_rank", 0u64)
+    let selector_top_k = gguf_get_u64_default(buf, "dflash.selector_top_k", 0u64)
+    let .Some(target_layers) = gguf_read_u64_vec_key(buf, "dflash.target_layers") else {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: missing dflash.target_layers" }
+    }
+    let sliding_window = gguf_get_u64_default(buf, "dflash.attention.sliding_window", 0u64)
+    let layer_is_swa = match gguf_read_bool_vec_key(buf, "dflash.attention.sliding_window_pattern") {
+        .Some(v) => v
+        .None => {
+            let def = Vec.with_capacity<u8>(n_layers)
+            let flag = if sliding_window > 0u64 { 1u8 } else { 0u8 }
+            for _il in 0u64..n_layers { def.push(flag) }
+            def
+        }
+    }
+    let logit_scale = gguf_get_f32_default(buf, "dflash.logit_scale", 0.0f32)
+    let final_logit_softcap = gguf_get_f32_default(buf, "dflash.final_logit_softcapping", 0.0f32)
+    let softcap_after = gguf_get_bool_default(buf, "dflash.selector_softcap_after_correction", false)
+    if gguf.find_kv(buf, "tokenizer.ggml.mask_token_id").is_none() {
+        fail marrow_core.MarrowError.InvalidArchive { detail: "dflash: missing tokenizer.ggml.mask_token_id" }
+    }
+    let mask_token_id = gguf_get_u64_default(buf, "tokenizer.ggml.mask_token_id", 0u64).to_u32()
+    let cfg = DFlash2Config {
+        n_layers: n_layers,
+        hidden_size: hidden_size,
+        ff_dim: ff_dim,
+        n_heads: n_heads,
+        n_kv_heads: n_kv_heads,
+        head_dim: head_dim,
+        rms_norm_eps: rms_norm_eps,
+        rope_theta: rope_theta,
+        rope_dim: rope_dim,
+        block_size: block_size,
+        conv_kernel: conv_kernel,
+        conv_group_size: conv_group_size,
+        selector_rank: selector_rank,
+        selector_top_k: selector_top_k,
+        target_layers: move target_layers,
+        sliding_window: sliding_window,
+        layer_is_swa: move layer_is_swa,
+        logit_scale: logit_scale,
+        final_logit_softcap: final_logit_softcap,
+        softcap_after_correction: softcap_after,
+        mask_token_id: mask_token_id,
+    }
+    validate_dflash2_config(cfg)?
+    cfg
+}
+
+/// Slot count per layer for `muse-glimmer`:
+/// 0=attn_norm, 1=post_attention_norm, 2=ffn_norm, 3=post_ffw_norm,
+/// 4=attn_q_norm, 5=attn_k_norm, 6=attn_q, 7=attn_k, 8=attn_v,
+/// 9=attn_gate, 10=attn_output, 11=ffn_gate, 12=ffn_up, 13=ffn_down.
+pub const GLIMMER_GLOBAL_TENSORS: u64 = 4u64
+pub const GLIMMER_LAYER_TENSORS: u64 = 14u64
+pub const GLIMMER_DFLASH_GLOBAL_TENSORS: u64 = 6u64
+pub const GLIMMER_DFLASH_LAYER_TENSORS: u64 = 15u64
+
+pub fn glimmer_expected_weight_count(n_layers: u64) -> u64 {
+    3u64 + n_layers * GLIMMER_LAYER_TENSORS
+}
+
+/// Maps a GGUF/MRW tensor name in `muse-glimmer` to a deterministic flat slot index:
+/// `0 = token_embd.weight`, `1 = output_norm.weight`, `2 = output.weight`,
+/// `3 = output.head1b` (optional 1-bit sign matrix inside `.marrow`),
+/// `4 + il * 14 + offset` for layer tensors, or `-1` if unknown/out of range.
+pub fn glimmer_weight_slot(name: str, n_layers: u64) -> i64 {
+    if name == "token_embd.weight" { return 0i64 }
+    if name == "output_norm.weight" { return 1i64 }
+    if name == "output.weight" { return 2i64 }
+    if name == "output.head1b" { return 3i64 }
+    if !str_starts_with(name, "blk.") { return -1i64 }
+    let nb = std.bytes.of_str(name)
+    let rest = str_slice(name, 4u64, nb.len())
+    let dot = find_first_dot(rest)
+    if dot <= 0i64 { return -1i64 }
+    let layer_s = str_slice(rest, 0u64, dot.to_u64())
+    let layer = parse_u64_ascii(layer_s)
+    if layer < 0i64 || layer.to_u64() >= n_layers { return -1i64 }
+    let suffix = str_slice(rest, (dot + 1i64).to_u64(), std.bytes.of_str(rest).len())
+    let off = if suffix == "attn_norm.weight" { 0i64 }
+        else if suffix == "post_attention_norm.weight" { 1i64 }
+        else if suffix == "ffn_norm.weight" { 2i64 }
+        else if suffix == "post_ffw_norm.weight" { 3i64 }
+        else if suffix == "attn_q_norm.weight" { 4i64 }
+        else if suffix == "attn_k_norm.weight" { 5i64 }
+        else if suffix == "attn_q.weight" { 6i64 }
+        else if suffix == "attn_k.weight" { 7i64 }
+        else if suffix == "attn_v.weight" { 8i64 }
+        else if suffix == "attn_gate.weight" { 9i64 }
+        else if suffix == "attn_output.weight" { 10i64 }
+        else if suffix == "ffn_gate.weight" { 11i64 }
+        else if suffix == "ffn_up.weight" { 12i64 }
+        else if suffix == "ffn_down.weight" { 13i64 }
+        else { -1i64 }
+    if off < 0i64 { return -1i64 }
+    GLIMMER_GLOBAL_TENSORS.to_i64() + layer * GLIMMER_LAYER_TENSORS.to_i64() + off
+}
+
+/// Maps a GGUF/MRW tensor name in `dflash` (DFlash-2 drafter) to a flat slot index:
+/// `0 = fc.weight`, `1 = enc.output_norm.weight`, `2 = output_norm.weight`,
+/// `3 = selector_hidden.weight`, `4 = selector_predecessor.weight`, `5 = selector_successor.weight`,
+/// `6 + il * 15 + offset` for per-layer tensors:
+///   0=attn_norm, 1=ffn_norm, 2=attn_q_norm, 3=attn_k_norm,
+///   4=attn_q, 5=attn_k, 6=attn_v, 7=attn_output,
+///   8=ffn_gate, 9=ffn_up, 10=ffn_down,
+///   11=attn_conv_base, 12=attn_conv_proj, 13=ffn_conv_base, 14=ffn_conv_proj.
+pub fn glimmer_dflash_weight_slot(name: str, n_layers: u64) -> i64 {
+    if name == "fc.weight" { return 0i64 }
+    if name == "enc.output_norm.weight" { return 1i64 }
+    if name == "output_norm.weight" { return 2i64 }
+    if name == "selector_hidden.weight" { return 3i64 }
+    if name == "selector_predecessor.weight" { return 4i64 }
+    if name == "selector_successor.weight" { return 5i64 }
+    if !str_starts_with(name, "blk.") { return -1i64 }
+    let nb = std.bytes.of_str(name)
+    let rest = str_slice(name, 4u64, nb.len())
+    let dot = find_first_dot(rest)
+    if dot <= 0i64 { return -1i64 }
+    let layer_s = str_slice(rest, 0u64, dot.to_u64())
+    let layer = parse_u64_ascii(layer_s)
+    if layer < 0i64 || layer.to_u64() >= n_layers { return -1i64 }
+    let suffix = str_slice(rest, (dot + 1i64).to_u64(), std.bytes.of_str(rest).len())
+    let off = if suffix == "attn_norm.weight" { 0i64 }
+        else if suffix == "ffn_norm.weight" { 1i64 }
+        else if suffix == "attn_q_norm.weight" { 2i64 }
+        else if suffix == "attn_k_norm.weight" { 3i64 }
+        else if suffix == "attn_q.weight" { 4i64 }
+        else if suffix == "attn_k.weight" { 5i64 }
+        else if suffix == "attn_v.weight" { 6i64 }
+        else if suffix == "attn_output.weight" { 7i64 }
+        else if suffix == "ffn_gate.weight" { 8i64 }
+        else if suffix == "ffn_up.weight" { 9i64 }
+        else if suffix == "ffn_down.weight" { 10i64 }
+        else if suffix == "attn_conv_base" { 11i64 }
+        else if suffix == "attn_conv_proj.weight" { 12i64 }
+        else if suffix == "ffn_conv_base" { 13i64 }
+        else if suffix == "ffn_conv_proj.weight" { 14i64 }
+        else { -1i64 }
+    if off < 0i64 { return -1i64 }
+    GLIMMER_DFLASH_GLOBAL_TENSORS.to_i64() + layer * GLIMMER_DFLASH_LAYER_TENSORS.to_i64() + off
+}
+
+/// Converts a `DFlash2Config` into the 19-element MRW1 v3 shape vector.
+pub fn dflash2_config_to_mrw_shape(cfg: view DFlash2Config) -> Vec<i32> {
+    let s = Vec.with_capacity<i32>(19u64)
+    s.push(cfg.block_size.to_i32())           // 0: block_size
+    s.push(cfg.hidden_size.to_i32())          // 1: hidden_size
+    s.push(cfg.ff_dim.to_i32())               // 2: ff_dim
+    s.push(cfg.n_layers.to_i32())             // 3: n_layers
+    s.push(202048i32)                         // 4: vocab (selector_predecessor/successor cols)
+    s.push(cfg.n_heads.to_i32())              // 5: n_heads
+    s.push(cfg.n_kv_heads.to_i32())           // 6: n_kv_heads
+    s.push(cfg.head_dim.to_i32())             // 7: head_dim
+    s.push(cfg.rope_dim.to_i32())             // 8: rope_dim
+    s.push(cfg.sliding_window.to_i32())       // 9: sliding_window
+    s.push(cfg.conv_kernel.to_i32())          // 10: conv_kernel
+    s.push(cfg.conv_group_size.to_i32())      // 11: conv_group_size
+    s.push(cfg.selector_rank.to_i32())        // 12: selector_rank
+    s.push(cfg.selector_top_k.to_i32())       // 13: selector_top_k
+    s.push(cfg.mask_token_id.to_i32())        // 14: mask_token_id
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s
+}
+
+/// Converts a `GlimmerConfig` into the 19-element MRW1 v3 shape vector so existing
+/// MRW1 TOC validation can check geometry cleanly without changing its signature.
+pub fn glimmer_config_to_mrw_shape(cfg: view GlimmerConfig) -> Vec<i32> {
+    let s = Vec.with_capacity<i32>(19u64)
+    s.push(cfg.context_length.to_i32())       // 0: ctx
+    s.push(cfg.hidden_size.to_i32())          // 1: hidden_size
+    s.push(cfg.ff_dim.to_i32())               // 2: ff_dim
+    s.push(cfg.n_layers.to_i32())             // 3: n_layers
+    s.push(cfg.vocab_size.to_i32())           // 4: vocab_size
+    s.push(cfg.n_heads.to_i32())              // 5: n_heads
+    s.push(cfg.n_kv_heads.to_i32())           // 6: n_kv_heads
+    s.push(cfg.head_dim.to_i32())             // 7: head_dim
+    s.push(cfg.rope_dim.to_i32())             // 8: rope_dim
+    s.push(cfg.sliding_window.to_i32())       // 9: sliding_window
+    s.push(0i32)                              // 10..18: reserved
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s.push(0i32)
+    s
+}

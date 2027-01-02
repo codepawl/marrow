@@ -550,3 +550,91 @@ MARROW_API int32_t marrow_run_hybrid_rollback(uint64_t handle, int32_t new_kv_le
     return marrow_hybrid_rollback(handle, new_kv_len);
 }
 MARROW_API void marrow_run_hybrid_close(uint64_t handle) { marrow_hybrid_close(handle); }
+
+/* Muse Glimmer 1.5 native Metal engine is macOS-only in Milestone 1. */
+MARROW_API int32_t marrow_run_glimmer_create(
+    const uint8_t* path_ptr, uint64_t path_len,
+    uint64_t data_start, uint64_t file_size,
+    const uint32_t* u_cfg, uint64_t u_cfg_len,
+    const float* f_cfg, uint64_t f_cfg_len,
+    const uint8_t* is_swa, uint64_t is_swa_len,
+    int32_t act_quant, int32_t kv_dtype,
+    uint64_t* out_handle
+) {
+    (void)path_ptr; (void)path_len; (void)data_start; (void)file_size;
+    (void)u_cfg; (void)u_cfg_len; (void)f_cfg; (void)f_cfg_len;
+    (void)is_swa; (void)is_swa_len; (void)act_quant; (void)kv_dtype;
+    if (out_handle) *out_handle = 0u;
+    return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_bind_weight(
+    uint64_t handle, uint64_t slot_idx, uint32_t ggml_type,
+    uint64_t abs_offset, uint64_t byte_len, uint64_t rows, uint64_t cols
+) {
+    (void)handle; (void)slot_idx; (void)ggml_type; (void)abs_offset; (void)byte_len; (void)rows; (void)cols;
+    return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_finalize(uint64_t handle) { (void)handle; return -9; }
+MARROW_API int32_t marrow_run_glimmer_prefill(uint64_t handle, const uint32_t* tokens, uint64_t count, float* out_logits, uint64_t logits_cap, uint32_t* out_next) {
+    (void)handle; (void)tokens; (void)count; (void)out_logits; (void)logits_cap; (void)out_next; return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_decode_greedy(uint64_t handle, uint32_t token_id, uint32_t* out_next) {
+    (void)handle; (void)token_id; if (out_next) *out_next = 0u; return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_decode_steps(uint64_t handle, uint32_t first_token, uint64_t n_steps, uint32_t* out_tokens) {
+    (void)handle; (void)first_token; (void)n_steps; (void)out_tokens; return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_reset(uint64_t handle) { (void)handle; return -9; }
+MARROW_API int32_t marrow_run_glimmer_truncate(uint64_t handle, uint64_t new_pos) { (void)handle; (void)new_pos; return -9; }
+MARROW_API int32_t marrow_run_glimmer_stats(uint64_t handle, uint64_t* out_u64, uint64_t u_cap, double* out_f64, uint64_t f_cap) {
+    (void)handle; (void)out_u64; (void)u_cap; (void)out_f64; (void)f_cap; return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_last_error(uint64_t handle, uint8_t* dst, uint64_t cap, uint64_t* out_len) {
+    static const char kMsg[] = "Muse Glimmer native Metal engine is macOS-only in Milestone 1";
+    size_t n = sizeof(kMsg) - 1u;
+    size_t c = (dst && cap > 0u) ? (n < (size_t)cap ? n : (size_t)cap) : 0u;
+    (void)handle;
+    if (out_len) *out_len = (uint64_t)c;
+    if (c > 0u) memcpy(dst, kMsg, c);
+    return -9;
+}
+MARROW_API void marrow_run_glimmer_close(uint64_t handle) { (void)handle; }
+MARROW_API int32_t marrow_run_glimmer_set_exact_head(uint64_t handle, int32_t exact) { (void)handle; (void)exact; return -9; }
+MARROW_API int32_t marrow_run_glimmer_verify_greedy(uint64_t handle, const uint32_t* tokens, uint64_t count, uint32_t* out_tokens) {
+    (void)handle; (void)tokens; (void)count; (void)out_tokens; return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_dflash_create(
+    uint64_t target_handle, const uint8_t* path_ptr, uint64_t path_len, uint64_t file_size,
+    const uint32_t* u_cfg, uint64_t u_cfg_len, const float* f_cfg, uint64_t f_cfg_len,
+    const uint32_t* tap_layers, uint64_t n_taps, uint64_t* out_handle
+) {
+    (void)target_handle; (void)path_ptr; (void)path_len; (void)file_size;
+    (void)u_cfg; (void)u_cfg_len; (void)f_cfg; (void)f_cfg_len;
+    (void)tap_layers; (void)n_taps;
+    if (out_handle) *out_handle = 0u;
+    return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_dflash_bind_weight(
+    uint64_t handle, uint64_t slot_idx, uint32_t ggml_type,
+    uint64_t abs_offset, uint64_t byte_len, uint64_t rows, uint64_t cols
+) {
+    (void)handle; (void)slot_idx; (void)ggml_type; (void)abs_offset; (void)byte_len; (void)rows; (void)cols;
+    return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_dflash_finalize(uint64_t handle) { (void)handle; return -9; }
+MARROW_API int32_t marrow_run_glimmer_dflash_prefill_inject(uint64_t handle, const uint32_t* prompt_tokens, uint64_t count, uint32_t* out_first) {
+    (void)handle; (void)prompt_tokens; (void)count; if (out_first) *out_first = 0u; return -9;
+}
+MARROW_API int32_t marrow_run_glimmer_dflash_decode_steps(
+    uint64_t handle, const uint32_t* prompt_tokens, uint64_t prompt_len,
+    uint32_t first_token, uint64_t max_tokens, uint32_t eos_token, uint32_t eot_token,
+    uint32_t* out_tokens, uint64_t* out_count, uint64_t* out_stats_u64, double* out_stats_f64
+) {
+    (void)handle; (void)prompt_tokens; (void)prompt_len; (void)first_token;
+    (void)max_tokens; (void)eos_token; (void)eot_token; (void)out_tokens; (void)out_stats_u64; (void)out_stats_f64;
+    if (out_count) *out_count = 0u;
+    return -9;
+}
+MARROW_API void marrow_run_glimmer_dflash_close(uint64_t handle) { (void)handle; }
+MARROW_API int32_t marrow_run_glimmer_dflash_truncate(uint64_t handle, uint64_t new_pos) { (void)handle; (void)new_pos; return -9; }
+MARROW_API int32_t marrow_run_glimmer_thermal_state(void) { return 0; }

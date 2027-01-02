@@ -1,0 +1,57 @@
+{
+  "schema": "marrow-glimmer-baseline-v1",
+  "recorded_at": "2027-01-02T16:56:00+07:00",
+  "model": "meta-models/Muse-Glimmer-1.5-30B-GGUF (Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)",
+  "drafter": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "hardware": {
+    "host": "apple-m5-host",
+    "chip": "Apple M5",
+    "os": "macOS 27.3.1 (26C91)",
+    "unified_memory": true,
+    "working_set_bytes": 19069665280,
+    "max_buffer_bytes": 14302248960,
+    "gpu_family_apple9": true,
+    "gpu_family_apple10_nax": true,
+    "page_size": 16384,
+    "metal_compiler": "32023.928",
+    "metal4_nax_compile_rc": 0
+  },
+  "competitors": {
+    "llama_cpp": {
+      "version": "1.2.0 (build 13368, commit 7b923e60a)",
+      "repack": true,
+      "f16_kv_b2048_ub512": {
+        "pp512_tps": 25.20,
+        "tg128_tps": 2.01
+      },
+      "q4_1_kv_b512_ub512": {
+        "tg128_tps": 1.54
+      },
+      "greedy_completion_ref": {
+        "cmd": "llama-completion -no-cnv -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c 512 -ngl 999 -fa on --temp 0 --seed 0 -n 16 -p <prompt> --no-display-prompt",
+        "capital": "Paris. The capital of France is Paris. The capital of France is Paris.",
+        "fib": "f(0)=0, f(1)=1, f(n)=f",
+        "sky": "<|start|>assistant to=user<|message|>The sky appears blue because sunlight is scattered by air"
+      }
+    },
+    "loopy": {
+      "version": "0.2.0 prebuilt macOS release",
+      "status": "unsupported_arch",
+      "note": "Error: unsupported architecture 'muse-glimmer' on released 0.2.0 binary; muse-glimmer only on loopy main"
+    }
+  },
+  "gguf_uniformity_audit": {
+    "target_q4k_tensors": 418,
+    "target_q4k_uniform": 418,
+    "target_q4k_non_uniform": 0,
+    "target_f32_tensors": 313,
+    "target_q4k_bytes_mb": 15667.5,
+    "dflash_q4k_tensors": 36,
+    "dflash_q4k_uniform": 36,
+    "dflash_q4k_non_uniform": 0,
+    "dflash_bf16_tensors": 13,
+    "dflash_f32_tensors": 32,
+    "dflash_q4k_bytes_mb": 1437.7,
+    "g256_scale_note": "sc_vals=[1], d_f32*sc0 is 0.0 ULP exact and dmin_f32*m0 is 0.0 ULP exact in float2 (136 B/256 elems = 4.25 bpw)"
+  }
+}

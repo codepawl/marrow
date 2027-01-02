@@ -6,10 +6,18 @@ pub const MRW1_VERSION: u32 = 1u32
 // Version 2 keeps the MRW1 envelope. Each host layer stores gate, up and down
 // for expert zero, then the same three slices for expert one, and so on.
 pub const MRW1_EXPERT_VERSION: u32 = 2u32
+// Version 3 keeps the MRW1 envelope with 16 KB (Apple Silicon vm_page_size)
+// tensor alignment for zero-copy Metal `newBufferWithBytesNoCopy` mmap.
+pub const MRW1_GLIMMER_VERSION: u32 = 3u32
 pub const MRW1_ALIGN_BYTES: u64 = 4096u64
+pub const MRW1_ALIGN_16K: u64 = 16384u64
 
 pub fn align_up_4096(n: u64) -> u64 {
     (n + 4095u64) & 0xFFFFFFFFFFFFF000u64
+}
+
+pub fn align_up_16384(n: u64) -> u64 {
+    (n + 16383u64) & 0xFFFFFFFFFFFFC000u64
 }
 
 pub fn is_mrw1_magic(buf: [u8]) -> bool {
@@ -159,7 +167,7 @@ pub fn decode_mrw_header(bytes: [u8]) -> MrwHeader fails { marrow_core.MarrowErr
         fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 header magic or truncated file" }
     }
     let version = std.bytes.load_u32_le(bytes, 8u64)
-    if version != MRW1_VERSION && version != MRW1_EXPERT_VERSION {
+    if version != MRW1_VERSION && version != MRW1_EXPERT_VERSION && version != MRW1_GLIMMER_VERSION {
         fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 version ${version}" }
     }
     MrwHeader {
@@ -307,7 +315,7 @@ pub fn decode_mrw_tokenizer(buf: [u8]) -> MrwTokenizerBlob fails { marrow_core.M
 /// Validate lengths before allocating buffers. MRW1 writes contiguous sections
 /// followed by aligned payloads. The tokenizer may be absent.
 pub fn validate_mrw_header(h: view MrwHeader, size: u64) fails { marrow_core.MarrowError } {
-    if (h.version != MRW1_VERSION && h.version != MRW1_EXPERT_VERSION)
+    if (h.version != MRW1_VERSION && h.version != MRW1_EXPERT_VERSION && h.version != MRW1_GLIMMER_VERSION)
         || h.flags != 0u32 || h.meta_offset != MRW1_HEADER_BYTES || h.meta_len == 0u64
         || h.meta_len > 1048576u64 || h.tok_len > 268435456u64 || h.toc_len > 67108864u64
         || h.tok_offset != h.meta_offset + h.meta_len || h.toc_offset != h.tok_offset + h.tok_len
@@ -337,7 +345,12 @@ pub fn inspect_mrw_toc(h: view MrwHeader, toc: [u8], size: u64, shape: [i32]) ->
     }
     let stats = MrwStorage { gpu_bytes: 0u64, host_bytes: 0u64, host_count: 0u64, f16_count: 0u64 }
     let pos = 0u64
-    let lower = align_up_4096(h.toc_offset + h.toc_len)
+    let align_bytes = if h.version == MRW1_GLIMMER_VERSION { MRW1_ALIGN_16K } else { MRW1_ALIGN_BYTES }
+    let lower = if h.version == MRW1_GLIMMER_VERSION {
+        align_up_16384(h.toc_offset + h.toc_len)
+    } else {
+        align_up_4096(h.toc_offset + h.toc_len)
+    }
     let grouped = h.version == MRW1_EXPERT_VERSION
     let group_start = 0u64
     let names = Map.new<str, u32>()
@@ -379,13 +392,14 @@ pub fn inspect_mrw_toc(h: view MrwHeader, toc: [u8], size: u64, shape: [i32]) ->
         let len = std.bytes.load_u64_le(toc, pos + 24u64)
         pos += 32u64
         let inside = grouped && expert && stats.host_count % 3u64 != 0u64
-        if (inside && start != lower) || (!inside && (start < lower || start % MRW1_ALIGN_BYTES != 0u64))
+        if (inside && start != lower) || (!inside && (start < lower || start % align_bytes != 0u64))
             || start > size || len > size - start || (grouped && !expert && stats.host_count > 0u64)
             || rows == 0u64 || cols == 0u64 || rows > 2147483647u64 || cols > 2147483647u64
             || host > 1u32 || (host == 1u32) != expert {
             fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 payload bounds, dimensions or host flag" }
         }
-        if ty != 0u32 && ty != 1u32 && ty != 8u32 && ty != 12u32 && ty != 13u32 && ty != 14u32 {
+        if ty != 0u32 && ty != 1u32 && ty != 8u32 && ty != 12u32 && ty != 13u32 && ty != 14u32
+            && !(h.version == MRW1_GLIMMER_VERSION && (ty == 30u32 || ty == 100u32 || ty == 101u32)) {
             fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 tensor type" }
         }
         let (block, bytes_per_block) = ggml_type_geometry(ty)?

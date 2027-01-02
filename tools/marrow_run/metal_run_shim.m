@@ -407,5 +407,7 @@ int32_t marrow_run_hybrid_rollback(uint64_t handle, int32_t new_kv_len) {
     (void)handle; (void)new_kv_len; return -9;
 }
 #include "model_scan.h"
+#include "../../pkg/marrow_metal/metal_glimmer.h"
+#include "../../pkg/marrow_metal/metal_glimmer_dflash.h"
 
 void marrow_run_hybrid_close(uint64_t handle) { (void)handle; }

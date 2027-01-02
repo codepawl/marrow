@@ -1,0 +1,224 @@
+/// Unit tests for Muse Glimmer 1.5 / DFlash-2 GGUF parsing, slot indexing, and MRW1 v3 16 KB alignment.
+namespace marrow_io
+
+fn g_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+fn g_push_u64(mut out: Vec<u8>, v: u64) {
+    g_push_u32(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    g_push_u32(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+fn g_push_str(mut out: Vec<u8>, s: str) {
+    let sb = std.bytes.of_str(s)
+    g_push_u64(mut out, sb.len())
+    for i in 0u64..sb.len() { out.push(sb[i]) }
+}
+
+fn g_kv_str(mut out: Vec<u8>, key: str, val: str) {
+    g_push_str(mut out, key)
+    g_push_u32(mut out, 8u32)
+    g_push_str(mut out, val)
+}
+
+fn g_kv_u32(mut out: Vec<u8>, key: str, val: u32) {
+    g_push_str(mut out, key)
+    g_push_u32(mut out, 4u32)
+    g_push_u32(mut out, val)
+}
+
+fn g_kv_f32(mut out: Vec<u8>, key: str, val: f32) {
+    g_push_str(mut out, key)
+    g_push_u32(mut out, 6u32)
+    g_push_u32(mut out, val.to_bits())
+}
+
+fn g_kv_bool(mut out: Vec<u8>, key: str, val: bool) {
+    g_push_str(mut out, key)
+    g_push_u32(mut out, 7u32)
+    out.push(if val { 1u8 } else { 0u8 })
+}
+
+fn g_kv_u32_arr(mut out: Vec<u8>, key: str, vals: [u32]) {
+    g_push_str(mut out, key)
+    g_push_u32(mut out, 9u32)
+    g_push_u32(mut out, 4u32)
+    g_push_u64(mut out, vals.len())
+    for i in 0u64..vals.len() { g_push_u32(mut out, vals[i]) }
+}
+
+fn g_kv_bool_arr(mut out: Vec<u8>, key: str, vals: [u8]) {
+    g_push_str(mut out, key)
+    g_push_u32(mut out, 9u32)
+    g_push_u32(mut out, 7u32)
+    g_push_u64(mut out, vals.len())
+    for i in 0u64..vals.len() { out.push(vals[i]) }
+}
+
+fn g_tensor_2d(mut out: Vec<u8>, name: str, d0: u64, d1: u64, ty: u32, off: u64) {
+    g_push_str(mut out, name)
+    g_push_u32(mut out, 2u32)
+    g_push_u64(mut out, d0)
+    g_push_u64(mut out, d1)
+    g_push_u32(mut out, ty)
+    g_push_u64(mut out, off)
+}
+
+test "glimmer_gguf config parsing and slot mapping" {
+    let buf = Vec.new<u8>()
+    buf.push(71u8); buf.push(71u8); buf.push(85u8); buf.push(70u8)
+    g_push_u32(mut buf, 3u32)
+    g_push_u64(mut buf, 1u64)
+    g_push_u64(mut buf, 14u64)
+    g_kv_str(mut buf, "general.architecture", "muse-glimmer")
+    g_kv_u32(mut buf, "muse-glimmer.block_count", 4u32)
+    g_kv_u32(mut buf, "muse-glimmer.embedding_length", 6656u32)
+    g_kv_u32(mut buf, "muse-glimmer.feed_forward_length", 19968u32)
+    g_kv_u32(mut buf, "muse-glimmer.attention.head_count", 32u32)
+    g_kv_u32(mut buf, "muse-glimmer.attention.head_count_kv", 2u32)
+    g_kv_u32(mut buf, "muse-glimmer.attention.key_length", 128u32)
+    g_kv_u32(mut buf, "muse-glimmer.attention.value_length", 128u32)
+    g_kv_u32(mut buf, "muse-glimmer.context_length", 1048576u32)
+    g_kv_f32(mut buf, "muse-glimmer.attention.layer_norm_rms_epsilon", 1.0e-5f32)
+    g_kv_u32(mut buf, "muse-glimmer.attention.sliding_window", 2048u32)
+    g_kv_f32(mut buf, "muse-glimmer.rope.freq_base_swa", 500000.0f32)
+    g_kv_f32(mut buf, "muse-glimmer.logit_scale", 0.19611614f32)
+    g_kv_f32(mut buf, "muse-glimmer.final_logit_softcapping", 20.0f32)
+    g_tensor_2d(mut buf, "token_embd.weight", 6656u64, 202048u64, GGML_TYPE_Q4_K, 0u64)
+
+    assert(is_muse_glimmer_gguf(buf.view_of()))
+    let cfg = parse_glimmer_config_with_size(buf.view_of(), 1073741824u64) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(cfg.n_layers == 4u64)
+    assert(cfg.vocab_size == 202048u64)
+    assert(cfg.n_heads == 32u64 && cfg.n_kv_heads == 2u64 && cfg.head_dim == 128u64)
+    assert(cfg.sliding_window == 2048u64)
+    assert(cfg.layer_is_swa[0u64] == 1u8 && cfg.layer_is_swa[2u64] == 1u8 && cfg.layer_is_swa[3u64] == 0u8)
+    assert(std.f32.abs(cfg.post_norm_eps - 1.0e-8f32) < 1.0e-12f32)
+    assert(std.f32.abs(cfg.final_logit_softcap - 20.0f32) < 1.0e-4f32)
+    assert(glimmer_expected_weight_count(52u64) == 731u64)
+    assert(glimmer_weight_slot("token_embd.weight", 52u64) == 0i64)
+    assert(glimmer_weight_slot("output_norm.weight", 52u64) == 1i64)
+    assert(glimmer_weight_slot("output.weight", 52u64) == 2i64)
+    assert(glimmer_weight_slot("output.head1b", 52u64) == 3i64)
+    assert(glimmer_weight_slot("blk.0.attn_gate.weight", 52u64) == 13i64)
+    assert(glimmer_weight_slot("blk.1.post_ffw_norm.weight", 52u64) == 21i64)
+    assert(glimmer_weight_slot("blk.52.attn_q.weight", 52u64) == -1i64)
+    let (gb, gbytes) = ggml_type_geometry(MRW_TYPE_Q4_G256) catch { _ => { assert(false); return } }
+    assert(gb == 256u64 && gbytes == 136u64)
+    let (sb, sbytes) = ggml_type_geometry(MRW_TYPE_SIGN1B) catch { _ => { assert(false); return } }
+    assert(sb == 256u64 && sbytes == 32u64)
+    assert(glimmer_dflash_weight_slot("fc.weight", 5u64) == 0i64)
+    assert(glimmer_dflash_weight_slot("selector_successor.weight", 5u64) == 5i64)
+    assert(glimmer_dflash_weight_slot("blk.0.attn_norm.weight", 5u64) == 6i64)
+    assert(glimmer_dflash_weight_slot("blk.4.ffn_conv_proj.weight", 5u64) == 80i64)
+    assert(glimmer_dflash_weight_slot("blk.5.attn_norm.weight", 5u64) == -1i64)
+}
+
+test "glimmer_gguf dflash2 config parsing" {
+    let buf = Vec.new<u8>()
+    buf.push(71u8); buf.push(71u8); buf.push(85u8); buf.push(70u8)
+    g_push_u32(mut buf, 3u32)
+    g_push_u64(mut buf, 1u64)
+    g_push_u64(mut buf, 18u64)
+    g_kv_str(mut buf, "general.architecture", "dflash")
+    g_kv_u32(mut buf, "dflash.block_count", 5u32)
+    g_kv_u32(mut buf, "dflash.embedding_length", 6656u32)
+    g_kv_u32(mut buf, "dflash.feed_forward_length", 19968u32)
+    g_kv_u32(mut buf, "dflash.attention.head_count", 32u32)
+    g_kv_u32(mut buf, "dflash.attention.head_count_kv", 8u32)
+    g_kv_u32(mut buf, "dflash.attention.key_length", 128u32)
+    g_kv_f32(mut buf, "dflash.attention.layer_norm_rms_epsilon", 1.0e-5f32)
+    g_kv_f32(mut buf, "dflash.rope.freq_base", 500000.0f32)
+    g_kv_u32(mut buf, "dflash.block_size", 16u32)
+    g_kv_u32(mut buf, "dflash.conv_kernel_size", 2u32)
+    g_kv_u32(mut buf, "dflash.conv_group_size", 16u32)
+    g_kv_u32(mut buf, "dflash.selector_rank", 256u32)
+    g_kv_u32(mut buf, "dflash.selector_top_k", 16u32)
+    g_kv_u32_arr(mut buf, "dflash.target_layers", [1u32, 13u32, 25u32, 37u32, 49u32])
+    g_kv_u32(mut buf, "dflash.attention.sliding_window", 2048u32)
+    g_kv_bool_arr(mut buf, "dflash.attention.sliding_window_pattern", [1u8, 1u8, 1u8, 1u8, 1u8])
+    g_kv_u32(mut buf, "tokenizer.ggml.mask_token_id", 201818u32)
+    g_tensor_2d(mut buf, "selector_hidden.weight", 6656u64, 256u64, GGML_TYPE_F16, 0u64)
+
+    assert(is_dflash2_gguf_with_size(buf.view_of(), 16777216u64))
+    let dcfg = parse_dflash2_config_with_size(buf.view_of(), 16777216u64) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(dcfg.n_layers == 5u64 && dcfg.block_size == 16u64)
+    assert(dcfg.target_layers.len() == 5u64 && dcfg.target_layers[4u64] == 49u64)
+    assert(dcfg.mask_token_id == 201818u32)
+    assert(dcfg.selector_rank == 256u64 && dcfg.selector_top_k == 16u64)
+}
+
+test "mrw1 v3 enforces 16KB alignment" {
+    assert(align_up_16384(1u64) == 16384u64)
+    assert(align_up_16384(16384u64) == 16384u64)
+    assert(align_up_16384(16385u64) == 32768u64)
+    let toc = Vec.new<u8>()
+    encode_mrw_toc_entry(mut toc, MrwTocEntry {
+        name: "token_embd.weight",
+        ggml_type: 0i32,
+        rows: 4i32,
+        cols: 4i32,
+        is_host_moe: 0u8,
+        data_offset: 16384u64,
+        data_len: 64u64,
+    })
+    let hdr = MrwHeader {
+        version: MRW1_GLIMMER_VERSION,
+        flags: 0u32,
+        meta_offset: MRW1_HEADER_BYTES,
+        meta_len: 16u64,
+        tok_offset: MRW1_HEADER_BYTES + 16u64,
+        tok_len: 0u64,
+        toc_offset: MRW1_HEADER_BYTES + 16u64,
+        toc_len: toc.len(),
+        n_tensors: 1u64,
+    }
+    let enc = encode_mrw_header(hdr)
+    let dec = decode_mrw_header(enc.view_of()) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(dec.version == MRW1_GLIMMER_VERSION)
+    let shape = [2048i32, 4i32, 8i32, 1i32, 4i32, 1i32, 1i32, 4i32, 4i32, 2048i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let st = inspect_mrw_toc(dec, toc.view_of(), 32768u64, shape) catch {
+        err => { std.r#test.fail_msg(std.text.show(err)); return }
+    }
+    assert(st.gpu_bytes == 64u64 && st.host_count == 0u64)
+
+    // 4096-byte aligned entry must be rejected under v3.
+    let bad_toc = Vec.new<u8>()
+    encode_mrw_toc_entry(mut bad_toc, MrwTocEntry {
+        name: "token_embd.weight",
+        ggml_type: 0i32,
+        rows: 4i32,
+        cols: 4i32,
+        is_host_moe: 0u8,
+        data_offset: 4096u64,
+        data_len: 64u64,
+    })
+    let bad_hdr = MrwHeader {
+        version: MRW1_GLIMMER_VERSION,
+        flags: 0u32,
+        meta_offset: MRW1_HEADER_BYTES,
+        meta_len: 16u64,
+        tok_offset: MRW1_HEADER_BYTES + 16u64,
+        tok_len: 0u64,
+        toc_offset: MRW1_HEADER_BYTES + 16u64,
+        toc_len: bad_toc.len(),
+        n_tensors: 1u64,
+    }
+    let bad_ok = try {
+        let _ = inspect_mrw_toc(bad_hdr, bad_toc.view_of(), 32768u64, shape)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert(!bad_ok)
+}

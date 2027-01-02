@@ -25,31 +25,43 @@ fn mrw_parse_meta(bytes: [u8]) -> MrwMeta fails { marrow_core.MarrowError } {
     let .Some(arch) = an.as_str() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 arch must be string" } }
     let shape = Vec.new<i32>()
     let .Some(shn) = root.get("shape") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing shape" } }
-    if shn.len() != 19u64 || (arch != "qwen35" && arch != "qwen35moe") {
+    if shn.len() != 19u64 || (arch != "qwen35" && arch != "qwen35moe" && arch != "muse-glimmer" && arch != "muse-glimmer-dflash") {
         fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 architecture or shape" }
     }
+    let is_glimmer = arch == "muse-glimmer" || arch == "muse-glimmer-dflash"
     for i in 0u64..shn.len() {
         let .Some(el) = shn.at(i) else { break }
         let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 shape element must be int" } }
-        if v < 0i64 || v > 1048576i64 || (i < 14u64 && v == 0i64) {
+        let need_nz = if is_glimmer { i < 10u64 } else { i < 14u64 }
+        if v < 0i64 || v > 1048576i64 || (need_nz && v == 0i64) {
             fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 dimension" }
         }
         shape.push(v.to_i32())
     }
     if shape.len() != 19u64 || shape[3u64] > 4096i32 || shape[5u64] % shape[6u64] != 0i32
-        || shape[7u64] != 256i32 || shape[8u64] > shape[7u64] || shape[8u64] % 2i32 != 0i32
-        || shape[10u64] % shape[9u64] != 0i32 || shape[12u64] > 1024i32 || shape[13u64] != 4i32
-        || shape[14u64] > 1i32 || (arch == "qwen35moe") != (shape[15u64] > 0i32)
-        || (shape[15u64] > 0i32 && (shape[16u64] == 0i32 || shape[16u64] > 64i32 || shape[16u64] > shape[15u64] || shape[17u64] == 0i32)) {
+        || (!is_glimmer && (shape[7u64] != 256i32 || shape[8u64] > shape[7u64] || shape[8u64] % 2i32 != 0i32
+            || shape[10u64] % shape[9u64] != 0i32 || shape[12u64] > 1024i32 || shape[13u64] != 4i32
+            || shape[14u64] > 1i32 || (arch == "qwen35moe") != (shape[15u64] > 0i32)
+            || (shape[15u64] > 0i32 && (shape[16u64] == 0i32 || shape[16u64] > 64i32 || shape[16u64] > shape[15u64] || shape[17u64] == 0i32)))) {
         fail marrow_core.MarrowError.InvalidArchive { detail: "unsupported MRW1 geometry" }
     }
     let is_lin = Vec.new<i32>()
-    let .Some(ln) = root.get("is_lin") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing is_lin" } }
-    for i in 0u64..ln.len() {
-        let .Some(el) = ln.at(i) else { break }
-        let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 is_lin element must be int" } }
-        if v != 0i64 && v != 1i64 { fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 layer type" } }
-        is_lin.push(v.to_i32())
+    if is_glimmer {
+        if root.get("layer_is_swa") is .Some(ln) {
+            for i in 0u64..ln.len() {
+                if ln.at(i) is .Some(el) {
+                    is_lin.push(if (el.as_i64() ?? 0i64) != 0i64 { 1i32 } else { 0i32 })
+                }
+            }
+        }
+    } else {
+        let .Some(ln) = root.get("is_lin") else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 meta missing is_lin" } }
+        for i in 0u64..ln.len() {
+            let .Some(el) = ln.at(i) else { break }
+            let .Some(v) = el.as_i64() else { fail marrow_core.MarrowError.InvalidArchive { detail: "MRW1 is_lin element must be int" } }
+            if v != 0i64 && v != 1i64 { fail marrow_core.MarrowError.InvalidArchive { detail: "invalid MRW1 layer type" } }
+            is_lin.push(v.to_i32())
+        }
     }
     let rms_eps = if root.get("rms_eps") is .Some(n) { (n.as_f64() ?? 1.0e-6f64).to_f32() } else { 1.0e-6f32 }
     let rope_theta = if root.get("rope_theta") is .Some(n) { (n.as_f64() ?? 10000000.0f64).to_f32() } else { 10000000.0f32 }

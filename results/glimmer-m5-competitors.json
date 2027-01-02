@@ -1,0 +1,69 @@
+{
+  "schema": "marrow-glimmer-competitors-v1",
+  "recorded_at": "2027-01-02T17:32:30+07:00",
+  "host": "apple-m5-host",
+  "hardware": {
+    "chip": "Apple M5 (10-core CPU: 4P+6E)",
+    "unified_memory_gb": 24,
+    "ram_bytes": 25769803776,
+    "metal_working_set_bytes": 19069665280,
+    "spec_bandwidth_gbs": 153.6,
+    "measured_raw_metal_512mb_gbs": [107.49, 95.64, 110.90],
+    "theoretical_plain_ceiling_14_97gb_tps": 7.35,
+    "os": "macOS 27.3.1 (26C91)",
+    "swap_observed": "total=13312M used=11715.69M-11884.44M",
+    "top_background_rss_mb": {"LoginItems": 2382.8, "Antigravity_Helper": 2272.9, "Chrome_total": 502.8},
+    "thermal_warnings": "none (pmset -g therm)"
+  },
+  "same_machine_measurements": {
+    "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (15.69 GB) / glimmer.marrow (14.99 GB Q4_G256+head1b)",
+    "drafter": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (1.88 GB) / dflash.marrow (1.79 GB)",
+    "marrow_stage1_gguf": {"load_ms": 2643.474, "tg_tps": 1.75, "parity_vs_mrw3": "48/48"},
+    "marrow_stage2_mrw_g256_h1b": {
+      "aq_none_fp16": {"load_ms": 5894.743, "mmap_ms": 1.436, "pp512_tps": 13.03, "tg128_tps": 1.97, "eff_bw_gbs": 29.42, "alloc_gb": 15.127, "e2e_ms": 110308.7},
+      "aq_int8_hybrid_q4": {"load_ms": 6212.439, "mmap_ms": 1.315, "pp512_tps": 15.08, "tg128_tps": 2.09, "eff_bw_gbs": 31.27, "alloc_gb": 15.108, "e2e_ms": 101442.7},
+      "head1b_parity_vs_exact": "96/96 (100%)"
+    },
+    "llama_cpp_1_2_0_b13368": {
+      "commit": "7b923e60a",
+      "f16_fa1_b512_ub512": {"status": "OOM", "error": "kIOGPUCommandBufferCallbackErrorOutOfMemory"},
+      "f16_fa1_b256_ub256": {"pp512_tps": 46.31, "tg64_tps": 2.29},
+      "q8_0_fa1_b256_ub256": {"pp512_tps": 43.67, "tg64_tps": 2.13},
+      "f16_fa0_b256_ub256": {"pp512_tps": 32.83, "tg64_tps": 1.94},
+      "f16_fa0_b512_ub512": {"pp512_tps": 35.31, "tg64_tps": 2.11},
+      "completion_e2e_fib_n64": {"load_ms": 2695.7, "pp11_tps": 11.92, "tg63_tps": 2.09, "wall_ms": 35378.9, "max_rss_gb": 14.955},
+      "speculative_dflash2": {"status": "CRASH_RC_-11", "error": "dflash requires ctx_other to be set (failed to create llama_context for dflash, both default and -fit off)"}
+    },
+    "loopy_main_b3acb38": {
+      "commit": "b3acb38",
+      "plain_fib_n32": {
+        "load_s": 58.0, "pp11_tps": 8.0, "tg32_tps": 1.6, "wall_ms": 79850,
+        "peak_footprint_gb": 15.321, "max_rss_gb": 11.552,
+        "vm_delta": {"Pageins": 1036413, "Pageouts": 232, "Swapins": 260887, "Swapouts": 325378}
+      },
+      "dflash2_fib_n64": {
+        "load_s_approx": 61.3, "tg64_tps": 4.8, "wall_ms": 74356,
+        "verify_steps": 11, "tokens_per_step": 5.82, "accepted": "53/145",
+        "draft_ms": 4224.9, "target_ms": 8827.1,
+        "peak_footprint_gb": 17.104, "max_rss_gb": 15.050,
+        "vm_delta": {"Pageins": 1130392, "Pageouts": 299, "Swapins": 564180, "Swapouts": 583862}
+      }
+    }
+  },
+  "published_references_other_hardware_or_quant": {
+    "loopy_v4_m6_16gb_vm_ud_iq2_xs": {
+      "quant": "UD-IQ2_XS (10.72 GiB) + dflash-Q4_0 (1.47 GiB), 12.60 GiB device",
+      "pp512_tps": 89.7, "tg128_tps": 12.04, "dflash2_4prompt_mean_tps": 35.28, "llama_cpp_m6_vm_tg128": 2.69
+    },
+    "splash_1_9_2_m5_pro_64gb": {
+      "quant": "INT4-Q4_K + DFlash-2 (20-core GPU, 64 GB RAM)",
+      "coding_tps": 155, "read_8k_tps": 1060, "conc_4_tps": 251, "conc_64_tps": 332
+    },
+    "splash_1_9_2_m5_max_36gb": {
+      "quant": "INT4-Q4_K + DFlash-2 (32-core GPU, 36 GB RAM)",
+      "coding_tps": 246, "json_extract_tps": 338, "chat_sampled_reasoning_tps": 100, "read_8k_tps": 1618
+    },
+    "splash_24gb_note": "Splash docs do not recommend Muse-Glimmer-1.5-30B-INT4 on 24 GB Macs (lists Qwen4-35B-A3B, Qwen3.8-27B UD-IQ3_XXS, Inkling-2-Mini instead)."
+  },
+  "root_cause_diagnosis": "On 24 GB M5 with ~5.2 GB background apps + 11.7 GB active swap, all 3 engines (marrow, llama.cpp, loopy) hit ~30-35 GB/s effective bandwidth instead of the 110.9 GB/s raw Metal ceiling because 15-17 GB working sets trigger heavy macOS SSD swap/pageins (~17-18.5 GB pageins + 4-10 GB swapins per run)."
+}
