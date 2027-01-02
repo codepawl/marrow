@@ -4,6 +4,8 @@ test "onnx raw bool scalars and int8 sign extension use byte widths" {
     let scalar = [16u8, 9, 74, 1, 1]
     let signed = [8u8, 2, 16, 3, 74, 2, 128, 127]
     let bad = [16u8, 2, 40, 128, 2]
+    let mixed = [16u8, 2, 40, 1, 37, 0, 0, 0, 0]
+    let wrong = [16u8, 9, 56, 1]
     try {
         let (b, _bi) = parse_onnx_tensor(scalar, 0u64, scalar.len())?
         assert(b.dims.is_empty() && b.data[0] == 1.0f32)
@@ -14,6 +16,16 @@ test "onnx raw bool scalars and int8 sign extension use byte widths" {
             false
         } catch { marrow_core.MarrowError.InvalidArchive { .. } => true, _ => false }
         assert(rejected)
+        let ambiguous = try {
+            let _ = parse_onnx_tensor(mixed, 0u64, mixed.len())?
+            false
+        } catch { marrow_core.MarrowError.InvalidArchive { .. } => true, _ => false }
+        assert(ambiguous)
+        let invalid_field = try {
+            let _ = parse_onnx_tensor(wrong, 0u64, wrong.len())?
+            false
+        } catch { marrow_core.MarrowError.InvalidArchive { .. } => true, _ => false }
+        assert(invalid_field)
     } catch { _ => assert(false) }
 }
 
@@ -32,6 +44,86 @@ test "onnx reduce max over negative values and nearest sampling ties" {
             let down = onnx_sample_axis(2u64, 3u64, 1.5f64, "nearest", "align_corners", "round_prefer_floor")?
             let up = onnx_sample_axis(2u64, 3u64, 1.5f64, "nearest", "align_corners", "round_prefer_ceil")?
             assert(down[1].lo == 0u64 && up[1].lo == 1u64)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx Cast rounds floating point values before the next node" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("x", [4u64], [1.0008f32, -0.33337f32, 2049.0f32, 4095.9f32])
+            let h = run_single_node("Cast", [clone_onnx_tensor(x)], ["half"], [make_attr_i("to", 10i64)])?
+            assert(h[0].data[0] == 1.0009765625f32 && h[0].data[1] == -0.333251953125f32)
+            assert(h[0].data[2] == 2048.0f32 && h[0].data[3] == 4096.0f32)
+            let b = run_single_node("Cast", [x], ["bf"], [make_attr_i("to", 16i64)])?
+            assert(b[0].data[0] == 1.0f32 && b[0].data[1] == -0.333984375f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx DequantizeLinear uses signed values asymmetric zeros and negative axes" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("x", [2u64, 2, 2], [-128.0f32, 0.0f32, 3.0f32, 7.0f32, -4.0f32, 5.0f32, 16.0f32, 127.0f32])
+            let s = onnx_test_operand("s", [2u64], [0.25f32, 2.0f32])
+            let z = onnx_test_operand("z", [2u64], [-4.0f32, 3.0f32])
+            let y = run_single_node("DequantizeLinear", [clone_onnx_tensor(x), clone_onnx_tensor(s), z], ["y"], [make_attr_i("axis", -2i64)])?
+            assert(y[0].data[0] == -31.0f32 && y[0].data[2] == 0.0f32)
+            assert(y[0].data[4] == 0.0f32 && y[0].data[5] == 2.25f32 && y[0].data[7] == 248.0f32)
+            let a = onnx_test_operand("a", [2u64], [0.0f32, 255.0f32])
+            let t = onnx_test_operand("t", [], [0.5f32])
+            let v = run_single_node("DequantizeLinear", [a, t], ["v"], [])?
+            assert(v[0].data[0] == 0.0f32 && v[0].data[1] == 127.5f32)
+            let bad = onnx_test_operand("bad", [1u64], [1.0f32])
+            let rejected = try {
+                let _ = run_single_node("DequantizeLinear", [x, s, bad], ["y"], [])?
+                false
+            } catch { marrow_core.MarrowError.ShapeMismatch { .. } => true, _ => false }
+            assert(rejected)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx importer rejects duplicate feeds and producers before dependent nodes run" {
+    // Node y = Identity(x) cannot redefine a graph input y.
+    let duplicate = [58u8, 28, 90, 3, 10, 1, 120, 90, 3, 10, 1, 121, 10, 16, 10, 1, 120, 18, 1, 121, 34, 8, 73, 100, 101, 110, 116, 105, 116, 121]
+    let conflict = try {
+        let _ = load_onnx_bytes(duplicate)?
+        false
+    } catch { marrow_core.MarrowError.InvalidArchive { .. } => true, _ => false }
+    assert(conflict)
+    // Two scalar BOOL initializers with name w.
+    let repeated = [58u8, 20, 42, 8, 16, 9, 66, 1, 119, 74, 1, 1, 42, 8, 16, 9, 66, 1, 119, 74, 1, 0]
+    let ambiguous = try {
+        let _ = load_onnx_bytes(repeated)?
+        false
+    } catch { marrow_core.MarrowError.InvalidArchive { .. } => true, _ => false }
+    assert(ambiguous)
+    // An initializer can provide the default value for a graph input.
+    let allowed = [58u8, 15, 90, 3, 10, 1, 119, 42, 8, 16, 9, 66, 1, 119, 74, 1, 1]
+    let prog = load_onnx_bytes(allowed) catch { _ => { assert(false); return } }
+    assert(prog.input_names.len() == 1u64 && prog.initializers.get_view_str("w").is_some())
+}
+
+test "onnx persistent session does not pin a cast of the first request as a weight" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(OnnxNode { op_type: "Cast", inputs: ["x"], outputs: ["half"], attrs: [make_attr_i("to", 10i64)] })
+            nodes.push(OnnxNode { op_type: "Relu", inputs: ["half"], outputs: ["y"], attrs: Vec.new<OnnxAttr>() })
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let a = onnx_test_operand("x", [2u64], [1.0f32, -5.0f32])
+            let b = onnx_test_operand("x", [2u64], [-1.0f32, 2049.0f32])
+            let sess = OnnxDeviceSession.prepare(prog, [a], marrow_core.Device.Cpu)?
+            assert(sess.update_inputs([clone_onnx_tensor(b)])?)
+            let (outputs, static_ok) = sess.run_dev_only(prog, [b])?
+            let y = sess.read_outputs(prog, outputs.view_of())?
+            sess.close()
+            assert(y[0].data[0] == 0.0f32 && y[0].data[1] == 2048.0f32)
+            assert(!static_ok && !sess.all_gpu_static)
         } catch { _ => assert(false) }
     }
 }

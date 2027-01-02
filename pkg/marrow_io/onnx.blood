@@ -107,10 +107,19 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
     let raw_start: u64 = 0u64
     let raw_end: u64 = 0u64
     let data_type: i64 = 1i64
+    let storage = 0u64
     while c.pos < c.end {
         let tag = pb_read_varint(mut c)?
         let field = tag >> 3u64
         let wire = tag & 7u64
+        // A typed payload may span several protobuf fields, but it cannot
+        // share a tensor with a different storage field or duplicate raw_data.
+        if field == 4u64 || field == 5u64 || field == 7u64 || field == 9u64 {
+            if storage != 0u64 && (storage != field || field == 9u64) {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX mixed initializer storage" }
+            }
+            storage = field
+        }
         if field == 1u64 && wire == 0u64 {
             dims.push(pb_read_varint(mut c)?)
         } else if field == 1u64 && wire == 2u64 {
@@ -154,11 +163,17 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
             pb_skip(mut c, wire)?
         }
     }
+    if storage != 0u64 && storage != 9u64 {
+        let expected = if data_type == 1i64 { 4u64 } else if data_type == 7i64 { 7u64 } else { 5u64 }
+        if storage != expected {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX initializer storage does not match dtype" }
+        }
+    }
     if raw_end > raw_start {
         let width = if data_type == 2i64 || data_type == 3i64 || data_type == 9i64 { 1u64 }
             else if data_type == 7i64 { 8u64 } else if data_type == 10i64 || data_type == 16i64 { 2u64 } else { 4u64 }
-        if !f_vals.is_empty() || !i_vals.is_empty() || (raw_end - raw_start) % width != 0u64 {
-            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX mixed or truncated raw initializer" }
+        if (raw_end - raw_start) % width != 0u64 {
+            fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX truncated raw initializer" }
         }
         if data_type == 1i64 {
             let pos = raw_start
@@ -453,6 +468,9 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
                 } else if gfield == 5u64 && gwire == 2u64 {
                     let (ts, te) = pb_read_len_span(mut gc)?
                     let (t, iv) = parse_onnx_tensor(bytes, ts, te)?
+                    if t.name.is_empty() || prog.initializers.get_view_str(t.name.clone()).is_some() {
+                        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX initializer needs a unique non-empty name" }
+                    }
                     if !iv.is_empty() { prog.i64_initializers.insert(t.name.clone(), move iv) }
                     prog.initializers.insert(t.name.clone(), move t)
                 } else if gfield == 11u64 && gwire == 2u64 {
@@ -751,6 +769,11 @@ fn onnx_eval_node_ext(
     move out_name: str,
 ) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_type.clone()
+    if op == "DequantizeLinear" {
+        let y = onnx_dequantize_linear(env, prog, inputs, node, out_name.clone())?
+        env.insert(out_name, move y)
+        return true
+    }
     if op == "Resize" {
         let resized = onnx_resize(env, prog, inputs, node, out_name.clone())?
         env.insert(out_name, move resized)
@@ -1024,14 +1047,16 @@ fn onnx_eval_node_ext(
         } else {
             fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Cast input" }
         }
-        let out_d = Vec.with_capacity<f32>(src_vals.len())
+        // The host stores tensors in F32. Round explicit low-precision casts
+        // before any downstream operation reads the widened values.
         for i in 0u64..src_vals.len() {
             let v = src_vals[i]
-            if to_dt == 9i64 { out_d.push(if v != 0.0f32 { 1.0f32 } else { 0.0f32 }) }
-            else if to_dt == 6i64 || to_dt == 7i64 || to_dt == 2i64 || to_dt == 3i64 || to_dt == 12i64 || to_dt == 13i64 { out_d.push(v.to_i64().to_f32()) }
-            else { out_d.push(v) }
+            if to_dt == 9i64 { src_vals[i] = if v != 0.0f32 { 1.0f32 } else { 0.0f32 } }
+            else if to_dt == 10i64 { src_vals[i] = v.to_f16().to_f32() }
+            else if to_dt == 16i64 { src_vals[i] = marrow_core.Bf16.from_f32_rne(v).to_f32() }
+            else if to_dt == 6i64 || to_dt == 7i64 || to_dt == 2i64 || to_dt == 3i64 || to_dt == 12i64 || to_dt == 13i64 { src_vals[i] = v.to_i64().to_f32() }
         }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move src_vals })
         return true
     }
     if op == "Shape" {
@@ -1400,7 +1425,7 @@ pub fn check_onnx_cpu_ops(prog: view OnnxProgram) fails { marrow_core.MarrowErro
             if op == "Identity" || op == "Transpose" || op == "Squeeze" || op == "Unsqueeze" { continue }
             if op == "Constant" || op == "Cast" || op == "Shape" || op == "ConstantOfShape" || op == "Range" { continue }
             if op == "Expand" || op == "Where" || op == "Equal" || op == "Less" || op == "Greater" { continue }
-            if op == "ReduceMax" || op == "Mod" || op == "Resize" { continue }
+            if op == "ReduceMax" || op == "Mod" || op == "Resize" || op == "DequantizeLinear" { continue }
             if op == "Clip" || op == "Split" || op == "ReduceSum" || op == "ArgMax" || op == "TopK" { continue }
             fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX node ${i}: ${op}" }
         }
