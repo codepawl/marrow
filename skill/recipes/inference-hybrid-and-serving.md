@@ -24,6 +24,14 @@ With plain streaming, read generated text from stdout and diagnostics from stder
 
 ### Weight and cache memory
 
+For a CPU generation baseline with a BF16 safetensors checkpoint, start with a small context and check `weight_bytes`, `kv_bytes`, `kv_dtype` and `token_ids` separately.
+
+```sh
+marrow_run generate MODEL --device cpu --quant auto --prompt "Hello" --max-seq 512 --max-tokens 12 --temp 0 --bench --json
+```
+
+Both `auto` and `f16` keep BF16 matrices packed and widen them during computation. Use `--quant f32` to compare expanded weights with exactly the same token IDs as input. The CPU decoder uses an FP32 KV cache. Weight storage alone does not measure process memory.
+
 1. Inspect `marrow_run fit MODEL --json`. Reduce `--max-seq` or use `--gpu-layers N` on supported decoders if memory is tight.
 2. Quantize into a new file. Use `marrow_run quantize model.safetensors --mode i4 --group-size 64 --out weights.safetensors --json`, or emit native GGUF quantization with `--mode q8_0`, `q4_0`, `q4_k`, or `iq4_xs` (native `IQ4_XS` GPU GEMV executes directly on CUDA via `t_gemv_iq4_xs_f32`).
 3. Check the output with `marrow_hub inspect weights.safetensors`. Compare output quality on fixed prompts before changing the original model.
@@ -40,10 +48,14 @@ Current source supports GGUF output with `--mode q8_0`, `q4_0`, `q4_k` or `iq4_x
 ## 3. OpenAI HTTP/SSE Server (`marrow_serve`)
 
 ```sh
-marrow_serve qwen3-0.6b --host 127.0.0.1 --port 8080 --kv-dtype q4_0
+marrow_serve qwen3-0.6b --host 127.0.0.1 --port 8080 --max-batch 1 --max-seq 2048 --kv-dtype fp16
 ```
 
-Check `GET /health`, then `GET /v1/models` before sending a prompt. `marrow_serve` activates `paged_only` KV allocation (`act_seq = min(max_seq, 512)` scratch cap, saving `903 MiB` VRAM on Qwen3-4B at `max-seq 4608`), symmetric paged `q4_0` KV (`--kv-dtype q4_0`, saving `2,111 MiB` vs `int8` at `4608x16` with `e4_kv_paged_flash_tc_q4`), batched `M=2..32` `dp4a` tiling (`221.0 tok/s` at `C=32`, `512x32 q4_0`), and automatic VRAM page budgeting via `cuMemGetInfo_v2` (clamping `total_pages` with `max(10% free, 256 MiB)` headroom so oversized `--max-seq`/`--max-batch` configs avoid WDDM paging).
+Check `GET /health`, then `GET /v1/models` before sending a prompt. For a GGUF file that needs a tokenizer, pass `--tokenizer PATH`. On Metal, start with FP16 KV for paged prefill on 128-wide full-context heads without logit softcapping. On CUDA, verify that the E4 module is present. See [backend errors and memory limits](../../docs/agent-quickstart.md#generate-text-and-serve-chat-requests).
+
+For chat streams, parse every SSE data event. Report any `error` even when HTTP status is 200 and the stream ends with `[DONE]`. Treat a missing terminator as incomplete. For tool calls, use the declared function name, parse the JSON string in `function.arguments` and validate it against the schema before dispatch. Never execute model text as shell code. For an independent prefill measurement, start a fresh server and confirm `cached_tokens` is zero.
+
+On CUDA, `marrow_serve` activates `paged_only` KV allocation (`act_seq = min(max_seq, 512)` scratch cap, saving `903 MiB` VRAM on Qwen3-4B at `max-seq 4608`), symmetric paged `q4_0` KV (`--kv-dtype q4_0`, saving `2,111 MiB` vs `int8` at `4608x16` with `e4_kv_paged_flash_tc_q4`), batched `M=2..32` `dp4a` tiling (`221.0 tok/s` at `C=32`, `512x32 q4_0`), and automatic VRAM page budgeting via `cuMemGetInfo_v2` (clamping `total_pages` with `max(10% free, 256 MiB)` headroom so oversized `--max-seq`/`--max-batch` configs avoid WDDM paging).
 
 It also wires live streaming GBNF prefix/EOS logit masking (`"grammar"` in request JSON), multi-LoRA PEFT hot-swap (`--lora name=dir` up to 8 adapters, `"lora_adapter": "name"`, isolated from the radix prefix cache with zero CUDA Graph overhead on base steps), and native `qwen35`/`qwen35moe` hybrid DeltaNet/MoE GGUF serving (`tools/marrow_serve/hybrid_serve.blood`, supporting `"enable_thinking": false`, ChatML special token IDs, and sync + SSE on `/v1/chat/completions`, `/v1/completions`, and `/v1/messages`). For example, run these commands in a second Bash shell.
 
@@ -72,6 +84,10 @@ Check [the request handlers](../../tools/marrow_serve/main.blood) before relying
 `marrow_mcp` speaks JSON-RPC 2.0 over stdio with 7 tools (`marrow_info`, `marrow_doctor`, `marrow_models`, `marrow_inspect`, `marrow_fit`, `marrow_generate`, `marrow_quantize`) and no Python, no `.Net`, and no `.Process`. Zero-arg tools accept `arguments: null`, and `marrow_fit` includes `q4_0` KV cache sizing. Point any MCP client at `build/marrow_mcp` (or globally installed `marrow_mcp`). See [client setup and tool arguments](../../docs/agent-quickstart.md#connect-an-mcp-client).
 
 ## 5. `.pt2`, ONNX, and `marrow_aot.py` v3
+
+Check [ONNX coverage](../../docs/agent-quickstart.md#onnx-and-optional-matrix-backends) before selecting a backend. Supply every required input. Compare outputs against ONNX Runtime, including a second run with different values of the same shape. FP16 and BF16 casts round values. Scalar and per-axis 8-bit `DequantizeLinear` support does not imply support for every quantized operator.
+
+For repeated Blood calls, prepare an `OnnxDeviceSession`, call `update_inputs` for the next batch and check its Boolean result. If shapes change, close and prepare a new session. Call `run_dev_only`, pass its device tensors to `read_outputs` and close the session when done. See [API signatures](../marrow.sig).
 
 ```sh
 marrow_run model.pt2 --inspect --view report.html

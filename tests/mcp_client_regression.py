@@ -86,6 +86,12 @@ def check(binary: Path) -> None:
     doc_res = replies[-5]["result"]
     assert not doc_res["isError"]
     doc_json = json.loads(doc_res["content"][0]["text"])
+    server_version = replies[0]["result"]["serverInfo"]["version"]
+    assert info_json["version"] == doc_json["version"] == server_version
+    runner = binary.with_name("marrow_run" + binary.suffix)
+    if runner.is_file():
+        version = subprocess.check_output([runner, "--version"], text=True, timeout=10).strip()
+        assert version == "marrow_run " + server_version, (version, server_version)
     assert doc_json["status"] == "ok" and doc_json["pure_core_packages"] == 11 and doc_json["core_unsafe"] == 0 and "cuda_sm" in doc_json, doc_json
     mod_res = replies[-4]["result"]
     assert not mod_res["isError"]

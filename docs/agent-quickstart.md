@@ -21,12 +21,14 @@ Agents working in a different directory can start with the absolute path to `ski
 | Tool | Input |
 | --- | --- |
 | `marrow_info` | No arguments (`{}`, omitted, or `null`) (returns version, `recommended_backend`, `cuda_sm`, VRAM, sandbox caps) |
-| `marrow_doctor` | No arguments (`{}`, omitted, or `null`) (full runtime health report matching `marrow_run doctor --json`) |
+| `marrow_doctor` | No arguments (`{}`, omitted, or `null`) (runtime health, memory and local model count). Use `marrow_run doctor --json` to check ROCm. |
 | `marrow_models` | No arguments (`{}`, omitted, or `null`) (lists locally cached GGUF and safetensors models) |
 | `marrow_inspect` | `model_path` (supports GGUF, ONNX, `.mckpt` v2 checkpoint directory with `meta.json`, or raw file) |
 | `marrow_fit` | `model_path`, optional `max_seq` (estimates `fp16`, `int8`, and `q4_0` KV cache budgets) |
 | `marrow_generate` | `model_path`, `tokenizer_path`, `prompt`. Pass `json_schema` as a JSON string. |
 | `marrow_quantize` | `model_path`, `out_path`, optional `mode` (`i4`, `q8_0`, `q4_0`, `q4_k`, `iq4_xs`) and `group_size` |
+
+After a bundle update, restart the MCP server. Verify that `result.serverInfo.version` from `initialize`, the `version` fields of `marrow_info` and `marrow_doctor`, and the installed runner all agree. If they differ, check the absolute command path in the client.
 
 Check JSON-RPC `error` first and then `result.isError`. Parse JSON from `result.content[0].text`. The server works with local files. Use [Hub](model-hub.md) separately to download weights. Training, evaluation and serving use the [CLI recipes](../skill/SKILL.md#native-command-reference).
 

@@ -47,12 +47,16 @@ Do not include `<windows.h>` inside headers included by `tools/marrow_run/stream
 
 When compiling standalone C++ unit tests with Clang 21 against VS 2026 STL headers, pass `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`.
 
+With a complete release, keep `marrow_cuda_e4_ops.cubin` beside the other modules. If CUDA prefill suddenly processes one token at a time, check the module location before timing it. The GGUF session workspace now allows up to 32 MiB for cuBLASLt.
+
 ## 4. Verification Gates and Guards
 
 ```sh
 blood check --frozen --all-errors
 blood test --frozen
 uv run --no-project python tests/regression_guard.py
+uv run --no-project python tests/agent_quickstart.py build
+uv run --no-project python tests/test_cuda_prefill_protocol.py
 uv run --no-project --with numpy python tests/test_benchmark_fairness.py
 ```
 
