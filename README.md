@@ -242,7 +242,7 @@ $env:Path = "$PWD\build;$env:Path"
 
 On NVIDIA machines, you can skip CUDA compilation with `-CpuOnly` on Windows or `MARROW_CPU_ONLY=1 ./scripts/install.sh` on Linux. The PATH change lasts for this shell. Keep the checkout for the Python project launcher.
 
-The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `483` passing tests. Check for `failed=0` and `refused=0`.
+The installer builds five native tools and the `marrow` launcher. It runs `blood test`, which prints `489` passing tests. Check for `failed=0` and `refused=0`.
 
 ### Train a text model
 

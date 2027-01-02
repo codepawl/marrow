@@ -131,3 +131,142 @@ test "wide softmax preserves small tail probabilities in parallel rows" {
         assert(std.f32.abs(out[r * width] - (1.0f64 / denominator).to_f32()) < 1e-7f32)
     }
 }
+
+test "Q4_0 integer SIMD GEMM stays within FP32 error bounds across M=1, prefill, and edge inputs" {
+    let m: u64 = 5u64
+    let n: u64 = 67u64
+    let k: u64 = 128u64
+    let nb = k / 32u64
+    let w_bytes = Vec.with_capacity<u8>(n * nb * 18u64)
+    let seed: u64 = 0x243F6A8885A308D3u64
+    for r in 0u64..n {
+        for b in 0u64..nb {
+            // GGML Q4_0 stores a signed half scale per block.
+            let d_bits: u16 = if ((r + b) % 2u64) == 0u64 { 0x2C00u16 } else { 0xB000u16 }
+            w_bytes.push((d_bits & 0xFFu16).to_u8())
+            w_bytes.push((d_bits >> 8u16).to_u8())
+            for _j in 0u64..16u64 {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let lo = ((seed >> 40u64) & 0xFu64).to_u8()
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let hi = ((seed >> 40u64) & 0xFu64).to_u8()
+                w_bytes.push(lo | (hi << 4u8))
+            }
+        }
+    }
+
+    let x = Vec.with_capacity<f32>(m * k)
+    for mi in 0u64..m {
+        for _kk in 0u64..k {
+            if mi == m - 1u64 {
+                x.push(0.0f32)
+            } else {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let u = ((seed >> 40u64) & 0xFFFFFFu64).to_f32() / 16777216.0f32
+                x.push(u * 2.0f32 - 1.0f32)
+            }
+        }
+    }
+
+    let actual = Vec.filled<f32>(m * n + 1u64, 77.0f32)
+    let single = Vec.filled<f32>(n, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        quant_gemm_q4_q8_mt(w_bytes.view_of(), x.view_of(), m, n, k, mut actual.view_of_mut())
+        for t in 0u64..m {
+            let tok = x.view_of()[t * k..((t + 1u64) * k)]
+            quant_gemm_q4_q8_mt(w_bytes.view_of(), tok, 1u64, n, k, mut single.view_of_mut())
+            for r in 0u64..n {
+                assert(actual[t * n + r] == single[r])
+            }
+        }
+    }
+    assert(actual[m * n] == 77.0f32)
+
+    // Last row is all zeros: output must be exact 0.0f32.
+    for r in 0u64..n {
+        assert(actual[(m - 1u64) * n + r] == 0.0f32)
+    }
+
+    // Compare non-zero rows against exact scalar FP32 Q4_0 reference.
+    let dot: f64 = 0.0f64
+    let na: f64 = 0.0f64
+    let nb_norm: f64 = 0.0f64
+    let diff2: f64 = 0.0f64
+    for t in 0u64..(m - 1u64) {
+        for r in 0u64..n {
+            let ref_acc: f32 = 0.0f32
+            for b in 0u64..nb {
+                let boff = (r * nb + b) * 18u64
+                let db = w_bytes[boff].to_u16() | (w_bytes[boff + 1u64].to_u16() << 8u16)
+                let dw = std.f16.to_f32(std.f16.from_bits(db))
+                let s: f32 = 0.0f32
+                for j in 0u64..16u64 {
+                    let pv = w_bytes[boff + 2u64 + j]
+                    let lo = (pv & 15u8).to_f32() - 8.0f32
+                    let hi = (pv >> 4u8).to_f32() - 8.0f32
+                    s += lo * x[t * k + b * 32u64 + j]
+                    s += hi * x[t * k + b * 32u64 + 16u64 + j]
+                }
+                ref_acc += dw * s
+            }
+            let a = ref_acc.to_f64()
+            let c = actual[t * n + r].to_f64()
+            dot += a * c
+            na += a * a
+            nb_norm += c * c
+            let d = a - c
+            diff2 += d * d
+        }
+    }
+    let cos = dot / std.f64.sqrt(na * nb_norm)
+    let rel_l2 = std.f64.sqrt(diff2 / na)
+    assert(cos >= 0.9999f64)
+    assert(rel_l2 < 0.006f64)
+
+    // Non-finite input must fall back cleanly to FP32 path without panicking.
+    let nan_x = Vec.filled<f32>(k, 0.5f32)
+    nan_x[0u64] = 0.0f32 / 0.0f32
+    let nan_out = Vec.filled<f32>(n, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        quant_gemm_q4_q8_mt(w_bytes.view_of(), nan_x.view_of(), 1u64, n, k, mut nan_out.view_of_mut())
+    }
+    assert(!(nan_out[0u64] == nan_out[0u64]))
+}
+
+test "Q4_0 FP32 GEMM preserves small contributions in a mixed scale block" {
+    let bytes = Vec.filled<u8>(18u64, 0x88u8)
+    bytes[0u64] = 0u8
+    bytes[1u64] = 0x3cu8
+    bytes[3u64] = 0x89u8
+    let x = Vec.filled<f32>(32u64, 0.0f32)
+    x[0u64] = 127.0f32
+    x[1u64] = 0.25f32
+    let y = Vec.filled<f32>(1u64, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        quant_gemm_f32_mt(true, bytes.view_of(), x.view_of(), 1u64, 1u64, 32u64, mut y.view_of_mut())
+    }
+    assert(y[0u64] == 0.25f32)
+    // Ties round away from zero with the opt-in Q8 activation path.
+    provide { std.tasks.PoolTasks } {
+        x[1u64] = 0.5f32
+        quant_gemm_q4_q8_mt(bytes.view_of(), x.view_of(), 1u64, 1u64, 32u64, mut y.view_of_mut())
+        assert(y[0u64] == 1.0f32)
+        x[1u64] = -0.5f32
+        quant_gemm_q4_q8_mt(bytes.view_of(), x.view_of(), 1u64, 1u64, 32u64, mut y.view_of_mut())
+        assert(y[0u64] == -1.0f32)
+    }
+}
+
+test "Q4_0 handles a tiny activation block without reciprocal overflow" {
+    let bytes = Vec.filled<u8>(18u64, 0x99u8)
+    bytes[0u64] = 0u8
+    bytes[1u64] = 0x3cu8
+    let x = Vec.filled<f32>(32u64, 0.0f32)
+    x[1u64] = 1e-37f32
+    x[2u64] = 5e-38f32
+    let y = Vec.filled<f32>(1u64, 0.0f32)
+    provide { std.tasks.PoolTasks } {
+        quant_gemm_q4_q8_mt(bytes.view_of(), x.view_of(), 1u64, 1u64, 32u64, mut y.view_of_mut())
+    }
+    assert(y[0u64] == x[1u64] + x[2u64])
+}

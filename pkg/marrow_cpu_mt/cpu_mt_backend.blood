@@ -829,8 +829,161 @@ fn quant_ggml_row_dot(is_q4: bool, w_bytes: [u8], rbase: u64, x: [f32], xbase: u
     acc
 }
 
-/// Row-parallel Q8_0 / Q4_0 quantized GEMM helper (`w_bytes`: GGML blocks, `x`: `[m, k]`, `out`: `[m, n]`).
+/// Dynamic per-block (32-element) symmetric Q8 activation quantization into `i16`
+/// using round-to-nearest-away-from-zero. Returns `false` if any block is non-finite
+/// or exceeds safe FP32 scaling range so the caller can fall back to exact FP32.
 @overflow(wrap)
+fn quant_act_q8_i16(
+    x: [f32],
+    m: u64,
+    k: u64,
+    mut qx16: [i16],
+    mut xs: [f32],
+    mut xsum: [i32],
+) -> bool {
+    let nb = k / 32u64
+    let half = std.simd.f32x8.splat(0.5f32)
+    let neg_half = std.simd.f32x8.splat(-0.5f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    for mi in 0u64..m {
+        for b in 0u64..nb {
+            let blk = mi * nb + b
+            let off = blk * 32u64
+            let v0 = std.simd.f32x8.load_slice(x, off)
+            let v1 = std.simd.f32x8.load_slice(x, off + 8u64)
+            let v2 = std.simd.f32x8.load_slice(x, off + 16u64)
+            let v3 = std.simd.f32x8.load_slice(x, off + 24u64)
+            let max_v = std.simd.f32x8.max(
+                std.simd.f32x8.max(std.simd.f32x8.abs(v0), std.simd.f32x8.abs(v1)),
+                std.simd.f32x8.max(std.simd.f32x8.abs(v2), std.simd.f32x8.abs(v3)),
+            )
+            let max_abs = std.simd.f32x8.reduce_max(max_v)
+            let finite_lanes = (v0 == v0) & (v1 == v1) & (v2 == v2) & (v3 == v3)
+            if !finite_lanes.all() || !(max_abs == max_abs) || max_abs > 1.0e35f32 {
+                return false
+            }
+            if max_abs == 0.0f32 {
+                xs[blk] = 0.0f32
+                xsum[blk] = 0i32
+                for j in 0u64..32u64 { qx16[off + j] = 0i16 }
+            } else {
+                // The reciprocal can overflow even when every lane is finite.
+                if max_abs < 4.0e-37f32 { return false }
+                let scale = max_abs / 127.0f32
+                let inv8 = std.simd.f32x8.splat(127.0f32 / max_abs)
+                let s0 = std.simd.f32x8.clamp(std.simd.f32x8.mul(v0, inv8), -127.0f32, 127.0f32)
+                let s1 = std.simd.f32x8.clamp(std.simd.f32x8.mul(v1, inv8), -127.0f32, 127.0f32)
+                let s2 = std.simd.f32x8.clamp(std.simd.f32x8.mul(v2, inv8), -127.0f32, 127.0f32)
+                let s3 = std.simd.f32x8.clamp(std.simd.f32x8.mul(v3, inv8), -127.0f32, 127.0f32)
+                let q0 = std.simd.f32x8.to_i32(std.simd.f32x8.add(s0, std.simd.f32x8.select(s0 >= zero, half, neg_half)))
+                let q1 = std.simd.f32x8.to_i32(std.simd.f32x8.add(s1, std.simd.f32x8.select(s1 >= zero, half, neg_half)))
+                let q2 = std.simd.f32x8.to_i32(std.simd.f32x8.add(s2, std.simd.f32x8.select(s2 >= zero, half, neg_half)))
+                let q3 = std.simd.f32x8.to_i32(std.simd.f32x8.add(s3, std.simd.f32x8.select(s3 >= zero, half, neg_half)))
+                xs[blk] = scale
+                xsum[blk] = std.simd.i32x8.reduce_add((q0 + q1) + (q2 + q3))
+                let a0 = std.simd.i32x8.to_array(q0)
+                let a1 = std.simd.i32x8.to_array(q1)
+                let a2 = std.simd.i32x8.to_array(q2)
+                let a3 = std.simd.i32x8.to_array(q3)
+                for j in 0u64..8u64 {
+                    qx16[off + j] = a0[j].to_i16()
+                    qx16[off + 8u64 + j] = a1[j].to_i16()
+                    qx16[off + 16u64 + j] = a2[j].to_i16()
+                    qx16[off + 24u64 + j] = a3[j].to_i16()
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pure-Blood integer SIMD Q4_0 dot product using `i16x16.widen_u8` and `i16x16.madd`.
+/// Dynamic Q8 activation quantization is amortized once per input token row.
+@overflow(wrap)
+fn quant_ggml_q4_madd_row_dot(
+    w_bytes: [u8],
+    rbase: u64,
+    qx16: [i16],
+    xs: [f32],
+    xsum: [i32],
+    xblk_base: u64,
+    nb: u64,
+) -> f32 {
+    let acc: f32 = 0.0f32
+    let mask = std.simd.u8x16.splat(15u8)
+    let sh4 = std.simd.u8x16.splat(4u8)
+    for b in 0u64..nb {
+        let boff = rbase + b * 18u64
+        let d_bits = w_bytes[boff].to_u16() | (w_bytes[boff + 1u64].to_u16() << 8u16)
+        let dw = std.f16.to_f32(std.f16.from_bits(d_bits))
+        let p = std.simd.u8x16.load(w_bytes, boff + 2u64)
+        let lo = std.simd.i16x16.widen_u8(p & mask)
+        let hi = std.simd.i16x16.widen_u8(p >> sh4)
+        let xb = xblk_base + b
+        let x0 = std.simd.i16x16.load_slice(qx16, xb * 32u64)
+        let x1 = std.simd.i16x16.load_slice(qx16, xb * 32u64 + 16u64)
+        let sum_vec = std.simd.i16x16.madd(lo, x0) + std.simd.i16x16.madd(hi, x1)
+        let d = std.simd.i32x8.reduce_add(sum_vec) - 8i32 * xsum[xb]
+        acc += dw * xs[xb] * d.to_f32()
+    }
+    acc
+}
+
+/// Multiply GGML Q4_0 weights by activations rounded to Q8 per 32 values.
+/// This trades accuracy for integer SIMD throughput. Outliers can round small
+/// activations to zero. Use quant_gemm_f32_mt for full FP32 activations.
+pub fn quant_gemm_q4_q8_mt(
+    w_bytes: [u8],
+    x: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if m == 0u64 || n == 0u64 || k == 0u64 || (k % 32u64) != 0u64 { return () }
+    let nb = k / 32u64
+    let row_bytes = nb * 18u64
+    let chunk_n: u64 = 64u64
+    let qx16 = Vec.filled<i16>(m * k, 0i16)
+    let xs = Vec.filled<f32>(m * nb, 0.0f32)
+    let xsum = Vec.filled<i32>(m * nb, 0i32)
+    if quant_act_q8_i16(x, m, k, mut qx16.view_of_mut(), mut xs.view_of_mut(), mut xsum.view_of_mut()) {
+        let qx_v = qx16.view_of()
+        let xs_v = xs.view_of()
+        let xsum_v = xsum.view_of()
+        if m == 1u64 {
+            std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk_n, |ci: u64, mut dst: [f32]| {
+                let j0 = ci * chunk_n
+                for jj in 0u64..dst.len() {
+                    let rbase = (j0 + jj) * row_bytes
+                    dst[jj] = quant_ggml_q4_madd_row_dot(w_bytes, rbase, qx_v, xs_v, xsum_v, 0u64, nb)
+                }
+            })
+            return ()
+        }
+        let tiles = Vec.filled<f32>(n * m, 0.0f32)
+        std.tasks.par_for_chunks_mut(mut tiles.view_of_mut(), chunk_n * m, |ci: u64, mut dst: [f32]| {
+            let j0 = ci * chunk_n
+            let jn = dst.len() / m
+            for jj in 0u64..jn {
+                let rbase = (j0 + jj) * row_bytes
+                for mi in 0u64..m {
+                    dst[jj * m + mi] = quant_ggml_q4_madd_row_dot(w_bytes, rbase, qx_v, xs_v, xsum_v, mi * nb, nb)
+                }
+            }
+        })
+        for mi in 0u64..m {
+            let ob = mi * n
+            for row in 0u64..n {
+                out[ob + row] = tiles[row * m + mi]
+            }
+        }
+        return ()
+    }
+    quant_gemm_f32_mt(true, w_bytes, x, m, n, k, mut out)
+}
+
+/// Row-parallel Q8_0 / Q4_0 GEMM with unquantized FP32 activations.
 pub fn quant_gemm_f32_mt(
     is_q4: bool,
     w_bytes: [u8],
