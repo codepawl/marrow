@@ -11,6 +11,7 @@
 | `marrow_cblas_sys` | macOS / Linux | Accelerate / OpenBLAS | Opt-in LP64 CPU BLAS |
 | `marrow_cuda` | NVIDIA GPUs | `cublasLt`, `CUDAGraph`, NVPTX | Opt-in CUDA inference and training |
 | `marrow_metal` | Apple Silicon | `MPS`, `MPSGraph`, MSL | Opt-in Metal inference and training |
+| `marrow_run` | AMD GPUs | HIP, rocBLAS | [Experimental FP32 matrix offload](agent-quickstart.md#experimental-rocm-offload) for ONNX, `.pt2` and dense Hugging Face generation |
 
 Both `marrow_cuda` and `marrow_metal` declare `caps: []` in `package.blood`. Blood gates their native linking through `ffi:` declarations and `allow_ffi: true` in caller dependencies.
 

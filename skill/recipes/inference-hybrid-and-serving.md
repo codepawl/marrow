@@ -32,6 +32,8 @@ marrow_run generate MODEL --device cpu --quant auto --prompt "Hello" --max-seq 5
 
 Both `auto` and `f16` keep BF16 matrices packed and widen them during computation. Use `--quant f32` to compare expanded weights with exactly the same token IDs as input. The CPU decoder uses an FP32 KV cache. Weight storage alone does not measure process memory.
 
+On AMD, check `marrow_run doctor --json` and follow the [experimental ROCm checks](../../docs/agent-quickstart.md#experimental-rocm-offload) before using `--device rocm`. Dense HF generation keeps FP32 weights on the host and copies projections to the GPU. Check `rocm_gemm_calls`, `rocm_weight_bytes` and `rocm_weight_uploads`.
+
 1. Inspect `marrow_run fit MODEL --json`. Reduce `--max-seq` or use `--gpu-layers N` on supported decoders if memory is tight.
 2. Quantize into a new file. Use `marrow_run quantize model.safetensors --mode i4 --group-size 64 --out weights.safetensors --json`, or emit native GGUF quantization with `--mode q8_0`, `q4_0`, `q4_k`, or `iq4_xs` (native `IQ4_XS` GPU GEMV executes directly on CUDA via `t_gemv_iq4_xs_f32`).
 3. Check the output with `marrow_hub inspect weights.safetensors`. Compare output quality on fixed prompts before changing the original model.
