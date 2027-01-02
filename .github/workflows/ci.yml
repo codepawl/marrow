@@ -134,6 +134,7 @@ jobs:
           set -euo pipefail
           python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0 onnxruntime==1.22.1
           python tests/test_benchmark_fairness.py
+          python tests/test_cuda_prefill_protocol.py
           python tests/onnx_axis_gate.py --runner build/marrow_run
           python tests/onnx_vision_gate.py build/marrow_run cpu
           python tests/rocm_gemm.py build/marrow_run

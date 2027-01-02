@@ -90,6 +90,56 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.score(self.rows)
 
+    def test_reference_layout(self):
+        self.assertEqual(bench.TORCH_WEIGHTS, 1192099840)
+        self.assertEqual(bench.WEIGHTS, 1192230912)
+        self.assertEqual(bench.CACHE, 471597056)
+        self.rows[0]["marrow"]["weight_bytes"] = bench.TORCH_WEIGHTS
+        with self.assertRaises(ValueError):
+            self.score(self.rows)
+
+    def test_reports_replay_identically_and_fail_closed(self):
+        import check_cuda_prefill as check
+        cases = copy.deepcopy(self.cases)
+        cases[0]["expected"] = [5] * 16
+        batches = [dict(tokens=1, rows=self.rows)]
+        long_rows = []
+        for turn, case, first in bench.schedule(cases[:1], 24, 19):
+            r = copy.deepcopy(next(x for x in self.rows if x["id"] == case["id"]))
+            r.update(turn=turn, marrow_first=first)
+            for engine in ("marrow", "torch"):
+                r[engine]["token_ids"] = [5] * 16
+            r["marrow"].update(generated_tokens=16, token_digest=bench.token_digest([5] * 16),
+                               decode_tok_s=100.)
+            long_rows.append(r)
+        batches.append(dict(tokens=16, rows=long_rows))
+        for batch in batches:
+            for r in batch["rows"]:
+                r.update(marrow_wall_ms=25, torch_wall_ms=25)
+        common = dict(complete=True, model_sha256=bench.MODEL_SHA, gpu="local", os="ls",
+                      files={}, sources={}, tokenizer="test", git="ref", runner="one", cubin="two",
+                      metric="first", passes=24, seed=19, warmups=bench.WARMUPS, context=bench.CONTEXT,
+                      cases=cases, batches=batches, summary={"1": self.score(self.rows),
+                      "16": bench.audit(long_rows, cases[:1], 16, 24, 19)})
+        info = dict(backend="inductor", torch="version", cuda="version", gpu="local", context=bench.CONTEXT,
+                    kv_bytes=bench.CACHE, weight_bytes=bench.TORCH_WEIGHTS, device="cuda", dtype="float16",
+                    cuda_graph_replay=True, fullgraph=True, decode_attended_limits={})
+        g = dict(**common, peer=dict(**info, attention="gqa"))
+        s = copy.deepcopy(dict(**common, peer=dict(**info, attention="sdpa")))
+        self.assertEqual(check.compare(g, s, cases)["pairs_per_case"], 24)
+        for field, bad in (("complete", False), ("runner", "other"), ("batches", batches[:1])):
+            with self.assertRaises(ValueError):
+                check.compare(g, {**s, field: bad}, cases)
+        with self.assertRaises(ValueError):
+            check.compare(g, {**s, "peer": dict(s["peer"], weight_bytes=bench.WEIGHTS)}, cases)
+        s["summary"]["1"]["3"]["wins"] = 23
+        with self.assertRaises(ValueError):
+            check.compare(g, s, cases)
+        s["summary"]["1"]["3"]["wins"] = 24
+        s["batches"][0]["rows"][7]["torch_wall_ms"] = 0.01
+        with self.assertRaises(ValueError):
+            check.compare(g, s, cases)
+
     def test_generic_protocol(self):
         self.assertEqual(len(generic.schedule(2, 3)), 12)
         self.assertEqual(len(generic.schedule(2, 3, single=True)), 6)

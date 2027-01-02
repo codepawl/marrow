@@ -30,6 +30,12 @@ def inputs(args):
     return prompts
 
 
+def load_tokenizer(path):
+    from tokenizers import Tokenizer
+    tokenizer = Tokenizer.from_file(str(path))
+    return tokenizer if hasattr(tokenizer, "encode") else tokenizer.compile()
+
+
 def token_digest(ids):
     """Match the little-endian uint64 FNV-1a digest from marrow_run."""
     h = 14695981039346656037
@@ -75,9 +81,13 @@ def native(args, exe, prompts, order):
            "--kv-dtype", "fp16" if args.dtype == "f16" else "f32",
            "--deterministic", "--chat-format", "raw", "--json"]
     stream = "\n/reset\n".join(prompts[i] for _, i in order) + "\n/quit\n"
+    env = os.environ.copy()
+    if args.device == "cuda":
+        env["MARROW_CUDA_CUBIN"] = str(exe.resolve().with_name("marrow_cuda_train_ops.cubin"))
+
     def execute(argv, data):
         start = perf_counter_ns()
-        proc = subprocess.run(argv, input=data, capture_output=True, timeout=600)
+        proc = subprocess.run(argv, input=data, capture_output=True, timeout=600, env=env)
         elapsed = (perf_counter_ns() - start) / 1e6
         if proc.returncode:
             raise RuntimeError((proc.stderr or proc.stdout).decode("utf8", "replace")[-800:])
@@ -97,6 +107,8 @@ def native(args, exe, prompts, order):
         raise RuntimeError("Incomplete response stream.")
     for row in rows:
         validate_independent(row, args.tokens, args.context, single=args.single)
+        if row.get("kv_dtype") != ("fp16" if args.dtype == "f16" else "f32"):
+            raise RuntimeError("Unexpected KV precision.")
         if row["device"] != args.device or row.get("cpu_layers", 0) or row.get("gpu_layers") is not None:
             raise RuntimeError("Expected the whole model on the requested device.")
         if args.device == "cuda" and not (row["weight_bytes"] and row["kv_bytes"]):
@@ -109,7 +121,6 @@ def run_torch(args):
     import inspect
     import torch
     import transformers
-    from tokenizers import Tokenizer
     from transformers import AutoModelForCausalLM
 
     torch.set_num_threads(args.threads)
@@ -123,7 +134,7 @@ def run_torch(args):
     model.to(args.device).eval()
     if not all(p.device.type == args.device and p.dtype == dtype for p in model.parameters()):
         raise RuntimeError("PyTorch parameter placement or precision mismatch.")
-    tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
+    tokenizer = load_tokenizer(args.model / "tokenizer.json")
     tokenized = [tokenizer.encode(p, add_special_tokens=False).ids for p in inputs(args)]
     prompts = [torch.tensor([ids], pin_memory=cuda) for ids in tokenized]
     params = inspect.signature(model.forward).parameters
@@ -205,6 +216,8 @@ def compare(args):
     runners = {"before":args.baseline, "marrow":args.runner}
     if not args.native_only:
         runners["torch"] = None
+    if args.output.exists():
+        raise ValueError("Choose a fresh output path.")
     report = dict(system=platform.platform(), device=args.device, dtype=args.dtype,
                   mode="fresh-process" if args.single else "resident", warmups=0 if args.single else 3, threads=args.threads,
                   context=args.context, tokens=args.tokens, passes=args.passes,
@@ -213,7 +226,7 @@ def compare(args):
                   binaries={name:digest(path) for name,path in runners.items() if path},
                   protocol=digest(Path(__file__)), launches=[], runs=[])
     if args.device == "cuda":
-        report["cubins"] = {name:digest(path.parent / "marrow_cuda_train_ops.cubin")
+        report["cubins"] = {name:digest(path.resolve().parent / "marrow_cuda_train_ops.cubin")
                             for name,path in runners.items() if path}
     names = list(runners)
     expected = {}
@@ -239,7 +252,7 @@ def compare(args):
                     raise RuntimeError(f"Expected {args.tokens} tokens and valid timings. Check EOS and context.")
                 prediction = (row["prompt_tokens"], row["prompt_digest"], row["token_ids"])
                 row["matches"] = expected.setdefault(index, prediction) == prediction
-                row.update(engine=engine, index=index, round=rnd, first=j==0)
+                row.update(engine=engine, index=index, round=rnd, first=args.single or j == 0)
                 row["pass"] = turn
                 report["runs"].append(row)
             report["mismatches"] = sum(not r["matches"] for r in report["runs"])
@@ -272,8 +285,6 @@ def main():
         p.error("Choose positive counts and at least two output tokens below the context limit.")
     if args.device=="cpu" and args.dtype!="f32":
         p.error("Use FP32 for CPU comparisons.")
-    if args.device == "cuda":
-        os.environ.pop("MARROW_CUDA_CUBIN", None)
     os.environ.update(USE_TF="0", USE_FLAX="0", BLOOD_THREADS=str(args.threads), OMP_NUM_THREADS=str(args.threads),
                       HF_HUB_OFFLINE="1", HF_HUB_DISABLE_PROGRESS_BARS="1", TOKENIZERS_PARALLELISM="false")
     if args.single:

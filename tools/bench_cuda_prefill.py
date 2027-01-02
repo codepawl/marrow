@@ -21,22 +21,26 @@ from time import perf_counter_ns
 
 if __package__:
     from .bench_cuda_transition import monitor, session
-    from .bench_prefill import digest, token_digest, validate_independent
+    from .bench_prefill import digest, load_tokenizer, token_digest, validate_independent
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from bench_cuda_transition import monitor, session
-    from bench_prefill import digest, token_digest, validate_independent
+    from bench_prefill import digest, load_tokenizer, token_digest, validate_independent
 
 MODEL_SHA = "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b"
 CONTEXT = 4112
-WEIGHTS = 1192230912
-CACHE = 471597056
+# The checkpoint includes byte-identical embedding and output tensors.
+# Both backends tie them. Marrow keeps RMSNorm scales in FP32.
+PARAMETERS = 596_049_920
+NORM_SCALES = 28 * 2 * (1024 + 128) + 1024
+TORCH_WEIGHTS = 2 * PARAMETERS
+WEIGHTS = TORCH_WEIGHTS + 2 * NORM_SCALES
+CACHE = 28 * 2 * 8 * CONTEXT * 128 * 2
 WARMUPS = 4
 
 
 def workloads(model):
-    from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_file(str(model / "tokenizer.json"))
+    tokenizer = load_tokenizer(model / "tokenizer.json")
     cases = []
 
     def encode(s):
@@ -228,8 +232,8 @@ def run(args):
     args.context = CONTEXT
     with torch.cuda.stream(torch.cuda.Stream()):
         info, request = prepare(args.model, cases, args.context, args.peer)
-        if (info["weight_bytes"], info["kv_bytes"]) != (WEIGHTS, CACHE):
-            raise ValueError("Torch allocation mismatch.")
+        if (info["weight_bytes"], info["kv_bytes"]) != (TORCH_WEIGHTS, CACHE):
+            raise ValueError(f"Unexpected Torch weight or KV storage: {info!r}")
         report["peer"] = info
         print("Compiled", args.peer, info, flush=True)
         summaries = {}

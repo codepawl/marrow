@@ -192,18 +192,44 @@ uv run --no-project --with torch --with transformers python tools/bench_prefill.
 
 For CUDA, use a CUDA-enabled PyTorch build and set `--device cuda --dtype f16` or `--device cuda --dtype f32`. The runner checks model placement, records weight and KV cache sizes and rejects partial offload. FP16 selects half weights and KV storage. marrow retains FP32 normalization and accumulation where needed.
 
-Each round rotates the process order. Each process loads the model once, runs every prompt once to warm up and then repeats the prompt set for the requested passes. marrow resets the chat cache between prompts. PyTorch starts each prompt with an empty cache. A difference in prompt length or greedy output IDs fails the comparison. Inspect the saved samples for variance and check that every engine completed all rounds.
+Each round rotates the process order. Each process loads the model once, runs every prompt three times to warm up and then repeats the prompt set for the requested passes. marrow resets the chat cache between prompts. PyTorch starts each prompt with an empty cache. Resident builds must report the number of processed and reused tokens. Missing evidence, prefix reuse or differences in prompt length, input token digest or greedy output IDs fail the comparison. Inspect the saved samples for variance and check that every engine completed all rounds.
 
 * `first_ms` measures the first prompt in a process after loading. It includes lazy initialization.
 * `prefill_ms` measures the model step through the first greedy token. It excludes tokenization and model loading.
 * `decode_tok_s` counts only subsequent tokens. `generation_ms` adds their compute time to prefill per sample. Both engines omit text rendering. CUDA timings wait for results on the host.
-* `--native-only` compares the marrow builds alone. Add `--single` for a fresh `generate` process per prompt, including a separate `wall_ms` for startup through exit. After the initial pass, every measured prompt still starts a new process. Use even round counts for two builds.
+* `--native-only` compares the marrow builds alone. Add `--single` for a fresh `generate` process per prompt, including a separate `wall_ms` for startup through exit. Every prompt starts a new process. This mode has no resident warmup. Use even round counts for two builds.
 
 ### Comparing resident CUDA engines
 
 For a batch of one, match the checkpoint, raw input IDs, context limit, KV precision and number of greedy tokens. Verify the weights and KV cache are on the GPU. Disable prefix caching and compare every output ID. Run prompts of equal length with different content to check for accidental reuse. Record first use separately. marrow can capture up to eight CUDA graphs in a resident session with an empty FP16 KV cache at the start of each request. Replay uses the current input tokens. The first occurrence of a length runs without capture.
 
 When using separate engine harnesses, report the timing boundary for each engine. A compiled PyTorch loop can preallocate inputs and replay CUDA graphs. A vLLM engine step includes scheduling. For llama.cpp, verify complete layer offload, including the embedding table, and inspect the model and KV buffer locations. Use server timings without HTTP latency, check the prompt count and count only the tokens after the first for decode. Report results by prompt length. A single stream does not measure concurrent serving capacity.
+
+#### Paired Qwen3 prefill
+
+Run both peers on one otherwise idle GPU. Use a release build of `marrow_run` and its matching cubin from the checked out commit. Use the files from [Qwen3-0.6B revision c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca). The examples assume CUDA PyTorch, safetensors and tokenizers 0.22.2. The compiled peers require TorchInductor and CUDA Graph support. Each invocation needs a fresh output path.
+
+```sh
+for peer in gqa sdpa
+do
+  uv run --no-project --with torch --with safetensors --with tokenizers==0.22.2 python tools/bench_cuda_prefill.py \
+    --runner build/marrow_run --cubin build/marrow_cuda_train_ops.cubin \
+    --model models/Qwen3-0.6B --peer "$peer" --passes 24 --seed 38179 \
+    --out "results/prefill-$peer.json"
+done
+uv run --no-project --with tokenizers==0.22.2 python tools/check_cuda_prefill.py \
+  --model models/Qwen3-0.6B --gqa results/prefill-gqa.json --sdpa results/prefill-sdpa.json
+```
+
+Both runtimes tie identical output and embedding weights, leaving 596,049,920 parameters. They use FP16 projections and a 471,597,056-byte FP16 KV cache. Torch stores all weights in FP16 (1,192,099,840 bytes). Marrow keeps 65,536 normalization scales in FP32 (1,192,230,912 bytes total). These sizes exclude temporary buffers and runtime overhead.
+
+The two peers use the same compiled FP16 decoder. GQA requests grouped attention from PyTorch. SDPA explicitly repeats the key and value heads for prefill. The backend may choose different kernels on different GPUs. Both peers copy host input IDs to the GPU inside the timer and return the first greedy ID to the host. The CLI reports its model step in milliseconds rounded to two decimals. The Torch timer includes CUDA Graph replay and the first host read. Model load, tokenization, compilation and IPC sit outside both timers. Use the wall times only to audit the model timings. The two paths have different host overheads.
+
+Each process runs 13 prompts with a one-token output budget. These include 127, 511, 512 and 513 tokens, paired near-duplicates, multilingual text, code, JSON and longer inputs up to 4096. A second batch repeats the four sequence prompts with 16 output tokens to check the first-token result under decode load. Only prefill is scored in either batch. The full output must agree. The CLI processes each prompt from position zero after a reset. Torch overwrites all live KV positions and masks future slots during decode. Neither engine has to clear the entire allocation before each request.
+
+The first four rounds check warmup parity and prime the seven input lengths. Each subsequent pair of rounds contains both orders for every prompt, with the starting order and case order chosen from the recorded seed. No clock settings or sample filters are applied. Check both the raw pairs and the SM clock readings before interpreting small differences. A missing row, token mismatch, partial prefill, nonfinite time or unequal configuration prevents joint scoring.
+
+`median_delta_ms` is the median of paired marrow minus Torch times. A negative value favors marrow. The reported sign interval uses the two-sided binomial order statistics for a nominal 95% interval on this median. `stable_win` requires a negative upper endpoint and a negative median in both orders. This flag describes a single prompt in one session. Repeated GPU samples can be correlated, and the interval has no correction for multiple comparisons. Report every case, including losses and inconclusive pairs.
 
 #### Long prompts
 
