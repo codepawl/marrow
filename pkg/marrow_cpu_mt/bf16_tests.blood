@@ -1,0 +1,40 @@
+namespace marrow_cpu_mt
+
+// Generate nontrivial mantissas and preserve the two most significant bytes.
+// The reference uses the production F32 GEMM, so any reduction reordering
+// that changes a result is visible even on inputs with a partial final tile.
+fn check_bf16_weights(m: u64, n: u64, k: u64) needs { std.tasks.Tasks } {
+    let raw = Vec.with_capacity<u8>(n * k * 2u64)
+    let weights = Vec.with_capacity<f32>(n * k)
+    let x = Vec.with_capacity<f32>(m * k)
+    for i in 0u64..(n * k) {
+        let v = ((i * 73u64 + 9u64) % 337u64).to_f32() / 89.0f32 - 1.5f32
+        let bits = std.f32.to_bits(v) & 0xFFFF0000u32
+        raw.push((bits >> 16u32).to_u8())
+        raw.push((bits >> 24u32).to_u8())
+        weights.push(std.f32.from_bits(bits))
+    }
+    for i in 0u64..(m * k) {
+        x.push(((i * 17u64 + 49u64) % 67u64).to_f32() / 37.0f32 - 1.0f32)
+    }
+    let expected = Vec.filled<f32>(m * n, 0.0f32)
+    let actual = Vec.filled<f32>(m * n + 1u64, 123.0f32)
+    gemm_f32_mt(false, true, m, n, k, 1.0f32, x.view_of(), k, weights.view_of(), k, 0.0f32, mut expected.view_of_mut(), n)
+    gemm_bf16_weights_mt(raw.view_of(), x.view_of(), m, n, k, mut actual.view_of_mut())
+    for i in 0u64..(m * n) { assert(actual[i] == expected[i]) }
+    assert(actual[m * n] == 123.0f32)
+}
+
+test "BF16 weights match F32 on GEMV tails, partial prompt tiles and long prefill" {
+    provide { std.tasks.PoolTasks } {
+        for k in [7u64, 16u64, 21u64, 40u64] {
+            let rows = 32768u64 / k + 3u64
+            check_bf16_weights(1u64, rows, k)
+            check_bf16_weights(3u64, rows, k)
+        }
+        check_bf16_weights(1u64, 17u64, 11u64)
+        check_bf16_weights(8u64, 96u64, 64u64)
+        check_bf16_weights(19u64, 113u64, 131u64)
+        check_bf16_weights(257u64, 1027u64, 11u64)
+    }
+}

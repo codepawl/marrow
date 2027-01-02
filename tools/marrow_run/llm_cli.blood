@@ -1783,7 +1783,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
         return run_generate_cpu(
             model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
             max_tokens, explicit_limit, max_seq, dmode, group_size, cpu_cfg, stop_strings.view_of(),
-            stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+            stream_out, json_mode, bench_mode, deterministic, subcmd == "chat", no_think,
             trace_path, view_path, mut run_gram,
         )
     }
@@ -1824,7 +1824,7 @@ pub fn run_llm_subcommand(subcmd: str, args: [str]) -> u8 needs { std.sys.Fs, st
             return run_generate_cpu(
                 model_path, is_gguf, tok_path, prompt_text, system_text, chat_fmt_req,
                 max_tokens, explicit_limit, max_seq, dmode, group_size, hyb_cfg, stop_strings.view_of(),
-                stream_out, json_mode, bench_mode, deterministic, kv_dtype_req, subcmd == "chat", no_think,
+                stream_out, json_mode, bench_mode, deterministic, subcmd == "chat", no_think,
                 trace_path, view_path, mut run_gram,
             )
         }

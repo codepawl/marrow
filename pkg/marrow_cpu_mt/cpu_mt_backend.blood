@@ -269,12 +269,12 @@ pub fn gemm_f32_mt(
     }
     if k == 0u64 || alpha == 0.0f32 { return () }
 
-    if !trans_a && trans_b && alpha == 1.0f32 && m >= 8u64 && m <= 256u64 && n >= 96u64 && k >= 64u64 {
-        gemm_short_nt(m, n, k, a, lda, b, ldb, mut c, ldc)
+    if !trans_a && trans_b && alpha == 1.0f32 && use_short_nt(m, n, k) {
+        gemm_short_nt(m, n, k, a, lda, b, [], ldb, mut c, ldc)
         return ()
     }
 
-    if m < 12u64 && (n * k) >= 32768u64 && !trans_a {
+    if !trans_a && use_row_dot(m, n, k) {
         let chunk_n: u64 = 64u64
         let n_chunks = (n + chunk_n - 1u64) / chunk_n
         let cids = Vec.with_capacity<u64>(n_chunks)
