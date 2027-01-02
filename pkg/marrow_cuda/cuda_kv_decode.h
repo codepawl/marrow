@@ -1413,6 +1413,23 @@ MARROW_API int32_t marrow_cuda_kv_set_weight_bf16(
     w->rows = exp_r;
     w->cols = exp_c;
     uint64_t bf16_bytes = numel * 2u;
+    int32_t to_f16 = (s->mode == 1 && kv_is_proj_weight(s, index)) ||
+                     (index == 0u && s->mode != 0 && s->tied_lm_head);
+    if (to_f16) {
+        // Both formats use two bytes. Each conversion thread reads and
+        // replaces only its own element, including within packed views.
+        int32_t rc = kv_alloc_projection(s, index, bf16_bytes);
+        if (rc != 0) return rc;
+        rc = marrow_cuda_train_h2d_bytes(w->d_f16, raw_bf16, bf16_bytes);
+        if (rc != 0) { kv_free_weight(w); return rc; }
+        void* p[3] = { &w->d_f16, &w->d_f16, &numel };
+        tr_launch_1d(g_train.fn_bf16_to_f16, numel, p);
+        rc = marrow_cuda_train_sync();
+        if (rc != 0) { kv_free_weight(w); return -4; }
+        w->kind = 1;
+        w->bytes = bf16_bytes;
+        return 0;
+    }
     uint64_t d_stage = 0u;
     int32_t rc = marrow_cuda_train_alloc(bf16_bytes, &d_stage);
     if (rc != 0) return rc;
@@ -1420,23 +1437,6 @@ MARROW_API int32_t marrow_cuda_kv_set_weight_bf16(
     if (rc != 0) {
         marrow_cuda_train_free(d_stage);
         return rc;
-    }
-    int32_t to_f16 = (s->mode == 1 && kv_is_proj_weight(s, index)) ||
-                     (index == 0u && s->mode != 0 && s->tied_lm_head);
-    if (to_f16) {
-        rc = kv_alloc_projection(s, index, bf16_bytes);
-        if (rc != 0) {
-            marrow_cuda_train_free(d_stage);
-            return rc;
-        }
-        void* p[3] = { &d_stage, &w->d_f16, &numel };
-        tr_launch_1d(g_train.fn_bf16_to_f16, numel, p);
-        rc = marrow_cuda_train_sync();
-        marrow_cuda_train_free(d_stage);
-        if (rc != 0) { kv_free_weight(w); return -4; }
-        w->kind = 1;
-        w->bytes = bf16_bytes;
-        return 0;
     }
     uint64_t f32_bytes = numel * sizeof(float);
     rc = marrow_cuda_train_alloc(f32_bytes, &w->d_f32);
