@@ -1714,7 +1714,7 @@ MARROW_API int32_t marrow_cuda_kv_finalize(uint64_t handle) {
     if (p_cuStreamCreate(&s->stream, CU_STREAM_NON_BLOCKING) != 0) {
         s->stream = NULL;
     }
-    s->ws_bytes = 4u * 1024u * 1024u;
+    s->ws_bytes = g_tr_ws_bytes;
     if (p_cuMemAlloc_v2(&s->d_ws, s->ws_bytes) != 0) {
         s->d_ws = 0;
         s->ws_bytes = 0;
