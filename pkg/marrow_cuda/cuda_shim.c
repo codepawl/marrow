@@ -3572,6 +3572,7 @@ typedef struct {
     CUmodule e4_mod;
     CUfunction fn_e4_kv_paged_rope_q;
     CUfunction fn_e4_kv_paged_rope_f16;
+    CUfunction fn_e4_kv_paged_norm_rope_f16;
     CUfunction fn_e4_kv_paged_rope_i8;
     CUfunction fn_e4_kv_paged_rope_q4;
     CUfunction fn_e4_kv_paged_sdpa_f32;
@@ -3688,6 +3689,7 @@ static int e4_try_load_cubin(const char* path) {
     if (mr != 0) { g_train.e4_mod = NULL; return -1; }
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_q, g_train.e4_mod, "e4_kv_paged_rope_q_f32") != 0) g_train.fn_e4_kv_paged_rope_q = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_f16, g_train.e4_mod, "e4_kv_paged_rope_append_f16") != 0) g_train.fn_e4_kv_paged_rope_f16 = NULL;
+    if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_norm_rope_f16, g_train.e4_mod, "e4_kv_paged_norm_rope_f16") != 0) g_train.fn_e4_kv_paged_norm_rope_f16 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_i8, g_train.e4_mod, "e4_kv_paged_rope_append_i8") != 0) g_train.fn_e4_kv_paged_rope_i8 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_rope_q4, g_train.e4_mod, "e4_kv_paged_rope_append_q4") != 0) g_train.fn_e4_kv_paged_rope_q4 = NULL;
     if (p_cuModuleGetFunction(&g_train.fn_e4_kv_paged_sdpa_f32, g_train.e4_mod, "e4_kv_paged_gqa_sdpa_f32") != 0) g_train.fn_e4_kv_paged_sdpa_f32 = NULL;

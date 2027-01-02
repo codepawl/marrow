@@ -5955,6 +5955,56 @@ extern "C" __global__ void t_quantize_q8_1_f32(
     }
 }
 
+// One Q8_0 dot product step. Grouped projections retain the original reduction order.
+static __device__ __forceinline__ float marrow_q8_step(
+    const uint8_t* blk, int sub, int2 xv, float dx, float acc
+) {
+    const float dw = marrow_f16_ptr_to_f32(blk);
+    const uint16_t* w16 = reinterpret_cast<const uint16_t*>(blk + 2 + sub * 8);
+    const int wq0 = (int)((uint32_t)__ldcs(w16 + 0) | ((uint32_t)__ldcs(w16 + 1) << 16));
+    const int wq1 = (int)((uint32_t)__ldcs(w16 + 2) | ((uint32_t)__ldcs(w16 + 3) << 16));
+    int dot = __dp4a(wq0, xv.x, 0);
+    dot = __dp4a(wq1, xv.y, dot);
+    return fmaf(dw * dx, (float)dot, acc);
+}
+
+template<bool SwiGLU>
+static __device__ __forceinline__ void marrow_q8_project(
+    const uint8_t* w, const uint8_t* up, const MarrowBlockQ8_1* xq,
+    float* y, int row, int cols
+) {
+    __shared__ float smem[SwiGLU ? 8 : 4];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 3;
+    const int blocks = cols >> 5;
+    const size_t base = (size_t)row * blocks;
+    float a = 0.0f, u = 0.0f;
+    for (int b = warp * 8 + (lane >> 2); b < blocks; b += 32) {
+        const size_t off = (base + b) * 34u;
+        const MarrowBlockQ8_1* bx = xq + b;
+        const float dx = __ldg(&bx->d);
+        const int2 xv = __ldg(reinterpret_cast<const int2*>(bx->qs + sub * 2));
+        a = marrow_q8_step(w + off, sub, xv, dx, a);
+        if (SwiGLU) u = marrow_q8_step(up + off, sub, xv, dx, u);
+    }
+    a = marrow_warp_sum_f32(a);
+    if (SwiGLU) u = marrow_warp_sum_f32(u);
+    if (!lane) {
+        smem[warp] = a;
+        if (SwiGLU) smem[4 + warp] = u;
+    }
+    __syncthreads();
+    if (!threadIdx.x) {
+        float gate = smem[0] + smem[1] + smem[2] + smem[3];
+        if (SwiGLU) {
+            float value = smem[4] + smem[5] + smem[6] + smem[7];
+            gate = (gate / (1.0f + __expf(-gate))) * value;
+        }
+        y[row] = gate;
+    }
+}
+
 // Native GGML Q4_K (256 elems, 144 B) split-K dp4a GEMV (4 warps per row).
 extern "C" __global__ void __launch_bounds__(128, 4)
 t_gemv_q4_k_dp4a_splitk_f32(
@@ -6300,37 +6350,24 @@ t_gemv_q8_0_dp4a_splitk_f32(
     float* __restrict__ y,
     int32_t rows, int32_t cols
 ) {
-    __shared__ float smem[4];
-    const int row = (int)blockIdx.x;
-    if (row >= rows) return;
-    const int warp = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31u);
-    const int blk_in_warp = lane >> 2;  // 0..7 blocks per warp iter
-    const int sub = lane & 3;           // 0..3 -> 8 int8s (2 int32s) per lane
-    const int num_blocks = cols >> 5;
-    const size_t row_bytes = (size_t)num_blocks * 34u;
-    const uint8_t* w_row = w + (size_t)row * row_bytes;
+    if ((int)blockIdx.x < rows) marrow_q8_project<false>(w, nullptr, xq, y, blockIdx.x, cols);
+}
 
-    float acc = 0.0f;
-    for (int b = warp * 8 + blk_in_warp; b < num_blocks; b += 32) {
-        const uint8_t* blk = w_row + (size_t)b * 34u;
-        const float dw = marrow_f16_ptr_to_f32(blk);
-        const MarrowBlockQ8_1* bx = xq + b;
-        const float dx = __ldg(&bx->d);
-        const uint16_t* w16 = reinterpret_cast<const uint16_t*>(blk + 2 + sub * 8);
-        const int wq0 = (int)((uint32_t)__ldcs(w16 + 0) | ((uint32_t)__ldcs(w16 + 1) << 16));
-        const int wq1 = (int)((uint32_t)__ldcs(w16 + 2) | ((uint32_t)__ldcs(w16 + 3) << 16));
-        const int2 xv = __ldg(reinterpret_cast<const int2*>(bx->qs + sub * 2));
-        int dot = __dp4a(wq0, xv.x, 0);
-        dot = __dp4a(wq1, xv.y, dot);
-        acc = fmaf(dw * dx, (float)dot, acc);
-    }
-    acc = marrow_warp_sum_f32(acc);
-    if (lane == 0) smem[warp] = acc;
-    __syncthreads();
-    if (warp == 0 && lane == 0) {
-        y[row] = smem[0] + smem[1] + smem[2] + smem[3];
-    }
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_q8_grouped_qkv(const uint8_t* q, const uint8_t* k, const uint8_t* v,
+    const MarrowBlockQ8_1* x, float* qo, float* ko, float* vo, int nq, int nk, int cols
+) {
+    int r = blockIdx.x;
+    if (r < nq) marrow_q8_project<false>(q, nullptr, x, qo, r, cols);
+    else if (r < nq + nk) marrow_q8_project<false>(k, nullptr, x, ko, r - nq, cols);
+    else if (r < nq + 2 * nk) marrow_q8_project<false>(v, nullptr, x, vo, r - nq - nk, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+t_q8_fused_swiglu(const uint8_t* gate, const uint8_t* up, const MarrowBlockQ8_1* x,
+    float* out, int cols
+) {
+    marrow_q8_project<true>(gate, up, x, out, blockIdx.x, cols);
 }
 
 // Fast native GGML dequant-to-FP16 kernels with contiguous 512B uint4 warp stores.

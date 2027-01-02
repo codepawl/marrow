@@ -167,6 +167,8 @@ typedef struct {
     CUfunction fn_gemv_q4_k_swiglu_dp4a;
     CUfunction fn_gemv_q5_k_dp4a;
     CUfunction fn_gemv_q6_k_dp4a;
+    CUfunction fn_q8_grouped_qkv;
+    CUfunction fn_q8_fused_swiglu;
     CUfunction fn_gemv_q8_0_dp4a;
     CUfunction fn_deq_q4_k_f16;
     CUfunction fn_deq_q5_k_f16;
@@ -204,6 +206,8 @@ static void kv_ensure_ggml_fns(void) {
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q4_k_swiglu_dp4a, g_train.mod, "t_gemv_q4_k_swiglu_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q4_k_swiglu_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q5_k_dp4a, g_train.mod, "t_gemv_q5_k_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q5_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q6_k_dp4a, g_train.mod, "t_gemv_q6_k_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q6_k_dp4a = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_q8_grouped_qkv, g_train.mod, "t_q8_grouped_qkv") != 0) g_decode.fn_q8_grouped_qkv = NULL;
+    if (p_cuModuleGetFunction(&g_decode.fn_q8_fused_swiglu, g_train.mod, "t_q8_fused_swiglu") != 0) g_decode.fn_q8_fused_swiglu = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemv_q8_0_dp4a, g_train.mod, "t_gemv_q8_0_dp4a_splitk_f32") != 0) g_decode.fn_gemv_q8_0_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_dp4a, g_train.mod, "t_gemm_q4_k_dp4a_f32") != 0) g_decode.fn_gemm_q4_k_dp4a = NULL;
     if (p_cuModuleGetFunction(&g_decode.fn_gemm_q4_k_dp4a_m16, g_train.mod, "t_gemm_q4_k_dp4a_m16_f32") != 0) g_decode.fn_gemm_q4_k_dp4a_m16 = NULL;
