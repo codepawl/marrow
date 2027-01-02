@@ -448,7 +448,14 @@ inline void md_nax_sdpa_fwd_impl(
             }
         }
 
-        simdgroup_barrier(mem_flags::mem_none);
+        // On complete causal tiles all four SIMD groups visit the same
+        // keys. Start their reads of V together while the tile is hot.
+        // The diagonal can skip different halves, so keep its barrier local.
+        if (grouped && !do_causal) {
+            threadgroup_barrier(mem_flags::mem_none);
+        } else {
+            simdgroup_barrier(mem_flags::mem_none);
+        }
 
         if constexpr (is_same_v<T, float>) {
             #pragma clang loop unroll(full)

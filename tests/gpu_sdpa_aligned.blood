@@ -17,6 +17,9 @@ fn check_aligned_sdpa(dev: marrow_core.Device) needs { marrow_core.Backend } fai
     check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 128u64, 128u64, 4u64)?
     check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 145u64, 149u64, 4u64)?
     check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 145u64, 149u64, 2u64)?
+    // Exercise repeated shared K/V tiles before the divergent diagonal.
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 512u64, 512u64, 4u64)?
+    check_sdpa_tiles(dev, marrow_core.DType.F32, 128u64, 1024u64, 1024u64, 2u64)?
 }
 
 fn check_sdpa_tiles(dev: marrow_core.Device, dt: marrow_core.DType, hd: u64, sq: u64, sk: u64, group_size: u64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
