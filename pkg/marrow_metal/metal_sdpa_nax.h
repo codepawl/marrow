@@ -264,10 +264,12 @@ inline void md_nax_sdpa_fwd_impl(
 
     const bool reverse = ALIGNED && is_causal;
     const ulong group_size = p.heads / p.kvh;
-    const bool grouped = reverse && HD == 128 && is_same_v<T, float> && (group_size % 4u == 0u);
-    // For grouped heads bid.x selects a quartet and the low or high
-    // 16 rows. All four SIMD groups then read the same K/V tile.
-    const ulong bh = grouped ? ulong(bid.x / 2u) * 4u + sg : ulong(reverse ? bid.x : bid.y);
+    const bool grouped = reverse && HD == 128 && is_same_v<T, float> && (group_size % 2u == 0u);
+    const bool dual = grouped && group_size % 4u != 0u;
+    // A quartet selects its half tile via bid.x. With just two heads
+    // per KV head, assign two SIMD groups to each head instead.
+    const ulong bh = dual ? ulong(bid.x) * 2u + (sg >> 1u)
+                          : grouped ? ulong(bid.x / 2u) * 4u + sg : ulong(reverse ? bid.x : bid.y);
     if (bh >= p.batch * p.heads) return;
     const ulong q_start = reverse ? (p.sq / BQ - ulong(bid.y) - 1) * BQ
                                   : p.nax_q_base + ulong(bid.x) * BQ;
@@ -279,7 +281,7 @@ inline void md_nax_sdpa_fwd_impl(
     const ulong q_hb = bh * p.sq * HD;
     const ulong kv_hb = (b * p.kvh + kvh) * p.sk * HD;
 
-    const int tm = int(grouped ? (bid.x & 1u) : sg) * 16;
+    const int tm = int(dual ? (sg & 1u) : grouped ? (bid.x & 1u) : sg) * 16;
     const int q_base_row = int(q_start) + tm;
     if (!ALIGNED && q_base_row >= int(p.sq)) return;
 
