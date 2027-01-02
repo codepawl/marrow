@@ -132,6 +132,10 @@ typedef struct {
     /* Bounded cache for recurring prompt shapes. No input IDs or KV entries
      * are shared across requests. */
     CUgraphExec prompt_graph[CUDA_KV_PROMPT_SLOTS];
+    // Gate/up shape and precision are fixed per session except for row count.
+    uint64_t gate_plan_rows;
+    int gate_plan_valid;
+    cublasLtMatmulAlgo_t gate_plan;
     uint64_t prompt_length[CUDA_KV_PROMPT_SLOTS];
     int prompt_mode[CUDA_KV_PROMPT_SLOTS];
     uint32_t prompt_next;
@@ -2072,15 +2076,52 @@ static int kv_norm_project(CudaKvSession* s, uint64_t residual, const CudaKvWeig
                           s->d_ws, s->ws_bytes, s->stream);
 }
 
+// On SM86 the default wide projection can schedule many small tiles.
+// Ask cuBLASLt for a larger tile only when it can halve the wave count
+// without a reduction workspace. Leave the shared training plan untouched.
+static int kv_pick_gate_plan(CudaKvSession* s, const TrGemmCacheEntry* e) {
+    if (g_disk.sm_key != 806u || e->m < 384u || e->m % 128u != 0u || e->n < 5u * e->k) return 0;
+    if (s->gate_plan_rows == e->m) return s->gate_plan_valid;
+    s->gate_plan_rows = e->m;
+    s->gate_plan_valid = 0;
+    cublasLtMatmulPreference_t pref = NULL;
+    if (p_cublasLtMatmulPreferenceCreate(&pref)) return 0;
+    cublasLtMatmulHeuristicResult_t first, alt;
+    int count = 0;
+    if (!p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                &s->ws_bytes, sizeof(s->ws_bytes)) &&
+        !p_cublasLtMatmulAlgoGetHeuristic(g_lt, e->desc, e->lb, e->la, e->lc, e->lc, pref, 1, &first, &count) &&
+        count == 1 && !first.state && first.wavesCount > 4.f) {
+        float limit = first.wavesCount * 0.5f;
+        count = 0;
+        if (!p_cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WAVES_COUNT,
+                                                    &limit, sizeof(limit)) &&
+            !p_cublasLtMatmulAlgoGetHeuristic(g_lt, e->desc, e->lb, e->la, e->lc, e->lc, pref, 1, &alt, &count) &&
+            count == 1 && !alt.state && !alt.workspaceSize && alt.wavesCount >= 1.f && alt.wavesCount <= limit) {
+            s->gate_plan = alt.algo;
+            s->gate_plan_valid = 1;
+        }
+    }
+    p_cublasLtMatmulPreferenceDestroy(pref);
+    return s->gate_plan_valid;
+}
+
 static int kv_norm_project_f16(CudaKvSession* s, uint64_t residual, const CudaKvWeight* norm,
                                CUdeviceptr in_h16, CUdeviceptr out_h16,
-                               uint64_t seq, uint64_t columns, int have_in_h16) {
+                               uint64_t seq, uint64_t columns, int gate_up) {
     if (!g_train.fn_kv_norm_cast || !s->stream || !s->d_ws ||
         (s->single_prompt && seq <= 128u && s->dim <= 768u)) return 0;
     TrGemmCacheEntry* e = tr_get_gemm_entry(0, 1, seq, columns, s->dim,
                                            CUDA_R_16F, CUDA_R_16F, CUBLAS_COMPUTE_32F);
     if (!e) return 0;
-    if (!have_in_h16 && !kv_norm_to_half(s, residual, norm->d_f32, in_h16, seq)) return 0;
+    if (!kv_norm_to_half(s, residual, norm->d_f32, in_h16, seq)) return 0;
+    if (gate_up && kv_pick_gate_plan(s, e)) {
+        TrGemmCacheEntry alt = *e;
+        alt.algo = s->gate_plan;
+        if (kv_matmul_fp16(&alt, norm[1].d_f16, in_h16, out_h16, 0.f,
+                           s->d_ws, s->ws_bytes, s->stream)) return 1;
+        s->gate_plan_valid = 0;
+    }
     return kv_matmul_fp16(e, norm[1].d_f16, in_h16, out_h16, 0.f,
                           s->d_ws, s->ws_bytes, s->stream);
 }
@@ -2117,7 +2158,7 @@ static int kv_turing_gate(CudaKvSession* s, CUdeviceptr residual, CudaKvWeight* 
  * A missing algorithm leaves the residual untouched for the ordinary path. */
 static int kv_packed_ffn(CudaKvSession* s, uint64_t residual, CudaKvWeight* gate, uint64_t seq) {
     if (kv_can_packed_ffn_h16(s, gate, seq) &&
-        kv_norm_project_f16(s, residual, gate - 1, s->d_h, s->d_gate, seq, 2u * s->hidden, 0)) {
+        kv_norm_project_f16(s, residual, gate - 1, s->d_h, s->d_gate, seq, 2u * s->hidden, 1)) {
         unsigned width8 = (unsigned)(s->hidden / 8u);
         void* sargs[] = { &s->d_gate, &s->d_q_rot, &width8 };
         if (p_cuLaunchKernel(g_train.fn_kv_packed_swiglu_h16, (width8 + 255u) / 256u,
